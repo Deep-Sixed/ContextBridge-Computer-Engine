@@ -18,6 +18,7 @@ from pydantic import ValidationError, validate_call
 
 from . import (
     commands,
+    crash,
     desktop,
     documents,
     files,
@@ -78,10 +79,13 @@ REGISTRY_TOOLS = frozenset({REGISTRY_READ_TOOL, REGISTRY_WRITE_TOOL})
 TASK_READ_TOOL = "list_scheduled_tasks"
 TASK_WRITE_TOOLS = frozenset({"create_scheduled_task", "delete_scheduled_task"})
 TASK_TOOLS = TASK_WRITE_TOOLS | {TASK_READ_TOOL}
+CRASH_READ_TOOL = "get_reboot_history"
+CRASH_LOG_TOOLS = frozenset({"list_system_crashes", "get_crash_details", "get_system_reliability"})
+CRASH_TOOLS = CRASH_LOG_TOOLS | {CRASH_READ_TOOL}
 ENGINE_TOOLS = (
     READ_TOOLS | WRITE_TOOLS | COMMAND_TOOLS | DESKTOP_TOOLS | MEDIA_TOOLS
     | HARDWARE_READ_TOOLS | HARDWARE_CONTROL_TOOLS | DOCUMENT_READ_TOOLS | DOCUMENT_WRITE_TOOLS
-    | SERVICE_TOOLS | {LOG_TOOL} | REGISTRY_TOOLS | TASK_TOOLS
+    | SERVICE_TOOLS | {LOG_TOOL} | REGISTRY_TOOLS | TASK_TOOLS | CRASH_TOOLS
     | {PROCESS_LIST_TOOL, PROCESS_KILL_TOOL, DELETE_TOOL, TRASH_READ_TOOL, TRASH_RESTORE_TOOL} | DIRECT_TOOLS
 )
 # Names a federated tool may never take: every built-in tool, including the gateway's own.
@@ -162,6 +166,8 @@ def available_tools(policy: ComputerPolicy) -> frozenset[str]:
         names.add(TASK_READ_TOOL)
     if policy.scheduled_tasks == "manage" and tasks.manage_supported(policy):
         names |= TASK_WRITE_TOOLS
+    if policy.crash.enabled and crash.supported(policy):
+        names |= CRASH_TOOLS
     return frozenset(names)
 
 
@@ -675,6 +681,26 @@ def _create_scheduled_task(
 @_handler("delete_scheduled_task")
 def _delete_scheduled_task(engine: Any, name: str) -> dict[str, Any]:
     return tasks.delete_scheduled_task(engine.policy, name)
+
+
+@_handler("get_reboot_history")
+def _get_reboot_history(engine: Any, limit: int = 10) -> dict[str, Any]:
+    return crash.get_reboot_history(engine.policy, limit=limit)
+
+
+@_handler("list_system_crashes")
+def _list_system_crashes(engine: Any, limit: int = 50) -> dict[str, Any]:
+    return crash.list_system_crashes(engine.policy, limit=limit)
+
+
+@_handler("get_crash_details")
+def _get_crash_details(engine: Any, id: str) -> dict[str, Any]:
+    return crash.get_crash_details(engine.policy, id)
+
+
+@_handler("get_system_reliability")
+def _get_system_reliability(engine: Any, days: int = 30) -> dict[str, Any]:
+    return crash.get_system_reliability(engine.policy, days=days)
 
 
 if set(_HANDLERS) != ENGINE_TOOLS:

@@ -24,6 +24,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -33,7 +34,7 @@ from fastmcp.exceptions import ToolError
 from test_host_authorization import raw_call
 from test_remote import DEVICE, connected_agent, events, gateway
 
-from contextbridge.computer import dispatch, logs, registry, services, tasks
+from contextbridge.computer import crash, dispatch, logs, registry, services, tasks
 from contextbridge.computer.audit import ComputerAuditLog
 from contextbridge.computer.authz import required_scopes
 from contextbridge.computer.dispatch import available_tools
@@ -69,6 +70,10 @@ CALLS: list[tuple[str, dict[str, Any], tuple[str, ...]]] = [
     ("create_scheduled_task", {"name": "t", "executable": "C:\\x.exe", "trigger": {"type": "logon"}},
      (SCOPE_ADMIN_WRITE, SCOPE_EXECUTE)),
     ("delete_scheduled_task", {"name": "t"}, (SCOPE_ADMIN_WRITE, SCOPE_EXECUTE)),
+    ("get_reboot_history", {}, (SCOPE_READ,)),
+    ("list_system_crashes", {}, (SCOPE_LOGS_READ,)),
+    ("get_crash_details", {"id": "w-1"}, (SCOPE_LOGS_READ,)),
+    ("get_system_reliability", {}, (SCOPE_LOGS_READ,)),
 ]
 PHASE1_TOOLS = frozenset(tool for tool, _, _ in CALLS)
 PHASE1_SCOPES = (SCOPE_ADMIN_WRITE, SCOPE_LOGS_READ, SCOPE_LOGS_SECURITY, SCOPE_REGISTRY_READ)
@@ -76,10 +81,30 @@ INVOLVED = sorted({s for _, _, needs in CALLS for s in needs})
 CALL_IDS = [f"{tool}:{args.get('log', '')}".rstrip(":") for tool, args, _ in CALLS]
 
 
+def design_matrix() -> dict[tuple[str, bool], set[str]]:
+    """The authorization matrices of the design and the crash addendum: (tool, security log) -> scopes."""
+    docs = Path(services.__file__).parents[3] / "docs"
+    matrix: dict[tuple[str, bool], set[str]] = {}
+    for name in ("phase-1-system-admin-design.md", "phase-1-crash-diagnostics-addendum.md"):
+        text = (docs / name).read_text(encoding="utf-8")
+        table = text.split("## Authorization matrix", 1)[1].split("\n## ", 1)[0]
+        for row in table.splitlines():
+            cells = [c.strip() for c in row.strip().strip("|").split("|")]
+            if len(cells) != 3 or "`" not in cells[1]:
+                continue
+            names = re.findall(r"`([a-z_]+)`", cells[1].split("(")[0])
+            scopes = set(re.findall(r"`([a-z]+:[a-z]+)`", cells[2]))
+            for tool in names:
+                matrix[(tool, "`security`" in cells[1])] = scopes
+    return matrix
+
+
 def test_the_matrix_here_is_the_designs_and_the_codes():
-    """This file's table, the design's authorization matrix and the code's resolver all agree."""
+    """This file's table, the design documents' authorization matrices and the code's resolver all agree."""
+    design = design_matrix()
     for tool, args, needs in CALLS:
         assert set(required_scopes(tool, args)) == set(needs), tool
+        assert design[(tool, args.get("log") == "security")] == set(needs), tool
     assert PHASE1_TOOLS <= dispatch.ENGINE_TOOLS
 
 
@@ -187,7 +212,7 @@ def test_a_scope_missing_from_the_registry_record_stops_every_call_that_needs_it
             async with client(gw) as c:
                 for tool, args, needs in CALLS:
                     if scope in needs:
-                        with pytest.raises(ToolError):
+                        with pytest.raises(ToolError, match=f"needs {scope}"):
                             await c.call_tool(tool, {**args, "device": DEVICE})
 
     asyncio.run(scenario())
@@ -204,7 +229,10 @@ def test_a_scope_missing_from_the_devices_own_ceiling_stops_every_call_that_need
             async with client(gw) as c:
                 for tool, args, needs in CALLS:
                     if scope in needs:
-                        with pytest.raises(ToolError):
+                        # A base scope outside the ceiling: the tool is not offered. An argument scope: the
+                        # device itself refuses, naming it.
+                        expected = "not enabled on device" if scope in required_scopes(tool, {}) else scope
+                        with pytest.raises(ToolError, match=expected):
                             await c.call_tool(tool, {**args, "device": DEVICE})
             return offered
 
@@ -242,7 +270,7 @@ def test_the_device_refuses_every_call_the_gateway_did_not_fully_authorize(tmp_p
 
 
 def test_an_upgraded_device_without_admin_settings_offers_nothing_new(workspace, monkeypatch):
-    for module in (services, logs, registry, tasks):
+    for module in (services, logs, registry, tasks, crash):
         monkeypatch.setattr(module, "supported", lambda policy: True)
     monkeypatch.setattr(tasks, "manage_supported", lambda policy: True)
     for windows in (False, True):
@@ -252,7 +280,7 @@ def test_an_upgraded_device_without_admin_settings_offers_nothing_new(workspace,
 
 
 def test_no_phase1_tool_appears_where_the_platform_lacks_it(workspace, monkeypatch):
-    for module in (services, logs, registry, tasks):
+    for module in (services, logs, registry, tasks, crash):
         monkeypatch.setattr(module, "supported", lambda policy: False)
     monkeypatch.setattr(tasks, "manage_supported", lambda policy: False)
     policy = load_policy({"filesystem": {"roots": [str(workspace)]}, "admin": {
@@ -261,25 +289,33 @@ def test_no_phase1_tool_appears_where_the_platform_lacks_it(workspace, monkeypat
         "registry": {"read": True, "read_paths": ["HKCU\\Software\\App"], "write": True,
                      "write_paths": ["HKCU\\Software\\App"]},
         "scheduled_tasks": "manage",
-    }}, windows=True)
+    }, "diagnostics": {"crash": {"enabled": True}}}, windows=True)
     assert not available_tools(policy) & PHASE1_TOOLS
 
 
-def test_a_pre_phase1_device_keeps_exactly_its_scopes_and_tools(tmp_path, workspace):
-    """An agent.yaml without `scopes`, enrolled with the default scopes, gains nothing."""
+def test_a_pre_phase1_device_keeps_exactly_its_scopes_and_tools(tmp_path, workspace, monkeypatch):
+    """An agent.yaml without `scopes` keeps the legacy ceiling: with every admin setting on, it offers only
+    the phase 1 tools that need nothing but computer:read, never those needing a new scope."""
     assert LEGACY_SCOPES == ("computer:read", "computer:write", "computer:execute", "computer:process",
                              "desktop:observe", "media:discover")
     assert not set(PHASE1_SCOPES) & set(LEGACY_SCOPES)
+    for module in (services, logs, registry, tasks, crash):
+        monkeypatch.setattr(module, "supported", lambda policy: True)
+    admin = {"services": {"read": True}, "logs": {"read": True, "security": True},
+             "registry": {"read": True, "read_paths": ["HKCU\\Software\\App"]}, "scheduled_tasks": "read"}
+    readable = {tool for tool, args, needs in CALLS if set(needs) == {SCOPE_READ}}
 
     async def scenario():
-        async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw, scopes=LEGACY_SCOPES):
+        async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw, scopes=ALL_SCOPES, admin=admin,
+                                                            diagnostics={"crash": {"enabled": True}}):
             conn = gw.hub.connection(DEVICE)
             async with client(gw) as c:
                 listed = {t.name for t in await c.list_tools()}
             return set(conn.tools), listed
 
     offered, listed = asyncio.run(scenario())
-    assert not offered & PHASE1_TOOLS and not listed & PHASE1_TOOLS
+    assert offered & PHASE1_TOOLS == readable and listed & PHASE1_TOOLS == readable
+    assert readable == {"list_services", "get_service", "list_scheduled_tasks", "get_reboot_history"}
 
 
 # ------------------------------------------------------------------ criterion 13: the catalogue
@@ -312,8 +348,6 @@ def test_argument_scopes_do_not_change_the_catalogue_and_are_named_when_missing(
 def test_secrets_never_reach_outputs_or_either_audit_log_with_every_scope(tmp_path, workspace, monkeypatch):
     """Real tool code on fake platforms, every scope held: arguments, environment and log contents stay out."""
     from test_logs import FakeJournal, entry
-    from test_tasks import SID as TASK_SID
-    from test_tasks import FakeSchtasks
     from test_windows_registry import FakeRegistry
 
     class ServiceListing:
@@ -347,9 +381,17 @@ def test_secrets_never_reach_outputs_or_either_audit_log_with_every_scope(tmp_pa
     fake_registry.make_link("HKLM\\SYSTEM\\CurrentControlSet", "\\REGISTRY\\MACHINE\\SYSTEM\\ControlSet001")
     monkeypatch.setattr(registry, "supported", lambda p: True)
     monkeypatch.setattr(registry, "backend_for", lambda p: fake_registry)
-    schtasks = FakeSchtasks()
-    monkeypatch.setattr(tasks, "_runner", lambda: schtasks)
-    monkeypatch.setattr(tasks, "_sid", lambda: TASK_SID)
+    crontab = tmp_path / "crontab"
+    crontab.write_text(f"0 3 * * * root /usr/local/bin/backup --password {SECRET}\n", encoding="utf-8")
+    monkeypatch.setattr(tasks, "CRON_FILES", (crontab,))
+    monkeypatch.setattr(tasks, "CRON_DIRS", ())
+    monkeypatch.setattr(tasks, "CRONTAB_CANDIDATES", ())
+
+    class NoSystemd:
+        def __init__(self, *a, **k):
+            raise RuntimeError("no systemd here")
+
+    monkeypatch.setattr(tasks, "SystemctlBackend", NoSystemd)
     monkeypatch.setattr(tasks, "supported", lambda p: True)
     monkeypatch.setattr(tasks, "manage_supported", lambda p: True)
     original = dispatch.available_tools
@@ -371,6 +413,7 @@ def test_secrets_never_reach_outputs_or_either_audit_log_with_every_scope(tmp_pa
                     ("list_services", {}), ("get_service", {"name": "myapp"}),
                     ("read_logs", {"log": "system"}),
                     ("read_registry", {"key": "HKLM\\SYSTEM\\CurrentControlSet\\Services\\Foo\\Parameters"}),
+                    ("list_scheduled_tasks", {}),
                 ):
                     outputs.append((await c.call_tool(tool, {**args, "device": DEVICE})).structured_content)
                 return outputs
@@ -380,6 +423,8 @@ def test_secrets_never_reach_outputs_or_either_audit_log_with_every_scope(tmp_pa
     outputs = asyncio.run(scenario())
     assert outputs[0]["services"] and outputs[1]["has_arguments"] is True
     assert outputs[3]["withheld"] == 1
+    assert outputs[4]["tasks"][0]["actions"] == [{"type": "command", "executable": "/usr/local/bin/backup",
+                                                  "argument_count": 2}]
     for blob in (json.dumps(outputs), (tmp_path / "gateway-audit.jsonl").read_text(encoding="utf-8"),
                  (tmp_path / "agent-audit.jsonl").read_text(encoding="utf-8")):
         assert SECRET not in blob
@@ -390,7 +435,7 @@ def test_secrets_never_reach_outputs_or_either_audit_log_with_every_scope(tmp_pa
 # ------------------------------------------------------------------ criterion 12: no subprocess, no shell
 
 
-PHASE1_MODULES = ("services.py", "_scm.py", "logs.py", "_evt.py", "registry.py", "_winreg.py", "tasks.py")
+PHASE1_MODULES = ("services.py", "_scm.py", "logs.py", "_evt.py", "registry.py", "_winreg.py", "tasks.py", "crash.py")
 
 
 @pytest.mark.parametrize("module", PHASE1_MODULES)
@@ -408,17 +453,21 @@ def test_phase1_modules_start_processes_only_through_proctree(module):
             pytest.fail(f"{module} passes shell=")
         if isinstance(node, ast.ImportFrom) and node.module == "subprocess":
             pytest.fail(f"{module} imports names from subprocess")
+        if isinstance(node, ast.Attribute) and node.attr in {"create_subprocess_exec", "create_subprocess_shell"}:
+            pytest.fail(f"{module} starts an asyncio subprocess")
     text = source.read_text(encoding="utf-8")
-    if "subprocess" in text and "ProcessTree(" not in text and module != "registry.py":
+    if "subprocess" in text and "ProcessTree(" not in text:
         pytest.fail(f"{module} uses subprocess constants without starting processes through proctree")
 
 
 def test_no_runtime_dependency_was_added_for_phase1():
+    """The exact runtime dependencies phase 1 started with: adding any needs this test changed on purpose."""
     import tomllib
 
     project = tomllib.loads((Path(services.__file__).parents[3] / "pyproject.toml").read_text(encoding="utf-8"))
-    names = {d.split(">")[0].split("=")[0].split("[")[0].strip().lower() for d in project["project"]["dependencies"]}
-    assert not names & {"pywin32", "dbus-python", "pydbus", "python-systemd", "systemd-python", "lxml"}
+    names = {re.split(r"[<>=!~\[; ]", d, maxsplit=1)[0].strip().lower() for d in project["project"]["dependencies"]}
+    assert names == {"fastmcp", "mcp", "anyio", "pyyaml", "starlette", "psutil", "websockets", "cryptography",
+                     "pypdf", "python-docx", "openpyxl", "reportlab", "defusedxml"}
 
 
 # ------------------------------------------------------------------ criterion 14: existing boundaries hold

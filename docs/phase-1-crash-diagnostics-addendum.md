@@ -4,6 +4,17 @@ Status: **proposed, revision 2** (review questions resolved). This addendum to [
 
 Every principle of the phase 1 design applies here unchanged: required scopes combine with AND, nothing is gained by default, no shell, no elevation, and anything unknown fails closed.
 
+## Implementation status
+
+**Milestone 1.7a (implemented):** `get_reboot_history`, `list_system_crashes`, `get_crash_details` and `get_system_reliability` in `computer/crash.py`, and the `diagnostics.crash` host policy (all five settings validated; `allow_external_upload` must be false). Notes:
+
+- Windows boot history matches 6008, Kernel-Power 41 and the 1001 bug check to the boot they follow (they are logged during the next boot, within 15 minutes) and 6006 to the run it ends. A run with no record either way is `unknown`. `power_loss` is not distinguished from `unexpected`: telling them apart needs Kernel-Power 41's event data, which is not read.
+- Linux boot history comes from `journalctl --list-boots` (JSON, systemd 251 or later). A previous boot ended `clean` if `systemd-shutdown` logged, `crash` if its kernel log has a panic or oops, and `unexpected` otherwise.
+- Crash ids: `w-<EventRecordID>` (Windows), `k-<boot id>` (Linux kernel log), `p-<pstore file>`; dumps are `d-<digest>`. Ids are validated and looked up again; a dump id is refused by `get_crash_details`.
+- Findings from records are never `confirmed`: an uncorrected hardware error or a module on the faulting stack is `suspected`; anything else is `insufficient_evidence`.
+
+**Milestone 1.7b (not started):** `analyze_crash_dump`, the `diagnostics:crash` scope, and #98's P1 considerations (validated dump handle or verified staged copy, real network isolation of the debugger, no extensions or init scripts, real CPU and memory limits, matching Linux symbols, advertising only after a debugger self-check). Real per-process network isolation normally needs administrator rights, which the agent does not have; how to provide it is an open decision.
+
 ## Goal
 
 Let an AI client find out why a computer crashed, hung or rebooted unexpectedly, on Windows (bug checks / BSODs, hardware errors, unexpected shutdowns) and on Linux (kernel panics, oopses, machine-check errors), without granting `computer:execute` and without moving memory contents off the machine.

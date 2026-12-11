@@ -120,6 +120,7 @@ from .hardware import HardwareError
 from .logs import LogError
 from .registry import RegistryError
 from .tasks import TaskError
+from .crash import CrashError
 from .services import ServiceError
 from .policy import ComputerPolicy, PolicyError, PolicyViolation, load_policy
 from .scopes import (
@@ -459,7 +460,7 @@ async def _invoke(router: DeviceRouter, device: str, tool: str, args: dict[str, 
         raise ToolError(f"Audit log unavailable; operation refused: {exc}") from exc
     except (
         FileNotFoundError, FileOperationError, CommandError, UnicodeDecodeError, InvalidArguments, FederationError,
-        HardwareError, ServiceError, LogError, RegistryError, TaskError,
+        HardwareError, ServiceError, LogError, RegistryError, TaskError, CrashError,
     ) as exc:
         raise ToolError(str(exc)) from exc
     except _device_errors() as exc:
@@ -1299,6 +1300,36 @@ def create_computer_server(
         """Delete the Windows scheduled task \\ContextBridge\\<name> (only tasks in that folder). Needs
         admin.scheduled_tasks: manage and the admin:write and computer:execute scopes."""
         return await run(device, "delete_scheduled_task", {"name": name})
+
+    # ------------------------------------------------------------ crash records (milestone 1.7a)
+
+    @server.tool(annotations=_READ_ONLY)
+    async def get_reboot_history(limit: int = 10, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """The computer's recent boots, newest first: when each started and how the run before it ended
+        (clean, unexpected or crash) with its uptime. Never who or what started a shutdown. Needs
+        diagnostics.crash.enabled on the device and the computer:read scope."""
+        return await run(device, "get_reboot_history", {"limit": limit})
+
+    @server.tool(annotations=_READ_ONLY)
+    async def list_system_crashes(limit: int = 50, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """System crashes from the logs (Windows bug checks and unexpected reboots, Linux kernel panics,
+        oopses and pstore records), each with an id for get_crash_details, and the crash dumps present
+        (location, size and time only; dumps are never opened). Needs the logs:read scope."""
+        return await run(device, "list_system_crashes", {"limit": limit})
+
+    @server.tool(annotations=_READ_ONLY)
+    async def get_crash_details(id: str, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """One crash from list_system_crashes: its code (bug check or panic reason), parameters, faulting
+        module, stack as module!function+offset, related hardware errors, and findings each marked
+        confirmed, suspected or insufficient_evidence. From records only, never a dump. Needs logs:read."""
+        return await run(device, "get_crash_details", {"id": id})
+
+    @server.tool(annotations=_READ_ONLY)
+    async def get_system_reliability(days: int = 30, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """A reliability summary for the last days (1-365): crashes, unexpected reboots, hardware errors,
+        driver and update failures (Windows), or per-boot panics, oopses and machine checks, failed units
+        at the previous boot and EDAC memory error counters (Linux). Needs the logs:read scope."""
+        return await run(device, "get_system_reliability", {"days": days})
 
     @server.tool(annotations=_READ_ONLY)
     async def media_inventory(device: str = LOCAL_DEVICE) -> dict[str, Any]:

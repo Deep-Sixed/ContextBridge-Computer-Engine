@@ -102,7 +102,7 @@ def _message(metadata: Any, event: Any) -> str | None:
 
 
 def _fields(xml: str) -> dict[str, Any]:
-    """Only the System header's provider, event ID, level, time and process ID; never EventData."""
+    """Only the System header's provider, event ID, level, record ID, time and process ID; never EventData."""
     root = ElementTree.fromstring(xml)
     system = root.find(f"{_NS}System")
     out: dict[str, Any] = {}
@@ -111,7 +111,7 @@ def _fields(xml: str) -> dict[str, Any]:
     provider = system.find(f"{_NS}Provider")
     if provider is not None:
         out["provider"] = provider.get("Name")
-    for tag, key in (("EventID", "event_id"), ("Level", "level")):
+    for tag, key in (("EventID", "event_id"), ("Level", "level"), ("EventRecordID", "record_id")):
         node = system.find(f"{_NS}{tag}")
         if node is not None and node.text and node.text.strip().isdigit():
             out[key] = int(node.text.strip())

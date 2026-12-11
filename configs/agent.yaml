@@ -85,3 +85,9 @@ hardware:
 #   enabled: true
 #   networks: [192.168.1.0/24]
 #   tailscale: false      # true also allows Tailscale addresses (100.64.0.0/10, fd7a:115c:a1e0::/48)
+
+# Crash records (get_reboot_history, list_system_crashes, get_crash_details, get_system_reliability).
+# Read-only, never opens a dump; see "Crash records" in the README. logs:read in `scopes` for all but the first.
+# diagnostics:
+#   crash:
+#     enabled: true
