@@ -873,25 +873,25 @@ def test_tool_from_a_newer_agent_fails_closed_without_disrupting_known_tools(tmp
     from contextbridge.remote import agent as agent_mod
 
     original = dispatch.available_tools
-    monkeypatch.setattr(dispatch, "available_tools", lambda policy: original(policy) | {"list_scheduled_tasks"})
+    monkeypatch.setattr(dispatch, "available_tools", lambda policy: original(policy) | {"analyze_crash_dump"})
     # A newer agent knows the new tool's scopes; this gateway does not.
     monkeypatch.setattr(
-        agent_mod, "tool_scopes", lambda t: ("computer:read",) if t == "list_scheduled_tasks" else authz.tool_scopes(t)
+        agent_mod, "tool_scopes", lambda t: ("computer:read",) if t == "analyze_crash_dump" else authz.tool_scopes(t)
     )
 
     async def scenario():
         async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw):
-            assert "list_scheduled_tasks" not in gw.hub.connection(DEVICE).tools
+            assert "analyze_crash_dump" not in gw.hub.connection(DEVICE).tools
             async with mcp(gw) as client:
-                assert "list_scheduled_tasks" not in {t.name for t in await client.list_tools()}
+                assert "analyze_crash_dump" not in {t.name for t in await client.list_tools()}
                 with pytest.raises(ToolError):
-                    await client.call_tool("list_scheduled_tasks", {"device": DEVICE})
+                    await client.call_tool("analyze_crash_dump", {"device": DEVICE})
                 await client.call_tool("read_file", {"path": "docs/notes.md", "device": DEVICE})  # still works
 
     asyncio.run(scenario())
     unknown = [e for e in events(tmp_path / "gateway-audit.jsonl") if e["event"] == "device_tool_unknown"]
     assert len(unknown) == 1
-    assert unknown[0]["device"] == DEVICE and unknown[0]["kind"] == "builtin" and unknown[0]["tools"] == ["list_scheduled_tasks"]
+    assert unknown[0]["device"] == DEVICE and unknown[0]["kind"] == "builtin" and unknown[0]["tools"] == ["analyze_crash_dump"]
     agent_tools = [e["tool"] for e in events(tmp_path / "agent-audit.jsonl") if e["event"] == "requested"]
     assert agent_tools == ["read_file"]  # the unknown tool never reached the agent
 

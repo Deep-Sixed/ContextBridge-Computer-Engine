@@ -119,6 +119,7 @@ from .files import FileOperationError
 from .hardware import HardwareError
 from .logs import LogError
 from .registry import RegistryError
+from .tasks import TaskError
 from .services import ServiceError
 from .policy import ComputerPolicy, PolicyError, PolicyViolation, load_policy
 from .scopes import (
@@ -458,7 +459,7 @@ async def _invoke(router: DeviceRouter, device: str, tool: str, args: dict[str, 
         raise ToolError(f"Audit log unavailable; operation refused: {exc}") from exc
     except (
         FileNotFoundError, FileOperationError, CommandError, UnicodeDecodeError, InvalidArguments, FederationError,
-        HardwareError, ServiceError, LogError, RegistryError,
+        HardwareError, ServiceError, LogError, RegistryError, TaskError,
     ) as exc:
         raise ToolError(str(exc)) from exc
     except _device_errors() as exc:
@@ -1257,6 +1258,47 @@ def create_computer_server(
         return await run(device, "write_registry", {
             "key": key, "value": value, "data": data, "type": type, "delete": delete, "view": view,
         })
+
+    # ------------------------------------------------------------ scheduled tasks (milestone 1.5)
+
+    @server.tool(annotations=_READ_ONLY)
+    async def list_scheduled_tasks(
+        filter: str | None = None, offset: int = 0, limit: int = 200, device: str = LOCAL_DEVICE
+    ) -> dict[str, Any]:
+        """List the scheduled tasks the agent's account can see: Windows Task Scheduler tasks, or on Linux
+        systemd timers and cron entries. Each shows its path or source, whether it is enabled, its account,
+        triggers, and for each action the executable and how many arguments it has (never the arguments).
+        filter matches the path; limit (up to 1000) and offset page. Needs admin.scheduled_tasks on the device."""
+        return await run(device, "list_scheduled_tasks", {"filter": filter, "offset": offset, "limit": limit})
+
+    @server.tool(annotations=_EXECUTE)
+    async def create_scheduled_task(
+        name: str,
+        executable: str,
+        trigger: dict[str, Any],
+        arguments: list[str] | None = None,
+        working_directory: str | None = None,
+        time_limit_hours: int = 72,
+        replace: bool = False,
+        device: str = LOCAL_DEVICE,
+    ) -> dict[str, Any]:
+        """Create a Windows scheduled task \\ContextBridge\\<name> that runs one program as the agent's own
+        account with least privilege. trigger is {"type": "once", "start": ISO time}, {"type": "daily",
+        "start", "every": days}, {"type": "weekly", "start", "days": ["monday", ...], "every": weeks},
+        {"type": "logon"} or {"type": "idle"}. The task is registered disabled, checked, and only then
+        enabled; anything that fails is undone. replace=true replaces an existing \\ContextBridge\\ task,
+        restoring it if the new one fails. Needs admin.scheduled_tasks: manage and the admin:write and
+        computer:execute scopes."""
+        return await run(device, "create_scheduled_task", {
+            "name": name, "executable": executable, "trigger": trigger, "arguments": arguments,
+            "working_directory": working_directory, "time_limit_hours": time_limit_hours, "replace": replace,
+        })
+
+    @server.tool(annotations=_EXECUTE)
+    async def delete_scheduled_task(name: str, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """Delete the Windows scheduled task \\ContextBridge\\<name> (only tasks in that folder). Needs
+        admin.scheduled_tasks: manage and the admin:write and computer:execute scopes."""
+        return await run(device, "delete_scheduled_task", {"name": name})
 
     @server.tool(annotations=_READ_ONLY)
     async def media_inventory(device: str = LOCAL_DEVICE) -> dict[str, Any]:

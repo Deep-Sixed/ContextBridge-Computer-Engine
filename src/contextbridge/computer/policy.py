@@ -377,6 +377,8 @@ class ComputerPolicy:
     logs: LogPolicy = LogPolicy()
     # admin.registry: read_registry, write_registry (milestone 1.4, Windows); off unless configured.
     registry: RegistryPolicy = RegistryPolicy()
+    # admin.scheduled_tasks: off, read (list_scheduled_tasks) or manage (also create/delete, Windows; milestone 1.5).
+    scheduled_tasks: str = "off"
     windows: bool = IS_WINDOWS
     # Direct device-to-device transfers (direct.py, docs/p2p-transfers.md): off unless the device opts in.
     direct_enabled: bool = False
@@ -744,6 +746,13 @@ def load_policy(
     services = _load_services(admin_cfg, windows)
     logs = _load_logs(admin_cfg)
     registry = _load_registry(admin_cfg)
+    scheduled_tasks = admin_cfg.get("scheduled_tasks", "off")
+    if scheduled_tasks is False:
+        scheduled_tasks = "off"
+    if scheduled_tasks not in ("off", "read", "manage"):
+        raise PolicyError("admin.scheduled_tasks must be off, read or manage")
+    if scheduled_tasks == "manage" and not windows:
+        raise PolicyError("admin.scheduled_tasks: manage is available only on Windows; use read")
 
     roots: list[Path] = []
     for raw in _str_list(fs, "roots"):
@@ -838,6 +847,7 @@ def load_policy(
         services=services,
         logs=logs,
         registry=registry,
+        scheduled_tasks=scheduled_tasks,
         windows=windows,
         direct_enabled=direct_enabled,
         direct_networks=direct_networks,

@@ -35,6 +35,8 @@ from .dispatch import (
     MEDIA_TOOLS,
     REGISTRY_READ_TOOL,
     REGISTRY_WRITE_TOOL,
+    TASK_READ_TOOL,
+    TASK_WRITE_TOOLS,
     PROCESS_KILL_TOOL,
     PROCESS_LIST_TOOL,
     READ_TOOLS,
@@ -97,6 +99,7 @@ _BASE_SCOPE: dict[str, str] = {
     # read_logs needs logs:read; the security log also needs logs:security (ARGUMENT_SCOPES below).
     LOG_TOOL: SCOPE_LOGS_READ,
     REGISTRY_READ_TOOL: SCOPE_REGISTRY_READ,
+    TASK_READ_TOOL: SCOPE_READ,
     **{name: SCOPE_READ for name in DIRECT_READ_TOOLS},
     **{name: SCOPE_WRITE for name in DIRECT_WRITE_TOOLS},
 }
@@ -109,6 +112,8 @@ _MULTI_SCOPE: dict[str, tuple[str, ...]] = {
     SERVICE_CONFIGURE_TOOL: (SCOPE_ADMIN_WRITE, SCOPE_EXECUTE),
     # Writing the registry can start programs (Run keys, Image File Execution Options, service ImagePath).
     REGISTRY_WRITE_TOOL: (SCOPE_ADMIN_WRITE, SCOPE_EXECUTE),
+    # A scheduled task runs a program.
+    **{name: (SCOPE_ADMIN_WRITE, SCOPE_EXECUTE) for name in TASK_WRITE_TOOLS},
 }
 
 TOOL_SCOPES: dict[str, tuple[str, ...]] = {
