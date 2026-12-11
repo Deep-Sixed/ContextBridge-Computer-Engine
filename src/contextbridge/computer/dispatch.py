@@ -16,7 +16,7 @@ from typing import Any
 
 from pydantic import ValidationError, validate_call
 
-from . import commands, desktop, documents, files, hardware, logs, media, services, transfer, trash
+from . import commands, desktop, documents, files, hardware, logs, media, registry, services, transfer, trash
 from .audit import digest_args, mark_started
 from .commands import ExitCallback, SessionManager
 from .federation import MAX_ARGUMENT_BYTES, FederatedTool, Federation, McpServerConfig
@@ -59,10 +59,13 @@ SERVICE_CONFIGURE_TOOL = "set_service_start_type"
 SERVICE_CONTROL_TOOLS = SERVICE_START_TOOLS | {SERVICE_STOP_TOOL}
 SERVICE_TOOLS = SERVICE_READ_TOOLS | SERVICE_CONTROL_TOOLS | {SERVICE_CONFIGURE_TOOL}
 LOG_TOOL = "read_logs"
+REGISTRY_READ_TOOL = "read_registry"
+REGISTRY_WRITE_TOOL = "write_registry"
+REGISTRY_TOOLS = frozenset({REGISTRY_READ_TOOL, REGISTRY_WRITE_TOOL})
 ENGINE_TOOLS = (
     READ_TOOLS | WRITE_TOOLS | COMMAND_TOOLS | DESKTOP_TOOLS | MEDIA_TOOLS
     | HARDWARE_READ_TOOLS | HARDWARE_CONTROL_TOOLS | DOCUMENT_READ_TOOLS | DOCUMENT_WRITE_TOOLS
-    | SERVICE_TOOLS | {LOG_TOOL}
+    | SERVICE_TOOLS | {LOG_TOOL} | REGISTRY_TOOLS
     | {PROCESS_LIST_TOOL, PROCESS_KILL_TOOL, DELETE_TOOL, TRASH_READ_TOOL, TRASH_RESTORE_TOOL} | DIRECT_TOOLS
 )
 # Names a federated tool may never take: every built-in tool, including the gateway's own.
@@ -90,6 +93,8 @@ def call_succeeded(tool: str, result: Any) -> bool:
     federated tools: no error result)."""
     if tool == "run_command" and isinstance(result, dict):
         return result.get("exit_code") == 0 and not result.get("timed_out")
+    if tool == REGISTRY_WRITE_TOOL and isinstance(result, dict):
+        return result.get("outcome") == "completed"
     if tool in SERVICE_CONTROL_TOOLS | {SERVICE_CONFIGURE_TOOL} and isinstance(result, dict):
         return result.get("outcome") == "completed" and result.get("succeeded") is True
     if tool not in ENGINE_TOOLS and isinstance(result, dict):
@@ -132,6 +137,11 @@ def available_tools(policy: ComputerPolicy) -> frozenset[str]:
     names |= service_tools(policy)
     if policy.logs.read and logs.supported(policy):
         names.add(LOG_TOOL)
+    if registry.supported(policy):
+        if policy.registry.read:
+            names.add(REGISTRY_READ_TOOL)
+        if policy.registry.write:
+            names.add(REGISTRY_WRITE_TOOL)
     return frozenset(names)
 
 
@@ -603,6 +613,19 @@ def _read_logs(
     return logs.read_logs(
         engine.policy, log, since=since, until=until, min_level=min_level, source=source, limit=limit,
     )
+
+
+@_handler("read_registry")
+def _read_registry(engine: Any, key: str, value: str | None = None, view: str = "64") -> dict[str, Any]:
+    return registry.read_registry(engine.policy, key, value, view)
+
+
+@_handler("write_registry")
+def _write_registry(
+    engine: Any, key: str, value: str, data: Any = None, type: str | None = None, delete: bool = False,
+    view: str = "64",
+) -> dict[str, Any]:
+    return registry.write_registry(engine.policy, key, value, data=data, type=type, delete=delete, view=view)
 
 
 if set(_HANDLERS) != ENGINE_TOOLS:

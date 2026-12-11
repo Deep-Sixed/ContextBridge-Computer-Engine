@@ -118,6 +118,7 @@ from .federation import (
 from .files import FileOperationError
 from .hardware import HardwareError
 from .logs import LogError
+from .registry import RegistryError
 from .services import ServiceError
 from .policy import ComputerPolicy, PolicyError, PolicyViolation, load_policy
 from .scopes import (
@@ -131,6 +132,7 @@ from .scopes import (
     SCOPE_MEDIA_DISCOVER,
     SCOPE_PROCESS,
     SCOPE_READ,
+    SCOPE_REGISTRY_READ,
     SCOPE_WRITE,
 )
 from .sync_state import SyncStates
@@ -456,7 +458,7 @@ async def _invoke(router: DeviceRouter, device: str, tool: str, args: dict[str, 
         raise ToolError(f"Audit log unavailable; operation refused: {exc}") from exc
     except (
         FileNotFoundError, FileOperationError, CommandError, UnicodeDecodeError, InvalidArguments, FederationError,
-        HardwareError, ServiceError, LogError,
+        HardwareError, ServiceError, LogError, RegistryError,
     ) as exc:
         raise ToolError(str(exc)) from exc
     except _device_errors() as exc:
@@ -1221,6 +1223,39 @@ def create_computer_server(
         the device (and admin.logs.security for the security log). Logs can contain sensitive details."""
         return await run(device, "read_logs", {
             "log": log, "since": since, "until": until, "min_level": min_level, "source": source, "limit": limit,
+        })
+
+    # ------------------------------------------------------------ registry (milestone 1.4, Windows)
+
+    @server.tool(annotations=_READ_ONLY)
+    async def read_registry(
+        key: str, value: str | None = None, view: Literal["64", "32"] = "64", device: str = LOCAL_DEVICE
+    ) -> dict[str, Any]:
+        """Read one registry key on a Windows computer: its values (name, type, data) and subkey names, or
+        just the named value. key is a path such as HKCU\\Software\\MyApp (HKLM, HKCU, HKU, HKCR and HKCC
+        accepted); view 32 reads the 32-bit (WOW6432Node) location. Only keys under the device's
+        admin.registry.read_paths can be read; SAM, SECURITY, LSA and stored logon passwords never. Links
+        are followed only into allowed keys. At most 500 values and 500 subkeys, 64 KB per value
+        (REG_BINARY as hex), 1 MB per call. Needs the registry:read scope. Values can hold secrets."""
+        return await run(device, "read_registry", {"key": key, "value": value, "view": view})
+
+    @server.tool(annotations=_EXECUTE)
+    async def write_registry(
+        key: str,
+        value: str,
+        data: str | int | list[str] | None = None,
+        type: Literal["REG_SZ", "REG_EXPAND_SZ", "REG_DWORD", "REG_QWORD", "REG_MULTI_SZ"] | None = None,
+        delete: bool = False,
+        view: Literal["64", "32"] = "64",
+        device: str = LOCAL_DEVICE,
+    ) -> dict[str, Any]:
+        """Set (with data and type) or delete (delete=true) one value of an existing registry key on a
+        Windows computer, under the device's admin.registry.write_paths. Never REG_BINARY or REG_LINK,
+        never into a key that is itself a link, at most 64 KB. Needs the admin:write and computer:execute
+        scopes (registry values can start programs). outcome is completed, or indeterminate if the call had
+        not returned by the deadline (check with read_registry)."""
+        return await run(device, "write_registry", {
+            "key": key, "value": value, "data": data, "type": type, "delete": delete, "view": view,
         })
 
     @server.tool(annotations=_READ_ONLY)

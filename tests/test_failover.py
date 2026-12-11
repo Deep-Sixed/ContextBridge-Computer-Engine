@@ -82,6 +82,8 @@ NOT_EXERCISED = {
                      "set_service_start_type")
     },
     "read_logs": "reads system and security logs; the device policies leave admin.logs off",
+    "read_registry": "Windows only; the device policies leave admin.registry off",
+    "write_registry": "Windows only; the device policies leave admin.registry off",
 }
 
 

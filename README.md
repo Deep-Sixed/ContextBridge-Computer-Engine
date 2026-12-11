@@ -143,7 +143,7 @@ There is no unauthenticated mode. Every MCP request is checked against the token
 
 These checks run on **every tool call**, at the moment it executes:
 
-1. **Token scope.** The bearer token must carry the tool's scope: `computer:read` (file reading, search, system info, hardware and storage discovery, process listing, `list_devices`), `computer:write` (file changes), `computer:execute` (commands and sessions, and `enable_device`/`disable_device`), `computer:process` (`kill_process`), `desktop:observe` (`list_windows`), `media:discover` (`media_inventory`), `admin:write` (`stop_service`; starting, restarting and reconfiguring services also need `computer:execute`; see [Services](#services)), `logs:read` (`read_logs`), or `logs:security` (with `logs:read`, the security log; see [Logs](#logs)). `auth.scopes` in the config sets what the token carries; without it the token carries the first six (the fixed `LEGACY_SCOPES` set: a scope added in a later release is never granted by default and must be listed), but the shipped `configs/computer.yaml` grants only the four `computer:*` scopes. When a tool needs more than one scope, the token must carry all of them. Tools outside those scopes are hidden from the tool list and refused if called anyway.
+1. **Token scope.** The bearer token must carry the tool's scope: `computer:read` (file reading, search, system info, hardware and storage discovery, process listing, `list_devices`), `computer:write` (file changes), `computer:execute` (commands and sessions, and `enable_device`/`disable_device`), `computer:process` (`kill_process`), `desktop:observe` (`list_windows`), `media:discover` (`media_inventory`), `admin:write` (`stop_service`; starting, restarting and reconfiguring services also need `computer:execute`; see [Services](#services)), `logs:read` (`read_logs`), `logs:security` (with `logs:read`, the security log; see [Logs](#logs)), or `registry:read` (`read_registry`; `write_registry` needs `admin:write` and `computer:execute`; see [Registry](#registry)). `auth.scopes` in the config sets what the token carries; without it the token carries the first six (the fixed `LEGACY_SCOPES` set: a scope added in a later release is never granted by default and must be listed), but the shipped `configs/computer.yaml` grants only the four `computer:*` scopes. When a tool needs more than one scope, the token must carry all of them. Tools outside those scopes are hidden from the tool list and refused if called anyway.
 2. **Device.** A remote (OAuth) client may only use the devices its grant names. The local token reaches every device. The device must exist and be online. Its policy must enable the tool. A remote device must also have been granted the tool's scope when it was paired.
 3. **Device's own scope check.** A remote device's agent checks every call's scopes again itself, independently of the gateway. It works out what the call needs from the tool and its arguments, and refuses it unless every scope is within the device's own `scopes` list in `agent.yaml` and was authorized by the gateway for that call. `scopes` is set only by the device's owner, never by the gateway; without it the device allows the six scopes above, and a scope added in a later release must be listed there. Tools needing a scope outside it are not offered. A gateway that skips a check, disagrees about what a call needs, or is compromised therefore cannot get more on a device than that device's owner allows. What the device does *not* do is authenticate the AI client or check its OAuth grant: it trusts the gateway's statement of which scopes it authorized, so a compromised gateway could claim any scope within the device's list. Keep each device's `scopes` as narrow as its use allows, and treat `computer:execute` as administrative access: commands can do much of what narrower tools do. Details: [trust boundary](docs/phase-1-system-admin-design.md#trust-boundary).
 4. **Policy checks.** The device's engine re-validates every path, command, working directory, and limit before acting. For a remote device, that's the agent on that machine, under its own policy.
@@ -257,6 +257,33 @@ Both scopes are new: like `admin:write`, they must be granted to the token or OA
 - **Still sensitive.** General logs can contain tokens, URLs with credentials, paths and user names written by applications. Grant `logs:read` as access to potentially sensitive data.
 - **Privileges.** The agent does not elevate. The Windows Security log needs membership in *Event Log Readers* (or administrator rights); on Linux, the system journal needs membership in `systemd-journal` (or `adm`), and without it only the agent user's own entries are visible (the result says so). A refusal is reported as "Denied by the operating system".
 - **journalctl** is run from `/usr/bin` or `/bin`, never found through `PATH`, with fixed flags plus the validated filters, no shell and a fixed environment, and is ended once the limit is reached or the deadline (60 s) passes.
+
+### Registry
+
+`read_registry` and `write_registry` exist only on Windows, and are off until the device's owner turns them on in `admin.registry` and lists the keys each may reach:
+
+```yaml
+admin:
+  registry:
+    read: true
+    read_paths: [HKCU\Software\MyApp, HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall]
+    write: false
+    write_paths: []
+```
+
+| Tool | Needs |
+|---|---|
+| `read_registry` (one key's values and subkey names, or one value) | the key under `read_paths` and `registry:read` |
+| `write_registry` (set or delete one value of an existing key) | the key under `write_paths`, `admin:write` and `computer:execute` |
+
+Writing needs `computer:execute` because a registry value can start a program (Run keys, Image File Execution Options, a service's `ImagePath`). `registry:read` is new and, like the other phase 1 scopes, must also be in the device's own `scopes`.
+
+- **One spelling per key.** Paths are compared after reducing root aliases (`HKEY_LOCAL_MACHINE` = `HKLM`), case and `/` or `\`. `CurrentControlSet` and every `ControlSetNNN` compare as one. `HKCR` must pass as both `HKLM\SOFTWARE\Classes` and `HKCU\Software\Classes`, `HKCC` as `HKLM\SYSTEM\CurrentControlSet\Hardware Profiles\Current`, and `HKU\<the agent's SID>` is `HKCU`. A listed key covers its subkeys only: `HKCU\Software\MyApp` does not cover `HKCU\Software\MyApp2`. `view: "32"` reads the `WOW6432Node` location, which must be listed itself.
+- **Never**, whatever is listed: `HKLM\SAM`, `HKLM\SECURITY`, `...\Control\Lsa` in any control set, the Winlogon values `DefaultPassword`, `AutoAdminLogon`, `DefaultUserName` and `AltDefaultPassword`, and values named like a password, secret, token or key under a service's `Parameters`. Listing such a key fails to load; such values are shown as `withheld` when their key is read.
+- **Links.** Keys are opened one at a time without following symbolic links. A link is followed only after its target, with the rest of the path, passes the same checks; more than 8 links, a loop, or a target outside the registry is refused. Values are read and written through the handle that was checked, never by opening the path again. `write_registry` refuses a key that is itself a link.
+- **Limits.** One key per call; 500 values and 500 subkey names; 64 KB per value (`REG_BINARY` as hex); 1 MB per response, marked `truncated` with how many were `left_out`. Writes take `REG_SZ`, `REG_EXPAND_SZ`, `REG_DWORD`, `REG_QWORD` and `REG_MULTI_SZ` up to 64 KB; never `REG_BINARY` or `REG_LINK`, and keys are never created.
+- **Outcomes.** `write_registry` reports `completed`, or `indeterminate` when the Windows call had not returned by the deadline; check with `read_registry`. Data is never written to the audit log, only its size and hash and the key and value name.
+- **Privileges.** The agent does not elevate; a key its account cannot open is "Denied by the operating system".
 
 ### MCP servers on a device (federation)
 
