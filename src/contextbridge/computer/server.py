@@ -875,6 +875,37 @@ def create_computer_server(
             raise ToolError(str(exc)) from exc
         return (await copies.wait(job, wait_seconds)).public()
 
+    @server.tool(annotations=_WRITE)
+    async def sync_folders(
+        source_path: str,
+        destination_path: str,
+        source_device: str = LOCAL_DEVICE,
+        destination_device: str = LOCAL_DEVICE,
+        delete_extra: bool = False,
+        overwrite_newer: bool = False,
+        dry_run: bool = False,
+        wait_seconds: float = 20,
+    ) -> dict[str, Any]:
+        """Make a destination folder match a source folder, one way: copy files that are new or
+        changed (compared by size and SHA-256) and leave unchanged ones alone. Files changed more
+        recently at the destination are kept unless overwrite_newer=true. Files only at the
+        destination are kept unless delete_extra=true deletes them (to the device's trash where it
+        keeps one), and only after every copy succeeded. dry_run=true only returns the plan and the
+        changes it would make: run it first. Needs read on source_device, and read and write on
+        destination_device. Returns the job (plan, files, problems); follow a long sync with
+        copy_status, stop it with copy_cancel, continue one that failed with copy_resume."""
+        current, source = copy_caller()
+        mark_started(source_device=source_device, destination_device=destination_device)
+        try:
+            job = copies.start(
+                current, source, source_device=source_device, source_path=source_path,
+                destination_device=destination_device, destination_path=destination_path, mode="sync",
+                delete_extra=delete_extra, overwrite_newer=overwrite_newer, dry_run=dry_run,
+            )
+        except CopyError as exc:
+            raise ToolError(str(exc)) from exc
+        return (await copies.wait(job, wait_seconds)).public()
+
     @server.tool(annotations=_READ_ONLY)
     async def copy_status(job_id: str | None = None, wait_seconds: float = 0) -> dict[str, Any]:
         """Progress of a copy_file job: state (queued, scanning, running, verifying, completed,

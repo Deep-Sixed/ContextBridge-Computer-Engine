@@ -616,3 +616,214 @@ def test_large_folder_copies_use_bounded_memory(setup):
         tracemalloc.stop()
     assert job.state == "completed" and job.public()["files"]["done"] == 8
     assert peak < 6 * 1024 * 1024, peak
+
+
+# ------------------------------------------------------------------ sync
+
+
+async def sync(jobs, caller=None, source=None, wait=60, **kw):
+    caller = caller or caller_of()
+    params = {"source_device": "a", "source_path": "work/tree", "destination_device": "b", "destination_path": "work/mirror"}
+    job = jobs.start(caller, source or source_of(caller), mode="sync", **{**params, **kw})
+    return await jobs.wait(job, wait)
+
+
+def uploads(devices) -> list[str]:
+    return [args["path"] for d, t, args in devices.calls if t == "upload_begin"]
+
+
+def test_a_first_sync_copies_everything_and_a_second_copies_nothing(setup):
+    devices, jobs, events = setup
+    files = make_tree(devices.roots["a"] / "work" / "tree")
+    first = run(sync(jobs))
+    assert first.state == "completed", first.error
+    assert first.plan["new"] == 4 and first.plan["unchanged"] == 0
+    mirror = devices.roots["b"] / "work" / "mirror"
+    assert tree_of(mirror) == files and (mirror / "empty" / "inner").is_dir()
+    before = len(uploads(devices))
+    second = run(sync(jobs))
+    assert second.state == "completed" and second.plan["unchanged"] == 4 and second.plan["new"] == 0
+    assert len(uploads(devices)) == before  # nothing was sent again
+    log = events()
+    assert any(e["event"] == "sync_started" for e in log) and any(e["event"] == "sync_completed" for e in log)
+
+
+def test_new_and_changed_files_are_found_by_size_and_checksum(setup):
+    devices, jobs, _ = setup
+    tree = devices.roots["a"] / "work" / "tree"
+    files = make_tree(tree)
+    run(sync(jobs))
+    (tree / "a.txt").write_bytes(b"ALPHA")  # same size, other content
+    (tree / "docs" / "report.pdf").write_bytes(b"shorter")  # other size
+    (tree / "photos" / "new.jpg").write_bytes(b"new")
+    os.utime(tree / "a.txt", ns=(time.time_ns() + 10**9,) * 2)
+    os.utime(tree / "docs" / "report.pdf", ns=(time.time_ns() + 10**9,) * 2)
+    before = len(uploads(devices))
+    job = run(sync(jobs))
+    assert job.state == "completed" and job.plan == {
+        "new": 1, "changed": 2, "unchanged": 2, "newer_kept": 0, "conflicts": 0, "extra": 0, "extra_kept": 0,
+    }
+    sent = uploads(devices)[before:]
+    assert len(sent) == 3 and not any(p.endswith(("one.jpg", "two.jpg")) for p in sent)
+    files.update({"a.txt": b"ALPHA", "docs/report.pdf": b"shorter", "photos/new.jpg": b"new"})
+    assert tree_of(devices.roots["b"] / "work" / "mirror") == files
+
+
+def test_files_changed_at_the_destination_more_recently_are_kept(setup):
+    devices, jobs, _ = setup
+    make_tree(devices.roots["a"] / "work" / "tree")
+    run(sync(jobs))
+    theirs = devices.roots["b"] / "work" / "mirror" / "a.txt"
+    theirs.write_bytes(b"edited on b")
+    os.utime(theirs, ns=(time.time_ns() + 5 * 10**9,) * 2)
+    kept = run(sync(jobs))
+    assert kept.state == "completed" and kept.plan["newer_kept"] == 1 and theirs.read_bytes() == b"edited on b"
+    problems = kept.public()["problems"]
+    assert problems == [{"path": "a.txt", "state": "skipped", "error": "changed at the destination more recently; not replaced"}]
+    replaced = run(sync(jobs, overwrite_newer=True))
+    assert replaced.state == "completed" and theirs.read_bytes() == b"alpha"
+
+
+def test_extra_files_are_kept_unless_delete_extra_and_then_go_to_the_trash(setup):
+    devices, jobs, _ = setup
+    files = make_tree(devices.roots["a"] / "work" / "tree")
+    run(sync(jobs))
+    mirror = devices.roots["b"] / "work" / "mirror"
+    (mirror / "stray.txt").write_bytes(b"stray")
+    (mirror / "old" / "deep").mkdir(parents=True)
+    (mirror / "old" / "deep" / "x.txt").write_bytes(b"x")
+    kept = run(sync(jobs))
+    assert kept.plan["extra"] == 2 and kept.plan["extra_kept"] == 2 and (mirror / "stray.txt").exists()
+    cleaned = run(sync(jobs, delete_extra=True))
+    assert cleaned.state == "completed" and cleaned.plan["extra"] == 2
+    assert tree_of(mirror) == files and not (mirror / "old").exists()
+    deletes = [args for d, t, args in devices.calls if t == "delete_file"]
+    assert len(deletes) == 2 and any(a["recursive"] for a in deletes)  # the extra folder once, as a whole
+    trashed = devices.engines["b"].execute("list_deleted", {})
+    assert {Path(i["original_path"]).name for i in trashed["items"]} == {"stray.txt", "old"}
+
+
+def test_a_dry_run_changes_nothing_and_lists_what_would_happen(setup):
+    devices, jobs, _ = setup
+    make_tree(devices.roots["a"] / "work" / "tree")
+    mirror = devices.roots["b"] / "work" / "mirror"
+    mirror.mkdir()
+    (mirror / "stray.txt").write_bytes(b"stray")
+    job = run(sync(jobs, delete_extra=True, dry_run=True))
+    out = job.public()
+    assert job.state == "completed" and out["dry_run"] is True and out["plan"]["new"] == 4 and out["plan"]["extra"] == 1
+    changes = {c["path"]: c["action"] for c in out["changes"]}
+    assert changes["stray.txt"] == "delete" and changes["a.txt"] == "copy"
+    assert sorted(p.name for p in mirror.iterdir()) == ["stray.txt"]  # nothing happened
+    assert not any(t in ("upload_begin", "delete_file", "create_directory") for _, t, _ in devices.calls)
+
+
+def test_nothing_is_deleted_when_a_copy_failed(setup):
+    devices, jobs, _ = setup
+    make_tree(devices.roots["a"] / "work" / "tree")
+    mirror = devices.roots["b"] / "work" / "mirror"
+    mirror.mkdir()
+    (mirror / "stray.txt").write_bytes(b"stray")
+    original = devices.call
+
+    async def call(device, tool, args):
+        if device == "b" and tool == "upload_begin" and args["path"].endswith("a.txt"):
+            from contextbridge.computer.policy import PolicyViolation
+
+            raise PolicyViolation("refused")
+        return await original(device, tool, args)
+
+    devices.call = call
+    job = run(sync(jobs, delete_extra=True))
+    assert job.state == "failed" and "Nothing was deleted yet" in job.error and job.resumable
+    assert (mirror / "stray.txt").exists()
+    devices.call = original
+
+    async def again():
+        return await jobs.wait(jobs.resume(caller_of(), source_of(caller_of()), job.job_id), 60)
+
+    resumed = run(again())
+    assert resumed.state == "completed" and not (mirror / "stray.txt").exists() and (mirror / "a.txt").exists()
+
+
+@pytest.mark.parametrize(("source", "dest"), [("work/tree", "work/tree/mirror"), ("work/tree/photos", "work/tree")])
+def test_overlapping_folders_are_refused(setup, source, dest):
+    devices, jobs, _ = setup
+    files = make_tree(devices.roots["a"] / "work" / "tree")
+    job = run(sync(jobs, source_path=source, destination_device="a", destination_path=dest, delete_extra=True))
+    assert job.state == "failed" and ("overlap" in job.error or "into itself" in job.error)
+    assert tree_of(devices.roots["a"] / "work" / "tree") == files  # not a single file touched
+    assert not any(t in ("delete_file", "upload_begin") for _, t, _ in devices.calls)
+
+
+def test_sync_needs_read_on_the_destination_too(setup):
+    _, jobs, _ = setup
+    write_only = caller_of(lambda d, s: d == "a" and s == SCOPE_READ or d == "b" and s == SCOPE_WRITE)
+    with pytest.raises(CopyError, match="read the destination"):
+        run(sync(jobs, caller=write_only))
+
+
+def test_a_file_where_the_destination_has_a_folder_is_reported(setup):
+    devices, jobs, _ = setup
+    make_tree(devices.roots["a"] / "work" / "tree")
+    (devices.roots["b"] / "work" / "mirror" / "a.txt").mkdir(parents=True)
+    job = run(sync(jobs, delete_extra=True))
+    assert job.plan["conflicts"] == 1 and (devices.roots["b"] / "work" / "mirror" / "a.txt").is_dir()
+    assert {"path": "a.txt", "state": "skipped", "error": "a folder or link with this name is at the destination"} in job.public()["problems"]
+
+
+def test_sync_needs_folders(setup):
+    devices, jobs, _ = setup
+    make_tree(devices.roots["a"] / "work" / "tree")
+    (devices.roots["b"] / "work" / "mirror").write_bytes(b"a file")
+    not_dir = run(sync(jobs))
+    assert not_dir.state == "failed" and "not a folder" in not_dir.error
+    file_source = run(sync(jobs, source_path="work/tree/a.txt", destination_path="work/other"))
+    assert file_source.state == "failed" and "not a folder" in file_source.error
+
+
+def test_hidden_files_trash_and_staging_at_the_destination_are_never_deleted(setup):
+    devices, jobs, _ = setup
+    files = make_tree(devices.roots["a"] / "work" / "tree")
+    mirror = devices.roots["b"] / "work" / "mirror"
+    mirror.mkdir()
+    (mirror / ".env").write_text("SECRET=1", encoding="utf-8")  # denied by b's policy: never listed
+    (mirror / "server.key").write_text("key", encoding="utf-8")
+    (mirror / ".contextbridge-trash").mkdir()
+    (mirror / ".contextbridge-trash" / "x").write_text("x", encoding="utf-8")
+    (mirror / f".a.txt.{'0' * 32}{transfer.PART_SUFFIX}").write_bytes(b"partial")
+    job = run(sync(jobs, delete_extra=True))
+    assert job.state == "completed" and job.plan["extra"] == 0
+    assert (mirror / ".env").exists() and (mirror / "server.key").exists()
+    assert (mirror / ".contextbridge-trash" / "x").exists()
+    assert {k: v for k, v in tree_of(mirror).items() if k in files} == files
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+def test_links_at_the_destination_are_never_deleted(setup, tmp_path):
+    devices, jobs, _ = setup
+    make_tree(devices.roots["a"] / "work" / "tree")
+    mirror = devices.roots["b"] / "work" / "mirror"
+    mirror.mkdir()
+    (mirror / "elsewhere").symlink_to(devices.roots["b"] / "readonly", target_is_directory=True)
+    job = run(sync(jobs, delete_extra=True))
+    assert job.state == "completed" and job.plan["extra_kept"] == 1 and (mirror / "elsewhere").is_symlink()
+
+
+def test_a_sync_resumes_after_the_destination_goes_offline(setup):
+    devices, jobs, _ = setup
+    files = make_tree(devices.roots["a"] / "work" / "tree")
+    devices.fail_after["b"] = 14
+
+    async def scenario():
+        job = await sync(jobs)
+        stopped = job.public()
+        devices.offline.clear()
+        before = len(devices.calls)
+        resumed = await jobs.wait(jobs.resume(caller_of(), source_of(caller_of()), job.job_id), 60)
+        return stopped, resumed, devices.calls[before:]
+
+    stopped, resumed, later = run(scenario())
+    assert stopped["state"] == "failed" and stopped["resumable"] is True
+    assert resumed.state == "completed" and tree_of(devices.roots["b"] / "work" / "mirror") == files
+    assert not any(t == "list_directory" for _, t, _ in later)  # the plan is kept, not made again

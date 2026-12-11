@@ -306,6 +306,8 @@ def directory_listing(
     if manage or copy:
         buttons = "".join([
             '<button class="btn btn-secondary btn-sm" formaction="/devices/files/copy">Copy selected to…</button>' if copy else "",
+            '<button class="btn btn-secondary btn-sm" formaction="/devices/files/sync" title="Select one folder">'
+            "Sync folder to…</button>" if copy else "",
             '<button class="btn btn-secondary btn-sm" formaction="/devices/files/move">Move selected…</button>' if manage else "",
             '<button class="btn btn-secondary btn-sm" formaction="/devices/files/delete">Delete selected…</button>'
             if manage and delete else "",
@@ -411,9 +413,10 @@ def delete_confirm(device: str, directory: str, items: list[dict[str, Any]], csr
 
 def copy_picker(
     source_device: str, paths: list[str], devices: list[str], device: str, here: str, folders: list[str], csrf: str,
-    *, up: str | None, back: str,
+    *, up: str | None, back: str, sync: bool = False, delete_mode: str = "trash",
 ) -> str:
-    """Choose a destination device and folder for copying ``paths`` from ``source_device``."""
+    """Choose a destination device and folder for copying ``paths`` (or syncing one folder) from ``source_device``."""
+    action = "/devices/files/sync" if sync else "/devices/files/copy"
     keep = "".join(hidden("path", p) for p in paths)
     base = f'{hidden("csrf", csrf)}{hidden("device", source_device)}{hidden("dir", back)}{keep}'
     tabs = "".join(
@@ -431,22 +434,42 @@ def copy_picker(
         f'<button class="btn btn-ghost btn-sm" name="browse" value="{esc(up)}">{icon("left")}Up</button>' if up else ""
     )
     names = ", ".join(basename(p) for p in paths[:5]) + (f" and {len(paths) - 5} more" if len(paths) > 5 else "")
+    if sync:
+        title = f"Sync {esc(names)} from {esc(source_device)}"
+        gone = "go to the device's trash" if delete_mode == "trash" else "are deleted permanently"
+        options = f"""<div class="stack gap2" style="flex-basis:100%">
+<span class="small muted">The folder {esc(basename(paths[0]))} in this folder will be made to match the source: new and changed
+files are copied (each checked with SHA-256), unchanged ones left alone.</span>
+<label class="row small" style="gap:6px"><input type="checkbox" name="delete_extra" value="yes"> Delete files that are not in the
+source (they {gone}; only after every copy succeeded)</label>
+<label class="row small" style="gap:6px"><input type="checkbox" name="overwrite_newer" value="yes"> Replace files changed at the
+destination more recently</label></div>"""
+        buttons = (
+            '<button class="btn btn-secondary btn-sm" name="dry_run" value="yes">Preview</button>'
+            '<button class="btn btn-primary btn-sm">Sync now</button>'
+        )
+        hint = "Preview shows what would change without changing anything."
+    else:
+        title = f'Copy {len(paths)} item{"s" if len(paths) != 1 else ""} from {esc(source_device)}'
+        options = '<label class="row small" style="gap:6px"><input type="checkbox" name="overwrite" value="yes"> Replace files with the same name</label>'
+        buttons = '<button class="btn btn-primary btn-sm">Copy here</button>'
+        hint = "Checked with SHA-256 and placed only when complete. Runs in the background."
     return f"""<section class="panel">
-<div class="list-head stack gap2"><span class="panel-title">Copy {len(paths)} item{"s" if len(paths) != 1 else ""} from {esc(source_device)}</span>
-<span class="small muted mono">{esc(names)}</span></div>
-<form method="post" action="/devices/files/copy">{base}
+<div class="list-head stack gap2"><span class="panel-title">{title}</span>
+<span class="small muted mono">{esc(names) if not sync else esc(paths[0])}</span></div>
+<form method="post" action="{action}">{base}
 <div class="row wrap" style="gap:var(--space-2);padding:var(--space-3) var(--space-6)"><span class="small muted">To device</span>{tabs}</div>
 </form>
-<form method="post" action="/devices/files/copy">{base}{hidden("dest_device", device)}
+<form method="post" action="{action}">{base}{hidden("dest_device", device)}
 <div class="row wrap" style="justify-content:space-between;padding:var(--space-3) var(--space-6)">
 <span class="row" style="gap:var(--space-2)">{up_button}<span class="sm mono">{esc(device)}: {esc(here)}</span></span></div>
 {nav}</form>
-<form method="post" action="/devices/files/copy" class="row wrap" style="justify-content:flex-end;gap:var(--space-3);padding:var(--space-4) var(--space-6)">
+<form method="post" action="{action}" class="row wrap" style="justify-content:flex-end;gap:var(--space-3);padding:var(--space-4) var(--space-6)">
 {base}{hidden("dest_device", device)}{hidden("dest_dir", here)}{hidden("confirm", "yes")}
-<label class="row small" style="gap:6px"><input type="checkbox" name="overwrite" value="yes"> Replace files with the same name</label>
-<span class="small faint grow" style="min-width:200px">Checked with SHA-256 and placed only when complete. Runs in the background.</span>
+{options}
+<span class="small faint grow" style="min-width:200px">{hint}</span>
 <a class="btn btn-secondary btn-sm" href="{esc(link("dir", source_device, back))}">Cancel</a>
-<button class="btn btn-primary btn-sm">Copy here</button></form></section>"""
+{buttons}</form></section>"""
 
 
 _STATE_LABELS = {
@@ -468,19 +491,38 @@ def transfers_listing(jobs: list[dict[str, Any]], csrf: str) -> str:
             if j.get("eta_seconds") is not None:
                 detail += f" · about {max(1, round(j['eta_seconds']))} s left"
         files = j.get("files")
-        if files:
+        plan = j.get("plan")
+        summary = ""
+        if plan:
+            parts = [
+                f"{plan['new']} new", f"{plan['changed']} changed", f"{plan['unchanged']} unchanged",
+                f"{plan['extra']} to delete" if j.get("delete_extra") else
+                (f"{plan['extra']} only at the destination (kept)" if plan["extra"] else ""),
+                f"{plan['newer_kept']} newer at the destination (kept)" if plan["newer_kept"] else "",
+                f"{plan['conflicts']} name clashes" if plan["conflicts"] else "",
+            ]
+            summary = " · ".join(p for p in parts if p)
+        if plan and j.get("dry_run"):
+            detail = f"Preview: {summary}"
+        elif files:
             counts = f"{files['done']} of {files['total']} files"
             counts += f" · {files['skipped']} skipped" if files["skipped"] else ""
             counts += f" · {files['failed']} failed" if files["failed"] else ""
             detail = f"{counts} · {detail}"
             if j.get("current") and state == "running":
                 detail += f" · {j['current']}"
-        if state == "completed" and not files:
+        if state == "completed" and plan:
+            if not j.get("dry_run"):
+                detail = f"Synced: {summary}"
+        elif state == "completed" and not files:
             detail = f"{human_size(size)} · SHA-256 {j.get('sha256', '')}" + (" · replaced the old file" if j.get("replaced") else "")
         elif state == "completed":
             detail = f"{files['done']} files · {human_size(size)} · each checked with SHA-256" + (
                 f" · {files['skipped']} skipped" if files["skipped"] else ""
             )
+        label = _STATE_LABELS.get(state, state)
+        if state == "completed" and j.get("kind") == "sync":
+            label = "Previewed" if j.get("dry_run") else "Synced"
         actions = []
         job_field = f'{hidden("csrf", csrf)}{hidden("job", j["job_id"])}'
         if state in ("queued", "running", "verifying") or (state == "failed" and j.get("resumable")):
@@ -493,8 +535,24 @@ def transfers_listing(jobs: list[dict[str, Any]], csrf: str) -> str:
                 f'<form method="post" action="/devices/files/transfers/resume">{job_field}'
                 '<button class="btn btn-primary btn-sm">Resume</button></form>'
             )
+        if state == "completed" and j.get("dry_run"):
+            actions.append(
+                f'<form method="post" action="/devices/files/sync/run">{job_field}'
+                '<button class="btn btn-primary btn-sm">Run this sync</button></form>'
+            )
         error = f'<span class="small" style="grid-column:1/-1;color:var(--color-warn,#e0a040)">{esc(j["error"])}</span>' if j.get("error") else ""
         problems = j.get("problems") or []
+        if j.get("dry_run") and j.get("changes"):
+            def change(c: dict[str, Any]) -> str:
+                why = f" ({esc(c['reason'])})" if c.get("reason") else ""
+                return f"<li><span class=mono>{esc(c['path'])}</span>: {esc(c['action'])}{why}</li>"
+
+            listed = "".join(change(c) for c in j["changes"])
+            error += (
+                f'<details class="small muted" style="grid-column:1/-1"><summary>{len(j["changes"])} planned changes</summary>'
+                f'<ul style="margin:4px 0 0 1.2em;padding:0">{listed}</ul></details>'
+            )
+            problems = []
         if problems:
             listed = "".join(f"<li><span class=mono>{esc(p['path'])}</span>: {esc(p['error'])}</li>" for p in problems)
             more = (files or {}).get("skipped", 0) + (files or {}).get("failed", 0) - len(problems)
@@ -506,7 +564,7 @@ def transfers_listing(jobs: list[dict[str, Any]], csrf: str) -> str:
         rows.append(f"""<div class="fx-job" style="padding:var(--space-3) var(--space-6);border-top:1px solid var(--color-neutral-900)">
 <span class="fx-name" title="{esc(j['source_path'])}">{esc(basename(j['source_path']))}
 <span class="small faint" style="font-family:inherit"> {esc(j['source_device'])} → {esc(j['destination_device'])}: {esc(j['destination_path'])}</span></span>
-<span class="row" style="gap:6px"><span class="tag {"tag-accent" if state in ("running", "verifying", "completed") else "tag-neutral"}">{esc(_STATE_LABELS.get(state, state))}</span>{"".join(actions)}</span>
+<span class="row" style="gap:6px"><span class="tag {"tag-accent" if state in ("running", "verifying", "completed") else "tag-neutral"}">{esc(label)}</span>{"".join(actions)}</span>
 {progress}<span class="small muted" style="grid-column:1/-1">{esc(detail)}</span>{error}</div>""")
     body = "".join(rows) or '<div class="item sm muted">No copies yet. Select files or folders and choose Copy selected to….</div>'
     return f"""<section class="panel"><div class="list-head"><span class="panel-title">Transfers</span></div>{body}

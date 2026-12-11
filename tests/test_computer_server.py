@@ -39,7 +39,7 @@ from contextbridge.computer.server import (
 
 posix_only = pytest.mark.skipif(os.name == "nt", reason="uses POSIX utilities")
 
-COPY_TOOLS = {"copy_file", "copy_status", "copy_cancel", "copy_resume"}
+COPY_TOOLS = {"copy_file", "copy_status", "copy_cancel", "copy_resume", "sync_folders"}
 
 
 def allow_scopes(*scopes: str):
@@ -209,6 +209,8 @@ def test_descriptions_name_only_real_parameters_tools_and_result_fields(make_pol
         results["copy_status"] = await call("copy_status", {"job_id": copied["job_id"]})
         results["copy_cancel"] = await call("copy_cancel", {"job_id": copied["job_id"]})
         results["copy_resume"] = copied
+        synced = await call("sync_folders", {"source_path": "docs", "destination_path": "work/mirror", "dry_run": True})
+        results["sync_folders"] = synced
         hardware = await call("list_hardware", {})  # its description names a device field too
         results["list_hardware"] = {**hardware, **hardware["categories"][0]["devices"][0]}
         results["list_deleted"] = (await call("list_deleted", {}))["items"][0]
