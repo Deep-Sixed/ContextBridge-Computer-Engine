@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -30,6 +31,7 @@ from contextbridge.computer.logs import (
     Classification,
     LogCancelled,
     LogDenied,
+    LogError,
     LogOperatingSystemDenied,
     Query,
     is_security_entry,
@@ -203,7 +205,7 @@ def test_journalctl_arguments_are_fixed_flags_and_validated_values(workspace):
     since = logs._when("2025-12-11T10:00:00+02:00", "since")
     until = logs._when("2025-12-11T09:00:00Z", "until")
     argv = journal_argv("/usr/bin/journalctl", Query("system", since, until, "warning", "myapp", 10))
-    assert argv == ["/usr/bin/journalctl", "--no-pager", "--output=json", "--reverse",
+    assert argv == ["/usr/bin/journalctl", "--no-pager", "--output=json", "--output-fields=" + ",".join(logs.JOURNAL_FIELDS), "--reverse",
                     f"--since=@{int(since.timestamp())}", f"--until=@{int(until.timestamp())}",
                     "--priority=4", "--identifier=myapp"]
     assert int(since.timestamp()) == 1765440000  # the zone was honored
@@ -326,7 +328,7 @@ def test_journalctl_runs_from_its_fixed_path_with_a_fixed_environment(workspace,
     logs.read_logs(linux(workspace), "system", since="2025-12-11T00:00:00Z", min_level="error", source="myapp", limit=5)
     call = fake.calls()[-1]
     assert call["path"] == "/usr/sbin:/usr/bin:/sbin:/bin"
-    assert call["argv"] == ["--no-pager", "--output=json", "--reverse", "--since=@1765411200", "--priority=3",
+    assert call["argv"] == ["--no-pager", "--output=json", "--output-fields=" + ",".join(logs.JOURNAL_FIELDS), "--reverse", "--since=@1765411200", "--priority=3",
                             "--identifier=myapp"]
 
 
@@ -364,8 +366,10 @@ def test_a_read_past_its_deadline_is_ended_with_its_children(workspace, fake, mo
 
     monkeypatch.setattr(logs, "DEADLINE_SECONDS", 1.0)
     fake.set([], behavior="hang")
+    started = time.monotonic()
     with pytest.raises(LogCancelled, match="cancelled"):
         logs.read_logs(linux(workspace), "system")
+    assert time.monotonic() - started < 15  # ended at the deadline, not when journalctl gave up on its own
     parent, child = (int(p) for p in fake.pidfile.read_text().split())
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline and any(psutil.pid_exists(p) and psutil.Process(p).status() != "zombie"
@@ -502,6 +506,72 @@ def test_the_engine_runs_read_logs_with_the_normalized_log(workspace, monkeypatc
 
 
 # ------------------------------------------------------------------ no direct subprocess use
+
+
+def test_journalctl_prints_every_field_classification_and_entries_read_and_no_other():
+    """A field read but not requested would be missing from every entry: a classification rule on it would never
+    match, and its security records would reach general reads."""
+    import inspect
+    import textwrap
+
+    field = re.compile(r"^_{0,2}[A-Z][A-Z0-9_]*$")
+    read: set[str] = set()
+    for fn in (logs.is_security_entry, logs.journal_entry):
+        tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+        read |= {n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)
+                 and field.match(n.value)}
+    assert read == set(logs.JOURNAL_FIELDS)
+    assert {"_CMDLINE", "_EXE", "_HOSTNAME", "_MACHINE_ID", "_BOOT_ID"}.isdisjoint(logs.JOURNAL_FIELDS)
+
+
+@posix_only
+def test_a_journalctl_found_through_path_is_never_run(workspace, fake, tmp_path, monkeypatch):
+    hostile = tmp_path / "hostile"
+    hostile.mkdir()
+    marker = tmp_path / "hostile-ran"
+    trap = hostile / "journalctl"
+    trap.write_text(f"#!/bin/sh\ntouch {marker}\n", encoding="utf-8")
+    trap.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{hostile}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.setattr(logs, "JOURNALCTL_CANDIDATES", ("/nonexistent/journalctl",))
+    assert logs.journalctl_path() is None  # not installed in the fixed places: no fallback to PATH
+    with pytest.raises(LogError):
+        logs.read_logs(linux(workspace), "system")
+    assert not marker.exists()
+
+
+def test_the_device_refuses_a_security_read_the_gateway_should_have_refused(tmp_path, workspace, monkeypatch):
+    """Acceptance 1: sent straight to the agent with logs:read only, every spelling of security is refused there."""
+    import asyncio
+
+    from test_host_authorization import raw_call
+    from test_remote import DEVICE, connected_agent, gateway
+
+    seen: list[str] = []
+
+    def fake_read(*args):
+        seen.append(args[-2].log)  # (policy, query, deadline) on Linux, (query, deadline) on Windows
+        return {"entries": [], "truncated": False}
+
+    monkeypatch.setattr(logs, "supported", lambda policy: True)
+    monkeypatch.setattr(logs, "read_journal", fake_read)
+    monkeypatch.setattr(logs, "read_windows", fake_read)
+    admin = {"logs": {"read": True, "security": True}}
+
+    async def scenario():
+        async with gateway(tmp_path) as gw, connected_agent(
+            tmp_path, workspace, gw, host_scopes=list(ALL_SCOPES), admin=admin
+        ):
+            assert "read_logs" in gw.hub.connection(DEVICE).tools
+            denied = [await raw_call(gw, "read_logs", {"log": s}, scopes=[SCOPE_LOGS_READ])
+                      for s in ("security", "Security", " SECURITY ")]
+            allowed = await raw_call(gw, "read_logs", {"log": "System"}, scopes=[SCOPE_LOGS_READ])
+            return denied, allowed
+
+    denied, allowed = asyncio.run(scenario())
+    for reply in denied:
+        assert reply["ok"] is False and "logs:security" in reply["error"]["message"]
+    assert allowed["ok"] is True and seen == ["system"]
 
 
 def test_log_modules_never_call_subprocess_or_a_shell():
