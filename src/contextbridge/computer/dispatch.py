@@ -14,17 +14,21 @@ from typing import Any
 
 from pydantic import ValidationError, validate_call
 
-from . import commands, desktop, documents, files, hardware, media, trash
+from . import commands, desktop, documents, files, hardware, media, transfer, trash
 from .audit import digest_args, mark_started
 from .commands import ExitCallback, SessionManager
-from .federation import MAX_ARGUMENT_BYTES, Federation, FederatedTool, McpServerConfig
+from .federation import MAX_ARGUMENT_BYTES, FederatedTool, Federation, McpServerConfig
 from .policy import ComputerPolicy, PolicyViolation
 from .system import system_info
 
+# Binary transfer (see transfer.py): downloads need read, uploads write. An agent that predates them does
+# not list them, which is how a gateway or dashboard tells whether a device can transfer files.
+TRANSFER_READ_TOOLS = frozenset({"file_checksum", "read_file_bytes"})
+TRANSFER_WRITE_TOOLS = frozenset({"upload_begin", "upload_chunk", "upload_status", "upload_commit", "upload_cancel"})
 READ_TOOLS = frozenset(
     {"list_directory", "read_file", "get_file_info", "search_files", "search_code", "get_system_info"}
-)
-WRITE_TOOLS = frozenset({"write_file", "edit_block", "create_directory", "move_file"})
+) | TRANSFER_READ_TOOLS
+WRITE_TOOLS = frozenset({"write_file", "edit_block", "create_directory", "move_file"}) | TRANSFER_WRITE_TOOLS
 COMMAND_TOOLS = frozenset(
     {"run_command", "start_process", "read_process_output", "interact_with_process", "force_terminate", "list_sessions"}
 )
@@ -118,8 +122,10 @@ class Engine:
         *,
         on_exit: ExitCallback | None = None,
         federation: Federation | None = None,
+        transfer_dir: Any = None,
     ) -> None:
         self.policy = policy
+        self.uploads = transfer.Uploads(policy, transfer_dir)
         self.tools = available_tools(policy)
         self.sessions = SessionManager(policy, on_exit=on_exit) if policy.commands_enabled else None
         self.federation = federation
@@ -177,6 +183,47 @@ def _list_directory(engine: Any, path: str, depth: int = 1) -> dict[str, Any]:
 @_handler("read_file")
 def _read_file(engine: Any, path: str, offset: int = 0, length: int | None = None) -> dict[str, Any]:
     return files.read_file(engine.policy, path, offset=offset, length=length)
+
+
+@_handler("file_checksum")
+def _file_checksum(engine: Any, path: str, expect_modified_ns: int | None = None) -> dict[str, Any]:
+    return transfer.file_checksum(engine.policy, path, expect_modified_ns=expect_modified_ns)
+
+
+@_handler("read_file_bytes")
+def _read_file_bytes(
+    engine: Any, path: str, offset: int = 0, length: int | None = None, expect_modified_ns: int | None = None
+) -> dict[str, Any]:
+    return transfer.read_file_bytes(
+        engine.policy, path, offset=offset, length=length, expect_modified_ns=expect_modified_ns
+    )
+
+
+@_handler("upload_begin")
+def _upload_begin(
+    engine: Any, path: str, size: int, overwrite: bool = False, sha256: str | None = None
+) -> dict[str, Any]:
+    return engine.uploads.begin(path, size, overwrite=overwrite, sha256=sha256)
+
+
+@_handler("upload_chunk")
+def _upload_chunk(engine: Any, transfer_id: str, offset: int, data: str, sha256: str | None = None) -> dict[str, Any]:
+    return engine.uploads.chunk(transfer_id, offset, data, sha256=sha256)
+
+
+@_handler("upload_status")
+def _upload_status(engine: Any, transfer_id: str) -> dict[str, Any]:
+    return engine.uploads.status(transfer_id)
+
+
+@_handler("upload_commit")
+def _upload_commit(engine: Any, transfer_id: str, sha256: str | None = None) -> dict[str, Any]:
+    return engine.uploads.commit(transfer_id, sha256=sha256)
+
+
+@_handler("upload_cancel")
+def _upload_cancel(engine: Any, transfer_id: str) -> dict[str, Any]:
+    return engine.uploads.cancel(transfer_id)
 
 
 @_handler("get_file_info")

@@ -11,30 +11,40 @@ lockout, as the consent and activation pages) the owner has five pages:
   on the next request, for tokens already issued too. Widening never exceeds what the assistant's
   token was approved for; to go further the owner requests re-authorization, which the assistant
   completes on the consent page. Every change is kept in the grant's history and the audit log.
-* **Files** (``/devices/files``): browse folders and read text files on a device, read-only, through
-  the device's own tools and policy, audited as ``client=owner_dashboard`` (see ``explorer``).
+* **Files** (``/devices/files``): browse folders, read text files, and download and upload files of any
+  type, through the device's own tools and policy, audited as ``client=owner_dashboard`` (see
+  ``explorer``). Uploads are driven by ``static/transfer.js``: chunked, SHA-256-checked, resumable.
 * **Usage** (``/devices/usage``): tool calls this month, the daily average, and six months of totals.
 * **Settings** (``/devices/settings``): sign out, change the passphrase, light or dark.
 
 The session is a random id in a cookie (HttpOnly, SameSite=Strict, Secure on https, ``__Host-``
 prefixed) that lasts 15 minutes from sign-in and is kept only in memory, so a gateway restart signs
 everyone out. Every change is a POST carrying the session's CSRF token; Remove and Revoke ask for
-confirmation first. The pages run no scripts (see ``dashboard_view``).
+confirmation first. The pages run no scripts (see ``dashboard_view``), except the Files pages, which load
+one same-origin script for uploads (``script-src 'self'``, no inline code). Its JSON requests carry the
+CSRF token in a header.
 """
 
 from __future__ import annotations
 
+import base64
 import ipaddress
 import secrets
 import socket
 import time
 from collections.abc import Callable
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from starlette.requests import Request
-from starlette.responses import RedirectResponse, Response
+from starlette.responses import (
+    JSONResponse,
+    RedirectResponse,
+    Response,
+    StreamingResponse,
+)
 from starlette.routing import Route
 
 from ..computer.audit import AuditError, ComputerAuditLog
@@ -51,6 +61,8 @@ MAX_SESSIONS = 10
 RECENT_SECONDS = 3 * 60
 THEME_COOKIE = "cb_theme"
 LOCAL_DEVICE = "local"
+TRANSFER_SCRIPT = "/devices/files/transfer.js"
+TRANSFER_JS = (Path(__file__).parent / "static" / "transfer.js").read_text(encoding="utf-8")
 
 SCOPE_LABELS = {
     "computer:read": ("Read", "Read files and system information"),
@@ -158,6 +170,13 @@ class OwnerDashboard:
             Route("/devices/endpoints", self._endpoints, methods=["GET"]),
             Route("/devices/files", self._files_page, methods=["GET"]),
             Route("/devices/files/view", self._file_page, methods=["GET"]),
+            Route("/devices/files/download", self._download, methods=["GET"]),
+            Route(TRANSFER_SCRIPT, self._transfer_script, methods=["GET"]),
+            Route("/devices/files/upload/begin", self._upload_begin, methods=["POST"]),
+            Route("/devices/files/upload/chunk", self._upload_chunk, methods=["POST"]),
+            Route("/devices/files/upload/status", self._upload_status, methods=["POST"]),
+            Route("/devices/files/upload/commit", self._upload_commit, methods=["POST"]),
+            Route("/devices/files/upload/cancel", self._upload_cancel, methods=["POST"]),
             Route("/devices/usage", self._usage_page, methods=["GET"]),
             Route("/devices/settings", self._settings, methods=["GET"]),
             Route("/devices/login", self._login, methods=["POST"]),
@@ -199,15 +218,18 @@ class OwnerDashboard:
     def _theme_of(request: Request) -> str:
         return "light" if request.cookies.get(THEME_COOKIE) == "light" else "dark"
 
-    def _render(self, request: Request, body: str, *, status: int = 200, title: str = "Devices") -> Response:
+    def _render(
+        self, request: Request, body: str, *, status: int = 200, title: str = "Devices", scripts: tuple[str, ...] = (),
+    ) -> Response:
+        extra = {"scripts": scripts} if scripts else {}
         return self._page(
             body, status=status, raw=True, style=STYLE + explorer.STYLE, title=f"{esc(title)} · ContextBridge",
-            html_attrs=f'data-theme="{self._theme_of(request)}"',
+            html_attrs=f'data-theme="{self._theme_of(request)}"', **extra,
         )
 
     def _screen(
         self, request: Request, session: dict[str, Any], current: str, content: str, *, status: int = 200,
-        title: str = "", notice: str = "", error: str = "",
+        title: str = "", notice: str = "", error: str = "", scripts: tuple[str, ...] = (),
     ) -> Response:
         flash = "".join([
             f'<div class="note note-ok" role="status">{esc(notice)}</div>' if notice else "",
@@ -217,7 +239,7 @@ class OwnerDashboard:
             flash + content, current=current, device_count=len(self._devices()), gateway=self.gateway_name,
             calls_this_month=int(self.usage.summary()["this_month"]),
         )
-        return self._render(request, body, status=status, title=title or current.title())
+        return self._render(request, body, status=status, title=title or current.title(), scripts=scripts)
 
     @staticmethod
     def _csrf(session: dict[str, Any]) -> str:
@@ -811,7 +833,7 @@ policies and audit log.</p></div></header>
     # -------------------------------------------------------------- files
 
     def _file_devices(self) -> list[dict[str, Any]]:
-        """Devices the dashboard may read on: name, online, and the readable roots its policy reports."""
+        """Devices the dashboard may read on: name, online, readable roots, and whether it can transfer files."""
         if self.files is None:
             return []
         rows = []
@@ -821,7 +843,16 @@ policies and audit log.</p></div></header>
                 continue
             policy = row.get("policy") if isinstance(row.get("policy"), dict) else {}
             roots = [str(r) for r in policy.get("readable_roots") or [] if isinstance(r, str)]
-            rows.append({"device": name, "online": bool(row.get("online")), "roots": roots})
+            tools = row.get("tools")
+            rows.append({
+                "device": name,
+                "online": bool(row.get("online")),
+                "roots": roots,
+                "download": explorer.download_capable(tools),
+                "upload": explorer.upload_capable(tools) and self.files.writable(name),
+                # An online agent that offers neither predates the transfer tools.
+                "outdated": bool(row.get("online")) and isinstance(tools, list) and not explorer.download_capable(tools),
+            })
         return sorted(rows, key=lambda r: (r["device"] == LOCAL_DEVICE, r["device"].casefold()))
 
     def _files_screen(
@@ -830,13 +861,18 @@ policies and audit log.</p></div></header>
     ) -> Response:
         devices = self._file_devices()
         trail = explorer.breadcrumb(device, path, roots or [], last_is_file=is_file) if device and path else ""
+        found = next((d for d in devices if d["device"] == device), None)
+        upgrade = explorer.needs_upgrade_note(device) if found and found["outdated"] else ""
         content = f"""
-<header class="page-head"><div><h2>Files</h2><p>Browse and read files on your devices. Read-only: every listing goes
+<header class="page-head"><div><h2>Files</h2><p>Browse, download and upload files on your devices. Everything goes
 through the device's own policy and is recorded in the audit log.</p></div></header>
 {explorer.device_tabs(devices, device)}
 {f'<div class="fx-bar">{trail}</div>' if trail else ""}
-{body}"""
-        return self._screen(request, session, "files", content, error=error, status=status, title="Files")
+{upgrade}{body}"""
+        return self._screen(
+            request, session, "files", content, error=error, status=status, title="Files",
+            scripts=(TRANSFER_SCRIPT,),
+        )
 
     def _file_target(self, request: Request) -> tuple[str, str, dict[str, Any] | None]:
         device = request.query_params.get("device", "")
@@ -867,9 +903,10 @@ through the device's own policy and is recorded in the audit log.</p></div></hea
                 request, session, device, "", path=path, roots=found["roots"], error=str(exc), status=403,
             )
         shown = str(result.get("path") or path)
-        return self._files_screen(
-            request, session, device, explorer.directory_listing(device, result), path=shown, roots=found["roots"],
-        )
+        body = explorer.directory_listing(device, result, download=found["download"])
+        if found["upload"]:
+            body = explorer.upload_panel(device, shown, session["csrf"]) + body
+        return self._files_screen(request, session, device, body, path=shown, roots=found["roots"])
 
     async def _file_page(self, request: Request) -> Response:
         session = self._session(request)
@@ -889,15 +926,171 @@ through the device's own policy and is recorded in the audit log.</p></div></hea
                 device, "read_file", {"path": path, "offset": offset, "length": explorer.PAGE_LINES}
             )
         except explorer.ExplorerError as exc:
+            if "binary file" in str(exc):
+                note = "This file is not text, so it is not shown here."
+                if not found["download"]:
+                    note += " Downloading it needs a newer agent on the device."
+                return self._files_screen(
+                    request, session, device, explorer.binary_view(device, path, note, download=found["download"]),
+                    path=path, roots=found["roots"], is_file=True,
+                )
             return self._files_screen(
                 request, session, device, "", path=path, roots=found["roots"], is_file=True, error=str(exc),
                 status=403,
             )
         shown = str(result.get("path") or path)
         return self._files_screen(
-            request, session, device, explorer.file_view(device, shown, result), path=shown, roots=found["roots"],
-            is_file=True,
+            request, session, device, explorer.file_view(device, shown, result, download=found["download"]),
+            path=shown, roots=found["roots"], is_file=True,
         )
+
+    async def _transfer_script(self, request: Request) -> Response:
+        return Response(
+            TRANSFER_JS, media_type="text/javascript",
+            headers={"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"},
+        )
+
+    async def _download(self, request: Request) -> Response:
+        """Stream a file of any type from a device, checked against its SHA-256, resumable with Range."""
+        session = self._session(request)
+        if session is None:
+            return self._signed_out()
+        device, path, found = self._file_target(request)
+        if found is None or not path:
+            return self._files_screen(request, session, "", "", error="Choose a file to download.", status=404)
+        if not found["online"]:
+            return self._files_screen(request, session, device, "", error=f"{device} is offline.", status=409)
+        if not found["download"]:
+            return self._files_screen(
+                request, session, device, explorer.needs_upgrade_note(device), path=path, roots=found["roots"],
+                is_file=True, status=409,
+            )
+        try:
+            info = await self.files.call(device, "file_checksum", {"path": path})
+        except explorer.ExplorerError as exc:
+            return self._files_screen(
+                request, session, device, "", path=path, roots=found["roots"], is_file=True, error=str(exc), status=403,
+            )
+        size, digest = int(info["size"]), str(info["sha256"])
+        etag = f'"sha256-{digest}"'
+        headers = {
+            "Content-Disposition": explorer.content_disposition(explorer.basename(str(info["path"]))),
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+            "Accept-Ranges": "bytes",
+            "ETag": etag,
+            "Repr-Digest": f"sha-256=:{base64.b64encode(bytes.fromhex(digest)).decode()}:",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+        }
+        wanted = request.headers.get("range")
+        if_range = request.headers.get("if-range")
+        if if_range is not None and if_range != etag:
+            wanted = None  # the file changed since the partial download began: send it whole
+        span = explorer.parse_range(wanted, size)
+        if span == "invalid":
+            return Response(status_code=416, headers={**headers, "Content-Range": f"bytes */{size}"})
+        if size == 0:
+            return Response(b"", media_type="application/octet-stream", headers={**headers, "Content-Length": "0"})
+        first, last = span if isinstance(span, tuple) else (0, size - 1)
+        whole = span is None
+        headers["Content-Length"] = str(last - first + 1)
+        if not whole:
+            headers["Content-Range"] = f"bytes {first}-{last}/{size}"
+        return StreamingResponse(
+            explorer.stream_file(self.files, device, info, first, last, verify_whole=whole),
+            status_code=200 if whole else 206, media_type="application/octet-stream", headers=headers,
+        )
+
+    # ------------------------------------------------------------ uploads (JSON, called by transfer.js)
+
+    @staticmethod
+    def _json(body: dict[str, Any], status: int = 200) -> Response:
+        return JSONResponse(body, status_code=status, headers={"Cache-Control": "no-store"})
+
+    def _upload_session(self, request: Request, device: str) -> tuple[dict[str, Any] | None, Response | None]:
+        """The session of an upload request carrying its CSRF token in a header, and the device's checks."""
+        session = self._session(request)
+        token = request.headers.get("x-csrf-token", "")
+        if session is None:
+            return None, self._json({"error": "Your dashboard session ended. Sign in again, then resume."}, 401)
+        if not secrets.compare_digest(token, session["csrf"]):
+            return None, self._json({"error": "This page is out of date. Reload it and try again."}, 403)
+        found = next((d for d in self._file_devices() if d["device"] == device), None)
+        if found is None or not found["online"]:
+            return None, self._json({"error": f"{device or 'That device'} is not available."}, 409)
+        if not found["upload"]:
+            return None, self._json({"error": f"Uploading to {device} is not allowed or needs a newer agent."}, 403)
+        return session, None
+
+    async def _upload_call(self, device: str, tool: str, args: dict[str, Any]) -> Response:
+        try:
+            result = await self.files.call(device, tool, args)
+        except explorer.ExplorerError as exc:
+            message = str(exc)
+            status = 409 if "already exists" in message else 422
+            return self._json({"error": message, "exists": "already exists" in message}, status)
+        return self._json(result)
+
+    async def _upload_begin(self, request: Request) -> Response:
+        form = await request.form()
+        device = str(form.get("device", ""))
+        _, problem = self._upload_session(request, device)
+        if problem is not None:
+            return problem
+        try:
+            name = explorer.safe_name(str(form.get("name", "")))
+            size = int(str(form.get("size", "")))
+        except (explorer.ExplorerError, ValueError) as exc:
+            return self._json({"error": str(exc) if isinstance(exc, explorer.ExplorerError) else "Bad size."}, 400)
+        directory = str(form.get("dir", ""))[: explorer.MAX_PATH]
+        if not directory:
+            return self._json({"error": "Choose a folder first."}, 400)
+        args = {"path": explorer.join(directory, name), "size": size, "overwrite": form.get("overwrite") == "yes"}
+        return await self._upload_call(device, "upload_begin", args)
+
+    async def _upload_chunk(self, request: Request) -> Response:
+        params = request.query_params
+        device = params.get("device", "")
+        _, problem = self._upload_session(request, device)
+        if problem is not None:
+            return problem
+        declared = request.headers.get("content-length")
+        if declared is not None and (not declared.isdigit() or int(declared) > explorer.MAX_UPLOAD_CHUNK):
+            return self._json({"error": "That chunk is too large."}, 413)
+        body = bytearray()
+        async for piece in request.stream():
+            body += piece
+            if len(body) > explorer.MAX_UPLOAD_CHUNK:
+                return self._json({"error": "That chunk is too large."}, 413)
+        try:
+            offset = int(params.get("offset", ""))
+        except ValueError:
+            return self._json({"error": "Bad offset."}, 400)
+        args = {
+            "transfer_id": params.get("transfer", ""), "offset": offset,
+            "data": base64.b64encode(bytes(body)).decode("ascii"), "sha256": params.get("sha256") or None,
+        }
+        return await self._upload_call(device, "upload_chunk", args)
+
+    async def _upload_finish(self, request: Request, tool: str) -> Response:
+        form = await request.form()
+        device = str(form.get("device", ""))
+        _, problem = self._upload_session(request, device)
+        if problem is not None:
+            return problem
+        args: dict[str, Any] = {"transfer_id": str(form.get("transfer", ""))}
+        if tool == "upload_commit":
+            args["sha256"] = str(form.get("sha256", "")) or None
+        return await self._upload_call(device, tool, args)
+
+    async def _upload_status(self, request: Request) -> Response:
+        return await self._upload_finish(request, "upload_status")
+
+    async def _upload_commit(self, request: Request) -> Response:
+        return await self._upload_finish(request, "upload_commit")
+
+    async def _upload_cancel(self, request: Request) -> Response:
+        return await self._upload_finish(request, "upload_cancel")
 
     # -------------------------------------------------------------- usage
 

@@ -45,7 +45,7 @@ version = { attr = "contextbridge.__version__" }
 where = ["src"]
 
 [tool.setuptools.package-data]
-"contextbridge.oauth" = ["installers/*"]
+"contextbridge.oauth" = ["installers/*", "static/*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

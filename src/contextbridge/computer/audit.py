@@ -51,6 +51,12 @@ _AUDITED_ARGS = (
     "device",
     "recursive",
     "trash_id",
+    "transfer_id",
+    "offset",
+    "size",
+    "overwrite",
+    "sha256",
+    "expect_modified_ns",
     "pages",
     "sheet",
     "cell_range",
@@ -62,7 +68,7 @@ _AUDITED_ARGS = (
     "insert_at",
     "output_path",
 )
-_DIGESTED_ARGS = ("content", "old_string", "new_string", "input", "old_text", "new_text", "rows")
+_DIGESTED_ARGS = ("data", "content", "old_string", "new_string", "input", "old_text", "new_text", "rows")
 _OUTCOME_FIELDS = ("pid", "session_id", "exit_code", "timed_out", "stdout_truncated", "stderr_truncated")
 MAX_AUDIT_VALUE = 1000
 
