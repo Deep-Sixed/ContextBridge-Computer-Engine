@@ -24,9 +24,13 @@ _ROUTE_ENV = (
 
 
 @pytest.fixture(autouse=True)
-def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
+def _clean_env(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> None:
     for name in _ROUTE_ENV:
         monkeypatch.delenv(name, raising=False)
+    # Upload session records go to a per-user state directory; never the real one in tests.
+    state = tmp_path_factory.mktemp("state")
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    monkeypatch.setenv("LOCALAPPDATA", str(state))
 
 
 def read_audit(path: Path) -> list[dict[str, Any]]:

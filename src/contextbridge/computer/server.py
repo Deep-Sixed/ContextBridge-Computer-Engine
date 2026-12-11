@@ -65,10 +65,13 @@ from .audit import (
     mark_started,
     outcome_fields,
     summarize_args,
+    transfer_owner_key,
     unbind_call,
 )
 from .authz import (
     ARGUMENT_SCOPES,
+    COPY_TOOL_SCOPES,
+    GATEWAY_TOOLS,
     HOST_SCOPE_ENFORCEMENT,
     LIST_DEVICES_TOOL,
     TOOL_SCOPES,
@@ -80,6 +83,8 @@ from .authz import (
     tool_scopes,
 )
 from .commands import CommandError
+from .copyjobs import Caller, CallerSource, CopyError, CopyJobs
+from .direct import DIRECT_TOOLS
 from .dispatch import (
     COMMAND_TOOLS,
     DELETE_TOOL,
@@ -125,6 +130,8 @@ from .scopes import (
     SCOPE_READ,
     SCOPE_WRITE,
 )
+from .sync_state import SyncStates
+from .transfer_owners import TransferOwners
 
 TOKEN_ENV = "CONTEXTBRIDGE_COMPUTER_TOKEN"
 FS_TOKEN_ENV = "CONTEXTBRIDGE_FS_AUTH_TOKEN"
@@ -134,7 +141,9 @@ LOCAL_DEVICE = "local"
 DEFAULT_REDIRECT_HOSTS = ("claude.ai", "claude.com", "chatgpt.com")
 
 
-SERVER_TOOLS = ENGINE_TOOLS | {LIST_DEVICES_TOOL}
+# The tools MCP clients can call. The direct-transfer tools are device tools the gateway's copy jobs use
+# between devices; they are never offered to, or callable by, MCP clients.
+SERVER_TOOLS = (ENGINE_TOOLS - DIRECT_TOOLS) | GATEWAY_TOOLS
 
 
 def _missing(needs: tuple[str, ...], held: Any) -> list[str]:
@@ -167,6 +176,45 @@ base plus argument scopes. Every scope given is required. Returns the caller's c
 DeviceGrant = Callable[..., frozenset[str] | None]
 """Called as ``devices()`` for the devices the current caller may reach at all, or as
 ``devices(scope)`` for those where it holds ``scope``. None means every device."""
+
+
+CallerFactory = Callable[[], "tuple[Caller, CallerSource]"]
+"""Called during a request: who is calling and what they may do now (a :class:`Caller`), and how to
+look that up again later (a :data:`CallerSource`), for copies that run after the request ends."""
+
+
+def snapshot_caller(authorize: Authorizer, devices: DeviceGrant, listener: str) -> CallerFactory:
+    """The caller as this request's authorizer and device grant see it, fixed for the copy's lifetime.
+
+    For credentials that cannot change while the gateway runs (the static owner token). The remote
+    listener passes its own factory, which looks the OAuth grant up again before every device call.
+    """
+
+    def make() -> tuple[Caller, CallerSource]:
+        client = authorize("copy_status")
+        allowed: dict[str, frozenset[str] | None] = {}
+        for scope in ALL_SCOPES:
+            try:
+                authorize("copy_status", scope)
+            except AuthorizationError:
+                continue
+            allowed[scope] = devices(scope)
+        reach = devices()
+
+        def allows(device: str, scope: str) -> bool:
+            if scope not in allowed:
+                return False
+            scoped = allowed[scope]
+            return (reach is None or device in reach) and (scoped is None or device in scoped)
+
+        caller = Caller(client, allows, listener)
+
+        async def source() -> Caller | None:
+            return caller
+
+        return caller, source
+
+    return make
 
 
 def all_devices(scope: str | None = None) -> frozenset[str] | None:
@@ -250,9 +298,12 @@ class ToolListNotifier:
 class DeviceRouter:
     """Sends each tool call to the local engine or to a remote agent."""
 
-    def __init__(self, local: Engine | None, hub: Any | None) -> None:
+    def __init__(self, local: Engine | None, hub: Any | None, owners: TransferOwners | None = None) -> None:
         self.local = local
         self.hub = hub
+        # Who started each upload session; only they may continue, finish or cancel it (transfer_owners.py).
+        self.owners = owners if owners is not None else TransferOwners()
+        self.copies: CopyJobs | None = None  # set by build_router
         self.notifier = ToolListNotifier()
         if hub is not None:
             hub.add_tools_listener(self.notifier.changed)
@@ -287,6 +338,20 @@ class DeviceRouter:
             return True
         record = self.hub.registry.by_name(device) if self.hub is not None else None
         return record is not None and scope in record.scopes
+
+    def device_identity(self, device: str) -> tuple[str, str] | None:
+        """An enrolled device's (device_id, Ed25519 public key) from the registry; None for ``local``."""
+        if device == LOCAL_DEVICE or self.hub is None:
+            return None
+        record = self.hub.registry.by_name(device)
+        return (record.device_id, record.public_key) if record is not None and record.active else None
+
+    def offers(self, device: str, tool: str) -> bool:
+        """Whether ``device`` is reachable now and offers ``tool``."""
+        if device == LOCAL_DEVICE:
+            return self.local is not None and tool in self.local.tools
+        conn = self.hub.connection(device) if self.hub is not None else None
+        return conn is not None and tool in conn.tools
 
     def offline(self, device: str) -> bool:
         """Whether ``device`` is an enrolled remote device that is not connected."""
@@ -339,9 +404,17 @@ class DeviceRouter:
             raise AuthorizationError(f"Tool '{tool}' is not enabled on device '{device}'.")
 
     async def call(self, device: str, tool: str, args: dict[str, Any]) -> dict[str, Any]:
+        call = current_call()
+        client = call.client if call is not None else None
+        # Every caller reaches devices through here, authorized and bound to a call: MCP tools, the
+        # dashboard and copy jobs. A refusal is a PolicyViolation, audited as denied.
+        self.owners.check(device, tool, args, client)
         if device == LOCAL_DEVICE:
-            return await anyio.to_thread.run_sync(self.local.execute, tool, args)
-        return await self.hub.call(device, tool, args, current_call())
+            result = await anyio.to_thread.run_sync(self.local.execute, tool, args)
+        else:
+            result = await self.hub.call(device, tool, args, call)
+        self.owners.record(device, tool, args, result, client)
+        return result
 
     def describe(self, devices: frozenset[str] | None = None) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
@@ -454,7 +527,7 @@ class ComputerPolicyMiddleware(Middleware):
             raise AuthorizationError(f"Tool '{name}' is not available.")
         # Base scopes only: the authorizer's own lookup (authorize(tool)); argument scopes: pass them all.
         client = self._authorize(name) if needs == tool_scopes(name) else self._authorize(name, needs)
-        if name != LIST_DEVICES_TOOL:
+        if name not in GATEWAY_TOOLS:
             target = device or LOCAL_DEVICE
             self._check_grant(target, name, needs)
             self._router.check(target, name, needs)
@@ -546,8 +619,22 @@ class ComputerPolicyMiddleware(Middleware):
         # Argument scopes never affect listing; a call that needs one is checked when it is made.
         offered_by_scopes: dict[tuple[str, ...], frozenset[str]] = {}
         visible = []
+        can_copy: bool | None = None
         for tool in tools:
-            if tool.name != LIST_DEVICES_TOOL:
+            if tool.name in COPY_TOOL_SCOPES:
+                # Copies need some device to read from and some device to write to, with the transfer tools.
+                if can_copy is None:
+                    readable = self._router.available_tools(self._devices_holding((SCOPE_READ,)), (SCOPE_READ,))
+                    writable = self._router.available_tools(self._devices_holding((SCOPE_WRITE,)), (SCOPE_WRITE,))
+                    can_copy = "read_file_bytes" in readable and "upload_begin" in writable
+                    if can_copy:
+                        try:  # and only for a caller whose token could start one (read and write)
+                            self._authorize("copy_file")
+                        except AuthorizationError:
+                            can_copy = False
+                if not can_copy:
+                    continue
+            elif tool.name not in GATEWAY_TOOLS:
                 scopes = tool_scopes(tool.name)
                 if not scopes:
                     continue
@@ -572,7 +659,7 @@ class ComputerPolicyMiddleware(Middleware):
         request_id = uuid.uuid4().hex[:16]
         arguments = getattr(context.message, "arguments", None) or {}
         device = arguments.get("device") if isinstance(arguments.get("device"), str) else None
-        if name != LIST_DEVICES_TOOL:
+        if name not in GATEWAY_TOOLS:
             device = device or LOCAL_DEVICE
         fields = summarize_args(arguments)
         fields.pop("device", None)
@@ -599,7 +686,8 @@ class ComputerPolicyMiddleware(Middleware):
             self._audit.record("failed", request_id=request_id, tool=name, device=device, reason=str(exc))
             raise ToolError(str(exc)) from exc
 
-        call = CallAudit(self._audit, request_id, name, client, device=device, scopes=authorized)
+        call = CallAudit(self._audit, request_id, name, client, device=device, scopes=authorized,
+                         transfer_owner=transfer_owner_key(self._listener, client))
         binding = bind_call(call)
         try:
             result = await call_next(context)
@@ -726,6 +814,8 @@ def build_router(
     audit: ComputerAuditLog,
     hub: Any | None = None,
     federation: Federation | None = None,
+    transfer_owners: str | Path | None = None,
+    sync_state: str | Path | None = None,
 ) -> DeviceRouter:
     """The devices one or more MCP servers share: ``local`` under ``policy`` (if any) plus the hub's agents.
 
@@ -742,7 +832,9 @@ def build_router(
         )
 
     local = Engine(policy, on_exit=report_exit, federation=federation) if policy is not None else None
-    return DeviceRouter(local, hub)
+    router = DeviceRouter(local, hub, TransferOwners(transfer_owners))
+    router.copies = CopyJobs(router, audit, SyncStates(sync_state))
+    return router
 
 
 def create_computer_server(
@@ -755,6 +847,7 @@ def create_computer_server(
     router: DeviceRouter | None = None,
     listener: str = "local",
     name: str = "ContextBridge Computer",
+    caller: CallerFactory | None = None,
 ) -> FastMCP:
     """Build the MCP server. ``policy`` configures the ``local`` device (None for a gateway without one).
 
@@ -766,6 +859,16 @@ def create_computer_server(
     policy = router.local.policy if router.local is not None else None
     server = FastMCP(name=name, version=__version__, instructions=_instructions(policy, router.hub is not None))
     run = functools.partial(_invoke, router)
+    who = caller or snapshot_caller(authorize, devices, listener)
+    if router.copies is None:
+        router.copies = CopyJobs(router, audit)
+    copies = router.copies
+
+    def copy_caller() -> tuple[Caller, CallerSource]:
+        try:
+            return who()
+        except AuthorizationError as exc:
+            raise ToolError(str(exc)) from exc
 
     # ------------------------------------------------------------ read tools
 
@@ -776,6 +879,123 @@ def create_computer_server(
         device other than 'local', or to see what a device allows before a call it might refuse."""
         mark_started()
         return {"devices": router.describe(devices())}
+
+    @server.tool(annotations=_WRITE)
+    async def copy_file(
+        source_path: str,
+        destination_path: str,
+        source_device: str = LOCAL_DEVICE,
+        destination_device: str = LOCAL_DEVICE,
+        overwrite: bool = False,
+        recursive: bool = False,
+        wait_seconds: float = 20,
+    ) -> dict[str, Any]:
+        """Copy a file of any type, or with recursive=true a folder and everything in it, from one
+        device to another (or within one device). The gateway streams each file in chunks and the
+        destination places it only after its SHA-256 matches the source's. Needs read on
+        source_device and write on destination_device. For a folder, destination_path is the new
+        folder; files already there are skipped (listed in problems) unless overwrite=true replaces
+        them. Returns the job's state and progress (bytes_done of size, and files for a folder) after
+        up to wait_seconds; a larger copy keeps running: follow it with copy_status, stop it with
+        copy_cancel, and continue one that failed with copy_resume."""
+        current, source = copy_caller()
+        mark_started(source_device=source_device, destination_device=destination_device)
+        try:
+            job = copies.start(
+                current, source, source_device=source_device, source_path=source_path,
+                destination_device=destination_device, destination_path=destination_path, overwrite=overwrite,
+                recursive=recursive,
+            )
+        except CopyError as exc:
+            raise ToolError(str(exc)) from exc
+        return (await copies.wait(job, wait_seconds)).public()
+
+    @server.tool(annotations=_WRITE)
+    async def sync_folders(
+        source_path: str,
+        destination_path: str,
+        source_device: str = LOCAL_DEVICE,
+        destination_device: str = LOCAL_DEVICE,
+        delete_extra: bool = False,
+        overwrite_newer: bool = False,
+        dry_run: bool = False,
+        verify: bool = False,
+        two_way: bool = False,
+        on_conflict: str = "skip",
+        propagate_deletes: bool = False,
+        wait_seconds: float = 20,
+    ) -> dict[str, Any]:
+        """Make a destination folder match a source folder, one way: copy files that are new or
+        changed (compared by size and SHA-256) and leave unchanged ones alone. Files changed more
+        recently at the destination are kept unless overwrite_newer=true. Files only at the
+        destination are kept unless delete_extra=true deletes them (to the device's trash where it
+        keeps one), and only after every copy succeeded. dry_run=true only returns the plan and the
+        changes it would make: run it first. Syncs are incremental: the gateway remembers each pair's
+        last sync, so files unchanged on both sides since then are not read again, and a file changed
+        on both sides is reported as a conflict and kept (unless overwrite_newer=true); verify=true
+        compares every file by SHA-256 instead. Needs read on source_device, and read and write on
+        destination_device. two_way=true sends changes both ways using that record: a file changed on
+        one side since the last sync goes to the other; one changed on both is a conflict, settled by
+        on_conflict (skip, newer, source, destination, or both, which keeps the other version on both
+        sides as "name (conflict from DEVICE ...)"); a file deleted on one side is deleted on the other
+        only with propagate_deletes=true, and never over an edit. Two-way needs read and write on both
+        devices and does not take delete_extra or overwrite_newer. Returns the job (plan, files, problems); follow a long sync with
+        copy_status, stop it with copy_cancel, continue one that failed with copy_resume."""
+        current, source = copy_caller()
+        mark_started(source_device=source_device, destination_device=destination_device)
+        try:
+            job = copies.start(
+                current, source, source_device=source_device, source_path=source_path,
+                destination_device=destination_device, destination_path=destination_path, mode="sync",
+                delete_extra=delete_extra, overwrite_newer=overwrite_newer, dry_run=dry_run, verify=verify,
+                direction="two_way" if two_way else "one_way", on_conflict=on_conflict,
+                propagate_deletes=propagate_deletes,
+            )
+        except CopyError as exc:
+            raise ToolError(str(exc)) from exc
+        return (await copies.wait(job, wait_seconds)).public()
+
+    @server.tool(annotations=_READ_ONLY)
+    async def copy_status(job_id: str | None = None, wait_seconds: float = 0) -> dict[str, Any]:
+        """Progress of a copy_file job: state (queued, scanning, running, verifying, completed,
+        failed, cancelled), bytes_done of size, percent, bytes_per_second, eta_seconds and any error;
+        for a folder also files (total, done, skipped, failed), current and problems. When resumable
+        is true, copy_resume continues it. Without job_id, lists your recent copies. wait_seconds
+        waits for the job to finish first."""
+        current, _ = copy_caller()
+        mark_started()
+        if job_id is None:
+            return {"jobs": [j.public() for j in copies.list(current)]}
+        try:
+            job = copies.get(current, job_id)
+        except CopyError as exc:
+            raise ToolError(str(exc)) from exc
+        return (await copies.wait(job, wait_seconds)).public()
+
+    @server.tool(annotations=_RESTORE)
+    async def copy_cancel(job_id: str) -> dict[str, Any]:
+        """Stop a copy_file job. What reached the destination so far is deleted; the destination
+        path is left as it was and the source is never touched."""
+        current, _ = copy_caller()
+        mark_started()
+        try:
+            return (await copies.cancel(current, job_id)).public()
+        except CopyError as exc:
+            raise ToolError(str(exc)) from exc
+
+    @server.tool(annotations=_WRITE)
+    async def copy_resume(job_id: str, wait_seconds: float = 20) -> dict[str, Any]:
+        """Continue a copy_file job that failed (a device went offline, a credential expired) from
+        the bytes the destination already has. If the source file changed meanwhile, the copy
+        starts over with the new version (restarted is then true). For a folder, files that failed
+        are tried again and finished ones are kept."""
+        current, source = copy_caller()
+        mark_started()
+        try:
+            job = copies.resume(current, source, job_id)
+        except CopyError as exc:
+            raise ToolError(str(exc)) from exc
+        return (await copies.wait(job, wait_seconds)).public()
 
     @server.tool(annotations=_READ_ONLY)
     async def list_directory(path: str, depth: int = 1, device: str = LOCAL_DEVICE) -> dict[str, Any]:
@@ -802,6 +1022,30 @@ def create_computer_server(
         """Show a file's or directory's size, timestamps, permissions, and line count, and whether
         the policy allows writing to it. Use it to size up a large file before reading it."""
         return await run(device, "get_file_info", {"path": path})
+
+    @server.tool(annotations=_READ_ONLY)
+    async def file_checksum(path: str, expect_modified_ns: int | None = None, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """SHA-256, size and modification time (modified_ns) of a file of any type. Use it to verify a
+        transfer: before downloading with read_file_bytes, and to compare a file on two devices.
+        expect_modified_ns fails the call if the file changed since you last saw it."""
+        args = {"path": path, "expect_modified_ns": expect_modified_ns}
+        return await run(device, "file_checksum", args)
+
+    @server.tool(annotations=_READ_ONLY)
+    async def read_file_bytes(
+        path: str,
+        offset: int = 0,
+        length: int | None = None,
+        expect_modified_ns: int | None = None,
+        device: str = LOCAL_DEVICE,
+    ) -> dict[str, Any]:
+        """Download part of a file of any type (image, video, archive, executable...) as base64 data,
+        at most the device's read limit per call. Read on from offset + bytes_read until eof. Pass the
+        modified_ns of the first chunk as expect_modified_ns on later ones, so a file that changes
+        mid-transfer fails instead of mixing versions; each chunk carries its own sha256, and
+        file_checksum gives the whole file's. For text, read_file is simpler."""
+        args = {"path": path, "offset": offset, "length": length, "expect_modified_ns": expect_modified_ns}
+        return await run(device, "read_file_bytes", args)
 
     @server.tool(annotations=_READ_ONLY)
     async def search_files(
@@ -966,6 +1210,46 @@ def create_computer_server(
         create_directory. Each call is limited in size: write a large file as a first part and then
         appends. To change part of an existing file, edit_block is safer than rewriting it."""
         return await run(device, "write_file", {"path": path, "content": content, "mode": mode})
+
+    @server.tool(annotations=_WRITE)
+    async def upload_begin(
+        path: str, size: int, overwrite: bool = False, sha256: str | None = None, device: str = LOCAL_DEVICE
+    ) -> dict[str, Any]:
+        """Start uploading a file of any type to path, size bytes long. Returns transfer_id and
+        chunk_size; send the data with upload_chunk, then upload_commit. An existing file is only
+        replaced with overwrite=true. sha256 (hex) is the whole file's checksum, here or at commit:
+        the file is placed only if what arrived matches it. Nothing appears at path until commit."""
+        args = {"path": path, "size": size, "overwrite": overwrite, "sha256": sha256}
+        return await run(device, "upload_begin", args)
+
+    @server.tool(annotations=_ADDITIVE)
+    async def upload_chunk(
+        transfer_id: str, offset: int, data: str, sha256: str | None = None, device: str = LOCAL_DEVICE
+    ) -> dict[str, Any]:
+        """Send the next part of an upload: data is base64, at most chunk_size bytes once decoded,
+        written at offset, which must equal the bytes already received. Resending a chunk the device
+        already has is harmless. sha256 (hex, optional) of this chunk's bytes catches corruption."""
+        args = {"transfer_id": transfer_id, "offset": offset, "data": data, "sha256": sha256}
+        return await run(device, "upload_chunk", args)
+
+    @server.tool(annotations=_READ_ONLY)
+    async def upload_status(transfer_id: str, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """Progress of an upload: received of size bytes. To resume an interrupted upload, send
+        chunks from offset=received."""
+        return await run(device, "upload_status", {"transfer_id": transfer_id})
+
+    @server.tool(annotations=_WRITE)
+    async def upload_commit(transfer_id: str, sha256: str | None = None, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """Finish an upload: checks every byte arrived and that the file's SHA-256 matches, then puts
+        it at its path in one atomic step. On a mismatch the upload is discarded and the path is left
+        as it was."""
+        return await run(device, "upload_commit", {"transfer_id": transfer_id, "sha256": sha256})
+
+    @server.tool(annotations=_RESTORE)
+    async def upload_cancel(transfer_id: str, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """Abandon an upload and delete what was received. Only the upload's own staging file is
+        removed; the destination is never touched."""
+        return await run(device, "upload_cancel", {"transfer_id": transfer_id})
 
     @server.tool(annotations=_WRITE)
     async def edit_block(
@@ -1539,7 +1823,16 @@ def main(argv: list[str] | None = None) -> None:
     if federation is not None:
         federation.start()
         audit.record("mcp_servers_started", servers=federation.describe(), tools=sorted(federation.tools))
-    router = build_router(policy, audit=audit, hub=hub, federation=federation)
+    # Upload owners are kept with the gateway's other state, so uploads can resume after a restart.
+    state_home = (
+        Path(listener.registry).parent if listener is not None
+        else Path(remote.state).parent if remote is not None else None
+    )
+    router = build_router(
+        policy, audit=audit, hub=hub, federation=federation,
+        transfer_owners=state_home / "transfer-owners.json" if state_home is not None else None,
+        sync_state=state_home / "sync-state" if state_home is not None else None,
+    )
     server = create_computer_server(None, audit=audit, router=router, name=name)
     remote_server = None
     if remote is not None:

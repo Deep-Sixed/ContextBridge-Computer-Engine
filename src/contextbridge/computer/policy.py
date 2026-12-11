@@ -348,6 +348,11 @@ class ComputerPolicy:
     # admin.services: service inspection and control (milestone 1.2); everything off unless configured.
     services: ServicePolicy = ServicePolicy()
     windows: bool = IS_WINDOWS
+    # Direct device-to-device transfers (direct.py, docs/p2p-transfers.md): off unless the device opts in.
+    direct_enabled: bool = False
+    direct_networks: tuple[Any, ...] = ()
+    direct_tailscale: bool = False
+    private_roots: frozenset[Path] = frozenset()  # internal state trees, inaccessible through file tools
 
     # ------------------------------------------------------------------ paths
 
@@ -364,11 +369,14 @@ class ComputerPolicy:
         containing = [r for r in self.writable_roots if path == r or path.is_relative_to(r)]
         return max(containing, key=lambda r: len(r.parts)) if containing else None
 
-    def _is_denied(self, path: Path) -> bool:
+    def _is_denied(self, path: Path, *, allow_transfer_staging: bool = False) -> bool:
+        folded = Path(_fold(path))
+        if any(folded.is_relative_to(Path(_fold(root))) for root in self.private_roots):
+            return True
         # Letter case is ignored on every OS: ".SSH" opens ".ssh" on a case-insensitive filesystem.
         for part in path.parts[1:]:
             name = part.casefold()
-            if name == TRASH_DIRNAME:
+            if name == TRASH_DIRNAME or (name.endswith(".cbpart") and not allow_transfer_staging):
                 return True
             for pattern in self.deny:
                 if fnmatch.fnmatchcase(name, pattern.casefold()):
@@ -379,7 +387,10 @@ class ComputerPolicy:
         """True for a path no file tool may read, write, or delete (denied, hidden, or protected)."""
         return self._is_denied(path) or _listed(path, self.protected)
 
-    def resolve(self, raw: str, *, write: bool = False, follow_symlinks: bool = True) -> Path:
+    def resolve(
+        self, raw: str, *, write: bool = False, follow_symlinks: bool = True,
+        allow_transfer_staging: bool = False,
+    ) -> Path:
         """Resolve ``raw`` and verify it is inside the readable (or writable) roots.
 
         Relative paths are taken relative to the first readable root. Symlinks are
@@ -417,7 +428,7 @@ class ComputerPolicy:
         if _within(resolved, roots) is None:
             kind = "writable" if write else "readable"
             raise PolicyViolation(f"{raw} is outside the {kind} roots of this computer.")
-        if self._is_denied(resolved) or _listed(resolved, self.hidden):
+        if self._is_denied(resolved, allow_transfer_staging=allow_transfer_staging) or _listed(resolved, self.hidden):
             raise PolicyViolation(f"{raw} matches a denied path pattern.")
         if write and _listed(resolved, self.protected):
             raise PolicyViolation(f"{raw} is protected and cannot be modified through ContextBridge.")
@@ -430,7 +441,7 @@ class ComputerPolicy:
         if source in self.roots or source in self.writable_roots:
             raise PolicyViolation(f"{source} is a configured root and cannot be moved.")
         folded = Path(_fold(source))
-        if any(Path(_fold(p)).is_relative_to(folded) for p in self.protected | self.hidden):
+        if any(Path(_fold(p)).is_relative_to(folded) for p in self.protected | self.hidden | self.private_roots):
             raise PolicyViolation(f"{source} contains a protected path and cannot be moved.")
 
     def is_visible(self, path: Path) -> bool:
@@ -630,8 +641,9 @@ def load_policy(
     media_cfg = cfg.get("media") or {}
     hardware_cfg = cfg.get("hardware") or {}
     admin_cfg = cfg.get("admin") or {}
-    if not all(isinstance(s, dict) for s in (fs, cmds, procs, desktop_cfg, media_cfg, hardware_cfg, admin_cfg)):
-        raise PolicyError("filesystem, commands, processes, and admin must be mappings")
+    direct_cfg = cfg.get("direct_transfers") or {}
+    if not all(isinstance(s, dict) for s in (fs, cmds, procs, desktop_cfg, media_cfg, hardware_cfg, admin_cfg, direct_cfg)):
+        raise PolicyError("filesystem, commands, processes, admin, and direct_transfers must be mappings")
     services = _load_services(admin_cfg, windows)
 
     roots: list[Path] = []
@@ -684,6 +696,17 @@ def load_policy(
     else:
         default_timeout = min(30.0, max_timeout)
 
+    direct_tailscale = direct_cfg.get("tailscale", False) is True
+    try:
+        from .direct import parse_networks
+
+        direct_networks = parse_networks(direct_cfg.get("networks"), tailscale=direct_tailscale)
+    except PolicyViolation as exc:
+        raise PolicyError(str(exc)) from None
+    direct_enabled = direct_cfg.get("enabled", False) is True
+    if direct_enabled and not direct_networks and not direct_tailscale:
+        raise PolicyError("direct_transfers.enabled needs at least one private network (or tailscale: true)")
+
     policy = ComputerPolicy(
         roots=tuple(roots),
         writable_roots=tuple(writable),
@@ -715,5 +738,8 @@ def load_policy(
         hardware_control=hardware_cfg.get("control", False) is True,
         services=services,
         windows=windows,
+        direct_enabled=direct_enabled,
+        direct_networks=direct_networks,
+        direct_tailscale=direct_tailscale,
     )
     return policy

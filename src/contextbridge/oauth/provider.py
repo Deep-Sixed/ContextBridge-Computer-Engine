@@ -619,14 +619,20 @@ input[name=user_code]{display:block;width:100%;padding:.4rem;font-size:1.4rem;le
 
 def _page(
     body: str, *, status: int = 200, raw: bool = False, form_action: str = "", style: str = _STYLE,
-    title: str = "ContextBridge authorization", html_attrs: str = "",
+    title: str = "ContextBridge authorization", html_attrs: str = "", scripts: tuple[str, ...] = (),
 ) -> HTMLResponse:
-    """A hardened page: no scripts, no framing, not cached. ``body``, ``title`` and ``html_attrs`` are trusted HTML."""
+    """A hardened page: no framing, not cached. ``body``, ``title`` and ``html_attrs`` are trusted HTML.
+
+    No scripts run unless ``scripts`` names same-origin script paths; the page then allows only those
+    origins' scripts (``script-src 'self'``, no inline code) and requests back to this origin.
+    """
     content = body if raw else f"<h1>ContextBridge</h1><p>{html.escape(body)}</p>"
     document = (
         f"<!doctype html><html lang=en{(' ' + html_attrs) if html_attrs else ''}><head><meta charset=utf-8>"
         '<meta name=viewport content="width=device-width, initial-scale=1">'
-        f"<title>{title}</title><style>{style}</style></head><body>{content}</body></html>"
+        f"<title>{title}</title><style>{style}</style>"
+        + "".join(f'<script src="{html.escape(src)}" defer></script>' for src in scripts)
+        + f"</head><body>{content}</body></html>"
     )
     # The form posts to this page, which redirects to the client; browsers apply form-action to that redirect.
     form_sources = " ".join(filter(None, ["'self'", form_action]))
@@ -636,7 +642,7 @@ def _page(
     headers = {
         "Content-Security-Policy": (
             "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; "
-            f"form-action {form_sources}"
+            f"form-action {form_sources}" + ("; script-src 'self'; connect-src 'self'" if scripts else "")
         ),
         "X-Frame-Options": "DENY",
         "Referrer-Policy": "same-origin",

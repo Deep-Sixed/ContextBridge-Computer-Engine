@@ -71,3 +71,12 @@ hardware:
 #     scope: computer:execute
 #     tool_scopes:
 #       desktop_snapshot: desktop:observe
+
+# Direct device-to-device transfers (docs/p2p-transfers.md). Off unless opted in on BOTH devices.
+# A temporary listener opens per transfer on this machine's own addresses inside `networks` (private
+# ranges only; never 0.0.0.0, never public) and closes after one connection or 60 s. No port forwarding.
+# Anything that fails falls back to the gateway relay.
+# direct_transfers:
+#   enabled: true
+#   networks: [192.168.1.0/24]
+#   tailscale: false      # true also allows Tailscale addresses (100.64.0.0/10, fd7a:115c:a1e0::/48)

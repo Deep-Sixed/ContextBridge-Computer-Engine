@@ -51,6 +51,12 @@ _AUDITED_ARGS = (
     "device",
     "recursive",
     "trash_id",
+    "transfer_id",
+    "offset",
+    "size",
+    "overwrite",
+    "sha256",
+    "expect_modified_ns",
     "pages",
     "sheet",
     "cell_range",
@@ -62,7 +68,7 @@ _AUDITED_ARGS = (
     "insert_at",
     "output_path",
 )
-_DIGESTED_ARGS = ("content", "old_string", "new_string", "input", "old_text", "new_text", "rows")
+_DIGESTED_ARGS = ("data", "content", "old_string", "new_string", "input", "old_text", "new_text", "rows")
 _OUTCOME_FIELDS = ("pid", "session_id", "exit_code", "timed_out", "stdout_truncated", "stderr_truncated")
 MAX_AUDIT_VALUE = 1000
 
@@ -177,6 +183,14 @@ class CallAudit:
     refuses it unless every scope the device itself resolves as required is among them. None (never
     authorized) makes the device refuse the call."""
 
+    transfer_owner: str | None = None
+    """Opaque stable owner assigned by the authenticated gateway, never a tool argument."""
+
+    owner_claim: str | None = None
+    """On a device, the owner value exactly as the gateway sent it (``transfer_owner`` is derived from it).
+    A direct-transfer ticket names the owner by this value, so the device can check it. None on the
+    gateway, where ``transfer_owner`` is that value."""
+
     def emit(self, event: str, **fields: Any) -> None:
         self.log.record(
             event, request_id=self.request_id, tool=self.tool, device=self.device, client=self.client, **fields
@@ -205,6 +219,11 @@ def unbind_call(token) -> None:
 
 def current_call() -> CallAudit | None:
     return _current_call.get()
+
+
+def transfer_owner_key(listener: str, client: str, job: str | None = None) -> str:
+    """Namespace authenticated client identities by listener and, for internal copies, job."""
+    return hashlib.sha256(json.dumps([listener, client, job], separators=(",", ":")).encode()).hexdigest()
 
 
 def mark_started(**fields: Any) -> None:

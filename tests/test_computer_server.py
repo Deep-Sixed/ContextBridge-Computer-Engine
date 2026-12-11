@@ -29,17 +29,19 @@ from contextbridge.computer.server import (
     SCOPE_READ,
     SERVER_TOOLS,
     TOOL_SCOPES,
-    as_scopes,
-    tool_scopes,
     WRITE_TOOLS,
     AuthorizationError,
     advertised_tool_names,
+    as_scopes,
     computer_tool_names,
     create_computer_server,
     load_scopes,
+    tool_scopes,
 )
 
 posix_only = pytest.mark.skipif(os.name == "nt", reason="uses POSIX utilities")
+
+COPY_TOOLS = {"copy_file", "copy_status", "copy_cancel", "copy_resume", "sync_folders"}
 
 
 def allow_scopes(*scopes: str):
@@ -126,17 +128,22 @@ def test_full_policy_surface(make_policy, audit):
         | {"list_processes", "kill_process", "delete_file", "list_deleted", "restore_deleted"}
     )
     assert computer_tool_names(policy) == expected
+    from contextbridge.computer.direct import DIRECT_TOOLS
+
     assert (
-        set(TOOL_SCOPES)
-        == expected | {"list_devices", "list_windows", "media_inventory"} | HARDWARE_CONTROL_TOOLS | SERVICE_TOOLS
+        set(TOOL_SCOPES) - DIRECT_TOOLS  # direct-transfer tools are device tools, never MCP tools
+        == expected | {"list_devices", "list_windows", "media_inventory"} | HARDWARE_CONTROL_TOOLS | COPY_TOOLS
+        | SERVICE_TOOLS
         == SERVER_TOOLS
     )
+    assert DIRECT_TOOLS <= set(TOOL_SCOPES) and not DIRECT_TOOLS & SERVER_TOOLS
     server = create_computer_server(policy, audit=audit, authorize=allow_scopes(*ALL_SCOPES))
 
     async def listed(client):
         return {t.name for t in await client.list_tools()}
 
-    assert run(server, listed) == expected | {"list_devices"}
+    # The copy tools are listed because this device can be both read from and written to.
+    assert run(server, listed) == expected | {"list_devices"} | COPY_TOOLS
 
 
 def test_every_tool_has_a_plain_description(make_policy, audit):
@@ -186,6 +193,30 @@ def test_descriptions_name_only_real_parameters_tools_and_result_fields(make_pol
             "read_process_output": await call("read_process_output", {"session_id": session["session_id"]}),
             "list_volumes": (await call("list_volumes", {}))["volumes"][0],
         }
+        import base64
+        import hashlib
+
+        body = b"\x00\x01binary"
+        digest = hashlib.sha256(body).hexdigest()
+        begun = await call("upload_begin", {"path": "work/new.bin", "size": len(body), "sha256": digest})
+        tid = begun["transfer_id"]
+        results["upload_begin"] = begun
+        results["upload_chunk"] = await call(
+            "upload_chunk", {"transfer_id": tid, "offset": 0, "data": base64.b64encode(body).decode()}
+        )
+        results["upload_status"] = await call("upload_status", {"transfer_id": tid})
+        results["upload_commit"] = await call("upload_commit", {"transfer_id": tid})
+        other = await call("upload_begin", {"path": "work/other.bin", "size": 1})
+        results["upload_cancel"] = await call("upload_cancel", {"transfer_id": other["transfer_id"]})
+        results["file_checksum"] = await call("file_checksum", {"path": "work/new.bin"})
+        results["read_file_bytes"] = await call("read_file_bytes", {"path": "work/new.bin"})
+        copied = await call("copy_file", {"source_path": "docs/notes.md", "destination_path": "work/copied.md"})
+        results["copy_file"] = copied
+        results["copy_status"] = await call("copy_status", {"job_id": copied["job_id"]})
+        results["copy_cancel"] = await call("copy_cancel", {"job_id": copied["job_id"]})
+        results["copy_resume"] = copied
+        synced = await call("sync_folders", {"source_path": "docs", "destination_path": "work/mirror", "dry_run": True})
+        results["sync_folders"] = synced
         hardware = await call("list_hardware", {})  # its description names a device field too
         results["list_hardware"] = {**hardware, **hardware["categories"][0]["devices"][0]}
         results["list_deleted"] = (await call("list_deleted", {}))["items"][0]

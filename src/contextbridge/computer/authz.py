@@ -23,6 +23,8 @@ from typing import Any
 
 from .dispatch import (
     COMMAND_TOOLS,
+    DIRECT_READ_TOOLS,
+    DIRECT_WRITE_TOOLS,
     DELETE_TOOL,
     DESKTOP_TOOLS,
     DOCUMENT_READ_TOOLS,
@@ -55,6 +57,16 @@ from .scopes import (
 )
 
 LIST_DEVICES_TOOL = "list_devices"
+# Gateway tools that copy files between devices (computer/copyjobs.py). They name no single device:
+# each device call they make is authorized on its own, read on the source and write on the destination.
+COPY_TOOL_SCOPES: dict[str, tuple[str, ...]] = {
+    "copy_file": ("computer:read", "computer:write"),
+    "sync_folders": ("computer:read", "computer:write"),
+    "copy_status": ("computer:read",),
+    "copy_cancel": ("computer:write",),
+    "copy_resume": ("computer:read", "computer:write"),
+}
+GATEWAY_TOOLS = frozenset({LIST_DEVICES_TOOL, *COPY_TOOL_SCOPES})
 
 _BASE_SCOPE: dict[str, str] = {
     **{name: SCOPE_READ for name in READ_TOOLS | DOCUMENT_READ_TOOLS},
@@ -75,6 +87,8 @@ _BASE_SCOPE: dict[str, str] = {
     # Stopping an approved service needs admin:write alone (docs/phase-1-system-admin-design.md,
     # "Authorization matrix"); starting one or changing its configuration also needs computer:execute.
     SERVICE_STOP_TOOL: SCOPE_ADMIN_WRITE,
+    **{name: SCOPE_READ for name in DIRECT_READ_TOOLS},
+    **{name: SCOPE_WRITE for name in DIRECT_WRITE_TOOLS},
 }
 
 ScopeSpec = str | tuple[str, ...] | None
@@ -88,6 +102,7 @@ _MULTI_SCOPE: dict[str, tuple[str, ...]] = {
 TOOL_SCOPES: dict[str, tuple[str, ...]] = {
     **{name: (scope,) for name, scope in _BASE_SCOPE.items()},
     **_MULTI_SCOPE,
+    **COPY_TOOL_SCOPES,
 }
 """Each built-in tool's *base* scopes: every call needs all of them, on the device it targets.
 

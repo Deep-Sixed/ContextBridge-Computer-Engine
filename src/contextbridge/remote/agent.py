@@ -15,7 +15,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
-from contextlib import contextmanager
 import json
 import os
 import platform
@@ -28,6 +27,7 @@ import sys
 import time
 from collections import OrderedDict
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -47,10 +47,23 @@ from ..computer.audit import (
     bind_call,
     outcome_fields,
     summarize_args,
+    transfer_owner_key,
     unbind_call,
 )
-from ..computer.authz import HostScopeDenied, host_allows, host_authorize, load_host_scopes, tool_scopes, wire_scopes
-from ..computer.dispatch import Engine, build_federation, call_succeeded
+from ..computer.authz import (
+    HostScopeDenied,
+    host_allows,
+    host_authorize,
+    load_host_scopes,
+    tool_scopes,
+    wire_scopes,
+)
+from ..computer.dispatch import (
+    OWNED_TOOLS,
+    Engine,
+    build_federation,
+    call_succeeded,
+)
 from ..computer.federation import McpServerConfig, load_mcp_servers
 from ..computer.policy import ComputerPolicy, PolicyError, PolicyViolation, load_policy
 from ..computer.scopes import LEGACY_SCOPES
@@ -61,6 +74,7 @@ from .protocol import (
     FATAL_ERRORS,
     FEATURE_CALL_SCOPES,
     FEATURE_TOOL_UPDATES,
+    FEATURE_TRANSFER_OWNER,
     HANDSHAKE_TIMEOUT_SECONDS,
     MAX_MESSAGE_BYTES,
     PROTOCOL_VERSION,
@@ -401,6 +415,16 @@ class Agent:
         self.audit = audit
         federation = build_federation(config.mcp_servers, config.policy)
         self.engine = Engine(config.policy, on_exit=self._on_exit, federation=federation)
+        if config.policy.direct_enabled:
+            from ..computer.direct import DirectService
+
+            def log_direct(event: str, **fields: Any) -> None:
+                with contextlib.suppress(AuditError):
+                    self.audit.record(event, **fields)
+
+            self.engine.direct = DirectService(
+                self.engine, device_id=identity.device_id, sign=lambda payload: identity.sign(payload), log=log_direct,
+            )
         self.connected = asyncio.Event()
         self._ws: ClientConnection | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -588,7 +612,7 @@ class Agent:
             self._seen[request_id] = None
             if len(self._seen) > SEEN_REQUEST_IDS:
                 self._seen.popitem(last=False)
-            self._spawn(self._run_call(request_id, msg.get("tool"), msg.get("args"), session, msg.get("scopes")))
+            self._spawn(self._run_call(request_id, msg.get("tool"), msg.get("args"), session, msg.get("scopes"), msg.get("transfer_owner")))
             return
         self._log("denied", request_id=str(request_id)[:64], tool=str(msg.get("tool"))[:64], reason=reason)
         if isinstance(request_id, str):
@@ -600,7 +624,8 @@ class Agent:
         task.add_done_callback(self._tasks.discard)
 
     async def _run_call(
-        self, request_id: str, tool: Any, args: Any, session: ClientConnection, scopes: Any = None
+        self, request_id: str, tool: Any, args: Any, session: ClientConnection, scopes: Any = None,
+        transfer_owner: Any = None
     ) -> None:
         client = f"gateway:{self.identity.gateway_id}"
         tool_name = tool if isinstance(tool, str) else "<invalid>"
@@ -626,6 +651,17 @@ class Agent:
             await self._reply(request_id, session, ok=False, kind="denied", message=str(exc), started=False)
             return
 
+        owner = None
+        if tool in OWNED_TOOLS:
+            if (FEATURE_TRANSFER_OWNER not in self._gateway_features or not isinstance(transfer_owner, str)
+                    or len(transfer_owner) != 64 or any(c not in "0123456789abcdef" for c in transfer_owner)):
+                reason = "Upload ownership is missing; upgrade the gateway."
+                with contextlib.suppress(AuditError):
+                    self.audit.record("denied", request_id=request_id, tool=tool, client=client, reason=reason)
+                await self._reply(request_id, session, ok=False, kind="denied", message=reason, started=False)
+                return
+            owner = transfer_owner_key(self.identity.gateway_id, self.identity.device_id, transfer_owner)
+
         loop = asyncio.get_running_loop()
 
         def notify_gateway(fields: dict[str, Any]) -> None:
@@ -635,7 +671,8 @@ class Agent:
             )
             future.result(timeout=STARTED_NOTIFY_TIMEOUT_SECONDS)
 
-        call = CallAudit(self.audit, request_id, tool, client, on_started=notify_gateway)
+        call = CallAudit(self.audit, request_id, tool, client, on_started=notify_gateway, transfer_owner=owner,
+                         owner_claim=transfer_owner if owner is not None else None)
         async with self._calls:
             binding = bind_call(call)
             try:

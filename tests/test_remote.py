@@ -894,3 +894,37 @@ def test_tool_from_a_newer_agent_fails_closed_without_disrupting_known_tools(tmp
     assert unknown[0]["device"] == DEVICE and unknown[0]["kind"] == "builtin" and unknown[0]["tools"] == ["list_scheduled_tasks"]
     agent_tools = [e["tool"] for e in events(tmp_path / "agent-audit.jsonl") if e["event"] == "requested"]
     assert agent_tools == ["read_file"]  # the unknown tool never reached the agent
+
+
+def test_remote_upload_ownership_is_enforced_on_agent(tmp_path, workspace):
+    from contextbridge.computer.audit import transfer_owner_key
+    from contextbridge.remote.protocol import FEATURE_TRANSFER_OWNER
+
+    async def scenario():
+        async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw):
+            conn = gw.hub.connection(DEVICE)
+            assert FEATURE_TRANSFER_OWNER in conn.features
+
+            async def call(client, tool, args):
+                audit = authorized(gw, tool)
+                audit.transfer_owner = transfer_owner_key("remote", client)
+                return await gw.hub.call(DEVICE, tool, args, audit)
+
+            tid = (await call("alice", "upload_begin", {"path": "work/owned-remote.bin", "size": 1}))["transfer_id"]
+            for tool, extra in [
+                ("upload_status", {}),
+                ("upload_chunk", {"offset": 0, "data": "YQ=="}),
+                ("upload_commit", {"sha256": "0" * 64}),
+                ("upload_cancel", {}),
+            ]:
+                with pytest.raises(RemoteDenied, match="not owned"):
+                    await call("bob", tool, {"transfer_id": tid, **extra})
+            assert (await call("alice", "upload_status", {"transfer_id": tid}))["received"] == 0
+            features = conn.features
+            conn.features = features - {FEATURE_TRANSFER_OWNER}
+            with pytest.raises(RemoteDenied, match="ownership-aware"):
+                await call("alice", "upload_status", {"transfer_id": tid})
+            conn.features = features
+            assert (await call("alice", "upload_cancel", {"transfer_id": tid}))["cancelled"]
+
+    asyncio.run(scenario())
