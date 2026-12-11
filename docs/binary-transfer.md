@@ -123,7 +123,39 @@ folder; if it already exists, the copy goes into it.
 - **Progress** reports `files` (total, done, skipped, failed), the `current` file, and up to 20
   `problems`.
 
-Incremental synchronization and conflict handling are planned on top of these jobs.
+### Folder sync
+
+`sync_folders(source_path, destination_path, source_device, destination_device, delete_extra?, overwrite_newer?, dry_run?)`
+makes the destination folder match the source, in one direction. It needs read on the source, and read
+and write on the destination. It runs as a copy job, so `copy_status`, `copy_cancel` and `copy_resume`
+apply.
+
+1. **Plan.** Both folders are listed as for a folder copy. Each source file is then:
+   - *new*, if it isn't at the destination;
+   - *unchanged*, if the sizes match and the SHA-256 on both sides matches;
+   - *changed* otherwise.
+
+   A changed file that was modified more recently at the destination is **kept** (`newer_kept`) unless
+   `overwrite_newer=true`. A file whose name is used by a folder or link at the destination is reported
+   as a clash and left alone. Files only at the destination are **kept** unless `delete_extra=true`.
+2. **Preview.** With `dry_run=true` the job stops after planning and changes nothing. It returns `plan`
+   (the counts) and `changes` (up to 200 entries: path and action). The dashboard's **Preview** button
+   and **Run this sync** use this. Running makes a fresh plan.
+3. **Run.** New and changed files are copied exactly as in a folder copy: verified, and placed atomically.
+   Extra files are deleted with the destination's `delete_file`, so they go to its trash where it keeps
+   one. Deletions happen **only after every copy succeeded**; otherwise nothing is deleted and the job can
+   be resumed.
+
+Safety:
+- **Overlapping folders are refused.** For example, syncing a folder into its own parent with
+  `delete_extra` would otherwise delete the source.
+- Entries the destination's policy hides or denies are never listed, so they are never deleted. Neither
+  are its `.contextbridge-trash` and upload staging files, or links.
+- The plan compares contents, not timestamps, so unchanged files are never sent again. Same-size files are
+  hashed on both sides, which reads them once each.
+
+Incremental synchronization (remembering what was synced) and two-way conflict resolution are planned on
+top of this.
 
 The copy tools are listed only when the caller can read from some device that offers downloads and write
 to some device that offers uploads.

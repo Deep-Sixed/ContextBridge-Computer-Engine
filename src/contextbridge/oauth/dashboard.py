@@ -182,6 +182,8 @@ class OwnerDashboard:
             Route("/devices/files/delete", self._delete, methods=["POST"]),
             Route("/devices/files/trash", self._trash_page, methods=["GET"]),
             Route("/devices/files/copy", self._copy, methods=["POST"]),
+            Route("/devices/files/sync", self._sync, methods=["POST"]),
+            Route("/devices/files/sync/run", self._sync_run, methods=["POST"]),
             Route("/devices/files/transfers", self._transfers_page, methods=["GET"]),
             Route("/devices/files/transfers/cancel", self._transfer_cancel, methods=["POST"]),
             Route("/devices/files/transfers/resume", self._transfer_resume, methods=["POST"]),
@@ -1257,7 +1259,14 @@ goes through the device's own policy and is recorded in the audit log.</p></div>
         return getattr(self.files.router, "copies", None) if self.files is not None else None
 
     async def _copy(self, request: Request) -> Response:
-        """Choose where to copy the selected files (any device that accepts uploads), then start the copies."""
+        return await self._copy_flow(request, sync=False)
+
+    async def _sync(self, request: Request) -> Response:
+        return await self._copy_flow(request, sync=True)
+
+    async def _copy_flow(self, request: Request, *, sync: bool) -> Response:
+        """Choose where to copy the selected files (any device that accepts uploads), or where to keep
+        one folder in sync, then start the job."""
         session, form = await self._authorized_form(request)
         if session is None:
             return self._signed_out()
@@ -1270,6 +1279,17 @@ goes through the device's own policy and is recorded in the audit log.</p></div>
         back = str(form.get("dir", "")) or (explorer.parent(paths[0]) if paths else ".")
         if not paths:
             return await self._listing(request, session, found, back, error="Select files to copy first.", status=400)
+        if sync:
+            if len(paths) != 1:
+                return await self._listing(request, session, found, back, error="Select one folder to sync.", status=400)
+            try:
+                kind = (await self.files.call(device, "get_file_info", {"path": paths[0]})).get("type")
+            except explorer.ExplorerError as exc:
+                return await self._listing(request, session, found, back, error=str(exc), status=403)
+            if kind != "directory":
+                return await self._listing(
+                    request, session, found, back, error="Sync works on a folder; use Copy for files.", status=400,
+                )
         targets = [d for d in self._file_devices() if d["upload"] and d["online"]]
         if not targets:
             return await self._listing(request, session, found, back, error="No device can receive files right now.", status=409)
@@ -1278,6 +1298,8 @@ goes through the device's own policy and is recorded in the audit log.</p></div>
         dest = dest if dest in names else (device if device in names else names[0])
         target = next(d for d in targets if d["device"] == dest)
         if form.get("confirm") == "yes":
+            if sync:
+                return self._start_sync(request, session, found, target, paths[0], form)
             return await self._start_copies(request, session, found, target, paths, form)
         default = (target["writable_roots"] or target["roots"] or ["."])[0]
         # Device tabs send no folder: a new device starts at its first root.
@@ -1297,7 +1319,10 @@ goes through the device's own policy and is recorded in the audit log.</p></div>
         )
         up = explorer.parent(here)
         up = up if up != here and (not target["roots"] or explorer.within(up, target["roots"])) else None
-        picker = explorer.copy_picker(device, paths, names, dest, here, folders, session["csrf"], up=up, back=back)
+        picker = explorer.copy_picker(
+            device, paths, names, dest, here, folders, session["csrf"], up=up, back=back, sync=sync,
+            delete_mode=target["delete_mode"],
+        )
         return self._files_screen(request, session, device, picker, path=back, roots=found["roots"])
 
     async def _start_copies(
@@ -1326,6 +1351,46 @@ goes through the device's own policy and is recorded in the audit log.</p></div>
         note = f"Started {started} cop{'ies' if started != 1 else 'y'} to {target['device']}." if started else ""
         return self._transfers_screen(
             request, session, notice=note, error=" · ".join(problems), status=422 if problems and not started else 200,
+        )
+
+    def _start_sync(
+        self, request: Request, session: dict[str, Any], found: dict[str, Any], target: dict[str, Any], path: str,
+        form: Any,
+    ) -> Response:
+        dest_dir = str(form.get("dest_dir", ""))[: explorer.MAX_PATH]
+        dry_run = form.get("dry_run") == "yes"
+        try:
+            self._copies().start(
+                self.files.caller, self.files.caller_source, source_device=found["device"], source_path=path,
+                destination_device=target["device"], destination_path=explorer.join(dest_dir, explorer.basename(path)),
+                mode="sync", delete_extra=form.get("delete_extra") == "yes",
+                overwrite_newer=form.get("overwrite_newer") == "yes", dry_run=dry_run,
+            )
+        except CopyError as exc:
+            return self._transfers_screen(request, session, error=str(exc), status=422)
+        what = "Previewing" if dry_run else "Syncing"
+        return self._transfers_screen(request, session, notice=f"{what} {explorer.basename(path)} to {target['device']}.")
+
+    async def _sync_run(self, request: Request) -> Response:
+        """Run, for real, a sync that was previewed: same folders, same options."""
+        session, form = await self._authorized_form(request)
+        if session is None:
+            return self._signed_out()
+        copies = self._copies()
+        try:
+            preview = copies.get(self.files.caller, str(form.get("job", "")))
+            if preview.mode != "sync" or not preview.dry_run or preview.state != "completed":
+                raise CopyError("Only a finished preview can be run.")
+            copies.start(
+                self.files.caller, self.files.caller_source, source_device=preview.source_device,
+                source_path=preview.source_path, destination_device=preview.destination_device,
+                destination_path=preview.destination_path, mode="sync", delete_extra=preview.delete_extra,
+                overwrite_newer=preview.overwrite_newer,
+            )
+        except CopyError as exc:
+            return self._transfers_screen(request, session, error=str(exc), status=409)
+        return self._transfers_screen(
+            request, session, notice=f"Syncing {explorer.basename(preview.source_path)} to {preview.destination_device}.",
         )
 
     def _transfers_screen(

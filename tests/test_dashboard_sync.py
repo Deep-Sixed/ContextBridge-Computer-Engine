@@ -1,0 +1,98 @@
+"""Keeping a folder in sync from the dashboard: preview, run, and the Transfers page."""
+
+from __future__ import annotations
+
+import re
+
+import pytest
+from test_dashboard_copy import until_done
+from test_dashboard_manage import dash_factory, post, q, scenario
+
+
+@pytest.fixture
+def make_dash(make_policy, tmp_path):
+    return dash_factory(make_policy, tmp_path)
+
+
+def sync_form(workspace, **extra):
+    return {
+        "dir": str(workspace), "path": str(workspace / "docs"), "dest_device": "local",
+        "dest_dir": str(workspace / "work"), "confirm": "yes", **extra,
+    }
+
+
+def test_sync_is_offered_and_needs_exactly_one_folder(make_dash, workspace):
+    dash = make_dash()
+
+    async def steps(http):
+        page = await http.get(f"/devices/files?device=local&path={q(workspace)}")
+        two = await post(http, "/devices/files/sync", dir=str(workspace), path=[str(workspace / "docs"), str(workspace / "src")])
+        a_file = await post(http, "/devices/files/sync", dir=str(workspace / "docs"), path=str(workspace / "docs" / "notes.md"))
+        picker = await post(http, "/devices/files/sync", dir=str(workspace), path=str(workspace / "docs"))
+        return page, two, a_file, picker
+
+    page, two, a_file, picker = scenario(dash, steps)
+    assert 'formaction="/devices/files/sync"' in page.text
+    assert two.status_code == 400 and "one folder" in two.text
+    assert a_file.status_code == 400 and "use Copy" in a_file.text
+    assert picker.status_code == 200 and "Sync docs from local" in picker.text
+    assert 'name="delete_extra"' in picker.text and "go to the device's trash" in picker.text
+    assert ">Preview</button>" in picker.text and ">Sync now</button>" in picker.text
+
+
+def test_preview_changes_nothing_then_run_this_sync_applies_it(make_dash, workspace):
+    mirror = workspace / "work" / "docs"
+    mirror.mkdir()
+    (mirror / "stray.txt").write_text("stray", encoding="utf-8")
+    dash = make_dash()
+
+    async def steps(http):
+        await post(http, "/devices/files/sync", **sync_form(workspace, delete_extra="yes", dry_run="yes"))
+        previewed = await until_done(http)
+        untouched = sorted(p.name for p in mirror.iterdir())
+        job = re.search(r'action="/devices/files/sync/run"><input type="hidden" name="csrf" value="[^"]+">'
+                        r'<input type="hidden" name="job" value="([^"]+)"', previewed.text).group(1)
+        ran = await post(http, "/devices/files/sync/run", job=job)
+        synced = await until_done(http)
+        again = await post(http, "/devices/files/sync/run", job=job)
+        return previewed, untouched, ran, synced, again
+
+    previewed, untouched, ran, synced, again = scenario(dash, steps)
+    assert ">Previewed<" in previewed.text and "Preview: 1 new" in previewed.text and "1 to delete" in previewed.text
+    assert "stray.txt</span>: delete" in previewed.text and "Run this sync</button>" in previewed.text
+    assert untouched == ["stray.txt"]
+    assert ran.status_code == 200 and "Syncing docs to local." in ran.text
+    assert ">Synced<" in synced.text
+    assert sorted(p.name for p in mirror.iterdir()) == ["notes.md"]
+    assert again.status_code == 200  # a preview can be run again: it makes a fresh plan each time
+
+
+def test_without_delete_extra_nothing_is_deleted(make_dash, workspace):
+    mirror = workspace / "work" / "docs"
+    mirror.mkdir()
+    (mirror / "mine.txt").write_text("mine", encoding="utf-8")
+    dash = make_dash()
+
+    async def steps(http):
+        await post(http, "/devices/files/sync", **sync_form(workspace))
+        return await until_done(http)
+
+    done = scenario(dash, steps)
+    assert ">Synced<" in done.text and "1 only at the destination (kept)" in done.text
+    assert sorted(p.name for p in mirror.iterdir()) == ["mine.txt", "notes.md"]
+
+
+def test_only_previews_can_be_run_and_run_needs_the_csrf_token(make_dash, workspace):
+    dash = make_dash()
+
+    async def steps(http):
+        await post(http, "/devices/files/sync", **sync_form(workspace))
+        done = await until_done(http)
+        job = re.search(r'name="job" value="([^"]+)"', done.text)
+        real_job = job.group(1) if job else "none"
+        not_preview = await post(http, "/devices/files/sync/run", job=real_job)
+        forged = await http.post("/devices/files/sync/run", data={"job": real_job})
+        return not_preview, forged
+
+    not_preview, forged = scenario(dash, steps)
+    assert not_preview.status_code == 409 and forged.status_code == 303

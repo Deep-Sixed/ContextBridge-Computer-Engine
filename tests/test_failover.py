@@ -258,7 +258,7 @@ def failed_checks(report: dict) -> list[str]:
 
 # ---------------------------------------------- copies between devices
 
-COPY_TOOLS = ("copy_file", "copy_status", "copy_cancel", "copy_resume")
+COPY_TOOLS = ("copy_file", "copy_status", "copy_cancel", "copy_resume", "sync_folders")
 
 
 async def exercise_copies(client, used: dict[str, set[str]]) -> None:
@@ -288,6 +288,20 @@ async def exercise_copies(client, used: dict[str, set[str]]) -> None:
     )
     assert folder["state"] == "completed" and folder["kind"] == "directory", folder
     assert folder["files"]["failed"] == 0 and folder["files"]["done"] == folder["files"]["total"] > 3
+    # Then keep it in sync: one new file at the source, one stray file at the destination.
+    await client.call_tool("write_file", {"path": "work/failover/added.txt", "content": "new\n", "device": "local"})
+    await client.call_tool(
+        "write_file", {"path": "work/failover-from-local/stray.txt", "content": "stray\n", "device": THANATOS}
+    )
+    sync = {
+        "source_device": "local", "source_path": "work/failover", "destination_device": THANATOS,
+        "destination_path": "work/failover-from-local", "delete_extra": True, "wait_seconds": 60,
+    }
+    preview = await call("sync_folders", **sync, dry_run=True)
+    assert preview["state"] == "completed" and preview["plan"]["new"] == 1 and preview["plan"]["extra"] == 1, preview
+    assert preview["plan"]["unchanged"] > 3 and preview["plan"]["changed"] == 0
+    synced = await call("sync_folders", **sync)
+    assert synced["state"] == "completed" and synced["files"]["failed"] == 0, synced
 
 
 # ---------------------------------------------- every tool, on each device

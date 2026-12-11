@@ -54,6 +54,7 @@ LIST_DEVICES_TOOL = "list_devices"
 # each device call they make is authorized on its own, read on the source and write on the destination.
 COPY_TOOL_SCOPES: dict[str, tuple[str, ...]] = {
     "copy_file": ("computer:read", "computer:write"),
+    "sync_folders": ("computer:read", "computer:write"),
     "copy_status": ("computer:read",),
     "copy_cancel": ("computer:write",),
     "copy_resume": ("computer:read", "computer:write"),

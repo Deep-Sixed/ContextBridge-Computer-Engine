@@ -60,6 +60,7 @@ MAX_RUNNING = 4
 MAX_FILES = 20000
 """The most files and folders one folder copy may hold."""
 MAX_PROBLEMS_SHOWN = 20
+MAX_CHANGES_SHOWN = 200
 KEEP_FINISHED_SECONDS = 3600
 MAX_JOBS = 500
 
@@ -178,6 +179,16 @@ class FileItem:
     error: str = ""
     restarted: bool = False
     replaced: bool = False
+    action: str = "copy"  # copy, update or delete (sync); skipped entries keep the reason in error
+    is_dir: bool = False
+
+
+SYNC_ACTIONS = ("copy", "update", "delete")
+_IGNORED = (".contextbridge-trash",)  # the device's own trash, never copied, compared or deleted
+
+
+def _ignored(name: str) -> bool:
+    return name in _IGNORED or name.endswith(".cbpart")
 
 
 @dataclass
@@ -190,7 +201,13 @@ class CopyJob:
     destination_path: str
     overwrite: bool
     recursive: bool = False
-    kind: str = ""  # "file" or "directory", once the source has been looked at
+    mode: str = "copy"  # copy, or sync (make the destination folder match the source folder)
+    delete_extra: bool = False
+    overwrite_newer: bool = False
+    dry_run: bool = False
+    plan: dict[str, int] = field(default_factory=dict)
+    planned: bool = False
+    kind: str = ""  # "file", "directory" or "sync", once the source has been looked at
     state: str = "queued"  # queued, scanning, running, verifying, completed, failed, cancelled
     items: list[FileItem] = field(default_factory=list, repr=False)
     folders: list[str] = field(default_factory=list, repr=False)  # destination folders to create
@@ -243,7 +260,17 @@ class CopyJob:
         }
         running = self.state in ("running", "verifying") and rate > 0 and size
         out["eta_seconds"] = round((size - done) / rate) if running else None
-        if self.kind == "directory":
+        if self.mode == "sync":
+            out.update({
+                "delete_extra": self.delete_extra, "overwrite_newer": self.overwrite_newer, "dry_run": self.dry_run,
+                "plan": dict(self.plan) if self.planned else None,
+            })
+            if self.dry_run and self.planned:
+                out["changes"] = [
+                    {"path": i.rel, "action": i.action if i.state != "skipped" else "skip", "reason": i.error or None}
+                    for i in self.items
+                ][:MAX_CHANGES_SHOWN]
+        if self.kind in ("directory", "sync"):
             out["files"] = {
                 "total": len(self.items), "done": self._count("done"), "skipped": self._count("skipped"),
                 "failed": self._count("failed"),
@@ -326,7 +353,13 @@ class CopyJobs:
         destination_path: str,
         overwrite: bool = False,
         recursive: bool = False,
+        mode: str = "copy",
+        delete_extra: bool = False,
+        overwrite_newer: bool = False,
+        dry_run: bool = False,
     ) -> CopyJob:
+        if mode not in ("copy", "sync"):
+            raise CopyError("mode must be 'copy' or 'sync'.")
         if not source_path or not destination_path:
             raise CopyError("Both source_path and destination_path are required.")
         if source_device == destination_device and source_path == destination_path:
@@ -335,6 +368,8 @@ class CopyJobs:
             raise CopyError(f"Not authorized to read files on device '{source_device}'.")
         if not caller.allows(destination_device, SCOPE_WRITE):
             raise CopyError(f"Not authorized to write files on device '{destination_device}'.")
+        if mode == "sync" and not caller.allows(destination_device, SCOPE_READ):
+            raise CopyError(f"Syncing needs to read the destination too: not authorized to read on '{destination_device}'.")
         self._prune()
         if len(self._jobs) >= MAX_JOBS:
             finished = sorted((j for j in self._jobs.values() if j.finished), key=lambda j: j.finished or 0)
@@ -344,13 +379,16 @@ class CopyJobs:
         job = CopyJob(
             job_id=secrets.token_hex(8), client=caller.client, source_device=source_device, source_path=source_path,
             destination_device=destination_device, destination_path=destination_path, overwrite=bool(overwrite),
-            recursive=bool(recursive), source=source,
+            recursive=bool(recursive) or mode == "sync", mode=mode, delete_extra=bool(delete_extra),
+            overwrite_newer=bool(overwrite_newer), dry_run=bool(dry_run), source=source,
         )
         self._jobs[job.job_id] = job
         _quiet(
-            self.audit, "copy_started", job=job.job_id, client=caller.client, listener=caller.listener,
-            source_device=source_device, source_path=source_path, destination_device=destination_device,
-            destination_path=destination_path, overwrite=job.overwrite, recursive=job.recursive,
+            self.audit, "sync_started" if mode == "sync" else "copy_started", job=job.job_id, client=caller.client,
+            listener=caller.listener, source_device=source_device, source_path=source_path,
+            destination_device=destination_device, destination_path=destination_path, overwrite=job.overwrite,
+            recursive=job.recursive, delete_extra=job.delete_extra if mode == "sync" else None,
+            overwrite_newer=job.overwrite_newer if mode == "sync" else None, dry_run=job.dry_run if mode == "sync" else None,
         )
         self._launch(job)
         return job
@@ -400,12 +438,16 @@ class CopyJobs:
 
     def _finish(self, job: CopyJob, state: str, error: str = "") -> None:
         job.state, job.error, job.finished, job.current = state, error, time.time(), ""
-        event = {"completed": "copy_completed", "cancelled": "copy_cancelled"}.get(state, "copy_failed")
+        prefix = "sync" if job.mode == "sync" else "copy"
+        event = f"{prefix}_" + {"completed": "completed", "cancelled": "cancelled"}.get(state, "failed")
         single = job.items[0] if job.kind == "file" and job.items else None
         files = (
             {"files": len(job.items), "files_done": job._count("done"), "files_skipped": job._count("skipped"),
-             "files_failed": job._count("failed")} if job.kind == "directory" else {}
+             "files_failed": job._count("failed")} if job.kind in ("directory", "sync") else {}
         )
+        if job.mode == "sync" and job.planned:
+            files.update({f"plan_{k}": v for k, v in job.plan.items()})
+            files["dry_run"] = job.dry_run
         _quiet(
             self.audit, event, job=job.job_id, client=job.client, bytes=job.bytes_done, size=job.size,
             sha256=single.sha256 if single and state == "completed" else None, reason=error[:300] or None,
@@ -467,6 +509,9 @@ class CopyJobs:
     async def _copy(self, job: CopyJob) -> None:
         if job.cancel_requested:
             raise _Cancelled
+        if job.mode == "sync":
+            await self._sync(job)
+            return
         if not job.kind:
             info = await self._call(job, job.source_device, "get_file_info", {"path": job.source_path})
             kind = info.get("type")
@@ -507,42 +552,195 @@ class CopyJobs:
             job.resumable = False
             self._finish(job, "completed")
 
-    async def _scan(self, job: CopyJob) -> None:
-        """List the source folder, level by level, into the files and folders to copy."""
-        job.state = "scanning"
-        root = await self._call(job, job.source_device, "list_directory", {"path": job.source_path, "depth": 1})
-        queue: list[tuple[str, list[str], dict[str, Any]]] = [(str(root["path"]), [], root)]
-        items: list[FileItem] = []
-        folders: list[str] = [job.destination_path]
+    async def _walk(self, job: CopyJob, device: str, path: str) -> tuple[str, dict, dict, dict]:
+        """A folder's contents, listed level by level: (resolved root, files, folders, others), keyed by name parts.
+
+        The device's policy decides what is listed: hidden and denied entries never appear. The device's
+        trash and upload staging files are left out.
+        """
+        root = await self._call(job, device, "list_directory", {"path": path, "depth": 1})
+        top = str(root["path"])
+        queue: list[tuple[str, tuple[str, ...], dict[str, Any]]] = [(top, (), root)]
+        files: dict[tuple[str, ...], dict[str, Any]] = {}
+        folders: dict[tuple[str, ...], dict[str, Any]] = {}
+        others: dict[tuple[str, ...], dict[str, Any]] = {}
         while queue:
             folder, rel, listed = queue.pop(0)
             if listed.get("truncated"):
                 raise CallFailed(
-                    f"{folder} holds more entries than {job.source_device} lists at once; copy its subfolders separately.",
+                    f"{folder} holds more entries than {device} lists at once; work on its subfolders separately.",
                     "denied",
                 )
             for entry in sorted(listed.get("entries", []), key=lambda e: str(e.get("path", ""))):
                 name = str(entry.get("path", ""))
-                if not name or "/" in name or "\\" in name:
+                if not name or "/" in name or "\\" in name or _ignored(name):
                     continue
-                parts = [*rel, name]
-                src = _join(folder, [name])
-                dst = _join(job.destination_path, parts)
-                shown = "/".join(parts)
-                kind = entry.get("type")
-                if kind == "directory":
-                    folders.append(dst)
-                    queue.append((src, parts, await self._call(job, job.source_device, "list_directory", {"path": src, "depth": 1})))
-                elif kind == "file":
-                    items.append(FileItem(src, dst, shown, size=entry.get("size")))
+                parts = (*rel, name)
+                full = _join(folder, [name])
+                record = {"path": full, "size": entry.get("size"), "modified": entry.get("modified"), "type": entry.get("type")}
+                if entry.get("type") == "directory":
+                    folders[parts] = record
+                    queue.append((full, parts, await self._call(job, device, "list_directory", {"path": full, "depth": 1})))
+                elif entry.get("type") == "file":
+                    files[parts] = record
                 else:
-                    items.append(FileItem(src, dst, shown, state="skipped", error=f"{kind}: not copied"))
-                if len(items) + len(folders) > MAX_FILES:
-                    raise CallFailed(f"{job.source_path} holds more than {MAX_FILES} files and folders; copy it in parts.", "denied")
+                    others[parts] = record
+                if len(files) + len(folders) + len(others) > MAX_FILES:
+                    raise CallFailed(f"{path} holds more than {MAX_FILES} files and folders; work on it in parts.", "denied")
             if job.cancel_requested:
                 raise _Cancelled
-        job.items, job.folders = items, folders
+        return top, files, folders, others
+
+    async def _scan(self, job: CopyJob) -> None:
+        """List the source folder into the files and folders to copy."""
+        job.state = "scanning"
+        _, files, folders, others = await self._walk(job, job.source_device, job.source_path)
+        items = [
+            FileItem(rec["path"], _join(job.destination_path, list(parts)), "/".join(parts), size=rec["size"])
+            for parts, rec in files.items()
+        ] + [
+            FileItem(rec["path"], _join(job.destination_path, list(parts)), "/".join(parts), state="skipped",
+                     error=f"{rec['type']}: not copied")
+            for parts, rec in others.items()
+        ]
+        if len(items) + len(folders) > MAX_FILES:
+            raise CallFailed(f"{job.source_path} holds more than {MAX_FILES} files and folders; copy it in parts.", "denied")
+        job.items = sorted(items, key=lambda i: i.rel)
+        job.folders = [job.destination_path, *(_join(job.destination_path, list(p)) for p in sorted(folders))]
         job.state = "running"
+
+    # ---------------------------------------------------------- sync
+
+    async def _plan(self, job: CopyJob) -> None:
+        """Compare the two folders and decide, file by file, what a sync does."""
+        job.state = "scanning"
+        src_info = await self._call(job, job.source_device, "get_file_info", {"path": job.source_path})
+        if src_info.get("type") != "directory":
+            raise CallFailed(f"{job.source_path} is not a folder; sync works on folders (use copy_file for a file).", "denied")
+        src_root, src_files, src_dirs, src_others = await self._walk(job, job.source_device, job.source_path)
+        dst_files: dict = {}
+        dst_dirs: dict = {}
+        dst_others: dict = {}
+        try:
+            dst_info = await self._call(job, job.destination_device, "get_file_info", {"path": job.destination_path})
+        except CallFailed as exc:
+            if exc.kind == "unavailable" or "No such file" not in str(exc):
+                raise
+            dst_info = None
+        if dst_info is not None:
+            if dst_info.get("type") != "directory":
+                raise CallFailed(f"{job.destination_path} exists and is not a folder.", "denied")
+            dst_root = str(dst_info.get("path", ""))
+            if job.source_device == job.destination_device and (
+                _within(dst_root, src_root) or _within(src_root, dst_root)
+            ):
+                raise CallFailed("The source and destination folders overlap; sync needs two separate folders.", "denied")
+            _, dst_files, dst_dirs, dst_others = await self._walk(job, job.destination_device, job.destination_path)
+        counts = dict.fromkeys(("new", "changed", "unchanged", "newer_kept", "conflicts", "extra", "extra_kept"), 0)
+        items: list[FileItem] = []
+
+        def dest(parts: tuple[str, ...]) -> str:
+            return _join(job.destination_path, list(parts))
+
+        for parts, rec in sorted(src_files.items()):
+            shown = "/".join(parts)
+            if parts in dst_dirs or parts in dst_others:
+                counts["conflicts"] += 1
+                items.append(FileItem(rec["path"], dest(parts), shown, state="skipped",
+                                      error="a folder or link with this name is at the destination"))
+                continue
+            if parts not in dst_files:
+                counts["new"] += 1
+                items.append(FileItem(rec["path"], dest(parts), shown, size=rec["size"], action="copy"))
+                continue
+            there = dst_files[parts]
+            same = rec["size"] == there["size"]
+            if same:  # equal sizes: compare contents
+                a = await self._call(job, job.source_device, "file_checksum", {"path": rec["path"]})
+                b = await self._call(job, job.destination_device, "file_checksum", {"path": there["path"]})
+                same = a["sha256"] == b["sha256"]
+            if same:
+                counts["unchanged"] += 1
+                continue
+            newer = str(there.get("modified") or "") > str(rec.get("modified") or "")
+            if newer and not job.overwrite_newer:
+                counts["newer_kept"] += 1
+                items.append(FileItem(rec["path"], dest(parts), shown, state="skipped",
+                                      error="changed at the destination more recently; not replaced"))
+                continue
+            counts["changed"] += 1
+            items.append(FileItem(rec["path"], dest(parts), shown, size=rec["size"], action="update"))
+        for parts, rec in sorted(src_others.items()):
+            items.append(FileItem(rec["path"], dest(parts), "/".join(parts), state="skipped", error=f"{rec['type']}: not synced"))
+        # What is at the destination but not in the source.
+        extra_dirs = [p for p in sorted(dst_dirs) if p not in src_dirs and not (p in src_files or p in src_others)]
+        top_extra = [p for p in extra_dirs if not any(p[: len(q)] == q for q in extra_dirs if len(q) < len(p))]
+
+        def inside_extra(p: tuple[str, ...]) -> bool:
+            return any(p[: len(q)] == q for q in top_extra)
+
+        extra_files = [p for p in sorted(dst_files) if p not in src_files and not inside_extra(p)]
+        extra_links = [p for p in sorted(dst_others) if p not in src_files and p not in src_others and not inside_extra(p)]
+        for parts in [*top_extra, *extra_files]:
+            counts["extra"] += 1
+            target = (dst_dirs if parts in dst_dirs else dst_files)[parts]["path"]
+            if job.delete_extra:
+                items.append(FileItem("", target, "/".join(parts), action="delete", is_dir=parts in dst_dirs))
+            else:
+                counts["extra_kept"] += 1
+        counts["extra_kept"] += len(extra_links)  # links at the destination are never deleted
+        job.items = items
+        job.folders = [job.destination_path, *(dest(p) for p in sorted(src_dirs))]
+        job.plan, job.planned = counts, True
+        job.state = "running"
+
+    async def _sync(self, job: CopyJob) -> None:
+        job.kind = "sync"
+        if not job.planned:
+            await self._plan(job)
+        if job.dry_run:
+            job.resumable = False
+            self._finish(job, "completed")
+            return
+        await self._make_folders(job)
+        for item in job.items:
+            if item.state != "pending" or item.action == "delete":
+                continue
+            if job.cancel_requested:
+                raise _Cancelled
+            job.current = item.rel
+            try:
+                await self._copy_item(job, item, skip_existing=item.action == "copy", overwrite=item.action == "update")
+            except CallFailed as exc:
+                if exc.kind == "unavailable":
+                    raise
+                item.state, item.error = "failed", str(exc)
+        if not job._count("failed"):  # delete only once everything else is in place
+            for item in job.items:
+                if item.state != "pending" or item.action != "delete":
+                    continue
+                if job.cancel_requested:
+                    raise _Cancelled
+                job.current = item.rel
+                try:
+                    done = await self._call(
+                        job, job.destination_device, "delete_file", {"path": item.destination, "recursive": item.is_dir},
+                    )
+                    item.state = "done"
+                    item.error = "moved to the trash" if done.get("restorable") else "deleted permanently"
+                except CallFailed as exc:
+                    if exc.kind == "unavailable":
+                        raise
+                    item.state, item.error = "failed", str(exc)
+        failed = job._count("failed")
+        if failed:
+            job.resumable = True
+            waiting = any(i.action == "delete" and i.state == "pending" for i in job.items)
+            note = " Nothing was deleted yet." if waiting else ""
+            self._finish(job, "failed", f"{failed} item{'s' if failed != 1 else ''} could not be synced; resume to try again.{note}")
+        else:
+            job.resumable = False
+            self._finish(job, "completed")
 
     async def _make_folders(self, job: CopyJob) -> None:
         made = await self._call(job, job.destination_device, "create_directory", {"path": job.folders[0]})
@@ -553,7 +751,9 @@ class CopyJobs:
         for folder in job.folders[1:]:
             await self._call(job, job.destination_device, "create_directory", {"path": folder})
 
-    async def _copy_item(self, job: CopyJob, item: FileItem, *, skip_existing: bool) -> None:
+    async def _copy_item(
+        self, job: CopyJob, item: FileItem, *, skip_existing: bool, overwrite: bool | None = None
+    ) -> None:
         src, dst = job.source_device, job.destination_device
         info = await self._call(job, src, "file_checksum", {"path": item.source})
         changed = item.sha256 is not None and (info["sha256"], info["modified_ns"]) != (item.sha256, item.modified_ns)
@@ -574,7 +774,8 @@ class CopyJobs:
             try:
                 begun = await self._call(
                     job, dst, "upload_begin",
-                    {"path": item.destination, "size": item.size, "overwrite": job.overwrite, "sha256": item.sha256},
+                    {"path": item.destination, "size": item.size, "sha256": item.sha256,
+                     "overwrite": job.overwrite if overwrite is None else overwrite},
                 )
             except CallFailed as exc:
                 if skip_existing and "already exists" in str(exc):
