@@ -88,3 +88,9 @@ hardware:
 #     scope: computer:execute
 #     tool_scopes:
 #       desktop_snapshot: desktop:observe
+
+# Crash records (get_reboot_history, list_system_crashes, get_crash_details, get_system_reliability).
+# Read-only, never opens a dump; see "Crash records" in the README. logs:read in `scopes` for all but the first.
+# diagnostics:
+#   crash:
+#     enabled: true

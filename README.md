@@ -297,7 +297,23 @@ Writing needs `computer:execute` because a registry value can start a program (R
 - **Listing.** Windows lists every Task Scheduler task the agent's account can see; Linux lists systemd timers (with the unit each starts), `/etc/crontab`, `/etc/cron.d` and the agent user's own crontab. Each action shows its executable and how many arguments it has, never the arguments. A cron command written in shell syntax (`&&`, `>`, `$VAR`...) has its executable withheld too.
 - **Creating** takes typed fields, never XML: a `name`, one `executable` with an `arguments` list, one `trigger` (`{"type": "once", "start": "2026-12-12T09:00:00Z"}`, `daily` with `every`, `weekly` with `days` and `every`, `logon`, or `idle`), an optional `working_directory`, and `time_limit_hours` (at most 72). The task is always `\ContextBridge\<name>`, runs as the agent's own account with `LeastPrivilege` and `InteractiveToken` logon (no stored password), and has one `Exec` action.
 - **Registered disabled, verified, then enabled.** The task is registered disabled, read back and checked against every rule and against what was asked; only then is it enabled and read back again. If anything fails it is deleted, and if that fails the error says it is present but disabled. `replace: true` disables the existing `\ContextBridge\` task first and restores it if the new one does not verify.
-- **Deleting** works only in `\ContextBridge\`. `schtasks.exe` is run from `%SystemRoot%\System32` with an argument list, never `/RU` or `/RP`.
+- **Deleting** works only in `\ContextBridge\`.
+
+### Crash records
+
+Off until the device's owner sets `diagnostics.crash.enabled: true` (in `agent.yaml`, or `computer.yaml` for `local`). These tools read records *about* crashes; none of them opens a dump file.
+
+| Tool | Needs |
+|---|---|
+| `get_reboot_history`: each boot, and whether the run before it ended `clean`, `unexpected` or in a `crash`, with its uptime | `computer:read` |
+| `list_system_crashes`: bug checks and unexpected reboots (Windows), kernel panics, oopses and pstore records (Linux), and the crash dumps present (location, size, time) | `logs:read` |
+| `get_crash_details`: one crash's code and parameters, faulting module, stack as `module!function+offset`, related hardware errors, and findings | `logs:read` |
+| `get_system_reliability`: counts of crashes, unexpected reboots, hardware, driver and update errors (Windows); per-boot panics, oopses and machine checks, failed units at the previous boot and EDAC counters (Linux) | `logs:read` |
+
+- **Records only.** Windows reads the System log; Linux reads the kernel log of previous boots with `journalctl`, `/sys/fs/pstore` and `/var/crash`, and never uses a journal entry classed as security. Dumps are listed from their folders without being opened, and links are skipped.
+- **Structured output.** Nothing from a record is passed through as free text: only codes, parameters, module names and stack frames matched by the parser, each bounded. Shutdown initiators and comments are never shown.
+- **Findings** are `suspected` or `insufficient_evidence`; records alone never make a cause `confirmed`.
+- **Dump analysis** (`analyze_crash_dump`, the `diagnostics:crash` scope and the `dump_analysis`, `allow_full_memory_dumps` and `symbol_sources` settings) is milestone 1.7b. The settings are validated now; `allow_external_upload` may only be `false`. `schtasks.exe` is run from `%SystemRoot%\System32` with an argument list, never `/RU` or `/RP`.
 
 ### MCP servers on a device (federation)
 

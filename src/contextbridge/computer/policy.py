@@ -338,6 +338,16 @@ class RegistryPolicy:
 
 
 @dataclass(frozen=True)
+class CrashPolicy:
+    """``diagnostics.crash`` (docs/phase-1-crash-diagnostics-addendum.md). Everything is off by default."""
+
+    enabled: bool = False
+    dump_analysis: bool = False  # analyze_crash_dump, milestone 1.7b
+    allow_full_memory_dumps: bool = False
+    symbol_sources: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class ComputerPolicy:
     roots: tuple[Path, ...]
     writable_roots: tuple[Path, ...] = ()
@@ -379,6 +389,8 @@ class ComputerPolicy:
     registry: RegistryPolicy = RegistryPolicy()
     # admin.scheduled_tasks: off, read (list_scheduled_tasks) or manage (also create/delete, Windows; milestone 1.5).
     scheduled_tasks: str = "off"
+    # diagnostics.crash: crash and reliability records (milestone 1.7a); off unless configured.
+    crash: CrashPolicy = CrashPolicy()
     windows: bool = IS_WINDOWS
     # Direct device-to-device transfers (direct.py, docs/p2p-transfers.md): off unless the device opts in.
     direct_enabled: bool = False
@@ -691,6 +703,43 @@ def _load_registry(admin: dict[str, Any]) -> RegistryPolicy:
     return registry
 
 
+def _load_crash(cfg: dict[str, Any]) -> CrashPolicy:
+    """``diagnostics.crash``. ``allow_external_upload`` is reserved and may only be false."""
+    diagnostics = cfg.get("diagnostics") or {}
+    if not isinstance(diagnostics, dict):
+        raise PolicyError("diagnostics must be a mapping")
+    unknown = sorted(set(diagnostics) - {"crash"})
+    if unknown:
+        raise PolicyError(f"diagnostics: unknown setting(s) {', '.join(unknown)}")
+    section = diagnostics.get("crash") or {}
+    if not isinstance(section, dict):
+        raise PolicyError("diagnostics.crash must be a mapping")
+    known = {"enabled", "dump_analysis", "allow_full_memory_dumps", "allow_external_upload", "symbol_sources"}
+    unknown = sorted(set(section) - known)
+    if unknown:
+        raise PolicyError(f"diagnostics.crash: unknown setting(s) {', '.join(unknown)}")
+    for flag in known - {"symbol_sources"}:
+        if flag in section and not isinstance(section[flag], bool):
+            raise PolicyError(f"diagnostics.crash.{flag} must be true or false")
+    if section.get("allow_external_upload", False) is not False:
+        raise PolicyError("diagnostics.crash.allow_external_upload is reserved and must be false: dumps are never uploaded")
+    crash = CrashPolicy(
+        enabled=section.get("enabled", False) is True,
+        dump_analysis=section.get("dump_analysis", False) is True,
+        allow_full_memory_dumps=section.get("allow_full_memory_dumps", False) is True,
+        symbol_sources=_str_list(section, "symbol_sources"),
+    )
+    if crash.dump_analysis and not crash.enabled:
+        raise PolicyError("diagnostics.crash.dump_analysis needs diagnostics.crash.enabled")
+    if crash.allow_full_memory_dumps and not crash.dump_analysis:
+        raise PolicyError("diagnostics.crash.allow_full_memory_dumps needs dump_analysis")
+    for source in crash.symbol_sources:
+        local = os.path.isabs(source) and "://" not in source
+        if not (local or re.match(r"^https://[A-Za-z0-9.-]+(:\d+)?(/[^\s]*)?$", source)):
+            raise PolicyError(f"diagnostics.crash.symbol_sources: {source!r} is neither an https URL nor a local directory")
+    return crash
+
+
 def _load_services(admin: dict[str, Any], windows: bool) -> ServicePolicy:
     """``admin.services``; a ``control`` entry that names a protected service is a configuration error."""
     section = admin.get("services") or {}
@@ -746,6 +795,7 @@ def load_policy(
     services = _load_services(admin_cfg, windows)
     logs = _load_logs(admin_cfg)
     registry = _load_registry(admin_cfg)
+    crash = _load_crash(cfg)
     scheduled_tasks = admin_cfg.get("scheduled_tasks", "off")
     if scheduled_tasks is False:
         scheduled_tasks = "off"
@@ -848,6 +898,7 @@ def load_policy(
         logs=logs,
         registry=registry,
         scheduled_tasks=scheduled_tasks,
+        crash=crash,
         windows=windows,
         direct_enabled=direct_enabled,
         direct_networks=direct_networks,

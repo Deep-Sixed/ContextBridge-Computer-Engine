@@ -24,6 +24,8 @@ enrolled agent connected over websockets.
 | 14 | Filesystem roots, `secret_paths` and the credential-stripped environment unchanged | `test_phase1_acceptance::test_existing_boundaries_hold_with_every_admin_setting_on`; the existing filesystem and command suites, unchanged |
 | 15 | CI on Ubuntu and Windows | `.github/workflows`: Ubuntu and Windows, Python 3.11 and 3.13–3.15. Windows-only rules are unit-tested through the `windows` flag, and the real-API tests above run on the Windows jobs |
 
+Milestone 1.7a (crash records) is checked by `tests/test_crash.py`, and its four tools are in `test_phase1_acceptance`'s matrix. Of the addendum's criteria, 1, 3 (for the `logs:read` tools), 5, 9 (ids), 12, 13, 14 and 19 are covered; the rest concern `analyze_crash_dump` (1.7b).
+
 ## Known gaps
 
 - Caller-initiated cancellation is not carried from the gateway to the agent (#102's point for review). Deadlines are enforced on the device.

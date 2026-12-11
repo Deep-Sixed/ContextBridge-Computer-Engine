@@ -37,6 +37,8 @@ from .dispatch import (
     REGISTRY_WRITE_TOOL,
     TASK_READ_TOOL,
     TASK_WRITE_TOOLS,
+    CRASH_READ_TOOL,
+    CRASH_LOG_TOOLS,
     PROCESS_KILL_TOOL,
     PROCESS_LIST_TOOL,
     READ_TOOLS,
@@ -100,6 +102,9 @@ _BASE_SCOPE: dict[str, str] = {
     LOG_TOOL: SCOPE_LOGS_READ,
     REGISTRY_READ_TOOL: SCOPE_REGISTRY_READ,
     TASK_READ_TOOL: SCOPE_READ,
+    # Crash records (milestone 1.7a): boot history under computer:read, crash records under logs:read.
+    CRASH_READ_TOOL: SCOPE_READ,
+    **{name: SCOPE_LOGS_READ for name in CRASH_LOG_TOOLS},
     **{name: SCOPE_READ for name in DIRECT_READ_TOOLS},
     **{name: SCOPE_WRITE for name in DIRECT_WRITE_TOOLS},
 }

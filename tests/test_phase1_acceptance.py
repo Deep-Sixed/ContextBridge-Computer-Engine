@@ -33,7 +33,7 @@ from fastmcp.exceptions import ToolError
 from test_host_authorization import raw_call
 from test_remote import DEVICE, connected_agent, events, gateway
 
-from contextbridge.computer import dispatch, logs, registry, services, tasks
+from contextbridge.computer import crash, dispatch, logs, registry, services, tasks
 from contextbridge.computer.audit import ComputerAuditLog
 from contextbridge.computer.authz import required_scopes
 from contextbridge.computer.dispatch import available_tools
@@ -69,6 +69,10 @@ CALLS: list[tuple[str, dict[str, Any], tuple[str, ...]]] = [
     ("create_scheduled_task", {"name": "t", "executable": "C:\\x.exe", "trigger": {"type": "logon"}},
      (SCOPE_ADMIN_WRITE, SCOPE_EXECUTE)),
     ("delete_scheduled_task", {"name": "t"}, (SCOPE_ADMIN_WRITE, SCOPE_EXECUTE)),
+    ("get_reboot_history", {}, (SCOPE_READ,)),
+    ("list_system_crashes", {}, (SCOPE_LOGS_READ,)),
+    ("get_crash_details", {"id": "w-1"}, (SCOPE_LOGS_READ,)),
+    ("get_system_reliability", {}, (SCOPE_LOGS_READ,)),
 ]
 PHASE1_TOOLS = frozenset(tool for tool, _, _ in CALLS)
 PHASE1_SCOPES = (SCOPE_ADMIN_WRITE, SCOPE_LOGS_READ, SCOPE_LOGS_SECURITY, SCOPE_REGISTRY_READ)
@@ -242,7 +246,7 @@ def test_the_device_refuses_every_call_the_gateway_did_not_fully_authorize(tmp_p
 
 
 def test_an_upgraded_device_without_admin_settings_offers_nothing_new(workspace, monkeypatch):
-    for module in (services, logs, registry, tasks):
+    for module in (services, logs, registry, tasks, crash):
         monkeypatch.setattr(module, "supported", lambda policy: True)
     monkeypatch.setattr(tasks, "manage_supported", lambda policy: True)
     for windows in (False, True):
@@ -252,7 +256,7 @@ def test_an_upgraded_device_without_admin_settings_offers_nothing_new(workspace,
 
 
 def test_no_phase1_tool_appears_where_the_platform_lacks_it(workspace, monkeypatch):
-    for module in (services, logs, registry, tasks):
+    for module in (services, logs, registry, tasks, crash):
         monkeypatch.setattr(module, "supported", lambda policy: False)
     monkeypatch.setattr(tasks, "manage_supported", lambda policy: False)
     policy = load_policy({"filesystem": {"roots": [str(workspace)]}, "admin": {
@@ -261,7 +265,7 @@ def test_no_phase1_tool_appears_where_the_platform_lacks_it(workspace, monkeypat
         "registry": {"read": True, "read_paths": ["HKCU\\Software\\App"], "write": True,
                      "write_paths": ["HKCU\\Software\\App"]},
         "scheduled_tasks": "manage",
-    }}, windows=True)
+    }, "diagnostics": {"crash": {"enabled": True}}}, windows=True)
     assert not available_tools(policy) & PHASE1_TOOLS
 
 
@@ -390,7 +394,7 @@ def test_secrets_never_reach_outputs_or_either_audit_log_with_every_scope(tmp_pa
 # ------------------------------------------------------------------ criterion 12: no subprocess, no shell
 
 
-PHASE1_MODULES = ("services.py", "_scm.py", "logs.py", "_evt.py", "registry.py", "_winreg.py", "tasks.py")
+PHASE1_MODULES = ("services.py", "_scm.py", "logs.py", "_evt.py", "registry.py", "_winreg.py", "tasks.py", "crash.py")
 
 
 @pytest.mark.parametrize("module", PHASE1_MODULES)

@@ -87,6 +87,8 @@ NOT_EXERCISED = {
     "list_scheduled_tasks": "the device policies leave admin.scheduled_tasks off",
     "create_scheduled_task": "Windows only; the device policies leave admin.scheduled_tasks off",
     "delete_scheduled_task": "Windows only; the device policies leave admin.scheduled_tasks off",
+    **{name: "reads crash records; the device policies leave diagnostics.crash off"
+       for name in ("get_reboot_history", "list_system_crashes", "get_crash_details", "get_system_reliability")},
 }
 
 
