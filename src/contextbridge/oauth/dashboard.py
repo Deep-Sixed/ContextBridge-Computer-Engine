@@ -14,6 +14,9 @@ lockout, as the consent and activation pages) the owner has five pages:
 * **Files** (``/devices/files``): browse folders, read text files, and download and upload files of any
   type, through the device's own tools and policy, audited as ``client=owner_dashboard`` (see
   ``explorer``). Uploads are driven by ``static/transfer.js``: chunked, SHA-256-checked, resumable.
+  Where the device allows writing, folders can also be created, items renamed, moved (several at once,
+  with a folder picker) and deleted after a confirmation that says whether the device keeps a trash;
+  deleted items can be restored from the device's trash. These are plain forms: no script needed.
 * **Usage** (``/devices/usage``): tool calls this month, the daily average, and six months of totals.
 * **Settings** (``/devices/settings``): sign out, change the passphrase, light or dark.
 
@@ -171,6 +174,13 @@ class OwnerDashboard:
             Route("/devices/files", self._files_page, methods=["GET"]),
             Route("/devices/files/view", self._file_page, methods=["GET"]),
             Route("/devices/files/download", self._download, methods=["GET"]),
+            Route("/devices/files/rename", self._rename_page, methods=["GET"]),
+            Route("/devices/files/rename", self._rename, methods=["POST"]),
+            Route("/devices/files/mkdir", self._mkdir, methods=["POST"]),
+            Route("/devices/files/move", self._move, methods=["POST"]),
+            Route("/devices/files/delete", self._delete, methods=["POST"]),
+            Route("/devices/files/trash", self._trash_page, methods=["GET"]),
+            Route("/devices/files/restore", self._restore, methods=["POST"]),
             Route(TRANSFER_SCRIPT, self._transfer_script, methods=["GET"]),
             Route("/devices/files/upload/begin", self._upload_begin, methods=["POST"]),
             Route("/devices/files/upload/chunk", self._upload_chunk, methods=["POST"]),
@@ -850,6 +860,11 @@ policies and audit log.</p></div></header>
                 "roots": roots,
                 "download": explorer.download_capable(tools),
                 "upload": explorer.upload_capable(tools) and self.files.writable(name),
+                "manage": self.files.writable(name) and isinstance(tools, list) and explorer.MANAGE_TOOLS <= set(tools),
+                "delete": self.files.writable(name) and isinstance(tools, list) and "delete_file" in tools,
+                "trash": isinstance(tools, list) and {"list_deleted", "restore_deleted"} <= set(tools)
+                and self.files.writable(name),
+                "delete_mode": str(policy.get("delete") or "trash"),
                 # An online agent that offers neither predates the transfer tools.
                 "outdated": bool(row.get("online")) and isinstance(tools, list) and not explorer.download_capable(tools),
             })
@@ -896,17 +911,35 @@ through the device's own policy and is recorded in the audit log.</p></div></hea
             return self._files_screen(request, session, device, "", error=f"{device} is offline.", status=409)
         if not path and found["roots"]:
             return self._files_screen(request, session, device, explorer.roots_listing(device, found["roots"]))
+        return await self._listing(request, session, found, path or ".")
+
+    async def _listing(
+        self, request: Request, session: dict[str, Any], found: dict[str, Any], path: str, *, notice: str = "",
+        error: str = "", extra: str = "", status: int = 200,
+    ) -> Response:
+        """A folder's page: its entries, and the upload and management controls the device allows."""
+        device = found["device"]
         try:
-            result = await self.files.call(device, "list_directory", {"path": path or ".", "depth": 1})
+            result = await self.files.call(device, "list_directory", {"path": path, "depth": 1})
         except explorer.ExplorerError as exc:
+            message = "; ".join(filter(None, [error, str(exc)]))
             return self._files_screen(
-                request, session, device, "", path=path, roots=found["roots"], error=str(exc), status=403,
+                request, session, device, extra, path=path if path != "." else "", roots=found["roots"],
+                error=message, status=403 if status == 200 else status,
             )
         shown = str(result.get("path") or path)
-        body = explorer.directory_listing(device, result, download=found["download"])
+        csrf = session["csrf"]
+        body = explorer.directory_listing(
+            device, result, download=found["download"], manage=found["manage"], delete=found["delete"], csrf=csrf,
+        )
+        if found["manage"]:
+            body = explorer.manage_bar(device, shown, csrf, trash=found["trash"]) + body
         if found["upload"]:
-            body = explorer.upload_panel(device, shown, session["csrf"]) + body
-        return self._files_screen(request, session, device, body, path=shown, roots=found["roots"])
+            body = explorer.upload_panel(device, shown, csrf) + body
+        flash = f'<div class="note note-ok row wrap" role="status" style="justify-content:space-between"><span>{esc(notice)}</span>{extra}</div>' if notice else extra
+        return self._files_screen(
+            request, session, device, flash + body, path=shown, roots=found["roots"], error=error, status=status,
+        )
 
     async def _file_page(self, request: Request) -> Response:
         session = self._session(request)
@@ -1000,6 +1033,203 @@ through the device's own policy and is recorded in the audit log.</p></div></hea
             explorer.stream_file(self.files, device, info, first, last, verify_whole=whole),
             status_code=200 if whole else 206, media_type="application/octet-stream", headers=headers,
         )
+
+    # ------------------------------------------------------------ file management (forms, no script)
+
+    async def _manage_form(self, request: Request, need: str) -> tuple[Any, Any, dict[str, Any] | None, Response | None]:
+        """Session, form and device of a management POST; or a response saying why it cannot go ahead."""
+        session, form = await self._authorized_form(request)
+        if session is None:
+            return None, form, None, self._signed_out()
+        device = str(form.get("device", ""))
+        found = next((d for d in self._file_devices() if d["device"] == device), None)
+        if found is None or not found["online"]:
+            return session, form, None, self._files_screen(
+                request, session, "", "", error=f"{device or 'That device'} is not available.", status=409,
+            )
+        if not found[need]:
+            what = {"manage": "Managing files", "delete": "Deleting", "trash": "The trash"}[need]
+            return session, form, found, self._files_screen(
+                request, session, device, "", error=f"{what} on {device} is not allowed from the dashboard.", status=403,
+            )
+        return session, form, found, None
+
+    @staticmethod
+    def _selection(form: Any) -> list[str]:
+        paths = [str(p)[: explorer.MAX_PATH] for p in form.getlist("path") if str(p)]
+        return list(dict.fromkeys(paths))[: explorer.MAX_SELECTION]
+
+    async def _mkdir(self, request: Request) -> Response:
+        session, form, found, problem = await self._manage_form(request, "manage")
+        if problem is not None:
+            return problem
+        directory = str(form.get("dir", ""))[: explorer.MAX_PATH]
+        try:
+            name = explorer.safe_name(str(form.get("name", "")))
+            done = await self.files.call(found["device"], "create_directory", {"path": explorer.join(directory, name)})
+        except explorer.ExplorerError as exc:
+            return await self._listing(request, session, found, directory, error=str(exc), status=422)
+        note = f"Created {name}." if done.get("created") else f"{name} already exists."
+        return await self._listing(request, session, found, directory, notice=note)
+
+    async def _rename_page(self, request: Request) -> Response:
+        session = self._session(request)
+        if session is None:
+            return self._signed_out()
+        device, path, found = self._file_target(request)
+        if found is None or not path or not found["manage"]:
+            return self._files_screen(request, session, device if found else "", "", error="Renaming is not available here.", status=403)
+        return self._files_screen(
+            request, session, device, explorer.rename_form(device, path, session["csrf"]), path=path,
+            roots=found["roots"], is_file=True,
+        )
+
+    async def _rename(self, request: Request) -> Response:
+        session, form, found, problem = await self._manage_form(request, "manage")
+        if problem is not None:
+            return problem
+        source = str(form.get("path", ""))[: explorer.MAX_PATH]
+        folder = explorer.parent(source)
+        try:
+            name = explorer.safe_name(str(form.get("name", "")))
+            if name == explorer.basename(source):
+                return await self._listing(request, session, found, folder, notice="The name is unchanged.")
+            await self.files.call(found["device"], "move_file", {"source": source, "destination": explorer.join(folder, name)})
+        except explorer.ExplorerError as exc:
+            return await self._listing(request, session, found, folder, error=str(exc), status=422)
+        return await self._listing(request, session, found, folder, notice=f"Renamed {explorer.basename(source)} to {name}.")
+
+    async def _move(self, request: Request) -> Response:
+        session, form, found, problem = await self._manage_form(request, "manage")
+        if problem is not None:
+            return problem
+        device = found["device"]
+        paths = self._selection(form)
+        back = str(form.get("dir", "")) or (explorer.parent(paths[0]) if paths else ".")
+        if not paths:
+            return await self._listing(request, session, found, back, error="Select something to move first.", status=400)
+        if form.get("confirm") == "yes":
+            target = str(form.get("to", ""))[: explorer.MAX_PATH]
+            moved, failed = 0, []
+            for source in paths:
+                destination = explorer.join(target, explorer.basename(source))
+                if destination == source:
+                    continue
+                try:
+                    await self.files.call(device, "move_file", {"source": source, "destination": destination})
+                    moved += 1
+                except explorer.ExplorerError as exc:
+                    failed.append(f"{explorer.basename(source)}: {exc}")
+            note = f"Moved {moved} item{'s' if moved != 1 else ''}." if moved else ""
+            return await self._listing(
+                request, session, found, target, notice=note, error=" · ".join(failed), status=422 if failed and not moved else 200,
+            )
+        here = str(form.get("browse") or form.get("to") or explorer.parent(paths[0]))[: explorer.MAX_PATH]
+        try:
+            listed = await self.files.call(device, "list_directory", {"path": here, "depth": 1})
+        except explorer.ExplorerError as exc:
+            return await self._listing(request, session, found, back, error=str(exc), status=403)
+        here = str(listed.get("path") or here)
+        folders = sorted(
+            (explorer.join(here, str(e["path"])) for e in listed.get("entries", [])
+             if isinstance(e, dict) and e.get("type") == "directory" and not explorer._hidden_entry(str(e.get("path", "")))),
+            key=str.casefold,
+        )
+        # A folder cannot go inside itself: leave the selected folders out of the choices.
+        folders = [f for f in folders if f not in paths]
+        up = explorer.parent(here)
+        up = up if up != here and (not found["roots"] or explorer.within(up, found["roots"])) else None
+        return self._files_screen(
+            request, session, device, explorer.move_picker(device, paths, here, folders, session["csrf"], up=up),
+            path=here, roots=found["roots"],
+        )
+
+    async def _delete(self, request: Request) -> Response:
+        session, form, found, problem = await self._manage_form(request, "delete")
+        if problem is not None:
+            return problem
+        device = found["device"]
+        paths = self._selection(form)
+        back = str(form.get("dir", "")) or (explorer.parent(paths[0]) if paths else ".")
+        if not paths:
+            return await self._listing(request, session, found, back, error="Select something to delete first.", status=400)
+        items, failed = [], []
+        for path in paths:  # what each item is, now, decides how it is deleted
+            try:
+                info = await self.files.call(device, "get_file_info", {"path": path})
+                items.append({"path": path, "type": info.get("type"), "size": info.get("size"), "modified": info.get("modified")})
+            except explorer.ExplorerError as exc:
+                failed.append(f"{explorer.basename(path)}: {exc}")
+        if form.get("confirm") != "yes":
+            if not items:
+                return await self._listing(request, session, found, back, error=" · ".join(failed), status=422)
+            return self._files_screen(
+                request, session, device,
+                explorer.delete_confirm(device, back, items, session["csrf"], mode=found["delete_mode"]),
+                path=back, roots=found["roots"], error=" · ".join(failed),
+            )
+        deleted, trash_ids = 0, []
+        for item in items:
+            try:
+                done = await self.files.call(
+                    device, "delete_file", {"path": item["path"], "recursive": item["type"] == "directory"},
+                )
+                deleted += 1
+                if done.get("trash_id"):
+                    trash_ids.append(str(done["trash_id"]))
+            except explorer.ExplorerError as exc:
+                failed.append(f"{explorer.basename(item['path'])}: {exc}")
+        where = " to the trash" if trash_ids else " permanently"
+        note = f"Deleted {deleted} item{'s' if deleted != 1 else ''}{where}." if deleted else ""
+        undo = explorer.undo_form(device, trash_ids, session["csrf"], back=back) if found["trash"] else ""
+        return await self._listing(
+            request, session, found, back, notice=note, extra=undo if note else "", error=" · ".join(failed),
+            status=422 if failed and not deleted else 200,
+        )
+
+    async def _trash_page(self, request: Request) -> Response:
+        session = self._session(request)
+        if session is None:
+            return self._signed_out()
+        device, _, found = self._file_target(request)
+        if found is None or not found["online"] or not found["trash"]:
+            return self._files_screen(request, session, device if found else "", "", error="This device has no trash to show here.", status=404)
+        return await self._trash_screen(request, session, found)
+
+    async def _trash_screen(
+        self, request: Request, session: dict[str, Any], found: dict[str, Any], *, notice: str = "", error: str = "",
+        status: int = 200,
+    ) -> Response:
+        try:
+            listed = await self.files.call(found["device"], "list_deleted", {"limit": 200})
+        except explorer.ExplorerError as exc:
+            return self._files_screen(request, session, found["device"], "", error=str(exc), status=403)
+        flash = f'<div class="note note-ok" role="status">{esc(notice)}</div>' if notice else ""
+        return self._files_screen(
+            request, session, found["device"], flash + explorer.trash_listing(found["device"], listed, session["csrf"]),
+            error=error, status=status,
+        )
+
+    async def _restore(self, request: Request) -> Response:
+        session, form, found, problem = await self._manage_form(request, "trash")
+        if problem is not None:
+            return problem
+        restored, failed, last = 0, [], ""
+        for trash_id in list(dict.fromkeys(str(t) for t in form.getlist("trash_id")))[: explorer.MAX_SELECTION]:
+            try:
+                done = await self.files.call(found["device"], "restore_deleted", {"trash_id": trash_id})
+                restored += 1
+                last = str(done.get("path") or "")
+            except explorer.ExplorerError as exc:
+                failed.append(str(exc))
+        note = f"Restored {restored} item{'s' if restored != 1 else ''}." if restored else ""
+        back = str(form.get("back", ""))[: explorer.MAX_PATH]
+        status = 422 if failed and not restored else 200
+        if back:
+            return await self._listing(request, session, found, back, notice=note, error=" · ".join(failed), status=status)
+        if restored == 1 and last:
+            note = f"Restored {last}."
+        return await self._trash_screen(request, session, found, notice=note, error=" · ".join(failed), status=status)
 
     # ------------------------------------------------------------ uploads (JSON, called by transfer.js)
 

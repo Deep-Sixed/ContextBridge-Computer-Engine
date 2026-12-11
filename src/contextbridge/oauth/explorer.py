@@ -16,7 +16,11 @@ Each call is written to the audit log as ``requested`` then ``completed``, ``den
 with ``client=owner_dashboard`` and ``listener=dashboard``, and counts towards Usage. File contents are
 never logged: a chunk is recorded by its size and hash.
 
-There are still no deletes, renames or commands on this page.
+File management (new folder, rename, move, delete, trash and restore) uses the device's own
+``create_directory``, ``move_file``, ``delete_file``, ``list_deleted`` and ``restore_deleted`` with write
+scope. Moves and renames never replace an existing item (``move_file`` refuses), deleting asks first and
+says whether the device keeps a trash, and what each selected item is gets checked again before it is
+deleted. There are no commands on this page.
 """
 
 from __future__ import annotations
@@ -42,12 +46,13 @@ from ..computer.authz import required_scopes
 from ..computer.dispatch import TRANSFER_READ_TOOLS, TRANSFER_WRITE_TOOLS
 from ..computer.policy import PolicyViolation
 from ..computer.scopes import SCOPE_READ, SCOPE_WRITE
-from .dashboard_view import esc, icon
+from .dashboard_view import esc, hidden, icon
 
 LISTENER = "dashboard"
 CLIENT = "owner_dashboard"
-READ_TOOLS = frozenset({"list_directory", "read_file"}) | TRANSFER_READ_TOOLS
-WRITE_TOOLS = TRANSFER_WRITE_TOOLS
+MANAGE_TOOLS = frozenset({"create_directory", "move_file"})
+READ_TOOLS = frozenset({"list_directory", "read_file", "get_file_info", "list_deleted"}) | TRANSFER_READ_TOOLS
+WRITE_TOOLS = TRANSFER_WRITE_TOOLS | MANAGE_TOOLS | {"delete_file", "restore_deleted"}
 TOOLS = READ_TOOLS | WRITE_TOOLS
 PAGE_LINES = 200
 MAX_PATH = 4096
@@ -227,7 +232,7 @@ def short_time(value: Any) -> str:
 
 def link(view: str, device: str, path: str = "", **extra: Any) -> str:
     query = {"device": device, **({"path": path} if path else {}), **{k: v for k, v in extra.items() if v}}
-    suffix = {"file": "/view", "download": "/download"}.get(view, "")
+    suffix = {"file": "/view", "download": "/download", "rename": "/rename", "trash": "/trash"}.get(view, "")
     return f"/devices/files{suffix}?{urlencode(query)}"
 
 
@@ -238,11 +243,16 @@ STYLE = """
 .fx-crumbs{display:flex;flex-wrap:wrap;align-items:center;gap:4px;font-size:13px}
 .fx-crumbs .sep{color:var(--color-neutral-500)}
 .fx-crumbs a,.fx-crumbs span.here{font-family:var(--font-mono,monospace)}
-.fx-row{display:grid;grid-template-columns:minmax(0,1fr) 90px 140px 72px;gap:var(--space-3);align-items:center;
+.fx-row{display:grid;grid-template-columns:minmax(0,1fr) 90px 140px 150px;gap:var(--space-3);align-items:center;
  padding:8px var(--space-6);border-top:1px solid var(--color-neutral-900);font-size:13px}
 .fx-row .n{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--font-mono,monospace)}
 .fx-row .s,.fx-row .m{color:var(--color-neutral-500);text-align:right;font-size:12px}
-.fx-row .d{text-align:right;font-size:12px}
+.fx-row .d{text-align:right;font-size:12px;white-space:nowrap}
+.fx-row.fx-pick{grid-template-columns:22px minmax(0,1fr) 90px 140px 150px}
+.fx-row.fx-pick input{margin:0;accent-color:var(--color-accent)}
+button.fx-row{width:100%;background:none;border:0;border-top:1px solid var(--color-neutral-900);color:inherit;
+ text-align:left;cursor:pointer;font:inherit}
+button.fx-row:hover{background:color-mix(in srgb,var(--color-text) 5%,transparent)}
 .fx-job{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px var(--space-3);align-items:center;font-size:13px}
 .fx-job progress{grid-column:1/-1;width:100%;height:6px;accent-color:var(--color-accent)}
 .fx-job .fx-name{font-family:var(--font-mono,monospace);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -252,7 +262,7 @@ STYLE = """
 .fx-ln{color:var(--color-neutral-500);user-select:none;display:inline-block;min-width:4ch;margin-right:var(--space-4);text-align:right}
 .fx-devs{display:flex;flex-wrap:wrap;gap:var(--space-2)}
 .fx-devs .fx-off{color:var(--color-neutral-500);cursor:default;pointer-events:none}
-@media (max-width:640px){.fx-row{grid-template-columns:minmax(0,1fr) 70px 64px}.fx-row .m{display:none}}
+@media (max-width:640px){.fx-row{grid-template-columns:minmax(0,1fr) 70px 110px}.fx-row.fx-pick{grid-template-columns:22px minmax(0,1fr) 70px 110px}.fx-row .m{display:none}}
 """
 
 
@@ -297,9 +307,23 @@ def roots_listing(device: str, roots: list[str]) -> str:
 {rows}<div class="foot">These are the folders {esc(device)}'s policy lets assistants read. Everything else is out of reach.</div></section>"""
 
 
-def directory_listing(device: str, result: dict[str, Any], *, download: bool = False) -> str:
+HIDDEN_NAMES = (".contextbridge-trash",)
+"""Entries the Files page leaves out of listings: the device's trash has its own view."""
+
+
+def _hidden_entry(rel: str) -> bool:
+    name = rel.replace("\\", "/").rsplit("/", 1)[-1]
+    return name in HIDDEN_NAMES or name.endswith(".cbpart")
+
+
+def directory_listing(
+    device: str, result: dict[str, Any], *, download: bool = False, manage: bool = False, delete: bool = False,
+    csrf: str = "",
+) -> str:
+    """The folder's entries. With ``manage``, each row can be selected for Move (and Delete, with ``delete``)
+    and renamed; the selection is one form, so the page needs no script."""
     base = str(result.get("path", ""))
-    entries = [e for e in result.get("entries", []) if isinstance(e, dict)]
+    entries = [e for e in result.get("entries", []) if isinstance(e, dict) and not _hidden_entry(str(e.get("path", "")))]
     entries.sort(key=lambda e: (e.get("type") != "directory", str(e.get("path", "")).casefold()))
     rows = []
     for e in entries:
@@ -312,13 +336,18 @@ def directory_listing(device: str, result: dict[str, Any], *, download: bool = F
             name = f'<a class="n" href="{esc(link("file", device, full))}">{esc(rel)}</a>'
         else:
             name = f'<span class="n faint" title="{esc(kind)}">{esc(rel)}</span>'
-        get = (
-            f'<a class="d" href="{esc(link("download", device, full))}" download aria-label="Download {esc(rel)}">'
-            "Download</a>" if download and kind == "file" else '<span class="d"></span>'
+        actions = []
+        if download and kind == "file":
+            actions.append(f'<a href="{esc(link("download", device, full))}" download aria-label="Download {esc(rel)}">Download</a>')
+        if manage:
+            actions.append(f'<a href="{esc(link("rename", device, full))}" aria-label="Rename {esc(rel)}">Rename</a>')
+        pick = (
+            f'<input type="checkbox" name="path" value="{esc(full)}" form="fx-sel" aria-label="Select {esc(rel)}">'
+            if manage else ""
         )
         rows.append(
-            f'<div class="fx-row">{name}<span class="s">{esc(human_size(e.get("size")))}</span>'
-            f'<span class="m">{esc(short_time(e.get("modified")))}</span>{get}</div>'
+            f'<div class="fx-row{" fx-pick" if manage else ""}">{pick}{name}<span class="s">{esc(human_size(e.get("size")))}</span>'
+            f'<span class="m">{esc(short_time(e.get("modified")))}</span><span class="d">{" · ".join(actions)}</span></div>'
         )
     body = "".join(rows) or '<div class="item sm muted">This folder is empty, or everything in it is hidden by the device\'s policy.</div>'
     more = (
@@ -326,11 +355,150 @@ def directory_listing(device: str, result: dict[str, Any], *, download: bool = F
         "device's entry limit; some entries are not shown.</div>" if result.get("truncated") else ""
     )
     count = len(entries)
+    toolbar = ""
+    if manage:
+        delete_button = (
+            '<button class="btn btn-secondary btn-sm" formaction="/devices/files/delete">Delete selected…</button>'
+            if delete else ""
+        )
+        toolbar = f"""<form id="fx-sel" method="post" action="/devices/files/move" class="row wrap" style="gap:var(--space-2)">
+{hidden("csrf", csrf)}{hidden("device", device)}{hidden("dir", base)}
+<button class="btn btn-secondary btn-sm">Move selected…</button>{delete_button}</form>"""
+    head_pick = '<span aria-hidden="true"></span>' if manage else ""
     return f"""<section class="panel">
-<div class="list-head"><span class="panel-title">{count} item{"s" if count != 1 else ""}</span></div>
-<div class="fx-row fx-head"><span>Name</span><span class="s">Size</span><span class="m">Modified</span><span class="d"></span></div>
+<div class="list-head row wrap" style="justify-content:space-between"><span class="panel-title">{count} item{"s" if count != 1 else ""}</span>{toolbar}</div>
+<div class="fx-row fx-head{" fx-pick" if manage else ""}">{head_pick}<span>Name</span><span class="s">Size</span><span class="m">Modified</span><span class="d"></span></div>
 {body}{more}
 <div class="foot">Entries the device's policy hides, such as .env files and .ssh folders, are left out.</div></section>"""
+
+
+# ------------------------------------------------------------------ file management views
+
+MAX_SELECTION = 200
+
+
+def parent(path: str) -> str:
+    """The folder holding ``path`` (``path`` itself for a filesystem root)."""
+    trail = crumbs(path)
+    return trail[-2][1] if len(trail) >= 2 else path
+
+
+def new_folder_form(device: str, directory: str, csrf: str) -> str:
+    return f"""<form method="post" action="/devices/files/mkdir" class="row wrap" style="gap:var(--space-2)">
+{hidden("csrf", csrf)}{hidden("device", device)}{hidden("dir", directory)}
+<input class="input" name="name" placeholder="New folder name" aria-label="New folder name" required maxlength="255" style="width:220px">
+<button class="btn btn-secondary btn-sm">{icon("plus")}New folder</button></form>"""
+
+
+def manage_bar(device: str, directory: str, csrf: str, *, trash: bool) -> str:
+    trash_link = (
+        f'<a class="btn btn-ghost btn-sm" href="{esc(link("trash", device))}">Trash</a>' if trash else ""
+    )
+    return f"""<div class="row wrap" style="justify-content:space-between;gap:var(--space-3)">
+{new_folder_form(device, directory, csrf)}{trash_link}</div>"""
+
+
+def rename_form(device: str, path: str, csrf: str) -> str:
+    current = basename(path)
+    return f"""<section class="panel pad stack gap4">
+<span class="panel-title">Rename {esc(current)}</span>
+<form method="post" action="/devices/files/rename" class="row wrap" style="gap:var(--space-3)">
+{hidden("csrf", csrf)}{hidden("device", device)}{hidden("path", path)}
+<input class="input mono" name="name" value="{esc(current)}" aria-label="New name" required maxlength="255" style="flex:1;min-width:220px">
+<a class="btn btn-secondary" href="{esc(link("dir", device, parent(path)))}">Cancel</a>
+<button class="btn btn-primary">Rename</button></form>
+<span class="small faint">Renaming never replaces another file: a name already in use is refused.</span></section>"""
+
+
+def move_picker(device: str, paths: list[str], here: str, folders: list[str], csrf: str, *, up: str | None) -> str:
+    keep = "".join(hidden("path", p) for p in paths)
+    base = f'{hidden("csrf", csrf)}{hidden("device", device)}{keep}'
+    nav = "".join(
+        f'<button class="fx-row fx-folder" name="browse" value="{esc(f)}">'
+        f'<span class="n">{icon("folder")} {esc(basename(f))}{esc(separator(here))}</span><span class="s"></span>'
+        '<span class="m"></span><span class="d"></span></button>'
+        for f in folders
+    ) or '<div class="item sm muted">No folders here.</div>'
+    up_button = (
+        f'<button class="btn btn-ghost btn-sm" name="browse" value="{esc(up)}">{icon("left")}Up</button>' if up else ""
+    )
+    names = ", ".join(basename(p) for p in paths[:5]) + (f" and {len(paths) - 5} more" if len(paths) > 5 else "")
+    return f"""<section class="panel">
+<div class="list-head stack gap2"><span class="panel-title">Move {len(paths)} item{"s" if len(paths) != 1 else ""}</span>
+<span class="small muted mono">{esc(names)}</span></div>
+<form method="post" action="/devices/files/move">{base}
+<div class="row wrap" style="justify-content:space-between;padding:var(--space-3) var(--space-6)">
+<span class="row" style="gap:var(--space-2)">{up_button}<span class="sm mono">{esc(here)}</span></span></div>
+{nav}</form>
+<form method="post" action="/devices/files/move" class="row wrap" style="justify-content:flex-end;gap:var(--space-2);padding:var(--space-4) var(--space-6)">
+{base}{hidden("to", here)}{hidden("confirm", "yes")}
+<span class="small faint grow" style="min-width:200px">Nothing is replaced: an item whose name is already used here stays where it is.</span>
+<a class="btn btn-secondary btn-sm" href="{esc(link("dir", device, parent(paths[0]) if paths else here))}">Cancel</a>
+<button class="btn btn-primary btn-sm">Move here</button></form></section>"""
+
+
+def delete_confirm(device: str, directory: str, items: list[dict[str, Any]], csrf: str, *, mode: str) -> str:
+    rows = "".join(
+        f'<div class="fx-row"><span class="n">{esc(basename(i["path"]))}{esc(separator(i["path"])) if i.get("type") == "directory" else ""}</span>'
+        f'<span class="s">{esc(human_size(i.get("size")) if i.get("type") == "file" else "folder")}</span>'
+        f'<span class="m">{esc(short_time(i.get("modified")))}</span><span class="d"></span></div>'
+        for i in items
+    )
+    folders = sum(1 for i in items if i.get("type") == "directory")
+    if mode == "trash":
+        effect = "They go to the device's trash, where you can restore them."
+    else:
+        effect = "This device deletes permanently: they cannot be restored."
+    inside = f" {folders} of them {'is a folder' if folders == 1 else 'are folders'}, deleted with everything inside." if folders else ""
+    keep = "".join(hidden("path", i["path"]) for i in items)
+    return f"""<section class="panel">
+<div class="list-head stack gap2"><span class="panel-title">Delete {len(items)} item{"s" if len(items) != 1 else ""}?</span>
+<span class="sm {"muted" if mode == "trash" else "strong"}">{esc(effect + inside)}</span></div>
+{rows}
+<form method="post" action="/devices/files/delete" class="row wrap" style="justify-content:flex-end;gap:var(--space-2);padding:var(--space-4) var(--space-6)">
+{hidden("csrf", csrf)}{hidden("device", device)}{hidden("dir", directory)}{keep}{hidden("confirm", "yes")}
+<a class="btn btn-secondary btn-sm" href="{esc(link("dir", device, directory))}">Cancel</a>
+<button class="btn btn-primary btn-sm">{"Move to trash" if mode == "trash" else "Delete permanently"}</button></form></section>"""
+
+
+def undo_form(device: str, trash_ids: list[str], csrf: str, *, back: str) -> str:
+    if not trash_ids:
+        return ""
+    ids = "".join(hidden("trash_id", t) for t in trash_ids)
+    return f"""<form method="post" action="/devices/files/restore" class="row" style="gap:var(--space-2)">
+{hidden("csrf", csrf)}{hidden("device", device)}{hidden("back", back)}{ids}
+<button class="btn btn-secondary btn-sm">Undo</button></form>"""
+
+
+def trash_listing(device: str, result: dict[str, Any], csrf: str) -> str:
+    items = [i for i in result.get("items", []) if isinstance(i, dict)]
+    rows = []
+    for i in items:
+        original = str(i.get("original_path", ""))
+        when = short_time(i.get("deleted_at"))
+        blocked = i.get("original_exists")
+        action = (
+            '<span class="small faint" title="Something else now has this name; move it away first">name in use</span>'
+            if blocked else
+            f'<form method="post" action="/devices/files/restore">{hidden("csrf", csrf)}{hidden("device", device)}'
+            f'{hidden("trash_id", str(i.get("trash_id", "")))}<button class="btn btn-secondary btn-sm">Restore</button></form>'
+        )
+        size = "folder" if i.get("type") == "directory" else human_size(i.get("bytes"))
+        rows.append(
+            f'<div class="fx-row"><span class="stack" style="gap:0;min-width:0" title="{esc(original)}">'
+            f'<span class="n">{esc(basename(original))}</span>'
+            f'<span class="small faint n" style="font-family:inherit">{esc(parent(original))}</span></span>'
+            f'<span class="s">{esc(size)}</span><span class="m">{esc(when)}</span><span class="d">{action}</span></div>'
+        )
+    body = "".join(rows) or '<div class="item sm muted">The trash is empty.</div>'
+    more = (
+        f'<div class="foot">Showing the newest {len(items)} of {result.get("total")}.</div>' if result.get("truncated") else ""
+    )
+    return f"""<section class="panel">
+<div class="list-head row" style="justify-content:space-between"><span class="panel-title">Trash on {esc(device)}</span>
+<a class="btn btn-ghost btn-sm" href="{esc(link("dir", device))}">{icon("left")}Files</a></div>
+<div class="fx-row fx-head"><span>Deleted item</span><span class="s">Size</span><span class="m">Deleted</span><span class="d"></span></div>
+{body}{more}</section>"""
 
 
 def download_button(device: str, path: str) -> str:
