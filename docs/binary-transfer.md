@@ -131,3 +131,11 @@ to some device that offers uploads.
 In the dashboard, select files or folders and choose **Copy selected to…**. Then pick the destination device and
 folder, and tick **Replace files with the same name** if needed. **Transfers** shows progress (refreshing
 while copies run), with Cancel and Resume.
+
+## Upload ownership
+
+The gateway derives a stable, namespaced owner from the authenticated client identity and listener, never from tool arguments. Internal copy jobs use their own job-bound owner. The authenticated gateway sends that identity in the agent call envelope; the agent namespaces it by gateway and enrolled-device identity and persists it in the existing private upload record. Every chunk, status, commit and cancel checks that owner before accessing the staging file. OAuth refresh for the same client does not change ownership. The ordinary scope, device and filesystem policy checks still apply.
+
+Both peers negotiate `transfer_owner_v1`. A new gateway will not send upload calls to an older agent; a new agent refuses uploads from a gateway that does not supply trusted ownership metadata. Downloads and non-upload tools remain compatible. Ownerless records from earlier releases cannot be claimed; abandoned staging files remain subject to existing expiration cleanup. This does not persist gateway copy-job state across a gateway restart.
+
+The upload state directory (including descendants) and reserved `*.cbpart` staging files are inaccessible through ordinary computer file tools, including search, move and recursive delete. The transfer engine alone can use its staging paths. Unrestricted command execution or an OS administrator remains outside this filesystem-policy boundary.

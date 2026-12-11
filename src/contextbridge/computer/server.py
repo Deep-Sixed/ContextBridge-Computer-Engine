@@ -113,6 +113,7 @@ from .federation import (
     load_mcp_servers,
     result_text,
 )
+from .audit import transfer_owner_key
 from .files import FileOperationError
 from .hardware import HardwareError
 from .policy import ComputerPolicy, PolicyError, PolicyViolation, load_policy
@@ -654,7 +655,8 @@ class ComputerPolicyMiddleware(Middleware):
             self._audit.record("failed", request_id=request_id, tool=name, device=device, reason=str(exc))
             raise ToolError(str(exc)) from exc
 
-        call = CallAudit(self._audit, request_id, name, client, device=device, scopes=authorized)
+        call = CallAudit(self._audit, request_id, name, client, device=device, scopes=authorized,
+                         transfer_owner=transfer_owner_key(self._listener, client))
         binding = bind_call(call)
         try:
             result = await call_next(context)
