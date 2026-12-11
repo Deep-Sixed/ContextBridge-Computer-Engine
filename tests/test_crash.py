@@ -13,7 +13,13 @@ import pytest
 from contextbridge.computer import crash
 from contextbridge.computer.authz import tool_scopes
 from contextbridge.computer.crash import CrashDenied, CrashError
-from contextbridge.computer.dispatch import CRASH_LOG_TOOLS, CRASH_READ_TOOL, CRASH_TOOLS, Engine, available_tools
+from contextbridge.computer.dispatch import (
+    CRASH_LOG_TOOLS,
+    CRASH_READ_TOOL,
+    CRASH_TOOLS,
+    Engine,
+    available_tools,
+)
 from contextbridge.computer.policy import PolicyError, load_policy
 from contextbridge.computer.scopes import ALL_SCOPES, SCOPE_LOGS_READ, SCOPE_READ
 
@@ -210,7 +216,7 @@ PANIC_LOG = [
     k(" ? nv_ioctl+0x1a2/0x300 [nvidia]"),
     k(" do_syscall_64+0x5b/0x80"),
     k(" </TASK>"),
-    k(f"Kernel panic - not syncing: Fatal exception"),
+    k("Kernel panic - not syncing: Fatal exception"),
     k(f"sudo: alice : COMMAND=/bin/cat {MARKER}", SYSLOG_FACILITY="10", SYSLOG_IDENTIFIER="sudo", _TRANSPORT="syslog"),
 ]
 
