@@ -205,7 +205,9 @@ def test_registry_read_is_a_new_scope_and_writing_needs_execute():
 
 
 def test_offered_only_on_windows_and_only_as_enabled(monkeypatch):
-    assert not {REGISTRY_READ_TOOL, REGISTRY_WRITE_TOOL} & available_tools(policy_for())  # this platform
+    linux = load_policy({"filesystem": {"roots": [str(Path.cwd())]}, "admin": {"registry": {
+        "read": True, "read_paths": [r"HKCU\Software\MyApp"]}}}, windows=False)
+    assert not {REGISTRY_READ_TOOL, REGISTRY_WRITE_TOOL} & available_tools(linux)  # a Linux policy, anywhere
     monkeypatch.setattr(registry, "supported", lambda policy: True)
     assert REGISTRY_READ_TOOL in available_tools(policy_for())
     assert REGISTRY_WRITE_TOOL not in available_tools(policy_for())
@@ -542,8 +544,8 @@ def test_the_real_registry_refuses_a_link_to_a_key_outside_the_allowed_paths(): 
     root = _volatile_key(software.handle, base)
     allowed = _volatile_key(root, "Allowed")
     denied = _volatile_key(root, "Denied")
-    winreg.SetValueEx(denied, "Hidden", 0, winreg.REG_SZ, "not for you")
-    winreg.SetValueEx(allowed, "Shown", 0, winreg.REG_SZ, "hello")
+    winreg.SetValueEx(denied.value, "Hidden", 0, winreg.REG_SZ, "not for you")  # winreg takes the raw handle
+    winreg.SetValueEx(allowed.value, "Shown", 0, winreg.REG_SZ, "hello")
     _volatile_key(allowed, "Sneaky", link_to=rf"\REGISTRY\USER\{sid}\Software\{base}\Denied")
     policy = load_policy({"filesystem": {"roots": [str(Path.cwd())]}, "admin": {"registry": {
         "read": True, "read_paths": [rf"HKCU\Software\{base}\Allowed"],
