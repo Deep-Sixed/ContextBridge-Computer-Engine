@@ -323,9 +323,20 @@ def test_powershell_is_found_under_systemroot_not_on_path(monkeypatch, tmp_path)
 
 
 def test_powershell_timeout(policy, monkeypatch):
+    seen = {}
+
     def slow(*args, **kwargs):
-        raise subprocess.TimeoutExpired("powershell", 60)
+        seen["timeout"] = kwargs["timeout"]
+        raise subprocess.TimeoutExpired("powershell", kwargs["timeout"])
 
     monkeypatch.setattr(hardware.subprocess, "run", slow)
-    with pytest.raises(HardwareError, match="did not finish"):
+    with pytest.raises(HardwareError, match="did not finish within 120 seconds"):
         hardware._powershell(policy, "Get-Disk")
+    # A cold CIM query can take over a minute (it did on Windows CI runners); still well inside the
+    # gateway's per-call timeout, so the caller gets the device's own answer.
+    assert seen["timeout"] == hardware.POWERSHELL_TIMEOUT_SECONDS == 120
+    import inspect
+
+    from contextbridge.remote.hub import AgentHub
+
+    assert hardware.POWERSHELL_TIMEOUT_SECONDS < inspect.signature(AgentHub).parameters["call_timeout_seconds"].default

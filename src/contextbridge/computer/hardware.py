@@ -33,6 +33,10 @@ IS_WINDOWS = os.name == "nt"
 SYS = Path("/sys")
 PROC = Path("/proc")
 QUERY_TIMEOUT_SECONDS = 60
+# Windows PnP and Storage queries go through CIM. The first one on a machine whose WMI providers are
+# cold (a fresh CI runner, or a computer just started) can take well over a minute, so PowerShell
+# queries get longer. It is still far inside the gateway's per-call timeout.
+POWERSHELL_TIMEOUT_SECONDS = 120
 MAX_DEVICES = 2000
 MAX_VOLUMES = 128
 # Linux pseudo filesystems and image mounts that are not storage the owner thinks of as a drive.
@@ -144,10 +148,10 @@ def _powershell(policy: ComputerPolicy, script: str, extra_env: dict[str, str] |
     try:
         proc = subprocess.run(
             [exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", _PS_PRELUDE + script],
-            capture_output=True, timeout=QUERY_TIMEOUT_SECONDS, env=env, creationflags=flags, check=False,
+            capture_output=True, timeout=POWERSHELL_TIMEOUT_SECONDS, env=env, creationflags=flags, check=False,
         )
     except subprocess.TimeoutExpired as exc:
-        raise HardwareError(f"the hardware query did not finish within {QUERY_TIMEOUT_SECONDS} seconds") from exc
+        raise HardwareError(f"the hardware query did not finish within {POWERSHELL_TIMEOUT_SECONDS} seconds") from exc
     except OSError as exc:
         raise HardwareError(f"could not start PowerShell: {exc}") from exc
     out = proc.stdout.decode("utf-8", errors="replace").strip()
