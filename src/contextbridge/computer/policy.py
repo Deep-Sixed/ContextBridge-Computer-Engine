@@ -328,6 +328,16 @@ class LogPolicy:
 
 
 @dataclass(frozen=True)
+class RegistryPolicy:
+    """``admin.registry``: whether the registry may be read and written, and where. Off by default."""
+
+    read: bool = False
+    write: bool = False
+    read_paths: tuple[str, ...] = ()
+    write_paths: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class ComputerPolicy:
     roots: tuple[Path, ...]
     writable_roots: tuple[Path, ...] = ()
@@ -365,6 +375,8 @@ class ComputerPolicy:
     services: ServicePolicy = ServicePolicy()
     # admin.logs: read_logs (milestone 1.3); off unless configured.
     logs: LogPolicy = LogPolicy()
+    # admin.registry: read_registry, write_registry (milestone 1.4, Windows); off unless configured.
+    registry: RegistryPolicy = RegistryPolicy()
     windows: bool = IS_WINDOWS
     # Direct device-to-device transfers (direct.py, docs/p2p-transfers.md): off unless the device opts in.
     direct_enabled: bool = False
@@ -641,6 +653,42 @@ def _load_logs(admin: dict[str, Any]) -> LogPolicy:
     return logs
 
 
+def _load_registry(admin: dict[str, Any]) -> RegistryPolicy:
+    """``admin.registry``. Every listed path must canonicalize, and none may be an always-denied key."""
+    from .registry import RegistryDenied, canonical_paths, key_denied
+
+    section = admin.get("registry") or {}
+    if not isinstance(section, dict):
+        raise PolicyError("admin.registry must be a mapping")
+    unknown = sorted(set(section) - {"read", "write", "read_paths", "write_paths"})
+    if unknown:
+        raise PolicyError(f"admin.registry: unknown setting(s) {', '.join(unknown)}")
+    for flag in ("read", "write"):
+        if flag in section and not isinstance(section[flag], bool):
+            raise PolicyError(f"admin.registry.{flag} must be true or false")
+    registry = RegistryPolicy(
+        read=section.get("read", False) is True,
+        write=section.get("write", False) is True,
+        read_paths=_str_list(section, "read_paths"),
+        write_paths=_str_list(section, "write_paths"),
+    )
+    for key in ("read_paths", "write_paths"):
+        for entry in getattr(registry, key):
+            try:
+                forms = canonical_paths(entry, user_sid=None)
+            except RegistryDenied as exc:
+                raise PolicyError(f"admin.registry.{key}: {entry!r}: {exc}") from None
+            if any(not f.parts for f in forms):
+                raise PolicyError(f"admin.registry.{key}: {entry!r} is a whole hive; list keys under it")
+            if any(key_denied(f) for f in forms):
+                raise PolicyError(f"admin.registry.{key}: {entry!r} is a key ContextBridge never opens")
+    if registry.read and not registry.read_paths:
+        raise PolicyError("admin.registry.read needs read_paths")
+    if registry.write and not registry.write_paths:
+        raise PolicyError("admin.registry.write needs write_paths")
+    return registry
+
+
 def _load_services(admin: dict[str, Any], windows: bool) -> ServicePolicy:
     """``admin.services``; a ``control`` entry that names a protected service is a configuration error."""
     section = admin.get("services") or {}
@@ -695,6 +743,7 @@ def load_policy(
         raise PolicyError("filesystem, commands, processes, admin, and direct_transfers must be mappings")
     services = _load_services(admin_cfg, windows)
     logs = _load_logs(admin_cfg)
+    registry = _load_registry(admin_cfg)
 
     roots: list[Path] = []
     for raw in _str_list(fs, "roots"):
@@ -788,6 +837,7 @@ def load_policy(
         hardware_control=hardware_cfg.get("control", False) is True,
         services=services,
         logs=logs,
+        registry=registry,
         windows=windows,
         direct_enabled=direct_enabled,
         direct_networks=direct_networks,

@@ -12,9 +12,10 @@ SCOPE_MEDIA_DISCOVER = "media:discover"
 SCOPE_ADMIN_WRITE = "admin:write"
 SCOPE_LOGS_READ = "logs:read"
 SCOPE_LOGS_SECURITY = "logs:security"
+SCOPE_REGISTRY_READ = "registry:read"
 ALL_SCOPES = (
     SCOPE_READ, SCOPE_WRITE, SCOPE_EXECUTE, SCOPE_PROCESS, SCOPE_DESKTOP_OBSERVE, SCOPE_MEDIA_DISCOVER,
-    SCOPE_ADMIN_WRITE, SCOPE_LOGS_READ, SCOPE_LOGS_SECURITY,
+    SCOPE_ADMIN_WRITE, SCOPE_LOGS_READ, SCOPE_LOGS_SECURITY, SCOPE_REGISTRY_READ,
 )
 
 # The scopes that existed before phase 1 (docs/phase-1-system-admin-design.md). Every default that once

@@ -59,6 +59,7 @@ from ..computer.server import (
     SCOPE_LOGS_SECURITY,
     SCOPE_PROCESS,
     SCOPE_READ,
+    SCOPE_REGISTRY_READ,
     SCOPE_DESKTOP_OBSERVE,
     SCOPE_MEDIA_DISCOVER,
     SCOPE_WRITE,
@@ -83,6 +84,7 @@ SCOPE_DESCRIPTIONS = {
     SCOPE_ADMIN_WRITE: 'Stop approved services. Starting services and changing configuration also need "Run commands"',
     SCOPE_LOGS_READ: "Read system and application logs (not security or sign-in records, but they can still contain sensitive details)",
     SCOPE_LOGS_SECURITY: "Read security and sign-in logs",
+    SCOPE_REGISTRY_READ: "Read registry values in allowed locations, which may include stored secrets",
 }
 
 

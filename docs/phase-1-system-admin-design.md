@@ -259,6 +259,8 @@ The classification list lives in one place and is shared by the security and gen
 | Total response | at most 1 MB; when reached, the result is truncated, marked `truncated: true`, and says how many entries were left out |
 | Writes | `REG_SZ`, `REG_EXPAND_SZ`, `REG_DWORD`, `REG_QWORD` and `REG_MULTI_SZ` only (no `REG_BINARY` or `REG_LINK`), value at most 64 KB |
 
+**Implementation notes (milestone 1.4).** `computer/registry.py` (canonical paths, checks, the link-aware walk, limits) and `computer/_winreg.py` (the `winreg` backend). `view: 32` is opened at the explicit `WOW6432Node` path with `KEY_WOW64_64KEY`, so Windows never redirects a key the checks did not see. `HKCU` is opened as `HKU\<SID>` and `HKCU\Software\Classes` as `HKU\<SID>_Classes`. `write_registry` sets or deletes a value of an existing key; it never creates keys. HKCR cannot be written (name the HKLM or HKCU form). A write that has not returned by the deadline is `indeterminate`; there is no `submitted` for registry writes.
+
 ## Privileges
 
 The agent runs as the logged-in user (`install-agent.ps1`'s at-logon task, or a user service on Linux). Without elevation:

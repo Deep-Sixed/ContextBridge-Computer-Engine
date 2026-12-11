@@ -72,6 +72,11 @@ hardware:
 #     read: true                   # system and application logs
 #     security: false              # true: the security log too
 #     max_entries: 200             # per call, at most 1000
+#   registry:                      # read_registry needs registry:read in `scopes`; write_registry admin:write + computer:execute
+#     read: true
+#     read_paths: [HKCU\Software\MyApp]
+#     write: false
+#     write_paths: []
 
 # MCP servers this machine runs and offers through the gateway (see "MCP servers on a device" in the README).
 # Only this file can add one; each tool needs `scope` in both the caller's token and this device's grant.
