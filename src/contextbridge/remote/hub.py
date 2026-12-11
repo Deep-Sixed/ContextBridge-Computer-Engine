@@ -36,7 +36,7 @@ from ..computer.authz import (
     needs_explicit_authorization,
     required_scopes,
 )
-from ..computer.dispatch import ENGINE_TOOLS, RESERVED_TOOL_NAMES, TRANSFER_WRITE_TOOLS
+from ..computer.dispatch import ENGINE_TOOLS, OWNED_TOOLS, RESERVED_TOOL_NAMES
 from ..computer.federation import FederatedTool, tools_from_wire
 from ..computer.policy import PolicyViolation
 from .protocol import (
@@ -360,7 +360,7 @@ class AgentHub:
                 raise RemoteDenied(
                     f"Device '{name}' runs an agent that does not check scopes itself; upgrade it to use '{tool}'."
                 )
-        if tool in TRANSFER_WRITE_TOOLS and (FEATURE_TRANSFER_OWNER not in conn.features
+        if tool in OWNED_TOOLS and (FEATURE_TRANSFER_OWNER not in conn.features
                 or call is None or not call.transfer_owner):
             raise RemoteDenied(f"Device '{name}' needs an ownership-aware agent and authenticated caller for uploads.")
         request_id = call.request_id if call is not None else uuid.uuid4().hex[:16]
@@ -370,7 +370,7 @@ class AgentHub:
             # With what this gateway authorized; the device re-checks the call against it and its own ceiling.
             await conn.send_call(
                 {"type": "call", "request_id": request_id, "tool": tool, "args": args, "scopes": list(scopes),
-                 **({"transfer_owner": call.transfer_owner} if tool in TRANSFER_WRITE_TOOLS else {})}
+                 **({"transfer_owner": call.transfer_owner} if tool in OWNED_TOOLS else {})}
             )
             reply = await asyncio.wait_for(future, self.call_timeout_seconds)
         except TimeoutError:
@@ -550,7 +550,7 @@ class AgentHub:
             ws=ws,
             # Only tools this gateway knows: anything else fails closed (not listed, every call denied).
             tools=frozenset(t for t in reported if t in ENGINE_TOOLS and
-                            (t not in TRANSFER_WRITE_TOOLS or FEATURE_TRANSFER_OWNER in features_from_wire(caps.get("features")))),
+                            (t not in OWNED_TOOLS or FEATURE_TRANSFER_OWNER in features_from_wire(caps.get("features")))),
             info=_clean_info(caps.get("info")),
             policy=caps.get("policy") if isinstance(caps.get("policy"), dict) else {},
             federated=tools_from_wire(caps.get("federated"), reserved=RESERVED_TOOL_NAMES, unknown_scope=unknown_scope),

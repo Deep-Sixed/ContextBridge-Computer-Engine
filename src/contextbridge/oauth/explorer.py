@@ -500,6 +500,18 @@ _STATE_LABELS = {
 }
 
 
+_TRANSPORT_LABELS = {"direct_lan": "Direct LAN", "direct_tailscale": "Direct Tailscale", "relay": "Gateway Relay"}
+
+
+def transport_label(j: dict[str, Any]) -> str:
+    """How the bytes moved: one label for a file, counts for a folder or sync."""
+    if j.get("transport"):
+        label = _TRANSPORT_LABELS.get(j["transport"], j["transport"])
+        return f"{label} (direct failed: {j['fallback']})" if j.get("fallback") else label
+    used = j.get("transports") or {}
+    return " · ".join(f"{_TRANSPORT_LABELS.get(k, k)}: {n}" for k, n in sorted(used.items()))
+
+
 def transfers_listing(jobs: list[dict[str, Any]], csrf: str) -> str:
     rows = []
     for j in jobs:
@@ -561,6 +573,9 @@ def transfers_listing(jobs: list[dict[str, Any]], csrf: str) -> str:
             detail = f"{files['done']} files · {human_size(size)} · each checked with SHA-256" + (
                 f" · {files['skipped']} skipped" if files["skipped"] else ""
             )
+        via = transport_label(j)
+        if via:
+            detail += f" · via {via}"
         label = _STATE_LABELS.get(state, state)
         if state == "completed" and j.get("kind") == "sync":
             label = "Previewed" if j.get("dry_run") else "Synced"

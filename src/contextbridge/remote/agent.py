@@ -59,7 +59,7 @@ from ..computer.authz import (
     wire_scopes,
 )
 from ..computer.dispatch import (
-    TRANSFER_WRITE_TOOLS,
+    OWNED_TOOLS,
     Engine,
     build_federation,
     call_succeeded,
@@ -415,6 +415,16 @@ class Agent:
         self.audit = audit
         federation = build_federation(config.mcp_servers, config.policy)
         self.engine = Engine(config.policy, on_exit=self._on_exit, federation=federation)
+        if config.policy.direct_enabled:
+            from ..computer.direct import DirectService
+
+            def log_direct(event: str, **fields: Any) -> None:
+                with contextlib.suppress(AuditError):
+                    self.audit.record(event, **fields)
+
+            self.engine.direct = DirectService(
+                self.engine, device_id=identity.device_id, sign=lambda payload: identity.sign(payload), log=log_direct,
+            )
         self.connected = asyncio.Event()
         self._ws: ClientConnection | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -642,7 +652,7 @@ class Agent:
             return
 
         owner = None
-        if tool in TRANSFER_WRITE_TOOLS:
+        if tool in OWNED_TOOLS:
             if (FEATURE_TRANSFER_OWNER not in self._gateway_features or not isinstance(transfer_owner, str)
                     or len(transfer_owner) != 64 or any(c not in "0123456789abcdef" for c in transfer_owner)):
                 reason = "Upload ownership is missing; upgrade the gateway."

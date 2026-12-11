@@ -126,11 +126,14 @@ def test_full_policy_surface(make_policy, audit):
         | {"list_processes", "kill_process", "delete_file", "list_deleted", "restore_deleted"}
     )
     assert computer_tool_names(policy) == expected
+    from contextbridge.computer.direct import DIRECT_TOOLS
+
     assert (
-        set(TOOL_SCOPES)
+        set(TOOL_SCOPES) - DIRECT_TOOLS  # direct-transfer tools are device tools, never MCP tools
         == expected | {"list_devices", "list_windows", "media_inventory"} | HARDWARE_CONTROL_TOOLS | COPY_TOOLS
         == SERVER_TOOLS
     )
+    assert DIRECT_TOOLS <= set(TOOL_SCOPES) and not DIRECT_TOOLS & SERVER_TOOLS
     server = create_computer_server(policy, audit=audit, authorize=allow_scopes(*ALL_SCOPES))
 
     async def listed(client):

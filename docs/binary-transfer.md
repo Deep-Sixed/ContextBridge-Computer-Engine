@@ -73,8 +73,11 @@ The Files page (`/devices/files`) uses the same tools through the gateway's rout
 
 ## Device-to-device copies
 
-Devices only talk to their gateway, so a copy between two devices is a gateway job
-(`src/contextbridge/computer/copyjobs.py`) that chains the tools above:
+By default devices only talk to their gateway, so a copy between two devices is a gateway job
+(`src/contextbridge/computer/copyjobs.py`) that chains the tools above. When both devices opted in to
+direct transfers, the job first tries to move each file's bytes straight between them over the LAN or
+Tailscale, writing into the same upload session, and falls back to the steps below if that fails; the
+gateway still authorizes, commits and audits. See [p2p-transfers.md](p2p-transfers.md). The relay:
 
 1. `file_checksum` on the source gives the size, version (`modified_ns`) and SHA-256.
 2. `upload_begin` on the destination with that SHA-256, so the destination itself refuses any other bytes.
