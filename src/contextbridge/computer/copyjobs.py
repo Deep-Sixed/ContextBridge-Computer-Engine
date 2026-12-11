@@ -1128,7 +1128,9 @@ class CopyJobs:
             return False
         if identity(src) is None or identity(dst) is None:
             return False
-        return offers(src, "direct_prepare") and offers(src, "direct_send") and offers(dst, "direct_listen")
+        # The renewal tools came with leases: an agent without them predates the hardening and is not used.
+        return (all(offers(src, t) for t in ("direct_prepare", "direct_send", "direct_renew_source"))
+                and all(offers(dst, t) for t in ("direct_listen", "direct_renew_receiver")))
 
     async def _gateway_call(self, job: CopyJob, device: str, tool: str, args: dict[str, Any]) -> dict[str, Any]:
         """A call the gateway makes on its own authority, not the caller's: only ``direct_abort``.

@@ -788,3 +788,13 @@ def test_renewals_are_authorized_as_the_caller(jobs_for):
     renewals = [(d, t, who) for d, t, who in router.callers if t.startswith("direct_renew")]
     assert renewals and all(who == "assistant" for _, _, who in renewals)
     assert all(who == "gateway" for _, t, who in router.callers if t == "direct_abort")
+
+
+def test_an_agent_without_leases_is_not_used_for_direct_transfers(jobs_for, monkeypatch):
+    router, jobs = jobs_for()
+    (router.devices["a"][0] / "work" / "f.bin").write_bytes(os.urandom(5000))
+    real = router.offers
+    monkeypatch.setattr(router, "offers", lambda d, t: t != "direct_renew_receiver" and real(d, t))
+    job = copy(jobs)
+    assert job.state == "completed" and job.public()["transport"] == "relay"
+    assert not any(t.startswith("direct_") for _, t in router.calls)
