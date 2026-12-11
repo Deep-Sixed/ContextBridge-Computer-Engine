@@ -134,8 +134,9 @@ def test_a_binary_file_crosses_devices_verified(setup):
     out = job.public()
     assert out["sha256"] == sha(data) and out["bytes_done"] == out["size"] == len(data) and out["percent"] == 100.0
     tools = [(d, t) for d, t, _ in devices.calls]
-    assert tools[0] == ("a", "file_checksum") and tools[1] == ("b", "upload_begin") and tools[-1] == ("b", "upload_commit")
-    assert {t for d, t in tools if d == "a"} == {"file_checksum", "read_file_bytes"}  # the source is only read
+    assert tools[:3] == [("a", "get_file_info"), ("a", "file_checksum"), ("b", "upload_begin")]
+    assert tools[-1] == ("b", "upload_commit")
+    assert {t for d, t in tools if d == "a"} == {"get_file_info", "file_checksum", "read_file_bytes"}  # only read
     log = events()
     assert any(e["event"] == "copy_started" for e in log) and any(e["event"] == "copy_completed" and e["sha256"] == sha(data) for e in log)
     calls = [e for e in log if e.get("event") == "requested"]
@@ -426,3 +427,192 @@ def test_the_oauth_caller_follows_its_grant(tmp_path):
     assert asyncio.run(look()) is None
     current["token"] = token([SCOPE_READ], {"a": [SCOPE_READ]}, expires=int(time.time()) - 1)  # expired
     assert asyncio.run(look()) is None
+
+
+# ------------------------------------------------------------------ folders
+
+
+def make_tree(root: Path) -> dict[str, bytes]:
+    files = {
+        "a.txt": b"alpha",
+        "photos/one.jpg": os.urandom(CHUNK * 2 + 5),
+        "photos/2026/two.jpg": os.urandom(3000),
+        "docs/report.pdf": os.urandom(CHUNK + 1),
+    }
+    for rel, data in files.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_bytes(data)
+    (root / "empty" / "inner").mkdir(parents=True)
+    return files
+
+
+def tree_of(root: Path) -> dict[str, bytes]:
+    return {
+        p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*")
+        if p.is_file() and not p.name.endswith(transfer.PART_SUFFIX)
+    }
+
+
+async def copy_dir(jobs, caller=None, source=None, wait=60, **kw):
+    params = {"source_path": "work/tree", "destination_path": "work/copy", "recursive": True}
+    return await copy(jobs, caller=caller, source=source, wait=wait, **{**params, **kw})
+
+
+def test_a_folder_tree_crosses_devices_with_empty_folders(setup):
+    devices, jobs, events = setup
+    files = make_tree(devices.roots["a"] / "work" / "tree")
+    job = run(copy_dir(jobs))
+    out = job.public()
+    assert job.state == "completed", job.error
+    assert out["kind"] == "directory" and out["files"] == {"total": 4, "done": 4, "skipped": 0, "failed": 0}
+    assert out["bytes_done"] == out["size"] == sum(len(d) for d in files.values())
+    dest = devices.roots["b"] / "work" / "copy"
+    assert tree_of(dest) == files and (dest / "empty" / "inner").is_dir()
+    done = next(e for e in events() if e["event"] == "copy_completed")
+    assert done["files"] == 4 and done["files_done"] == 4
+
+
+def test_a_folder_needs_recursive(setup):
+    devices, jobs, _ = setup
+    make_tree(devices.roots["a"] / "work" / "tree")
+    job = run(copy_dir(jobs, recursive=False))
+    assert job.state == "failed" and "recursive=true" in job.error and job.resumable is False
+    assert not (devices.roots["b"] / "work" / "copy").exists()
+
+
+def test_existing_files_are_skipped_unless_overwrite(setup):
+    devices, jobs, _ = setup
+    files = make_tree(devices.roots["a"] / "work" / "tree")
+    dest = devices.roots["b"] / "work" / "copy"
+    (dest / "photos").mkdir(parents=True)
+    (dest / "photos" / "one.jpg").write_bytes(b"mine")
+    kept = run(copy_dir(jobs))
+    out = kept.public()
+    assert kept.state == "completed" and out["files"]["skipped"] == 1 and out["files"]["done"] == 3
+    assert out["percent"] == 100.0 and out["bytes_done"] == out["size"]  # skipped files are not counted
+    assert out["problems"] == [{"path": "photos/one.jpg", "state": "skipped", "error": "already exists"}]
+    assert (dest / "photos" / "one.jpg").read_bytes() == b"mine"
+    replaced = run(copy_dir(jobs, overwrite=True))
+    assert replaced.state == "completed" and tree_of(dest) == files
+
+
+def test_a_file_the_destination_refuses_is_reported_and_the_rest_are_copied(setup):
+    devices, jobs, _ = setup
+    tree = devices.roots["a"] / "work" / "tree"
+    files = make_tree(tree)
+    original = devices.call
+
+    async def call(device, tool, args):  # b refuses one file
+        if device == "b" and tool == "upload_begin" and args["path"].endswith("report.pdf"):
+            from contextbridge.computer.policy import PolicyViolation
+
+            raise PolicyViolation("work/copy/docs/report.pdf matches a denied path pattern.")
+        return await original(device, tool, args)
+
+    devices.call = call
+    job = run(copy_dir(jobs))
+    out = job.public()
+    assert job.state == "failed" and out["files"]["failed"] == 1 and out["files"]["done"] == 3 and job.resumable
+    assert out["problems"][0]["path"] == "docs/report.pdf" and "denied" in out["problems"][0]["error"]
+    dest = devices.roots["b"] / "work" / "copy"
+    assert not (dest / "docs" / "report.pdf").exists() and (dest / "photos" / "2026" / "two.jpg").exists()
+    devices.call = original  # the refusal is lifted: resuming copies just that file
+    before = len(devices.calls)
+
+    async def again():
+        return await jobs.wait(jobs.resume(caller_of(), source_of(caller_of()), job.job_id), 60)
+
+    resumed = run(again())
+    assert resumed.state == "completed" and (dest / "docs" / "report.pdf").read_bytes() == files["docs/report.pdf"]
+    begun = [args["path"] for d, t, args in devices.calls[before:] if t == "upload_begin"]
+    assert len(begun) == 1 and begun[0].endswith("report.pdf")
+
+
+def test_a_folder_copy_resumes_after_the_destination_goes_offline(setup):
+    devices, jobs, _ = setup
+    files = make_tree(devices.roots["a"] / "work" / "tree")
+    devices.fail_after["b"] = 12  # b drops part-way through
+
+    async def scenario():
+        job = await copy_dir(jobs)
+        stopped = job.public()
+        devices.offline.clear()
+        before = len(devices.calls)
+        resumed = await jobs.wait(jobs.resume(caller_of(), source_of(caller_of()), job.job_id), 60)
+        return stopped, resumed, devices.calls[before:]
+
+    stopped, resumed, later = run(scenario())
+    assert stopped["state"] == "failed" and stopped["resumable"] is True and stopped["files"]["done"] < 4
+    assert resumed.state == "completed" and tree_of(devices.roots["b"] / "work" / "copy") == files
+    done_before = stopped["files"]["done"]
+    begun_again = [a["path"] for d, t, a in later if t == "upload_begin"]
+    assert len(begun_again) <= 4 - done_before  # finished files are not copied again
+    assert not any(t == "list_directory" for _, t, _ in later)  # nor is the folder listed again
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+def test_symlinks_are_not_followed_or_copied(setup, tmp_path):
+    devices, jobs, _ = setup
+    tree = devices.roots["a"] / "work" / "tree"
+    make_tree(tree)
+    (tmp_path / "secret.txt").write_text("outside a's roots", encoding="utf-8")
+    (tree / "link.txt").symlink_to(tmp_path / "secret.txt")
+    (tree / "loop").symlink_to(tree, target_is_directory=True)
+    job = run(copy_dir(jobs))
+    out = job.public()
+    assert job.state == "completed" and out["files"]["skipped"] >= 1
+    dest = devices.roots["b"] / "work" / "copy"
+    assert not (dest / "link.txt").exists() and not (dest / "loop").exists()
+    assert all("outside" not in d.decode(errors="ignore") for d in tree_of(dest).values())
+
+
+def test_a_folder_cannot_be_copied_into_itself(setup):
+    devices, jobs, _ = setup
+    make_tree(devices.roots["a"] / "work" / "tree")
+    job = run(copy_dir(jobs, destination_device="a", destination_path="work/tree/inside"))
+    assert job.state == "failed" and "into itself" in job.error
+    assert not any((devices.roots["a"] / "work" / "tree" / "inside").glob("**/*.jpg"))
+
+
+def test_cancelling_a_folder_copy_keeps_finished_files_and_removes_the_partial_one(setup):
+    devices, jobs, _ = setup
+    tree = devices.roots["a"] / "work" / "tree"
+    for n in range(6):
+        (tree / f"f{n}.bin").parent.mkdir(parents=True, exist_ok=True)
+        (tree / f"f{n}.bin").write_bytes(os.urandom(CHUNK * 4))
+    original = devices.call
+
+    async def slow(device, tool, args):
+        await asyncio.sleep(0.005)
+        return await original(device, tool, args)
+
+    devices.call = slow
+
+    async def scenario():
+        caller = caller_of()
+        job = jobs.start(caller, source_of(caller), source_device="a", source_path="work/tree",
+                         destination_device="b", destination_path="work/copy", recursive=True)
+        while job._count("done") < 2:
+            await asyncio.sleep(0.01)
+        return await jobs.cancel(caller, job.job_id)
+
+    job = run(scenario())
+    dest = devices.roots["b"] / "work" / "copy"
+    assert job.state == "cancelled" and 2 <= job._count("done") < 6
+    assert len(list(dest.glob("f*.bin"))) == job._count("done") and parts(dest) == []
+
+
+def test_large_folder_copies_use_bounded_memory(setup):
+    devices, jobs, _ = setup
+    tree = devices.roots["a"] / "work" / "tree"
+    for n in range(8):
+        (tree / f"d{n % 3}").mkdir(parents=True, exist_ok=True)
+        (tree / f"d{n % 3}" / f"f{n}.bin").write_bytes(os.urandom(2 * 1024 * 1024))
+    tracemalloc.start()
+    try:
+        job = run(copy_dir(jobs, wait=120))
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert job.state == "completed" and job.public()["files"]["done"] == 8
+    assert peak < 6 * 1024 * 1024, peak

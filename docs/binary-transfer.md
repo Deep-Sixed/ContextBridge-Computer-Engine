@@ -76,7 +76,7 @@ Devices only talk to their gateway, so a copy between two devices is a gateway j
 
 | Tool | Scope | What it does |
 |---|---|---|
-| `copy_file(source_path, destination_path, source_device, destination_device, overwrite?, wait_seconds?)` | read on the source, write on the destination | Starts a background copy and returns its progress after up to `wait_seconds` |
+| `copy_file(source_path, destination_path, source_device, destination_device, overwrite?, recursive?, wait_seconds?)` | read on the source, write on the destination | Starts a background copy of a file, or with `recursive=true` a folder, and returns its progress after up to `wait_seconds` |
 | `copy_status(job_id?, wait_seconds?)` | read | One job's state and progress (`bytes_done`, `percent`, `bytes_per_second`, `eta_seconds`), or your recent jobs |
 | `copy_cancel(job_id)` | write | Stops the copy and deletes the destination's staging file |
 | `copy_resume(job_id, wait_seconds?)` | read and write | Continues a stopped copy from the bytes the destination already has |
@@ -96,12 +96,38 @@ Devices only talk to their gateway, so a copy between two devices is a gateway j
 - **Audit.** `copy_started`, `copy_completed`, `copy_failed`, `copy_cancelled` and `copy_resumed` events,
   plus every underlying device call with the job id. No file contents.
 - **Limits.** Four copies run at once and the rest wait. Jobs live in the gateway's memory: a gateway
-  restart forgets them, and destination staging files then expire after 24 hours. Folders aren't copied
-  yet; directory transfers and synchronization will build on the same jobs.
+  restart forgets them, and destination staging files then expire after 24 hours.
+
+### Folders
+
+`copy_file(..., recursive=true)` copies a folder and everything in it. `destination_path` is the new
+folder; if it already exists, the copy goes into it.
+
+1. The gateway lists the source folder one level at a time with `list_directory`, so the device's
+   policy decides what is visible: hidden and denied entries are never listed. A folder holding more
+   entries than the device lists at once fails with a clear message instead of copying part of it. One
+   job copies at most 20,000 files and folders.
+2. It creates the same folder tree on the destination, empty folders included. Copying a folder into
+   itself is refused.
+3. It copies each file exactly as above, so each one is verified and placed atomically. The folder as a
+   whole is not atomic.
+
+- **Existing files** are skipped and reported unless `overwrite=true` replaces them.
+- **Per-file failures** (a file the destination's policy refuses, a source file that changes mid-copy)
+  are recorded, the other files carry on, and the job ends `failed` and resumable.
+- **A device going offline or a revoked credential** stops the whole job. Resuming retries only the
+  files that did not finish and continues the one in progress. Finished files aren't copied again, and
+  the folder isn't listed again.
+- **Symlinks** are neither followed nor copied; they are reported as skipped.
+- **Cancel** removes the partial copy of the file in progress. Files already copied stay.
+- **Progress** reports `files` (total, done, skipped, failed), the `current` file, and up to 20
+  `problems`.
+
+Incremental synchronization and conflict handling are planned on top of these jobs.
 
 The copy tools are listed only when the caller can read from some device that offers downloads and write
 to some device that offers uploads.
 
-In the dashboard, select files and choose **Copy selected to…**. Then pick the destination device and
+In the dashboard, select files or folders and choose **Copy selected to…**. Then pick the destination device and
 folder, and tick **Replace files with the same name** if needed. **Transfers** shows progress (refreshing
 while copies run), with Cancel and Resume.

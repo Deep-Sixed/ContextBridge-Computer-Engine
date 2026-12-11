@@ -852,20 +852,24 @@ def create_computer_server(
         source_device: str = LOCAL_DEVICE,
         destination_device: str = LOCAL_DEVICE,
         overwrite: bool = False,
+        recursive: bool = False,
         wait_seconds: float = 20,
     ) -> dict[str, Any]:
-        """Copy a file of any type from one device to another (or within one device). The gateway
-        streams it in chunks and the destination places it only after its SHA-256 matches the
-        source's. Needs read on source_device and write on destination_device. An existing
-        destination file is replaced only with overwrite=true. Returns the job's state and progress
-        (bytes_done of size) after up to wait_seconds; a larger copy keeps running: follow it with
-        copy_status, stop it with copy_cancel, and continue one that failed with copy_resume."""
+        """Copy a file of any type, or with recursive=true a folder and everything in it, from one
+        device to another (or within one device). The gateway streams each file in chunks and the
+        destination places it only after its SHA-256 matches the source's. Needs read on
+        source_device and write on destination_device. For a folder, destination_path is the new
+        folder; files already there are skipped (listed in problems) unless overwrite=true replaces
+        them. Returns the job's state and progress (bytes_done of size, and files for a folder) after
+        up to wait_seconds; a larger copy keeps running: follow it with copy_status, stop it with
+        copy_cancel, and continue one that failed with copy_resume."""
         current, source = copy_caller()
         mark_started(source_device=source_device, destination_device=destination_device)
         try:
             job = copies.start(
                 current, source, source_device=source_device, source_path=source_path,
                 destination_device=destination_device, destination_path=destination_path, overwrite=overwrite,
+                recursive=recursive,
             )
         except CopyError as exc:
             raise ToolError(str(exc)) from exc
@@ -873,10 +877,11 @@ def create_computer_server(
 
     @server.tool(annotations=_READ_ONLY)
     async def copy_status(job_id: str | None = None, wait_seconds: float = 0) -> dict[str, Any]:
-        """Progress of a copy_file job: state (queued, running, verifying, completed, failed,
-        cancelled), bytes_done of size, percent, bytes_per_second, eta_seconds and any error. When
-        resumable is true, copy_resume continues it. Without job_id, lists your recent copies.
-        wait_seconds waits for the job to finish first."""
+        """Progress of a copy_file job: state (queued, scanning, running, verifying, completed,
+        failed, cancelled), bytes_done of size, percent, bytes_per_second, eta_seconds and any error;
+        for a folder also files (total, done, skipped, failed), current and problems. When resumable
+        is true, copy_resume continues it. Without job_id, lists your recent copies. wait_seconds
+        waits for the job to finish first."""
         current, _ = copy_caller()
         mark_started()
         if job_id is None:
@@ -902,7 +907,8 @@ def create_computer_server(
     async def copy_resume(job_id: str, wait_seconds: float = 20) -> dict[str, Any]:
         """Continue a copy_file job that failed (a device went offline, a credential expired) from
         the bytes the destination already has. If the source file changed meanwhile, the copy
-        starts over with the new version (restarted is then true)."""
+        starts over with the new version (restarted is then true). For a folder, files that failed
+        are tried again and finished ones are kept."""
         current, source = copy_caller()
         mark_started()
         try:
