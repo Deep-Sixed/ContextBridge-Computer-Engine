@@ -316,6 +316,52 @@ _LOG_NAME_ITEM = re.compile(r"^[A-Za-z0-9][A-Za-z0-9:_.@-]{0,127}$")
 
 
 @dataclass(frozen=True)
+class CrashPolicy:
+    """``diagnostics.crash`` (docs/phase-1-crash-diagnostics-addendum.md). Off by default.
+
+    Milestone 1.7a implements ``enabled`` (the four record-reading tools). The dump-analysis settings
+    (``dump_analysis``, ``allow_full_memory_dumps``, ``symbol_sources``) belong to ``analyze_crash_dump``
+    and are refused until it exists, rather than accepted and ignored. ``allow_external_upload`` is
+    reserved and may only be false.
+    """
+
+    enabled: bool = False
+
+
+_CRASH_SETTINGS = ("enabled", "dump_analysis", "allow_full_memory_dumps", "allow_external_upload", "symbol_sources")
+
+
+def _load_crash(cfg: dict[str, Any]) -> CrashPolicy:
+    diagnostics = cfg.get("diagnostics") or {}
+    if not isinstance(diagnostics, dict):
+        raise PolicyError("diagnostics must be a mapping")
+    unknown = sorted(set(diagnostics) - {"crash"})
+    if unknown:
+        raise PolicyError(f"diagnostics: unknown setting(s) {', '.join(unknown)}")
+    section = diagnostics.get("crash") or {}
+    if not isinstance(section, dict):
+        raise PolicyError("diagnostics.crash must be a mapping")
+    unknown = sorted(set(section) - set(_CRASH_SETTINGS))
+    if unknown:
+        raise PolicyError(f"diagnostics.crash: unknown setting(s) {', '.join(unknown)}")
+    for flag in ("enabled", "dump_analysis", "allow_full_memory_dumps", "allow_external_upload"):
+        if flag in section and not isinstance(section[flag], bool):
+            raise PolicyError(f"diagnostics.crash.{flag} must be true or false")
+    if section.get("allow_external_upload", False):
+        raise PolicyError("diagnostics.crash.allow_external_upload must be false: crash dumps are never uploaded")
+    if section.get("dump_analysis") and not section.get("enabled"):
+        raise PolicyError("diagnostics.crash.dump_analysis needs diagnostics.crash.enabled")
+    for later in ("dump_analysis", "allow_full_memory_dumps"):
+        if section.get(later):
+            raise PolicyError(f"diagnostics.crash.{later} is not supported yet (crash-dump analysis is milestone 1.7b)")
+    if section.get("symbol_sources"):
+        raise PolicyError("diagnostics.crash.symbol_sources is not supported yet (crash-dump analysis is milestone 1.7b)")
+    if "symbol_sources" in section and section["symbol_sources"] not in (None, []):
+        raise PolicyError("diagnostics.crash.symbol_sources must be a list")
+    return CrashPolicy(enabled=section.get("enabled", False) is True)
+
+
+@dataclass(frozen=True)
 class LogPolicy:
     """``admin.logs``: whether logs may be read, and the security log. Everything is off by default."""
 
@@ -375,6 +421,8 @@ class ComputerPolicy:
     services: ServicePolicy = ServicePolicy()
     # admin.logs: read_logs (milestone 1.3); off unless configured.
     logs: LogPolicy = LogPolicy()
+    # diagnostics.crash: crash and reliability diagnostics (milestone 1.7); off unless configured.
+    crash: CrashPolicy = CrashPolicy()
     # admin.registry: read_registry, write_registry (milestone 1.4, Windows); off unless configured.
     registry: RegistryPolicy = RegistryPolicy()
     # admin.scheduled_tasks: off, read (list_scheduled_tasks) or manage (also create/delete, Windows; milestone 1.5).
@@ -597,6 +645,7 @@ class ComputerPolicy:
                 "control": list(self.services.control),
                 "configure": self.services.configure,
             },
+            "crash_diagnostics": self.crash.enabled,
         }
 
 
@@ -745,6 +794,7 @@ def load_policy(
         raise PolicyError("filesystem, commands, processes, admin, and direct_transfers must be mappings")
     services = _load_services(admin_cfg, windows)
     logs = _load_logs(admin_cfg)
+    crash = _load_crash(cfg)
     registry = _load_registry(admin_cfg)
     scheduled_tasks = admin_cfg.get("scheduled_tasks", "off")
     if scheduled_tasks is False:
@@ -846,6 +896,7 @@ def load_policy(
         hardware_control=hardware_cfg.get("control", False) is True,
         services=services,
         logs=logs,
+        crash=crash,
         registry=registry,
         scheduled_tasks=scheduled_tasks,
         windows=windows,

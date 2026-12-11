@@ -16,7 +16,7 @@ from typing import Any
 
 from defusedxml import ElementTree
 
-from .logs import Deadline, LogCancelled, LogError, LogOperatingSystemDenied
+from .logs import Deadline, LogCancelled, LogError, LogOperatingSystemDenied, event_data
 
 _wevtapi = ctypes.WinDLL("wevtapi", use_last_error=True)
 
@@ -111,7 +111,7 @@ def _fields(xml: str) -> dict[str, Any]:
     provider = system.find(f"{_NS}Provider")
     if provider is not None:
         out["provider"] = provider.get("Name")
-    for tag, key in (("EventID", "event_id"), ("Level", "level")):
+    for tag, key in (("EventID", "event_id"), ("Level", "level"), ("EventRecordID", "record_id")):
         node = system.find(f"{_NS}{tag}")
         if node is not None and node.text and node.text.strip().isdigit():
             out[key] = int(node.text.strip())
@@ -124,8 +124,14 @@ def _fields(xml: str) -> dict[str, Any]:
     return out
 
 
-def query(channel: str, xpath: str, deadline: Deadline) -> Iterator[dict[str, Any]]:
-    """Events of ``channel`` matching ``xpath``, newest first, until the caller stops or they run out."""
+def query(
+    channel: str, xpath: str, deadline: Deadline, *, data: tuple[str, ...] = ()
+) -> Iterator[dict[str, Any]]:
+    """Events of ``channel`` matching ``xpath``, newest first, until the caller stops or they run out.
+
+    ``data`` names the ``EventData`` values the caller needs (a bug-check code, say); they are returned
+    under ``data`` and every other insertion string stays out. Empty, as for ``read_logs``, adds nothing.
+    """
     results = _wevtapi.EvtQuery(None, channel, xpath, EvtQueryChannelPath | EvtQueryReverseDirection)
     if not results:
         code = ctypes.get_last_error()
@@ -160,7 +166,10 @@ def query(channel: str, xpath: str, deadline: Deadline) -> Iterator[dict[str, An
             handles = [events[i] for i in range(returned.value)]
             try:
                 for index, event in enumerate(handles):
-                    fields = _fields(_render_xml(event))
+                    xml = _render_xml(event)
+                    fields = _fields(xml)
+                    if data:
+                        fields["data"] = event_data(xml, data)
                     provider = fields.get("provider")
                     if provider and provider not in publishers:
                         publishers[provider] = _wevtapi.EvtOpenPublisherMetadata(None, provider, None, 0, 0)

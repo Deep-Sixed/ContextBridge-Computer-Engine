@@ -4,6 +4,8 @@ Status: **proposed, revision 2** (review questions resolved). This addendum to [
 
 Every principle of the phase 1 design applies here unchanged: required scopes combine with AND, nothing is gained by default, no shell, no elevation, and anything unknown fails closed.
 
+**Implementation (milestone 1.7a).** `get_reboot_history`, `list_system_crashes`, `get_crash_details` and `get_system_reliability` are implemented in `computer/crashes.py`, behind `diagnostics.crash.enabled`. `analyze_crash_dump`, the `diagnostics:crash` scope and the dump-analysis settings are milestone 1.7b; until then those settings are refused at load time. Corrected machine checks are hardware records, not crashes; a crash record of type `mce` is a fatal machine check.
+
 ## Goal
 
 Let an AI client find out why a computer crashed, hung or rebooted unexpectedly, on Windows (bug checks / BSODs, hardware errors, unexpected shutdowns) and on Linux (kernel panics, oopses, machine-check errors), without granting `computer:execute` and without moving memory contents off the machine.

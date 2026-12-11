@@ -135,6 +135,7 @@ def test_full_policy_surface(make_policy, audit):
         == expected | {"list_devices", "list_windows", "media_inventory"} | HARDWARE_CONTROL_TOOLS | COPY_TOOLS
         | SERVICE_TOOLS | {"read_logs", "read_registry", "write_registry"}
         | {"list_scheduled_tasks", "create_scheduled_task", "delete_scheduled_task"}
+        | {"get_reboot_history", "list_system_crashes", "get_crash_details", "get_system_reliability"}
         == SERVER_TOOLS
     )
     assert DIRECT_TOOLS <= set(TOOL_SCOPES) and not DIRECT_TOOLS & SERVER_TOOLS

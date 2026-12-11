@@ -82,6 +82,10 @@ NOT_EXERCISED = {
                      "set_service_start_type")
     },
     "read_logs": "reads system and security logs; the device policies leave admin.logs off",
+    **{
+        name: "crash diagnostics; the device policies leave diagnostics.crash off"
+        for name in ("get_reboot_history", "list_system_crashes", "get_crash_details", "get_system_reliability")
+    },
     "read_registry": "Windows only; the device policies leave admin.registry off",
     "write_registry": "Windows only; the device policies leave admin.registry off",
     "list_scheduled_tasks": "the device policies leave admin.scheduled_tasks off",

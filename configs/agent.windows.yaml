@@ -79,6 +79,13 @@ hardware:
 #     write_paths: []
 #   scheduled_tasks: read          # off | read | manage (create/delete in \ContextBridge\; admin:write + computer:execute)
 
+# Crash and reliability diagnostics (get_reboot_history, list_system_crashes, get_crash_details,
+# get_system_reliability). Off unless set; see "Crash diagnostics" in the README. Reboot history needs
+# computer:read; the other three need logs:read in `scopes` above. Dumps are listed, never opened.
+# diagnostics:
+#   crash:
+#     enabled: true
+
 # MCP servers this machine runs and offers through the gateway (see "MCP servers on a device" in the README).
 # Only this file can add one; each tool needs `scope` in both the caller's token and this device's grant.
 # mcp_servers:

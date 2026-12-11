@@ -18,6 +18,7 @@ from pydantic import ValidationError, validate_call
 
 from . import (
     commands,
+    crashes,
     desktop,
     documents,
     files,
@@ -72,6 +73,10 @@ SERVICE_CONFIGURE_TOOL = "set_service_start_type"
 SERVICE_CONTROL_TOOLS = SERVICE_START_TOOLS | {SERVICE_STOP_TOOL}
 SERVICE_TOOLS = SERVICE_READ_TOOLS | SERVICE_CONTROL_TOOLS | {SERVICE_CONFIGURE_TOOL}
 LOG_TOOL = "read_logs"
+# Crash and reliability diagnostics (milestone 1.7a): reboot history under computer:read, the rest logs:read.
+REBOOT_HISTORY_TOOL = "get_reboot_history"
+CRASH_LOG_TOOLS = frozenset({"list_system_crashes", "get_crash_details", "get_system_reliability"})
+CRASH_TOOLS = CRASH_LOG_TOOLS | {REBOOT_HISTORY_TOOL}
 REGISTRY_READ_TOOL = "read_registry"
 REGISTRY_WRITE_TOOL = "write_registry"
 REGISTRY_TOOLS = frozenset({REGISTRY_READ_TOOL, REGISTRY_WRITE_TOOL})
@@ -81,7 +86,7 @@ TASK_TOOLS = TASK_WRITE_TOOLS | {TASK_READ_TOOL}
 ENGINE_TOOLS = (
     READ_TOOLS | WRITE_TOOLS | COMMAND_TOOLS | DESKTOP_TOOLS | MEDIA_TOOLS
     | HARDWARE_READ_TOOLS | HARDWARE_CONTROL_TOOLS | DOCUMENT_READ_TOOLS | DOCUMENT_WRITE_TOOLS
-    | SERVICE_TOOLS | {LOG_TOOL} | REGISTRY_TOOLS | TASK_TOOLS
+    | SERVICE_TOOLS | {LOG_TOOL} | REGISTRY_TOOLS | TASK_TOOLS | CRASH_TOOLS
     | {PROCESS_LIST_TOOL, PROCESS_KILL_TOOL, DELETE_TOOL, TRASH_READ_TOOL, TRASH_RESTORE_TOOL} | DIRECT_TOOLS
 )
 # Names a federated tool may never take: every built-in tool, including the gateway's own.
@@ -153,6 +158,8 @@ def available_tools(policy: ComputerPolicy) -> frozenset[str]:
     names |= service_tools(policy)
     if policy.logs.read and logs.supported(policy):
         names.add(LOG_TOOL)
+    if policy.crash.enabled and crashes.supported(policy):
+        names |= CRASH_TOOLS
     if registry.supported(policy):
         if policy.registry.read:
             names.add(REGISTRY_READ_TOOL)
@@ -633,6 +640,26 @@ def _read_logs(
     return logs.read_logs(
         engine.policy, log, since=since, until=until, min_level=min_level, source=source, limit=limit,
     )
+
+
+@_handler("get_reboot_history")
+def _get_reboot_history(engine: Any, limit: int | None = None) -> dict[str, Any]:
+    return crashes.get_reboot_history(engine.policy, limit)
+
+
+@_handler("list_system_crashes")
+def _list_system_crashes(engine: Any, limit: int | None = None) -> dict[str, Any]:
+    return crashes.list_system_crashes(engine.policy, limit)
+
+
+@_handler("get_crash_details")
+def _get_crash_details(engine: Any, id: str) -> dict[str, Any]:  # noqa: A002 - the tool's argument name
+    return crashes.get_crash_details(engine.policy, id)
+
+
+@_handler("get_system_reliability")
+def _get_system_reliability(engine: Any, days: int | None = None) -> dict[str, Any]:
+    return crashes.get_system_reliability(engine.policy, days)
 
 
 @_handler("read_registry")

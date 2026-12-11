@@ -31,8 +31,10 @@ from .dispatch import (
     DOCUMENT_WRITE_TOOLS,
     HARDWARE_CONTROL_TOOLS,
     HARDWARE_READ_TOOLS,
+    CRASH_LOG_TOOLS,
     LOG_TOOL,
     MEDIA_TOOLS,
+    REBOOT_HISTORY_TOOL,
     REGISTRY_READ_TOOL,
     REGISTRY_WRITE_TOOL,
     TASK_READ_TOOL,
@@ -98,6 +100,10 @@ _BASE_SCOPE: dict[str, str] = {
     SERVICE_STOP_TOOL: SCOPE_ADMIN_WRITE,
     # read_logs needs logs:read; the security log also needs logs:security (ARGUMENT_SCOPES below).
     LOG_TOOL: SCOPE_LOGS_READ,
+    # Crash diagnostics (docs/phase-1-crash-diagnostics-addendum.md): boot times under computer:read;
+    # crash records come from logs, so logs:read.
+    REBOOT_HISTORY_TOOL: SCOPE_READ,
+    **{name: SCOPE_LOGS_READ for name in CRASH_LOG_TOOLS},
     REGISTRY_READ_TOOL: SCOPE_REGISTRY_READ,
     TASK_READ_TOOL: SCOPE_READ,
     **{name: SCOPE_READ for name in DIRECT_READ_TOOLS},

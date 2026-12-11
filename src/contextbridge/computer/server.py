@@ -1202,6 +1202,38 @@ def create_computer_server(
         cancelled (nothing was submitted); check with get_service."""
         return await run(device, "set_service_start_type", {"name": name, "start_type": start_type})
 
+    # ------------------------------------------------------------ crash diagnostics (milestone 1.7a)
+
+    @server.tool(annotations=_READ_ONLY)
+    async def get_reboot_history(limit: int | None = None, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """Boot and shutdown history, newest first: each boot's time, when it ended, how (clean,
+        unexpected, crash, power_loss, or running for the current boot) and its uptime. Never who or what
+        initiated a shutdown. limit up to 50 (default 20). Needs diagnostics.crash on the device."""
+        return await run(device, "get_reboot_history", {"limit": limit})
+
+    @server.tool(annotations=_READ_ONLY)
+    async def list_system_crashes(limit: int | None = None, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """List system crashes, newest first: Windows bug checks, and Linux kernel panics, oopses,
+        fatal machine checks and hangs, each with an id for get_crash_details. Also lists the crash dumps
+        that exist (id, kind, size, time) without opening them. Needs logs:read and diagnostics.crash."""
+        return await run(device, "list_system_crashes", {"limit": limit})
+
+    @server.tool(annotations=_READ_ONLY)
+    async def get_crash_details(id: str, device: str = LOCAL_DEVICE) -> dict[str, Any]:  # noqa: A002
+        """Details of one crash from list_system_crashes, from its event and log records: the bug-check
+        code and parameters or panic class, the faulting module and stack where the kernel log has them,
+        hardware errors logged around it, and findings, each marked confirmed, suspected or
+        insufficient_evidence. A module on the stack is only ever suspected. Needs logs:read."""
+        return await run(device, "get_crash_details", {"id": id})
+
+    @server.tool(annotations=_READ_ONLY)
+    async def get_system_reliability(days: int | None = None, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """Reliability over the last days (default 30, up to 90): crashes, unexpected shutdowns,
+        corrected and uncorrected hardware errors, and on Windows driver-load and update failures, on
+        Linux the units that failed in the previous boot. No device problem codes (see list_hardware).
+        Needs logs:read and diagnostics.crash."""
+        return await run(device, "get_system_reliability", {"days": days})
+
     # ------------------------------------------------------------ logs (milestone 1.3)
 
     @server.tool(annotations=_READ_ONLY)

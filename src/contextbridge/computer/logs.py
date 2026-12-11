@@ -455,6 +455,31 @@ def windows_xpath(query: Query) -> str:
     return "*" if not parts else "*[System[" + " and ".join(parts) + "]]"
 
 
+_EVENT_NS = "{http://schemas.microsoft.com/win/2004/08/events/event}"
+
+
+def event_data(xml: str, names: tuple[str, ...]) -> dict[str, str]:
+    """The named ``EventData`` values of one rendered event, and no others.
+
+    Only a caller-fixed allowlist of names is read (a bug-check code, say); every other insertion string
+    stays out, as does anything outside ``EventData``. An empty ``names`` returns nothing.
+    """
+    if not names:
+        return {}
+    from defusedxml import ElementTree
+
+    root = ElementTree.fromstring(xml)
+    out: dict[str, str] = {}
+    section = root.find(f"{_EVENT_NS}EventData")
+    if section is None:
+        return out
+    for node in section.findall(f"{_EVENT_NS}Data"):
+        name = node.get("Name")
+        if name in names and name not in out:
+            out[name] = (node.text or "").strip()[:512]
+    return out
+
+
 def windows_entry(fields: dict[str, Any]) -> dict[str, Any]:
     """The fixed fields shown for an event (from :mod:`._evt`), and nothing else."""
     out: dict[str, Any] = {}
