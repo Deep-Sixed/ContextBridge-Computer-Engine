@@ -84,6 +84,9 @@ NOT_EXERCISED = {
     "read_logs": "reads system and security logs; the device policies leave admin.logs off",
     "read_registry": "Windows only; the device policies leave admin.registry off",
     "write_registry": "Windows only; the device policies leave admin.registry off",
+    "list_scheduled_tasks": "the device policies leave admin.scheduled_tasks off",
+    "create_scheduled_task": "Windows only; the device policies leave admin.scheduled_tasks off",
+    "delete_scheduled_task": "Windows only; the device policies leave admin.scheduled_tasks off",
 }
 
 

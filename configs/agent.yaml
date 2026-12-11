@@ -65,6 +65,7 @@ hardware:
 #     read: true                   # system and application logs
 #     security: false              # true: the security log too
 #     max_entries: 200             # per call, at most 1000
+#   scheduled_tasks: read          # off | read: list_scheduled_tasks (systemd timers and cron)
 
 # MCP servers this machine runs and offers through the gateway (see "MCP servers on a device" in the README).
 # Only this file can add one; each tool needs `scope` in both the caller's token and this device's grant.

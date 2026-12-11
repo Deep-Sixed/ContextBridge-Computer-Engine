@@ -285,6 +285,20 @@ Writing needs `computer:execute` because a registry value can start a program (R
 - **Outcomes.** `write_registry` reports `completed`, or `indeterminate` when the Windows call had not returned by the deadline; check with `read_registry`. Data is never written to the audit log, only its size and hash and the key and value name.
 - **Privileges.** The agent does not elevate; a key its account cannot open is "Denied by the operating system".
 
+### Scheduled tasks
+
+`admin.scheduled_tasks` is `off` (the default), `read` or `manage` (Windows only):
+
+| Tool | Needs |
+|---|---|
+| `list_scheduled_tasks` | `read` or `manage`, and `computer:read` |
+| `create_scheduled_task`, `delete_scheduled_task` (Windows) | `manage`, `admin:write` and `computer:execute` |
+
+- **Listing.** Windows lists every Task Scheduler task the agent's account can see; Linux lists systemd timers (with the unit each starts), `/etc/crontab`, `/etc/cron.d` and the agent user's own crontab. Each action shows its executable and how many arguments it has, never the arguments. A cron command written in shell syntax (`&&`, `>`, `$VAR`...) has its executable withheld too.
+- **Creating** takes typed fields, never XML: a `name`, one `executable` with an `arguments` list, one `trigger` (`{"type": "once", "start": "2026-12-12T09:00:00Z"}`, `daily` with `every`, `weekly` with `days` and `every`, `logon`, or `idle`), an optional `working_directory`, and `time_limit_hours` (at most 72). The task is always `\ContextBridge\<name>`, runs as the agent's own account with `LeastPrivilege` and `InteractiveToken` logon (no stored password), and has one `Exec` action.
+- **Registered disabled, verified, then enabled.** The task is registered disabled, read back and checked against every rule and against what was asked; only then is it enabled and read back again. If anything fails it is deleted, and if that fails the error says it is present but disabled. `replace: true` disables the existing `\ContextBridge\` task first and restores it if the new one does not verify.
+- **Deleting** works only in `\ContextBridge\`. `schtasks.exe` is run from `%SystemRoot%\System32` with an argument list, never `/RU` or `/RP`.
+
 ### MCP servers on a device (federation)
 
 A device can also run other MCP servers, such as agent-desktop for desktop automation or Playwright MCP for a browser, and offer their tools through the same ContextBridge connection. ChatGPT or Claude then needs one connector, not one per server per machine.
