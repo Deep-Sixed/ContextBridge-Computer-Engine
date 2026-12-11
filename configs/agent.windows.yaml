@@ -77,6 +77,7 @@ hardware:
 #     read_paths: [HKCU\Software\MyApp]
 #     write: false
 #     write_paths: []
+#   scheduled_tasks: read          # off | read | manage (create/delete in \ContextBridge\; admin:write + computer:execute)
 
 # MCP servers this machine runs and offers through the gateway (see "MCP servers on a device" in the README).
 # Only this file can add one; each tool needs `scope` in both the caller's token and this device's grant.

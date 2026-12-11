@@ -16,7 +16,20 @@ from typing import Any
 
 from pydantic import ValidationError, validate_call
 
-from . import commands, desktop, documents, files, hardware, logs, media, registry, services, transfer, trash
+from . import (
+    commands,
+    desktop,
+    documents,
+    files,
+    hardware,
+    logs,
+    media,
+    registry,
+    services,
+    tasks,
+    transfer,
+    trash,
+)
 from .audit import digest_args, mark_started
 from .commands import ExitCallback, SessionManager
 from .federation import MAX_ARGUMENT_BYTES, FederatedTool, Federation, McpServerConfig
@@ -62,10 +75,13 @@ LOG_TOOL = "read_logs"
 REGISTRY_READ_TOOL = "read_registry"
 REGISTRY_WRITE_TOOL = "write_registry"
 REGISTRY_TOOLS = frozenset({REGISTRY_READ_TOOL, REGISTRY_WRITE_TOOL})
+TASK_READ_TOOL = "list_scheduled_tasks"
+TASK_WRITE_TOOLS = frozenset({"create_scheduled_task", "delete_scheduled_task"})
+TASK_TOOLS = TASK_WRITE_TOOLS | {TASK_READ_TOOL}
 ENGINE_TOOLS = (
     READ_TOOLS | WRITE_TOOLS | COMMAND_TOOLS | DESKTOP_TOOLS | MEDIA_TOOLS
     | HARDWARE_READ_TOOLS | HARDWARE_CONTROL_TOOLS | DOCUMENT_READ_TOOLS | DOCUMENT_WRITE_TOOLS
-    | SERVICE_TOOLS | {LOG_TOOL} | REGISTRY_TOOLS
+    | SERVICE_TOOLS | {LOG_TOOL} | REGISTRY_TOOLS | TASK_TOOLS
     | {PROCESS_LIST_TOOL, PROCESS_KILL_TOOL, DELETE_TOOL, TRASH_READ_TOOL, TRASH_RESTORE_TOOL} | DIRECT_TOOLS
 )
 # Names a federated tool may never take: every built-in tool, including the gateway's own.
@@ -93,7 +109,7 @@ def call_succeeded(tool: str, result: Any) -> bool:
     federated tools: no error result)."""
     if tool == "run_command" and isinstance(result, dict):
         return result.get("exit_code") == 0 and not result.get("timed_out")
-    if tool == REGISTRY_WRITE_TOOL and isinstance(result, dict):
+    if tool in TASK_WRITE_TOOLS | {REGISTRY_WRITE_TOOL} and isinstance(result, dict):
         return result.get("outcome") == "completed"
     if tool in SERVICE_CONTROL_TOOLS | {SERVICE_CONFIGURE_TOOL} and isinstance(result, dict):
         return result.get("outcome") == "completed" and result.get("succeeded") is True
@@ -142,6 +158,10 @@ def available_tools(policy: ComputerPolicy) -> frozenset[str]:
             names.add(REGISTRY_READ_TOOL)
         if policy.registry.write:
             names.add(REGISTRY_WRITE_TOOL)
+    if policy.scheduled_tasks in ("read", "manage") and tasks.supported(policy):
+        names.add(TASK_READ_TOOL)
+    if policy.scheduled_tasks == "manage" and tasks.manage_supported(policy):
+        names |= TASK_WRITE_TOOLS
     return frozenset(names)
 
 
@@ -626,6 +646,35 @@ def _write_registry(
     view: str = "64",
 ) -> dict[str, Any]:
     return registry.write_registry(engine.policy, key, value, data=data, type=type, delete=delete, view=view)
+
+
+@_handler("list_scheduled_tasks")
+def _list_scheduled_tasks(
+    engine: Any, filter: str | None = None, offset: int = 0, limit: int = tasks.DEFAULT_LIMIT
+) -> dict[str, Any]:
+    return tasks.list_scheduled_tasks(engine.policy, filter=filter, offset=offset, limit=limit)
+
+
+@_handler("create_scheduled_task")
+def _create_scheduled_task(
+    engine: Any,
+    name: str,
+    executable: str,
+    trigger: dict[str, Any],
+    arguments: list[str] | None = None,
+    working_directory: str | None = None,
+    time_limit_hours: int = tasks.MAX_HOURS,
+    replace: bool = False,
+) -> dict[str, Any]:
+    return tasks.create_scheduled_task(
+        engine.policy, name, executable, trigger, arguments=arguments, working_directory=working_directory,
+        time_limit_hours=time_limit_hours, replace=replace,
+    )
+
+
+@_handler("delete_scheduled_task")
+def _delete_scheduled_task(engine: Any, name: str) -> dict[str, Any]:
+    return tasks.delete_scheduled_task(engine.policy, name)
 
 
 if set(_HANDLERS) != ENGINE_TOOLS:
