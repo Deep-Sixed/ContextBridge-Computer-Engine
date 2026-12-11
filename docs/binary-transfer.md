@@ -159,11 +159,34 @@ Safety:
   `delete_extra` would otherwise delete the source.
 - Entries the destination's policy hides or denies are never listed, so they are never deleted. Neither
   are its `.contextbridge-trash` and upload staging files, or links.
-- The plan compares contents, not timestamps, so unchanged files are never sent again. Same-size files are
-  hashed on both sides, which reads them once each.
+- The plan compares contents, not timestamps alone, so unchanged files are never sent again.
 
-Incremental synchronization (remembering what was synced) and two-way conflict resolution are planned on
-top of this.
+### Incremental sync
+
+After each successful sync, the gateway records, per folder pair (devices and resolved folders), every file
+the sync left identical on both sides: the source's and the destination's size and modification time as
+their folders listed them, and the SHA-256. The record is a private JSON file (0600, in a 0700
+`sync-state` folder beside the device registry or OAuth state), written atomically. A gateway without a
+state folder keeps it in memory. The next sync of the same pair uses it:
+
+| Since the last sync | Plan |
+|---|---|
+| Neither side changed | `unchanged`, counted in `quick`. **Nothing is read** on either device |
+| Touched, but both sides still have the same bytes | `unchanged`, after one hash on each side; the record is refreshed |
+| Only the source changed | `changed`: the destination is updated, whatever the timestamps say |
+| Only the destination changed | `newer_kept`: an edit made there, kept unless `overwrite_newer=true` |
+| Both changed | `conflicts`: kept and reported, and it stays a conflict on later syncs until resolved, for example with `overwrite_newer=true` |
+| Deleted at the destination | `new`: copied again |
+| No record for the file | The full comparison: sizes, then SHA-256 on both sides; `newer_kept` falls back to timestamps |
+
+- `verify=true` ignores the record and compares every same-size file by SHA-256 (`hashed` counts them).
+- `incremental` in the result says whether a record was used.
+- Previews and failed syncs don't change the record. An unreadable record means a full comparison.
+- Change detection relies on each side's reported size and modification time, like rsync's quick check.
+  A tool that rewrites a file and then restores its old modification time and size goes unnoticed;
+  `verify=true` catches that.
+
+Two-way sync (copying in both directions and resolving conflicts) is planned on top of this record.
 
 The copy tools are listed only when the caller can read from some device that offers downloads and write
 to some device that offers uploads.

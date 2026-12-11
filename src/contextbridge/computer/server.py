@@ -126,6 +126,7 @@ from .scopes import (
     SCOPE_READ,
     SCOPE_WRITE,
 )
+from .sync_state import SyncStates
 from .transfer_owners import TransferOwners
 
 TOKEN_ENV = "CONTEXTBRIDGE_COMPUTER_TOKEN"
@@ -793,6 +794,7 @@ def build_router(
     hub: Any | None = None,
     federation: Federation | None = None,
     transfer_owners: str | Path | None = None,
+    sync_state: str | Path | None = None,
 ) -> DeviceRouter:
     """The devices one or more MCP servers share: ``local`` under ``policy`` (if any) plus the hub's agents.
 
@@ -810,7 +812,7 @@ def build_router(
 
     local = Engine(policy, on_exit=report_exit, federation=federation) if policy is not None else None
     router = DeviceRouter(local, hub, TransferOwners(transfer_owners))
-    router.copies = CopyJobs(router, audit)
+    router.copies = CopyJobs(router, audit, SyncStates(sync_state))
     return router
 
 
@@ -896,6 +898,7 @@ def create_computer_server(
         delete_extra: bool = False,
         overwrite_newer: bool = False,
         dry_run: bool = False,
+        verify: bool = False,
         wait_seconds: float = 20,
     ) -> dict[str, Any]:
         """Make a destination folder match a source folder, one way: copy files that are new or
@@ -903,7 +906,10 @@ def create_computer_server(
         recently at the destination are kept unless overwrite_newer=true. Files only at the
         destination are kept unless delete_extra=true deletes them (to the device's trash where it
         keeps one), and only after every copy succeeded. dry_run=true only returns the plan and the
-        changes it would make: run it first. Needs read on source_device, and read and write on
+        changes it would make: run it first. Syncs are incremental: the gateway remembers each pair's
+        last sync, so files unchanged on both sides since then are not read again, and a file changed
+        on both sides is reported as a conflict and kept (unless overwrite_newer=true); verify=true
+        compares every file by SHA-256 instead. Needs read on source_device, and read and write on
         destination_device. Returns the job (plan, files, problems); follow a long sync with
         copy_status, stop it with copy_cancel, continue one that failed with copy_resume."""
         current, source = copy_caller()
@@ -912,7 +918,7 @@ def create_computer_server(
             job = copies.start(
                 current, source, source_device=source_device, source_path=source_path,
                 destination_device=destination_device, destination_path=destination_path, mode="sync",
-                delete_extra=delete_extra, overwrite_newer=overwrite_newer, dry_run=dry_run,
+                delete_extra=delete_extra, overwrite_newer=overwrite_newer, dry_run=dry_run, verify=verify,
             )
         except CopyError as exc:
             raise ToolError(str(exc)) from exc
@@ -1737,6 +1743,7 @@ def main(argv: list[str] | None = None) -> None:
     router = build_router(
         policy, audit=audit, hub=hub, federation=federation,
         transfer_owners=state_home / "transfer-owners.json" if state_home is not None else None,
+        sync_state=state_home / "sync-state" if state_home is not None else None,
     )
     server = create_computer_server(None, audit=audit, router=router, name=name)
     remote_server = None

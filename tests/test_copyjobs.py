@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import os
+import stat
 import time
 import tracemalloc
 from pathlib import Path
@@ -662,6 +663,7 @@ def test_new_and_changed_files_are_found_by_size_and_checksum(setup):
     job = run(sync(jobs))
     assert job.state == "completed" and job.plan == {
         "new": 1, "changed": 2, "unchanged": 2, "newer_kept": 0, "conflicts": 0, "extra": 0, "extra_kept": 0,
+        "quick": 2, "hashed": 1,  # the untouched files were known from the last sync; a.txt kept its size
     }
     sent = uploads(devices)[before:]
     assert len(sent) == 3 and not any(p.endswith(("one.jpg", "two.jpg")) for p in sent)
@@ -679,7 +681,7 @@ def test_files_changed_at_the_destination_more_recently_are_kept(setup):
     kept = run(sync(jobs))
     assert kept.state == "completed" and kept.plan["newer_kept"] == 1 and theirs.read_bytes() == b"edited on b"
     problems = kept.public()["problems"]
-    assert problems == [{"path": "a.txt", "state": "skipped", "error": "changed at the destination more recently; not replaced"}]
+    assert problems == [{"path": "a.txt", "state": "skipped", "error": "changed at the destination since the last sync; not replaced"}]
     replaced = run(sync(jobs, overwrite_newer=True))
     assert replaced.state == "completed" and theirs.read_bytes() == b"alpha"
 
@@ -826,4 +828,167 @@ def test_a_sync_resumes_after_the_destination_goes_offline(setup):
     stopped, resumed, later = run(scenario())
     assert stopped["state"] == "failed" and stopped["resumable"] is True
     assert resumed.state == "completed" and tree_of(devices.roots["b"] / "work" / "mirror") == files
-    assert not any(t == "list_directory" for _, t, _ in later)  # the plan is kept, not made again
+    assert not any(d == "a" and t == "list_directory" for d, t, _ in later)  # the plan is kept, not made again
+
+
+# ------------------------------------------------------------------ incremental sync
+
+
+def checksums(devices, since: int = 0) -> int:
+    return sum(1 for _, t, _ in devices.calls[since:] if t == "file_checksum")
+
+
+def later(path: Path, seconds: int = 5) -> None:
+    stamp = time.time_ns() + seconds * 10**9
+    os.utime(path, ns=(stamp, stamp))
+
+
+def test_a_repeat_sync_reads_no_file_that_did_not_change(setup):
+    devices, jobs, _ = setup
+    make_tree(devices.roots["a"] / "work" / "tree")
+    first = run(sync(jobs))
+    assert first.public()["incremental"] is False
+    mark = len(devices.calls)
+    second = run(sync(jobs))
+    out = second.public()
+    assert out["incremental"] is True and second.plan["quick"] == 4 and second.plan["hashed"] == 0
+    assert checksums(devices, mark) == 0
+    assert not any(t == "upload_begin" for _, t, _ in devices.calls[mark:])
+
+
+def test_a_touched_file_with_the_same_bytes_is_checked_once_then_known_again(setup):
+    devices, jobs, _ = setup
+    tree = devices.roots["a"] / "work" / "tree"
+    make_tree(tree)
+    run(sync(jobs))
+    later(tree / "a.txt")  # touched, not changed
+    sent = len(uploads(devices))
+    touched = run(sync(jobs))
+    assert touched.plan["unchanged"] == 4 and touched.plan["hashed"] == 1 and len(uploads(devices)) == sent
+    mark = len(devices.calls)
+    again = run(sync(jobs))
+    assert again.plan["quick"] == 4 and checksums(devices, mark) == 0  # the record was refreshed
+
+
+def test_an_edit_at_the_destination_is_kept_even_with_an_older_timestamp(setup):
+    devices, jobs, _ = setup
+    make_tree(devices.roots["a"] / "work" / "tree")
+    run(sync(jobs))
+    theirs = devices.roots["b"] / "work" / "mirror" / "a.txt"
+    theirs.write_bytes(b"edited on b, longer")
+    old = time.time_ns() - 3600 * 10**9
+    os.utime(theirs, ns=(old, old))  # older than the source: a timestamp rule would overwrite it
+    kept = run(sync(jobs))
+    assert kept.plan["newer_kept"] == 1 and theirs.read_bytes() == b"edited on b, longer"
+    replaced = run(sync(jobs, overwrite_newer=True))
+    assert replaced.plan["changed"] == 1 and theirs.read_bytes() == b"alpha"
+
+
+def test_changes_on_both_sides_are_a_conflict_until_resolved(setup):
+    devices, jobs, _ = setup
+    tree = devices.roots["a"] / "work" / "tree"
+    make_tree(tree)
+    run(sync(jobs))
+    (tree / "a.txt").write_bytes(b"source edit")
+    later(tree / "a.txt")
+    theirs = devices.roots["b"] / "work" / "mirror" / "a.txt"
+    theirs.write_bytes(b"destination edit")
+    later(theirs, 7)
+    first = run(sync(jobs))
+    assert first.plan["conflicts"] == 1 and theirs.read_bytes() == b"destination edit"
+    assert {"path": "a.txt", "state": "skipped", "error": "changed on both sides since the last sync; not replaced"} in first.public()["problems"]
+    still = run(sync(jobs))
+    assert still.plan["conflicts"] == 1  # remembered: it stays a conflict until someone decides
+    resolved = run(sync(jobs, overwrite_newer=True))
+    assert resolved.plan["changed"] == 1 and theirs.read_bytes() == b"source edit"
+    calm = run(sync(jobs))
+    assert calm.plan["conflicts"] == 0 and calm.plan["quick"] == 4
+
+
+def test_a_change_at_the_source_only_is_copied_without_question(setup):
+    devices, jobs, _ = setup
+    tree = devices.roots["a"] / "work" / "tree"
+    make_tree(tree)
+    run(sync(jobs))
+    (tree / "a.txt").write_bytes(b"newer alpha text")
+    old = time.time_ns() - 3600 * 10**9
+    os.utime(tree / "a.txt", ns=(old, old))  # even with an older timestamp than the destination's copy
+    job = run(sync(jobs))
+    assert job.plan["changed"] == 1 and job.plan["newer_kept"] == 0
+    assert (devices.roots["b"] / "work" / "mirror" / "a.txt").read_bytes() == b"newer alpha text"
+
+
+def test_a_file_deleted_at_the_destination_is_copied_again(setup):
+    devices, jobs, _ = setup
+    make_tree(devices.roots["a"] / "work" / "tree")
+    run(sync(jobs))
+    (devices.roots["b"] / "work" / "mirror" / "a.txt").unlink()
+    job = run(sync(jobs))
+    assert job.plan["new"] == 1 and (devices.roots["b"] / "work" / "mirror" / "a.txt").read_bytes() == b"alpha"
+
+
+def test_verify_compares_every_file_and_ignores_the_record(setup):
+    devices, jobs, _ = setup
+    make_tree(devices.roots["a"] / "work" / "tree")
+    run(sync(jobs))
+    mark = len(devices.calls)
+    checked = run(sync(jobs, verify=True))
+    assert checked.public()["incremental"] is False and checked.plan["hashed"] == 4 and checked.plan["quick"] == 0
+    assert checksums(devices, mark) == 8  # both sides of every file
+
+
+def test_the_record_survives_a_gateway_restart_privately(tmp_path):
+    from contextbridge.computer.sync_state import SyncStates
+
+    devices = TwoDevices(tmp_path)
+    files = make_tree(devices.roots["a"] / "work" / "tree")
+    state = tmp_path / "gateway" / "sync-state"
+    audit = ComputerAuditLog(tmp_path / "audit.jsonl", echo=False)
+    run(sync(CopyJobs(devices, audit, SyncStates(state))))
+    records = list(state.glob("*.json"))
+    assert len(records) == 1
+    saved = json.loads(records[0].read_text())
+    assert set(saved["files"]) == set(files) and saved["destination"]["device"] == "b"
+    if os.name != "nt":
+        assert stat.S_IMODE(records[0].stat().st_mode) == 0o600 and stat.S_IMODE(state.stat().st_mode) == 0o700
+    mark = len(devices.calls)
+    restarted = run(sync(CopyJobs(devices, audit, SyncStates(state))))
+    assert restarted.public()["incremental"] is True and checksums(devices, mark) == 0
+
+
+def test_each_folder_pair_has_its_own_record_and_previews_and_failures_save_none(setup):
+    devices, jobs, _ = setup
+    make_tree(devices.roots["a"] / "work" / "tree")
+    run(sync(jobs, dry_run=True))
+    assert run(sync(jobs)).public()["incremental"] is False  # the preview remembered nothing
+    other = run(sync(jobs, destination_path="work/other"))
+    assert other.public()["incremental"] is False  # another destination, another record
+    original = devices.call
+
+    async def failing(device, tool, args):
+        if device == "b" and tool == "upload_begin":
+            from contextbridge.computer.policy import PolicyViolation
+
+            raise PolicyViolation("refused")
+        return await original(device, tool, args)
+
+    (devices.roots["a"] / "work" / "tree" / "fresh.txt").write_bytes(b"fresh")
+    devices.call = failing
+    failed = run(sync(jobs, destination_path="work/third"))
+    assert failed.state == "failed"
+    devices.call = original
+    assert run(sync(jobs, destination_path="work/third", dry_run=True)).public()["incremental"] is False
+
+
+def test_an_unreadable_record_means_a_full_comparison(tmp_path):
+    from contextbridge.computer.sync_state import SyncStates
+
+    devices = TwoDevices(tmp_path)
+    make_tree(devices.roots["a"] / "work" / "tree")
+    state = tmp_path / "sync-state"
+    audit = ComputerAuditLog(tmp_path / "audit.jsonl", echo=False)
+    run(sync(CopyJobs(devices, audit, SyncStates(state))))
+    for record in state.glob("*.json"):
+        record.write_text("{broken", encoding="utf-8")
+    job = run(sync(CopyJobs(devices, audit, SyncStates(state))))
+    assert job.state == "completed" and job.public()["incremental"] is False and job.plan["hashed"] == 4
