@@ -91,7 +91,8 @@ def test_files_page_starts_at_the_readable_roots_and_lists_a_folder(make_dash, w
     assert 'href="/devices/files"' in start.text and "Files</span>" in start.text  # in the sidebar
     assert "hermes" in start.text and 'title="hermes is offline"' in start.text  # offline: not a link
     assert folder.status_code == 200
-    assert "docs/</a>" in folder.text and "src/</a>" in folder.text and "work/</a>" in folder.text
+    sep = "\\" if os.name == "nt" else "/"  # folders are shown with the device's own separator
+    assert all(f"{name}{sep}</a>" in folder.text for name in ("docs", "src", "work"))
     # The device's policy hides denied entries; the page never sees them.
     rows = folder.text.split("Modified</span></div>")[1].split('<div class="foot">')[0]
     assert ".env" not in rows and ".ssh" not in rows
