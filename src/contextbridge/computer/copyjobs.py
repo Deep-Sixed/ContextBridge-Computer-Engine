@@ -54,6 +54,7 @@ from .audit import (
 from .authz import required_scopes
 from .policy import PolicyViolation
 from .scopes import SCOPE_READ, SCOPE_WRITE
+from .sync_state import SyncStates, signature
 
 COPY_TOOLS = ("copy_file", "copy_status", "copy_cancel", "copy_resume")
 MAX_RUNNING = 4
@@ -205,8 +206,15 @@ class CopyJob:
     delete_extra: bool = False
     overwrite_newer: bool = False
     dry_run: bool = False
+    verify: bool = False
     plan: dict[str, int] = field(default_factory=dict)
     planned: bool = False
+    incremental: bool = False  # the plan used the record of the last sync of this pair
+    sync_key: str | None = field(default=None, repr=False)
+    source_root: str = field(default="", repr=False)
+    source_signatures: dict[str, Any] = field(default_factory=dict, repr=False)
+    known: dict[str, Any] = field(default_factory=dict, repr=False)  # unchanged files: their SHA-256, if known
+    previous: dict[str, Any] = field(default_factory=dict, repr=False)
     kind: str = ""  # "file", "directory" or "sync", once the source has been looked at
     state: str = "queued"  # queued, scanning, running, verifying, completed, failed, cancelled
     items: list[FileItem] = field(default_factory=list, repr=False)
@@ -263,6 +271,7 @@ class CopyJob:
         if self.mode == "sync":
             out.update({
                 "delete_extra": self.delete_extra, "overwrite_newer": self.overwrite_newer, "dry_run": self.dry_run,
+                "verify": self.verify, "incremental": self.incremental,
                 "plan": dict(self.plan) if self.planned else None,
             })
             if self.dry_run and self.planned:
@@ -315,9 +324,10 @@ def _within(path: str, root: str) -> bool:
 class CopyJobs:
     """The gateway's device-to-device copy jobs."""
 
-    def __init__(self, router: Any, audit: ComputerAuditLog) -> None:
+    def __init__(self, router: Any, audit: ComputerAuditLog, sync_states: SyncStates | None = None) -> None:
         self.router = router
         self.audit = audit
+        self.sync_states = sync_states if sync_states is not None else SyncStates()
         self._jobs: dict[str, CopyJob] = {}
         self._slots: asyncio.Semaphore | None = None
 
@@ -357,6 +367,7 @@ class CopyJobs:
         delete_extra: bool = False,
         overwrite_newer: bool = False,
         dry_run: bool = False,
+        verify: bool = False,
     ) -> CopyJob:
         if mode not in ("copy", "sync"):
             raise CopyError("mode must be 'copy' or 'sync'.")
@@ -380,7 +391,7 @@ class CopyJobs:
             job_id=secrets.token_hex(8), client=caller.client, source_device=source_device, source_path=source_path,
             destination_device=destination_device, destination_path=destination_path, overwrite=bool(overwrite),
             recursive=bool(recursive) or mode == "sync", mode=mode, delete_extra=bool(delete_extra),
-            overwrite_newer=bool(overwrite_newer), dry_run=bool(dry_run), source=source,
+            overwrite_newer=bool(overwrite_newer), dry_run=bool(dry_run), verify=bool(verify), source=source,
         )
         self._jobs[job.job_id] = job
         _quiet(
@@ -627,17 +638,38 @@ class CopyJobs:
             if exc.kind == "unavailable" or "No such file" not in str(exc):
                 raise
             dst_info = None
+        previous: dict[str, Any] = {}
+        job.source_root = src_root
         if dst_info is not None:
             if dst_info.get("type") != "directory":
                 raise CallFailed(f"{job.destination_path} exists and is not a folder.", "denied")
             dst_root = str(dst_info.get("path", ""))
+            job.sync_key = SyncStates.key(job.source_device, src_root, job.destination_device, dst_root)
+            if not job.verify:
+                previous = self.sync_states.load(job.sync_key)
             if job.source_device == job.destination_device and (
                 _within(dst_root, src_root) or _within(src_root, dst_root)
             ):
                 raise CallFailed("The source and destination folders overlap; sync needs two separate folders.", "denied")
             _, dst_files, dst_dirs, dst_others = await self._walk(job, job.destination_device, job.destination_path)
-        counts = dict.fromkeys(("new", "changed", "unchanged", "newer_kept", "conflicts", "extra", "extra_kept"), 0)
+        counts = dict.fromkeys(
+            ("new", "changed", "unchanged", "newer_kept", "conflicts", "extra", "extra_kept", "quick", "hashed"), 0,
+        )
         items: list[FileItem] = []
+        job.previous, job.incremental = previous, bool(previous)
+        job.source_signatures = {"/".join(parts): list(signature(rec)) for parts, rec in src_files.items()}
+        job.known = {}
+
+        async def same_contents(rec: dict[str, Any], there: dict[str, Any], rel: str) -> bool:
+            if rec["size"] != there["size"]:
+                return False
+            counts["hashed"] += 1
+            a = await self._call(job, job.source_device, "file_checksum", {"path": rec["path"]})
+            b = await self._call(job, job.destination_device, "file_checksum", {"path": there["path"]})
+            if a["sha256"] == b["sha256"]:
+                job.known[rel] = a["sha256"]
+                return True
+            return False
 
         def dest(parts: tuple[str, ...]) -> str:
             return _join(job.destination_path, list(parts))
@@ -654,12 +686,31 @@ class CopyJobs:
                 items.append(FileItem(rec["path"], dest(parts), shown, size=rec["size"], action="copy"))
                 continue
             there = dst_files[parts]
-            same = rec["size"] == there["size"]
-            if same:  # equal sizes: compare contents
-                a = await self._call(job, job.source_device, "file_checksum", {"path": rec["path"]})
-                b = await self._call(job, job.destination_device, "file_checksum", {"path": there["path"]})
-                same = a["sha256"] == b["sha256"]
-            if same:
+            last = previous.get(shown)
+            if last is not None:  # incremental: what changed since the last sync, side by side
+                src_moved = list(signature(rec)) != list(last["src"])
+                dst_moved = list(signature(there)) != list(last["dst"])
+                if not src_moved and not dst_moved:
+                    counts["unchanged"] += 1
+                    counts["quick"] += 1
+                    job.known[shown] = last.get("sha256")
+                    continue
+                if await same_contents(rec, there, shown):  # touched, but the same bytes on both sides
+                    counts["unchanged"] += 1
+                    continue
+                if dst_moved and not job.overwrite_newer:
+                    if src_moved:
+                        counts["conflicts"] += 1
+                        reason = "changed on both sides since the last sync; not replaced"
+                    else:
+                        counts["newer_kept"] += 1
+                        reason = "changed at the destination since the last sync; not replaced"
+                    items.append(FileItem(rec["path"], dest(parts), shown, state="skipped", error=reason))
+                    continue
+                counts["changed"] += 1
+                items.append(FileItem(rec["path"], dest(parts), shown, size=rec["size"], action="update"))
+                continue
+            if await same_contents(rec, there, shown):
                 counts["unchanged"] += 1
                 continue
             newer = str(there.get("modified") or "") > str(rec.get("modified") or "")
@@ -733,6 +784,8 @@ class CopyJobs:
                         raise
                     item.state, item.error = "failed", str(exc)
         failed = job._count("failed")
+        if not failed:
+            await self._remember(job)
         if failed:
             job.resumable = True
             waiting = any(i.action == "delete" and i.state == "pending" for i in job.items)
@@ -741,6 +794,30 @@ class CopyJobs:
         else:
             job.resumable = False
             self._finish(job, "completed")
+
+    async def _remember(self, job: CopyJob) -> None:
+        """Record what this sync left identical on both sides, for the next sync of the same pair."""
+        dst_root, dst_files, _, _ = await self._walk(job, job.destination_device, job.destination_path)
+        key = SyncStates.key(job.source_device, job.source_root, job.destination_device, dst_root)
+        landed = {"/".join(parts): rec for parts, rec in dst_files.items()}
+        copied = {i.rel: i.sha256 for i in job.items if i.state == "done" and i.action in ("copy", "update")}
+        kept = {i.rel for i in job.items if i.state == "skipped"}
+        files: dict[str, Any] = {}
+        for rel, src_sig in job.source_signatures.items():
+            if rel in kept:
+                if rel in job.previous:  # a conflict stays a conflict until it is resolved
+                    files[rel] = job.previous[rel]
+                continue
+            there = landed.get(rel)
+            if there is None or (rel not in copied and rel not in job.known):
+                continue
+            sha = copied.get(rel) or job.known.get(rel)
+            files[rel] = {"src": src_sig, "dst": list(signature(there)), "sha256": sha}
+        meta = {
+            "source": {"device": job.source_device, "path": job.source_root},
+            "destination": {"device": job.destination_device, "path": dst_root},
+        }
+        self.sync_states.save(key, meta, files)
 
     async def _make_folders(self, job: CopyJob) -> None:
         made = await self._call(job, job.destination_device, "create_directory", {"path": job.folders[0]})

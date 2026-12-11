@@ -302,6 +302,9 @@ async def exercise_copies(client, used: dict[str, set[str]]) -> None:
     assert preview["plan"]["unchanged"] > 3 and preview["plan"]["changed"] == 0
     synced = await call("sync_folders", **sync)
     assert synced["state"] == "completed" and synced["files"]["failed"] == 0, synced
+    again = await call("sync_folders", **sync)  # incremental: nothing changed, nothing re-read
+    assert again["incremental"] is True and again["plan"]["quick"] == again["plan"]["unchanged"] > 3, again
+    assert again["plan"]["hashed"] == 0 and again["plan"]["new"] == again["plan"]["changed"] == 0
 
 
 # ---------------------------------------------- every tool, on each device
@@ -593,6 +596,7 @@ def test_failover(tmp_path, jail):
             }
             assert copied_tree == source_tree and len(copied_tree) > 3
             # The gateway kept who began each upload beside its device registry, and forgot each when it ended.
+            assert len(list((gateway_dir / "state" / "sync-state").glob("*.json"))) == 1  # one folder pair synced
             owners_file = gateway_dir / "state" / "transfer-owners.json"
             assert json.loads(owners_file.read_text(encoding="utf-8"))["owners"] == {}
 

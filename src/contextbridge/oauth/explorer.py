@@ -443,7 +443,9 @@ files are copied (each checked with SHA-256), unchanged ones left alone.</span>
 <label class="row small" style="gap:6px"><input type="checkbox" name="delete_extra" value="yes"> Delete files that are not in the
 source (they {gone}; only after every copy succeeded)</label>
 <label class="row small" style="gap:6px"><input type="checkbox" name="overwrite_newer" value="yes"> Replace files changed at the
-destination more recently</label></div>"""
+destination since the last sync (including conflicts: changed on both sides)</label>
+<label class="row small" style="gap:6px"><input type="checkbox" name="verify" value="yes"> Check every file's contents (slower;
+ignores what the last sync of these folders remembered)</label></div>"""
         buttons = (
             '<button class="btn btn-secondary btn-sm" name="dry_run" value="yes">Preview</button>'
             '<button class="btn btn-primary btn-sm">Sync now</button>'
@@ -495,11 +497,14 @@ def transfers_listing(jobs: list[dict[str, Any]], csrf: str) -> str:
         summary = ""
         if plan:
             parts = [
-                f"{plan['new']} new", f"{plan['changed']} changed", f"{plan['unchanged']} unchanged",
+                f"{plan['new']} new", f"{plan['changed']} changed",
+                f"{plan['unchanged']} unchanged" + (
+                    f" ({plan['quick']} known from the last sync)" if plan.get("quick") else ""
+                ),
                 f"{plan['extra']} to delete" if j.get("delete_extra") else
                 (f"{plan['extra']} only at the destination (kept)" if plan["extra"] else ""),
                 f"{plan['newer_kept']} newer at the destination (kept)" if plan["newer_kept"] else "",
-                f"{plan['conflicts']} name clashes" if plan["conflicts"] else "",
+                f"{plan['conflicts']} conflicts (kept)" if plan["conflicts"] else "",
             ]
             summary = " · ".join(p for p in parts if p)
         if plan and j.get("dry_run"):

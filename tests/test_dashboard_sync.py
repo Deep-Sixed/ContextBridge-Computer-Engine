@@ -96,3 +96,26 @@ def test_only_previews_can_be_run_and_run_needs_the_csrf_token(make_dash, worksp
 
     not_preview, forged = scenario(dash, steps)
     assert not_preview.status_code == 409 and forged.status_code == 303
+
+
+def test_a_second_sync_reports_what_it_already_knew(make_dash, workspace):
+    dash = make_dash()
+
+    async def steps(http):
+        await post(http, "/devices/files/sync", **sync_form(workspace))
+        await until_done(http)
+        await post(http, "/devices/files/sync", **sync_form(workspace))
+        return await until_done(http)
+
+    done = scenario(dash, steps)
+    assert "Synced: 0 new · 0 changed · 1 unchanged (1 known from the last sync)" in done.text
+
+
+def test_the_picker_offers_a_full_check(make_dash, workspace):
+    dash = make_dash()
+
+    async def steps(http):
+        return await post(http, "/devices/files/sync", dir=str(workspace), path=str(workspace / "docs"))
+
+    picker = scenario(dash, steps)
+    assert 'name="verify"' in picker.text and "Check every file" in picker.text
