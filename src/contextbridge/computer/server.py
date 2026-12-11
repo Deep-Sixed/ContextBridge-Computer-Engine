@@ -117,6 +117,7 @@ from .federation import (
 )
 from .files import FileOperationError
 from .hardware import HardwareError
+from .logs import LogError
 from .services import ServiceError
 from .policy import ComputerPolicy, PolicyError, PolicyViolation, load_policy
 from .scopes import (
@@ -125,6 +126,8 @@ from .scopes import (
     SCOPE_ADMIN_WRITE,
     SCOPE_DESKTOP_OBSERVE,
     SCOPE_EXECUTE,
+    SCOPE_LOGS_READ,
+    SCOPE_LOGS_SECURITY,
     SCOPE_MEDIA_DISCOVER,
     SCOPE_PROCESS,
     SCOPE_READ,
@@ -453,7 +456,7 @@ async def _invoke(router: DeviceRouter, device: str, tool: str, args: dict[str, 
         raise ToolError(f"Audit log unavailable; operation refused: {exc}") from exc
     except (
         FileNotFoundError, FileOperationError, CommandError, UnicodeDecodeError, InvalidArguments, FederationError,
-        HardwareError, ServiceError,
+        HardwareError, ServiceError, LogError,
     ) as exc:
         raise ToolError(str(exc)) from exc
     except _device_errors() as exc:
@@ -1195,6 +1198,31 @@ def create_computer_server(
         by the OS but unfinished at the deadline), indeterminate (may or may not have reached the OS) or
         cancelled (nothing was submitted); check with get_service."""
         return await run(device, "set_service_start_type", {"name": name, "start_type": start_type})
+
+    # ------------------------------------------------------------ logs (milestone 1.3)
+
+    @server.tool(annotations=_READ_ONLY)
+    async def read_logs(
+        log: Literal["system", "application", "security"] = "system",
+        since: str | None = None,
+        until: str | None = None,
+        min_level: Literal["critical", "error", "warning", "info", "debug"] = "info",
+        max_entries: int | None = None,
+        source: str | None = None,
+        device: str = LOCAL_DEVICE,
+    ) -> dict[str, Any]:
+        """Read recent entries, newest first, from the system, application or security log (Windows
+        Event Log, or the systemd journal on Linux). since and until are ISO 8601 times (UTC when no
+        offset is given); min_level keeps that level and more severe; max_entries is capped by the
+        device (at most 1000); source is a program or provider name. log=security needs the "Read
+        security and sign-in logs" permission (logs:security) as well as logs:read, and the device's
+        admin.logs.security. On Linux, system and application never include security or sign-in
+        records. Logs can still contain sensitive details. Each message is cut to 4 KB."""
+        args = {
+            "log": log, "since": since, "until": until, "min_level": min_level,
+            "max_entries": max_entries, "source": source,
+        }
+        return await run(device, "read_logs", args)
 
     @server.tool(annotations=_READ_ONLY)
     async def media_inventory(device: str = LOCAL_DEVICE) -> dict[str, Any]:

@@ -94,9 +94,9 @@ def test_host_ceiling_defaults_to_the_legacy_scopes_and_rejects_unknown_names():
 
 
 def test_host_ceiling_does_not_grow_when_a_scope_is_added(monkeypatch):
-    monkeypatch.setattr(authz, "ALL_SCOPES", (*ALL_SCOPES, "logs:read"))
-    assert "logs:read" not in load_host_scopes(None)  # an upgraded agent gains nothing
-    assert load_host_scopes([SCOPE_READ, "logs:read"]) == {SCOPE_READ, "logs:read"}  # unless its owner lists it
+    monkeypatch.setattr(authz, "ALL_SCOPES", (*ALL_SCOPES, "registry:read"))
+    assert "registry:read" not in load_host_scopes(None)  # an upgraded agent gains nothing
+    assert load_host_scopes([SCOPE_READ, "registry:read"]) == {SCOPE_READ, "registry:read"}  # unless its owner lists it
 
 
 def test_agent_config_reads_the_host_ceiling(tmp_path, workspace):

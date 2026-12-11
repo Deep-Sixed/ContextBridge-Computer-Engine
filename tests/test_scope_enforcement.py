@@ -49,7 +49,7 @@ from contextbridge.computer.server import (
 from contextbridge.remote import hub as hub_mod
 from contextbridge.remote.hub import AgentHub, unknown_tool_names
 
-NEW_SCOPE = "logs:read"  # stands in for a scope a later milestone adds
+NEW_SCOPE = "registry:read"  # stands in for a scope a later milestone adds
 
 
 def allow_scopes(*scopes: str):
@@ -416,7 +416,7 @@ def test_federated_tool_with_an_unknown_scope_is_dropped_and_named():
     schema = {"type": "object", "properties": {}}
     raw = [
         {"name": "desk_snap", "server": "desk", "scope": SCOPE_READ, "input_schema": schema},
-        {"name": "desk_admin", "server": "desk", "scope": "logs:read", "input_schema": schema},
+        {"name": "desk_admin", "server": "desk", "scope": "registry:read", "input_schema": schema},
     ]
     unknown: list[str] = []
     tools = tools_from_wire(raw, reserved=frozenset(), unknown_scope=unknown)

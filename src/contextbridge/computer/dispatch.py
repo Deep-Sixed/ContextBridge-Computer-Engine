@@ -16,7 +16,7 @@ from typing import Any
 
 from pydantic import ValidationError, validate_call
 
-from . import commands, desktop, documents, files, hardware, media, services, transfer, trash
+from . import commands, desktop, documents, files, hardware, logs, media, services, transfer, trash
 from .audit import digest_args, mark_started
 from .commands import ExitCallback, SessionManager
 from .federation import MAX_ARGUMENT_BYTES, FederatedTool, Federation, McpServerConfig
@@ -58,10 +58,12 @@ SERVICE_START_TOOLS = frozenset({"start_service", "restart_service"})
 SERVICE_CONFIGURE_TOOL = "set_service_start_type"
 SERVICE_CONTROL_TOOLS = SERVICE_START_TOOLS | {SERVICE_STOP_TOOL}
 SERVICE_TOOLS = SERVICE_READ_TOOLS | SERVICE_CONTROL_TOOLS | {SERVICE_CONFIGURE_TOOL}
+READ_LOGS_TOOL = "read_logs"
 ENGINE_TOOLS = (
     READ_TOOLS | WRITE_TOOLS | COMMAND_TOOLS | DESKTOP_TOOLS | MEDIA_TOOLS
     | HARDWARE_READ_TOOLS | HARDWARE_CONTROL_TOOLS | DOCUMENT_READ_TOOLS | DOCUMENT_WRITE_TOOLS
     | SERVICE_TOOLS
+    | {READ_LOGS_TOOL}
     | {PROCESS_LIST_TOOL, PROCESS_KILL_TOOL, DELETE_TOOL, TRASH_READ_TOOL, TRASH_RESTORE_TOOL} | DIRECT_TOOLS
 )
 # Names a federated tool may never take: every built-in tool, including the gateway's own.
@@ -129,6 +131,8 @@ def available_tools(policy: ComputerPolicy) -> frozenset[str]:
         if policy.can_write:
             names |= DIRECT_WRITE_TOOLS
     names |= service_tools(policy)
+    if policy.logs.read and logs.supported(policy):
+        names.add(READ_LOGS_TOOL)
     return frozenset(names)
 
 
@@ -585,6 +589,21 @@ def _restart_service(engine: Any, name: str) -> dict[str, Any]:
 @_handler("set_service_start_type")
 def _set_service_start_type(engine: Any, name: str, start_type: str) -> dict[str, Any]:
     return services.set_start_type(engine.policy, name, start_type)
+
+
+@_handler("read_logs")
+def _read_logs(
+    engine: Any,
+    log: str = "system",
+    since: str | None = None,
+    until: str | None = None,
+    min_level: str = logs.DEFAULT_LEVEL,
+    max_entries: int | None = None,
+    source: str | None = None,
+) -> dict[str, Any]:
+    return logs.read_logs(
+        engine.policy, log=log, since=since, until=until, min_level=min_level, max_entries=max_entries, source=source
+    )
 
 
 if set(_HANDLERS) != ENGINE_TOOLS:

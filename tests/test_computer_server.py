@@ -134,6 +134,7 @@ def test_full_policy_surface(make_policy, audit):
         set(TOOL_SCOPES) - DIRECT_TOOLS  # direct-transfer tools are device tools, never MCP tools
         == expected | {"list_devices", "list_windows", "media_inventory"} | HARDWARE_CONTROL_TOOLS | COPY_TOOLS
         | SERVICE_TOOLS
+        | {"read_logs"}
         == SERVER_TOOLS
     )
     assert DIRECT_TOOLS <= set(TOOL_SCOPES) and not DIRECT_TOOLS & SERVER_TOOLS

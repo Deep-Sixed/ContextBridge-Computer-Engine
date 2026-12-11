@@ -53,6 +53,8 @@ from ..computer.audit import AuditError, ComputerAuditLog
 from ..computer.server import (
     ALL_SCOPES,
     SCOPE_ADMIN_WRITE,
+    SCOPE_LOGS_READ,
+    SCOPE_LOGS_SECURITY,
     LEGACY_SCOPES,
     SCOPE_EXECUTE,
     SCOPE_PROCESS,
@@ -79,6 +81,11 @@ SCOPE_DESCRIPTIONS = {
     SCOPE_EXECUTE: "Run commands and interactive sessions",
     SCOPE_PROCESS: "Terminate processes",
     SCOPE_ADMIN_WRITE: 'Stop approved services. Starting services and changing configuration also need "Run commands"',
+    SCOPE_LOGS_READ: (
+        "Read system and application logs (not security or sign-in records, but they can still contain "
+        "sensitive details)"
+    ),
+    SCOPE_LOGS_SECURITY: "Read security and sign-in logs",
 }
 
 

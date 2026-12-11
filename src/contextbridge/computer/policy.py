@@ -311,6 +311,27 @@ class ServicePolicy:
         return frozenset(service_key(n, windows=windows) for n in self.control)
 
 
+# ------------------------------------------------------------------- logs
+
+MAX_LOG_ENTRIES = 1000
+DEFAULT_LOG_ENTRIES = 200
+
+
+@dataclass(frozen=True)
+class LogPolicy:
+    """``admin.logs``: which logs may be read. Everything is off by default.
+
+    ``security_identifiers_additional`` and ``security_units_additional`` are add-only: they extend the
+    built-in Linux security classification (``logs.py``), never reduce it.
+    """
+
+    read: bool = False
+    security: bool = False
+    max_entries: int = DEFAULT_LOG_ENTRIES
+    security_identifiers_additional: tuple[str, ...] = ()
+    security_units_additional: tuple[str, ...] = ()
+
+
 @dataclass(frozen=True)
 class ComputerPolicy:
     roots: tuple[Path, ...]
@@ -347,6 +368,8 @@ class ComputerPolicy:
     hardware_control: bool = False
     # admin.services: service inspection and control (milestone 1.2); everything off unless configured.
     services: ServicePolicy = ServicePolicy()
+    # admin.logs: system, application and security logs (milestone 1.3); off unless configured.
+    logs: LogPolicy = LogPolicy()
     windows: bool = IS_WINDOWS
     # Direct device-to-device transfers (direct.py, docs/p2p-transfers.md): off unless the device opts in.
     direct_enabled: bool = False
@@ -565,6 +588,11 @@ class ComputerPolicy:
                 "control": list(self.services.control),
                 "configure": self.services.configure,
             },
+            "logs": {
+                "read": self.logs.read,
+                "security": self.logs.read and self.logs.security,
+                "max_entries": self.logs.max_entries,
+            },
         }
 
 
@@ -622,6 +650,42 @@ def _load_services(admin: dict[str, Any], windows: bool) -> ServicePolicy:
     return services
 
 
+_LOG_NAME_ENTRY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@:\-]{0,127}$")
+
+
+def _load_logs(admin: dict[str, Any]) -> LogPolicy:
+    section = admin.get("logs") or {}
+    if not isinstance(section, dict):
+        raise PolicyError("admin.logs must be a mapping")
+    if "channels" in section:
+        # docs/phase-1-system-admin-design.md allows owner-added Windows channels, but does not yet say
+        # which `log` value reads them; refused rather than silently ignored until that is decided.
+        raise PolicyError("admin.logs.channels is not supported yet; only system, application and security")
+    known = {"read", "security", "max_entries", "security_identifiers_additional", "security_units_additional"}
+    unknown = sorted(set(section) - known)
+    if unknown:
+        raise PolicyError(f"admin.logs: unknown setting(s) {', '.join(unknown)}")
+    for flag in ("read", "security"):
+        if flag in section and not isinstance(section[flag], bool):
+            raise PolicyError(f"admin.logs.{flag} must be true or false")
+    max_entries = section.get("max_entries", DEFAULT_LOG_ENTRIES)
+    if isinstance(max_entries, bool) or not isinstance(max_entries, int) or not 1 <= max_entries <= MAX_LOG_ENTRIES:
+        raise PolicyError(f"admin.logs.max_entries must be a whole number from 1 to {MAX_LOG_ENTRIES}")
+    additions = {}
+    for key in ("security_identifiers_additional", "security_units_additional"):
+        values = _str_list(section, key)
+        for value in values:
+            if not _LOG_NAME_ENTRY.match(value):
+                raise PolicyError(f"admin.logs.{key}: {value!r} is not a valid name")
+        additions[key] = values
+    return LogPolicy(
+        read=section.get("read", False) is True,
+        security=section.get("security", False) is True,
+        max_entries=max_entries,
+        **additions,
+    )
+
+
 def load_policy(
     cfg: dict[str, Any],
     *,
@@ -645,6 +709,7 @@ def load_policy(
     if not all(isinstance(s, dict) for s in (fs, cmds, procs, desktop_cfg, media_cfg, hardware_cfg, admin_cfg, direct_cfg)):
         raise PolicyError("filesystem, commands, processes, admin, and direct_transfers must be mappings")
     services = _load_services(admin_cfg, windows)
+    logs = _load_logs(admin_cfg)
 
     roots: list[Path] = []
     for raw in _str_list(fs, "roots"):
@@ -737,6 +802,7 @@ def load_policy(
         hardware_discover=hardware_cfg.get("discover", True) is not False,
         hardware_control=hardware_cfg.get("control", False) is True,
         services=services,
+        logs=logs,
         windows=windows,
         direct_enabled=direct_enabled,
         direct_networks=direct_networks,

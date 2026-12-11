@@ -81,6 +81,7 @@ NOT_EXERCISED = {
         for name in ("list_services", "get_service", "start_service", "stop_service", "restart_service",
                      "set_service_start_type")
     },
+    "read_logs": "reads system logs; the device policies leave admin.logs off",
 }
 
 

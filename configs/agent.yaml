@@ -61,6 +61,12 @@ hardware:
 #     control: [myapp]
 #     configure: false
 #     protected_additional: []
+#   # Logs (read_logs). Off unless set; see "Logs" in the README. Needs logs:read (and logs:security for the
+#   # security log) in `scopes` above. General logs can still contain sensitive details.
+#   logs:
+#     read: true
+#     security: false
+#     max_entries: 200
 
 # MCP servers this machine runs and offers through the gateway (see "MCP servers on a device" in the README).
 # Only this file can add one; each tool needs `scope` in both the caller's token and this device's grant.
