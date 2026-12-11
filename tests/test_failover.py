@@ -229,7 +229,8 @@ def run_async(fn, *args):
 
 
 async def with_client(url: str, token: str, fn):
-    async with Client(url, auth=BearerAuth(token), timeout=120) as client:
+    # Longer than any one tool's own limit (a cold Windows hardware query has 120 s), so the device's answer arrives.
+    async with Client(url, auth=BearerAuth(token), timeout=300) as client:
         return await fn(client)
 
 
