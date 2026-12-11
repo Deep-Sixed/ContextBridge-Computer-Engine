@@ -23,6 +23,8 @@ from typing import Any
 
 from .dispatch import (
     COMMAND_TOOLS,
+    DIRECT_READ_TOOLS,
+    DIRECT_WRITE_TOOLS,
     DELETE_TOOL,
     DESKTOP_TOOLS,
     DOCUMENT_READ_TOOLS,
@@ -76,6 +78,8 @@ _BASE_SCOPE: dict[str, str] = {
     TRASH_RESTORE_TOOL: SCOPE_WRITE,
     **{name: SCOPE_EXECUTE for name in COMMAND_TOOLS},
     PROCESS_KILL_TOOL: SCOPE_PROCESS,
+    **{name: SCOPE_READ for name in DIRECT_READ_TOOLS},
+    **{name: SCOPE_WRITE for name in DIRECT_WRITE_TOOLS},
 }
 
 ScopeSpec = str | tuple[str, ...] | None

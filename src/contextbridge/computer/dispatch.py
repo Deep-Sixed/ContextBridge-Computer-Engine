@@ -27,6 +27,13 @@ from .system import system_info
 # not list them, which is how a gateway or dashboard tells whether a device can transfer files.
 TRANSFER_READ_TOOLS = frozenset({"file_checksum", "read_file_bytes"})
 TRANSFER_WRITE_TOOLS = frozenset({"upload_begin", "upload_chunk", "upload_status", "upload_commit", "upload_cancel"})
+# Direct device-to-device transfers (direct.py): offered only where the device's policy enables them, and
+# reached only from gateway copy jobs. direct_listen writes into an upload session, so it carries the
+# upload's owner like the upload tools do.
+DIRECT_READ_TOOLS = frozenset({"direct_prepare", "direct_send", "direct_status", "direct_abort"})
+DIRECT_WRITE_TOOLS = frozenset({"direct_listen"})
+DIRECT_TOOLS = DIRECT_READ_TOOLS | DIRECT_WRITE_TOOLS
+OWNED_TOOLS = TRANSFER_WRITE_TOOLS | DIRECT_WRITE_TOOLS
 READ_TOOLS = frozenset(
     {"list_directory", "read_file", "get_file_info", "search_files", "search_code", "get_system_info"}
 ) | TRANSFER_READ_TOOLS
@@ -48,7 +55,7 @@ TRASH_RESTORE_TOOL = "restore_deleted"
 ENGINE_TOOLS = (
     READ_TOOLS | WRITE_TOOLS | COMMAND_TOOLS | DESKTOP_TOOLS | MEDIA_TOOLS
     | HARDWARE_READ_TOOLS | HARDWARE_CONTROL_TOOLS | DOCUMENT_READ_TOOLS | DOCUMENT_WRITE_TOOLS
-    | {PROCESS_LIST_TOOL, PROCESS_KILL_TOOL, DELETE_TOOL, TRASH_READ_TOOL, TRASH_RESTORE_TOOL}
+    | {PROCESS_LIST_TOOL, PROCESS_KILL_TOOL, DELETE_TOOL, TRASH_READ_TOOL, TRASH_RESTORE_TOOL} | DIRECT_TOOLS
 )
 # Names a federated tool may never take: every built-in tool, including the gateway's own.
 RESERVED_TOOL_NAMES = ENGINE_TOOLS | {"list_devices"}
@@ -108,6 +115,10 @@ def available_tools(policy: ComputerPolicy) -> frozenset[str]:
         names.add(PROCESS_LIST_TOOL)
     if policy.allow_kill:
         names.add(PROCESS_KILL_TOOL)
+    if policy.direct_enabled:
+        names |= DIRECT_READ_TOOLS
+        if policy.can_write:
+            names |= DIRECT_WRITE_TOOLS
     return frozenset(names)
 
 
@@ -129,6 +140,7 @@ class Engine:
         state = Path(transfer_dir if transfer_dir is not None else transfer.default_state_dir()).resolve()
         self.policy = replace(policy, private_roots=policy.private_roots | {state})
         self.uploads = transfer.Uploads(self.policy, state)
+        self.direct: Any = None  # a DirectService, attached by an agent whose policy enables direct transfers
         self.tools = available_tools(policy)
         self.sessions = SessionManager(policy, on_exit=on_exit) if policy.commands_enabled else None
         self.federation = federation
@@ -161,6 +173,8 @@ class Engine:
         return self.federation.call(tool, arguments)
 
     def shutdown(self) -> None:
+        if self.direct is not None:
+            self.direct.shutdown()
         if self.sessions is not None:
             self.sessions.shutdown()
         if self.federation is not None:
@@ -227,6 +241,37 @@ def _upload_commit(engine: Any, transfer_id: str, sha256: str | None = None) -> 
 @_handler("upload_cancel")
 def _upload_cancel(engine: Any, transfer_id: str) -> dict[str, Any]:
     return engine.uploads.cancel(transfer_id)
+
+
+def _direct(engine: Any) -> Any:
+    if getattr(engine, "direct", None) is None:
+        raise PolicyViolation("Direct transfers are not available on this device.")
+    return engine.direct
+
+
+@_handler("direct_prepare")
+def _direct_prepare(engine: Any, ticket: dict[str, Any]) -> dict[str, Any]:
+    return _direct(engine).prepare(ticket)
+
+
+@_handler("direct_listen")
+def _direct_listen(engine: Any, ticket: dict[str, Any], source_certificate: str) -> dict[str, Any]:
+    return _direct(engine).listen(ticket, source_certificate)
+
+
+@_handler("direct_send")
+def _direct_send(engine: Any, ticket_id: str, endpoints: list[dict[str, Any]], receiver_certificate: str) -> dict[str, Any]:
+    return _direct(engine).send(ticket_id, endpoints, receiver_certificate)
+
+
+@_handler("direct_status")
+def _direct_status(engine: Any, ticket_id: str) -> dict[str, Any]:
+    return _direct(engine).status(ticket_id)
+
+
+@_handler("direct_abort")
+def _direct_abort(engine: Any, ticket_id: str) -> dict[str, Any]:
+    return _direct(engine).abort(ticket_id)
 
 
 @_handler("get_file_info")

@@ -266,6 +266,10 @@ class ComputerPolicy:
     # Enabling and disabling devices (Windows); also needs the computer:execute scope.
     hardware_control: bool = False
     windows: bool = IS_WINDOWS
+    # Direct device-to-device transfers (direct.py, docs/p2p-transfers.md): off unless the device opts in.
+    direct_enabled: bool = False
+    direct_networks: tuple[Any, ...] = ()
+    direct_tailscale: bool = False
     private_roots: frozenset[Path] = frozenset()  # internal state trees, inaccessible through file tools
 
     # ------------------------------------------------------------------ paths
@@ -519,7 +523,8 @@ def load_policy(
     desktop_cfg = cfg.get("desktop") or {}
     media_cfg = cfg.get("media") or {}
     hardware_cfg = cfg.get("hardware") or {}
-    if not all(isinstance(s, dict) for s in (fs, cmds, procs, desktop_cfg, media_cfg, hardware_cfg)):
+    direct_cfg = cfg.get("direct_transfers") or {}
+    if not all(isinstance(s, dict) for s in (fs, cmds, procs, desktop_cfg, media_cfg, hardware_cfg, direct_cfg)):
         raise PolicyError("filesystem, commands, and processes must be mappings")
 
     roots: list[Path] = []
@@ -572,6 +577,17 @@ def load_policy(
     else:
         default_timeout = min(30.0, max_timeout)
 
+    direct_tailscale = direct_cfg.get("tailscale", False) is True
+    try:
+        from .direct import parse_networks
+
+        direct_networks = parse_networks(direct_cfg.get("networks"), tailscale=direct_tailscale)
+    except PolicyViolation as exc:
+        raise PolicyError(str(exc)) from None
+    direct_enabled = direct_cfg.get("enabled", False) is True
+    if direct_enabled and not direct_networks and not direct_tailscale:
+        raise PolicyError("direct_transfers.enabled needs at least one private network (or tailscale: true)")
+
     policy = ComputerPolicy(
         roots=tuple(roots),
         writable_roots=tuple(writable),
@@ -602,5 +618,8 @@ def load_policy(
         hardware_discover=hardware_cfg.get("discover", True) is not False,
         hardware_control=hardware_cfg.get("control", False) is True,
         windows=windows,
+        direct_enabled=direct_enabled,
+        direct_networks=direct_networks,
+        direct_tailscale=direct_tailscale,
     )
     return policy

@@ -1,7 +1,9 @@
-# Direct device-to-device transfers (design)
+# Direct device-to-device transfers
 
-Status: **design for review. Nothing here is implemented yet.** It must pass an independent security review
-before it is merged or deployed.
+Status: **implemented (`computer/direct.py`), off by default, not yet independently reviewed.** It must
+pass an independent security review before it is merged or deployed. Where the implementation differs
+from the first draft of this design, this document describes the implementation; see
+[Implementation notes](#implementation-notes).
 
 ## Goal
 
@@ -67,8 +69,10 @@ direct_transfers:
   Tailscale's ranges, if enabled). It never binds `0.0.0.0` or `::`.
 - Addresses outside private ranges (RFC 1918, RFC 4193, CGNAT 100.64/10 only with `tailscale`) are
   refused even if listed, so there is no public listener by construction.
-- Both devices must enable direct transfers and both must announce feature `direct_v1` in the session
-  handshake. Otherwise every copy uses the relay, exactly as today.
+- Both devices must enable direct transfers. An agent offers the `direct_*` tools only then (and
+  `direct_listen` only if it can also write), and the gateway tries a direct transfer only when both
+  devices offer them and both are enrolled with a device key. Otherwise every copy uses the relay,
+  exactly as today.
 
 ## Protocol
 
@@ -142,7 +146,7 @@ direct transfers:
    `upload_chunk` logic: same owner, same offset rule, same size limits, same staging file. It
    acknowledges `received`. Memory stays bounded to one frame.
 7. **Progress and revalidation (gateway).** While the data flows, the gateway polls
-   `upload_status(transfer_id)` on the receiver every 2 s. This shows progress in `copy_status` and on the
+   `upload_status(transfer_id)` on the receiver, and `direct_status` on the source, every second. This shows progress in `copy_status` and on the
    dashboard. On every poll the gateway re-checks the caller's credential and grant, exactly as it does
    before each relay chunk. If the caller is no longer authorized, the job is cancelled, or the job's own
    checks fail, the gateway sends `direct_abort(ticket_id)` to both agents. Each closes the connection,
@@ -193,21 +197,21 @@ Residual risks for the review to consider:
 
 ## Auditing
 
-- **Gateway:** `direct_ticket_issued` (job, file, devices, transport candidates), `direct_connected`
-  (transport), `direct_fallback` (reason), `direct_aborted` (why), `direct_completed` (bytes), plus the
-  existing copy and upload events. No contents or tickets are logged; ticket ids are logged as digests.
-- **Agents:** `direct_listen_opened` and `direct_listen_closed`, `direct_peer_authenticated` and
-  `direct_peer_refused` (reason), `direct_bytes` totals.
+- **Gateway:** `direct_ticket_issued` (job, file, devices), `direct_fallback` (reason), `direct_aborted`
+  (why), `direct_completed` (transport, bytes), plus the existing copy and upload events. No contents or tickets are logged; ticket ids are logged as digests.
+- **Agents:** `direct_prepared`, `direct_listen_opened` (bound endpoints), `direct_peer_authenticated`
+  (transport) and `direct_peer_refused` (reason), `direct_bytes` totals, `direct_aborted`.
 
 ## Compatibility and rollout
 
-- New handshake feature `direct_v1`. A gateway uses direct transfers only with two agents that both
-  announce it **and** both enabled them. Older agents and gateways keep using the relay unchanged.
+- No new handshake feature: the `direct_*` tools in an agent's tool list are the capability. A gateway
+  uses direct transfers only with two agents that both offer them. Older agents and gateways keep using
+  the relay unchanged. `direct_listen` is an owned tool, so it also needs `transfer_owner_v1`.
 - It is off by default per device. Enabling it is a device-owner decision in `agent.yaml`, like scopes.
 - It requires the device-side ownership of PR #110, reconciled in PR #114, so the receiver can check the
   ticket owner against the upload record.
 
-## Implementation plan (separate PR, after this design is reviewed)
+## Implementation plan (done in the P2P PR; kept for the review)
 
 1. `computer/direct.py`: ticket model, private-address and interface selection, ephemeral certificates (the
    `cryptography` library is already a dependency), mutual TLS 1.3 with the standard library's `ssl`
@@ -224,3 +228,28 @@ Residual risks for the review to consider:
    - integration tests with two real agents on localhost for direct success, every fallback trigger,
      revocation mid-transfer, cancellation, resume, and no duplicate commit;
    - a failover-drill case with direct enabled.
+
+## Implementation notes
+
+- **Where it lives.** `computer/direct.py` (`DirectService`, one event-loop thread per agent),
+  `dispatch.py` (`direct_*` handlers; `direct_listen` is an owned tool like `upload_*`),
+  `copyjobs.py` (`_try_direct`: ticket, setup, monitor, fallback), `policy.py` (`direct_transfers`),
+  `oauth/explorer.py` (transport labels).
+- **Not MCP tools.** The `direct_*` tools are agent tools only. The gateway's MCP surface excludes them,
+  so a client can never call them; only copy jobs do, through `authorized_call`.
+- **Ticket checks on each agent:** id format, expiry no more than 65 s ahead, this device's id in its role,
+  two different devices, and single use per role. The source checks the file's size and modification
+  time against the ticket and refuses a changed file; the receiver checks the upload belongs to the
+  caller (the owner key from the gateway).
+- **Authentication order.** The receiver verifies the source's signature before replying. The source
+  verifies the receiver's signed hello, which also carries the resume offset, before sending any data. A
+  connection whose TLS certificate is not the pinned one fails the handshake; that does not use up the
+  listener.
+- **Abort** cancels the stream and waits for it, so once `direct_abort` returns on the receiver no more
+  bytes are written. The gateway aborts the receiver first.
+- **Tests:** `tests/test_direct.py` covers network rules, tickets and replay, impostor source and receiver,
+  an unpinned client, endpoint filtering, abort stopping writes, listener expiry, and copy jobs going
+  direct, falling back (no address, a broken stream) with one commit, revocation mid-transfer, and folder
+  transport counts.
+- **Not yet done:** a failover drill with direct enabled, and real-network testing on Windows and Linux
+  LANs and Tailscale.

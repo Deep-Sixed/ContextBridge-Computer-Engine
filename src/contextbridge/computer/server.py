@@ -84,6 +84,7 @@ from .authz import (
 )
 from .commands import CommandError
 from .copyjobs import Caller, CallerSource, CopyError, CopyJobs
+from .direct import DIRECT_TOOLS
 from .dispatch import (
     COMMAND_TOOLS,
     DELETE_TOOL,
@@ -138,7 +139,9 @@ LOCAL_DEVICE = "local"
 DEFAULT_REDIRECT_HOSTS = ("claude.ai", "claude.com", "chatgpt.com")
 
 
-SERVER_TOOLS = ENGINE_TOOLS | GATEWAY_TOOLS
+# The tools MCP clients can call. The direct-transfer tools are device tools the gateway's copy jobs use
+# between devices; they are never offered to, or callable by, MCP clients.
+SERVER_TOOLS = (ENGINE_TOOLS - DIRECT_TOOLS) | GATEWAY_TOOLS
 
 
 def _missing(needs: tuple[str, ...], held: Any) -> list[str]:
@@ -333,6 +336,20 @@ class DeviceRouter:
             return True
         record = self.hub.registry.by_name(device) if self.hub is not None else None
         return record is not None and scope in record.scopes
+
+    def device_identity(self, device: str) -> tuple[str, str] | None:
+        """An enrolled device's (device_id, Ed25519 public key) from the registry; None for ``local``."""
+        if device == LOCAL_DEVICE or self.hub is None:
+            return None
+        record = self.hub.registry.by_name(device)
+        return (record.device_id, record.public_key) if record is not None and record.active else None
+
+    def offers(self, device: str, tool: str) -> bool:
+        """Whether ``device`` is reachable now and offers ``tool``."""
+        if device == LOCAL_DEVICE:
+            return self.local is not None and tool in self.local.tools
+        conn = self.hub.connection(device) if self.hub is not None else None
+        return conn is not None and tool in conn.tools
 
     def offline(self, device: str) -> bool:
         """Whether ``device`` is an enrolled remote device that is not connected."""

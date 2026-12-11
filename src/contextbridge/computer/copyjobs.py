@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import secrets
 import time
 import uuid
@@ -62,6 +63,8 @@ MAX_RUNNING = 4
 MAX_FILES = 20000
 """The most files and folders one folder copy may hold."""
 MAX_PROBLEMS_SHOWN = 20
+DIRECT_POLL_SECONDS = 1.0  # how often the gateway follows (and re-authorizes) a direct transfer
+DIRECT_STALL_SECONDS = 15.0  # no progress for this long: fall back to the relay
 MAX_CHANGES_SHOWN = 200
 CONFLICT_POLICIES = ("skip", "newer", "source", "destination", "both")
 KEEP_FINISHED_SECONDS = 3600
@@ -187,6 +190,8 @@ class FileItem:
     replaced: bool = False
     action: str = "copy"  # copy, update, delete or rename (sync); skipped entries keep the reason in error
     is_dir: bool = False
+    transport: str | None = None  # direct_lan, direct_tailscale or relay, once bytes moved
+    fallback: str = ""  # why a direct attempt fell back to the relay
     from_device: str | None = None  # two-way sync: per item; otherwise the job's source and destination
     to_device: str | None = None
     group: int = 0  # steps of one conflict resolution: a failed step stops the ones after it
@@ -306,7 +311,14 @@ class CopyJob:
             ][:MAX_PROBLEMS_SHOWN]
         else:
             item = self.items[0] if self.items else FileItem("", "")
-            out.update({"sha256": item.sha256, "restarted": item.restarted, "replaced": item.replaced})
+            out.update({"sha256": item.sha256, "restarted": item.restarted, "replaced": item.replaced,
+                        "transport": item.transport, **({"fallback": item.fallback} if item.fallback else {})})
+        if self.kind in ("directory", "sync"):
+            used: dict[str, int] = {}
+            for i in self.items:
+                if i.transport:
+                    used[i.transport] = used.get(i.transport, 0) + 1
+            out["transports"] = used
         if self.error:
             out["error"] = self.error
         return out
@@ -1105,6 +1117,98 @@ class CopyJobs:
         folders = {"/".join(p) for p in a_dirs} & {"/".join(p) for p in b_dirs}
         self.sync_states.save(key, meta, files, folders=sorted(folders))
 
+    # ---------------------------------------------------------- direct transfers (docs/p2p-transfers.md)
+
+    def _direct_possible(self, src: str, dst: str) -> bool:
+        """Two different enrolled devices that both offer their side of a direct transfer."""
+        identity = getattr(self.router, "device_identity", None)
+        offers = getattr(self.router, "offers", None)
+        if src == dst or identity is None or offers is None:
+            return False
+        if identity(src) is None or identity(dst) is None:
+            return False
+        return offers(src, "direct_prepare") and offers(src, "direct_send") and offers(dst, "direct_listen")
+
+    async def _direct_abort(self, job: CopyJob, src: str, dst: str, ticket_id: str) -> None:
+        """Stop both sides; once the receiver's abort returns it writes nothing more."""
+        for device in (dst, src):
+            with contextlib.suppress(CallFailed):
+                await self._call(job, device, "direct_abort", {"ticket_id": ticket_id})
+
+    async def _try_direct(self, job: CopyJob, item: FileItem, src: str, dst: str, received: int) -> int:
+        """Move the rest of ``item`` straight from ``src`` to ``dst``; returns what the receiver now holds.
+
+        Whatever happens, the upload session stays the one the gateway began and only the gateway commits.
+        A setup or transfer failure falls back to the relay from the bytes already received; a caller who
+        is no longer authorized, a cancelled job, or a device that went away stops here as it would on the
+        relay.
+        """
+        from .direct import TICKET_SECONDS
+
+        s_id, s_key = self.router.device_identity(src)
+        r_id, r_key = self.router.device_identity(dst)
+        ticket = {
+            "ticket_id": secrets.token_hex(16), "expires_at": time.time() + TICKET_SECONDS - 5,
+            "source": {"device_id": s_id, "public_key": s_key, "path": item.source, "size": item.size,
+                       "modified_ns": item.modified_ns, "sha256": item.sha256},
+            "receiver": {"device_id": r_id, "public_key": r_key, "transfer_id": item.transfer_id},
+        }
+        tid = ticket["ticket_id"]
+        digest = hashlib.sha256(tid.encode()).hexdigest()[:16]
+        common = {"job": job.job_id, "ticket": digest, "source_device": src, "destination_device": dst, "path": item.rel or item.source}
+        _quiet(self.audit, "direct_ticket_issued", **common)
+
+        async def fall_back(reason: str) -> int:
+            await self._direct_abort(job, src, dst, tid)
+            item.fallback = reason[:300]
+            _quiet(self.audit, "direct_fallback", **common, reason=item.fallback)
+            status = await self._call(job, dst, "upload_status", {"transfer_id": item.transfer_id})
+            return int(status["received"])
+
+        try:
+            prepared = await self._call(job, src, "direct_prepare", {"ticket": ticket})
+            listening = await self._call(
+                job, dst, "direct_listen", {"ticket": ticket, "source_certificate": prepared["certificate"]},
+            )
+            await self._call(job, src, "direct_send", {
+                "ticket_id": tid, "endpoints": listening["endpoints"], "receiver_certificate": listening["certificate"],
+            })
+        except CallFailed as exc:
+            if exc.kind == "unavailable":
+                await self._direct_abort(job, src, dst, tid)
+                raise
+            return await fall_back(f"setup: {exc}")
+        last, moved_at = received, time.monotonic()
+        while True:
+            if job.cancel_requested:
+                await self._direct_abort(job, src, dst, tid)
+                raise _Cancelled
+            await asyncio.sleep(DIRECT_POLL_SECONDS)
+            try:
+                # Each of these calls re-checks the caller: a revoked or narrowed grant stops the transfer.
+                status = await self._call(job, dst, "upload_status", {"transfer_id": item.transfer_id})
+                sender = await self._call(job, src, "direct_status", {"ticket_id": tid})
+            except CallFailed as exc:
+                if exc.kind in ("denied", "unavailable"):
+                    await self._direct_abort(job, src, dst, tid)
+                    _quiet(self.audit, "direct_aborted", **common, reason=str(exc)[:300])
+                    raise
+                return await fall_back(f"progress: {exc}")
+            received = int(status["received"])
+            item.bytes_done = received
+            if received > last:
+                last, moved_at = received, time.monotonic()
+            if sender.get("transport"):
+                item.transport = sender["transport"]  # shown while it runs; a fallback sets "relay"
+            if sender.get("state") == "done" and received >= item.size:
+                item.transport = sender.get("transport") or "direct_lan"
+                _quiet(self.audit, "direct_completed", **common, transport=item.transport, bytes=received)
+                return received
+            if sender.get("state") in ("failed", "aborted"):
+                return await fall_back(str(sender.get("error") or sender.get("state")))
+            if time.monotonic() - moved_at > DIRECT_STALL_SECONDS:
+                return await fall_back("no progress")
+
     async def _make_folders(self, job: CopyJob) -> None:
         made = await self._call(job, job.destination_device, "create_directory", {"path": job.folders[0]})
         if job.source_device == job.destination_device:
@@ -1148,6 +1252,10 @@ class CopyJobs:
             item.transfer_id, received, chunk = str(begun["transfer_id"]), 0, int(begun["chunk_size"])
         item.bytes_done = received
         job.started_bytes = job.bytes_done if job.started_bytes == 0 or job.kind == "file" else job.started_bytes
+        if received < item.size and self._direct_possible(src, dst):
+            received = await self._try_direct(job, item, src, dst, received)
+        if received < item.size:
+            item.transport = "relay"
         while received < item.size:
             if job.cancel_requested:
                 raise _Cancelled
