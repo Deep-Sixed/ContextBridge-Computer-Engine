@@ -311,6 +311,22 @@ class ServicePolicy:
         return frozenset(service_key(n, windows=windows) for n in self.control)
 
 
+MAX_LOG_ENTRIES = 1000
+_LOG_NAME_ITEM = re.compile(r"^[A-Za-z0-9][A-Za-z0-9:_.@-]{0,127}$")
+
+
+@dataclass(frozen=True)
+class LogPolicy:
+    """``admin.logs``: whether logs may be read, and the security log. Everything is off by default."""
+
+    read: bool = False
+    security: bool = False
+    max_entries: int = 200
+    # Add-only extensions of the built-in Linux security classification (logs.SECURITY_IDENTIFIERS/UNITS).
+    security_identifiers_additional: tuple[str, ...] = ()
+    security_units_additional: tuple[str, ...] = ()
+
+
 @dataclass(frozen=True)
 class ComputerPolicy:
     roots: tuple[Path, ...]
@@ -347,6 +363,8 @@ class ComputerPolicy:
     hardware_control: bool = False
     # admin.services: service inspection and control (milestone 1.2); everything off unless configured.
     services: ServicePolicy = ServicePolicy()
+    # admin.logs: read_logs (milestone 1.3); off unless configured.
+    logs: LogPolicy = LogPolicy()
     windows: bool = IS_WINDOWS
     # Direct device-to-device transfers (direct.py, docs/p2p-transfers.md): off unless the device opts in.
     direct_enabled: bool = False
@@ -592,6 +610,37 @@ def _str_list(section: dict[str, Any], key: str, default: tuple[str, ...] = ()) 
     return tuple(value)
 
 
+def _load_logs(admin: dict[str, Any]) -> LogPolicy:
+    """``admin.logs``. The security classification can only be extended, never reduced."""
+    section = admin.get("logs") or {}
+    if not isinstance(section, dict):
+        raise PolicyError("admin.logs must be a mapping")
+    known = {"read", "security", "max_entries", "security_identifiers_additional", "security_units_additional"}
+    unknown = sorted(set(section) - known)
+    if unknown:
+        raise PolicyError(f"admin.logs: unknown setting(s) {', '.join(unknown)}")
+    for flag in ("read", "security"):
+        if flag in section and not isinstance(section[flag], bool):
+            raise PolicyError(f"admin.logs.{flag} must be true or false")
+    max_entries = section.get("max_entries", LogPolicy.max_entries)
+    if not isinstance(max_entries, int) or isinstance(max_entries, bool) or not 1 <= max_entries <= MAX_LOG_ENTRIES:
+        raise PolicyError(f"admin.logs.max_entries must be a whole number from 1 to {MAX_LOG_ENTRIES}")
+    logs = LogPolicy(
+        read=section.get("read", False) is True,
+        security=section.get("security", False) is True,
+        max_entries=max_entries,
+        security_identifiers_additional=_str_list(section, "security_identifiers_additional"),
+        security_units_additional=_str_list(section, "security_units_additional"),
+    )
+    if logs.security and not logs.read:
+        raise PolicyError("admin.logs.security needs admin.logs.read")
+    for key in ("security_identifiers_additional", "security_units_additional"):
+        for item in getattr(logs, key):
+            if not _LOG_NAME_ITEM.match(item):
+                raise PolicyError(f"admin.logs.{key}: {item!r} is not a plain identifier or unit name")
+    return logs
+
+
 def _load_services(admin: dict[str, Any], windows: bool) -> ServicePolicy:
     """``admin.services``; a ``control`` entry that names a protected service is a configuration error."""
     section = admin.get("services") or {}
@@ -645,6 +694,7 @@ def load_policy(
     if not all(isinstance(s, dict) for s in (fs, cmds, procs, desktop_cfg, media_cfg, hardware_cfg, admin_cfg, direct_cfg)):
         raise PolicyError("filesystem, commands, processes, admin, and direct_transfers must be mappings")
     services = _load_services(admin_cfg, windows)
+    logs = _load_logs(admin_cfg)
 
     roots: list[Path] = []
     for raw in _str_list(fs, "roots"):
@@ -737,6 +787,7 @@ def load_policy(
         hardware_discover=hardware_cfg.get("discover", True) is not False,
         hardware_control=hardware_cfg.get("control", False) is True,
         services=services,
+        logs=logs,
         windows=windows,
         direct_enabled=direct_enabled,
         direct_networks=direct_networks,

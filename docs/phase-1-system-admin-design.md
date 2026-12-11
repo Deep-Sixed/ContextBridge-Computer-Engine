@@ -220,6 +220,8 @@ The log is chosen from an enum: `system`, `application`, `security`. Callers can
 
 The classification list lives in one place and is shared by the security and general paths, so the two can never disagree about an entry. Host policy can extend it with `admin.logs.security_identifiers_additional` and `admin.logs.security_units_additional`, never reduce it. Added entries are applied by the same function, so they are excluded from general reads and included in security reads.
 
+**Implementation notes (milestone 1.3).** `computer/logs.py` and `computer/_evt.py`. `admin.logs.channels` (further Windows channels) is not implemented yet: only `System`, `Application` and `Security` can be read, and the setting is refused as unknown. On Linux, `system` and `application` both read the general (non-security) journal. Classification also checks the `UNIT` and `OBJECT_SYSTEMD_UNIT` fields, and counts a unit's template instances (`sshd@….service`) as the template.
+
 **Limitation: general logs are not guaranteed free of sensitive data.** The security classification keeps out the records that are security records by origin: sign-ins, privilege use, audit. It cannot guarantee that `system` or `application` entries contain nothing sensitive. Applications log tokens, URLs with credentials, file paths, user names and error dumps, and Windows `Application` and `System` events can carry the same. `logs:read` should therefore be granted as access to potentially sensitive data. Its consent text and the security documentation say so, and the owner can narrow it with `security_identifiers_additional`, `security_units_additional` and, on Windows, by not adding further channels.
 
 ## Registry

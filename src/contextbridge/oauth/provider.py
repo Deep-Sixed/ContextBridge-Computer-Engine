@@ -55,6 +55,8 @@ from ..computer.server import (
     SCOPE_ADMIN_WRITE,
     LEGACY_SCOPES,
     SCOPE_EXECUTE,
+    SCOPE_LOGS_READ,
+    SCOPE_LOGS_SECURITY,
     SCOPE_PROCESS,
     SCOPE_READ,
     SCOPE_DESKTOP_OBSERVE,
@@ -79,6 +81,8 @@ SCOPE_DESCRIPTIONS = {
     SCOPE_EXECUTE: "Run commands and interactive sessions",
     SCOPE_PROCESS: "Terminate processes",
     SCOPE_ADMIN_WRITE: 'Stop approved services. Starting services and changing configuration also need "Run commands"',
+    SCOPE_LOGS_READ: "Read system and application logs (not security or sign-in records, but they can still contain sensitive details)",
+    SCOPE_LOGS_SECURITY: "Read security and sign-in logs",
 }
 
 
