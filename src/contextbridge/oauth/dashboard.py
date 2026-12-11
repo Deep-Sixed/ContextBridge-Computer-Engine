@@ -1,7 +1,7 @@
 """Owner dashboard: devices, endpoints and assistant access, usage, and settings.
 
 After signing in with the passphrase and an authenticator code (the same check, and the same
-lockout, as the consent and activation pages) the owner has four pages:
+lockout, as the consent and activation pages) the owner has five pages:
 
 * **Devices** (``/devices``): each enrolled device by name, then when it was last seen, its system
   and agent version, and Remove (revokes the device; its connection drops within about a second).
@@ -11,6 +11,8 @@ lockout, as the consent and activation pages) the owner has four pages:
   on the next request, for tokens already issued too. Widening never exceeds what the assistant's
   token was approved for; to go further the owner requests re-authorization, which the assistant
   completes on the consent page. Every change is kept in the grant's history and the audit log.
+* **Files** (``/devices/files``): browse folders and read text files on a device, read-only, through
+  the device's own tools and policy, audited as ``client=owner_dashboard`` (see ``explorer``).
 * **Usage** (``/devices/usage``): tool calls this month, the daily average, and six months of totals.
 * **Settings** (``/devices/settings``): sign out, change the passphrase, light or dark.
 
@@ -38,6 +40,7 @@ from starlette.routing import Route
 from ..computer.audit import AuditError, ComputerAuditLog
 from ..computer.scopes import ALL_SCOPES, SCOPE_READ
 from ..remote.registry import DeviceRegistry, RegistryError
+from . import explorer
 from .dashboard_view import STYLE, centered, esc, hidden, icon, shell
 from .store import MIN_PASSPHRASE_LENGTH, OAuthStateError, OAuthStore
 from .usage import UsageCounter
@@ -127,6 +130,7 @@ class OwnerDashboard:
         device_allowed: Callable[[str], bool] = lambda device: True,
         tool_scopes: dict[str, tuple[str, ...]] | None = None,
         usage: UsageCounter | None = None,
+        files: explorer.DeviceFiles | None = None,
     ) -> None:
         self.public_url = public_url.rstrip("/")
         self.registry = registry
@@ -139,6 +143,7 @@ class OwnerDashboard:
         self._device_allowed = device_allowed
         self._tool_scopes = tool_scopes or {}
         self.usage = usage or UsageCounter(getattr(audit, "path", None))
+        self.files = files
         self.gateway_name = socket.gethostname().split(".")[0].lower()
         self._sessions: dict[str, dict[str, Any]] = {}
         secure = urlsplit(self.public_url).scheme == "https"
@@ -151,6 +156,8 @@ class OwnerDashboard:
             Route("/devices", self._home, methods=["GET"]),
             Route("/devices/add", self._add, methods=["GET"]),
             Route("/devices/endpoints", self._endpoints, methods=["GET"]),
+            Route("/devices/files", self._files_page, methods=["GET"]),
+            Route("/devices/files/view", self._file_page, methods=["GET"]),
             Route("/devices/usage", self._usage_page, methods=["GET"]),
             Route("/devices/settings", self._settings, methods=["GET"]),
             Route("/devices/login", self._login, methods=["POST"]),
@@ -194,7 +201,7 @@ class OwnerDashboard:
 
     def _render(self, request: Request, body: str, *, status: int = 200, title: str = "Devices") -> Response:
         return self._page(
-            body, status=status, raw=True, style=STYLE, title=f"{esc(title)} · ContextBridge",
+            body, status=status, raw=True, style=STYLE + explorer.STYLE, title=f"{esc(title)} · ContextBridge",
             html_attrs=f'data-theme="{self._theme_of(request)}"',
         )
 
@@ -800,6 +807,97 @@ policies and audit log.</p></div></header>
             return self._endpoints_page(request, session, error=str(exc), status=409)
         self._log("oauth_grant_revoked", client=found["client_id"], grant=grant_id, by="owner_dashboard")
         return self._endpoints_page(request, session, notice=f"Revoked {found['client_name']} ({found['since']}).")
+
+    # -------------------------------------------------------------- files
+
+    def _file_devices(self) -> list[dict[str, Any]]:
+        """Devices the dashboard may read on: name, online, and the readable roots its policy reports."""
+        if self.files is None:
+            return []
+        rows = []
+        for row in self._describe():
+            name = str(row.get("device", ""))
+            if not self.files.readable(name):
+                continue
+            policy = row.get("policy") if isinstance(row.get("policy"), dict) else {}
+            roots = [str(r) for r in policy.get("readable_roots") or [] if isinstance(r, str)]
+            rows.append({"device": name, "online": bool(row.get("online")), "roots": roots})
+        return sorted(rows, key=lambda r: (r["device"] == LOCAL_DEVICE, r["device"].casefold()))
+
+    def _files_screen(
+        self, request: Request, session: dict[str, Any], device: str, body: str, *, path: str = "",
+        roots: list[str] | None = None, is_file: bool = False, error: str = "", status: int = 200,
+    ) -> Response:
+        devices = self._file_devices()
+        trail = explorer.breadcrumb(device, path, roots or [], last_is_file=is_file) if device and path else ""
+        content = f"""
+<header class="page-head"><div><h2>Files</h2><p>Browse and read files on your devices. Read-only: every listing goes
+through the device's own policy and is recorded in the audit log.</p></div></header>
+{explorer.device_tabs(devices, device)}
+{f'<div class="fx-bar">{trail}</div>' if trail else ""}
+{body}"""
+        return self._screen(request, session, "files", content, error=error, status=status, title="Files")
+
+    def _file_target(self, request: Request) -> tuple[str, str, dict[str, Any] | None]:
+        device = request.query_params.get("device", "")
+        path = request.query_params.get("path", "")[: explorer.MAX_PATH]
+        found = next((d for d in self._file_devices() if d["device"] == device), None)
+        return device, path, found
+
+    async def _files_page(self, request: Request) -> Response:
+        session = self._session(request)
+        if session is None:
+            return self._signed_out()
+        device, path, found = self._file_target(request)
+        if not device:
+            first = next((d for d in self._file_devices() if d["online"]), None)
+            if first is None:
+                return self._files_screen(request, session, "", "")
+            device, found = first["device"], first
+        if found is None:
+            return self._files_screen(request, session, "", "", error=f"No readable device named {device!r}.", status=404)
+        if not found["online"]:
+            return self._files_screen(request, session, device, "", error=f"{device} is offline.", status=409)
+        if not path and found["roots"]:
+            return self._files_screen(request, session, device, explorer.roots_listing(device, found["roots"]))
+        try:
+            result = await self.files.call(device, "list_directory", {"path": path or ".", "depth": 1})
+        except explorer.ExplorerError as exc:
+            return self._files_screen(
+                request, session, device, "", path=path, roots=found["roots"], error=str(exc), status=403,
+            )
+        shown = str(result.get("path") or path)
+        return self._files_screen(
+            request, session, device, explorer.directory_listing(device, result), path=shown, roots=found["roots"],
+        )
+
+    async def _file_page(self, request: Request) -> Response:
+        session = self._session(request)
+        if session is None:
+            return self._signed_out()
+        device, path, found = self._file_target(request)
+        if found is None or not path:
+            return self._files_screen(request, session, "", "", error="Choose a file from a folder listing.", status=404)
+        if not found["online"]:
+            return self._files_screen(request, session, device, "", error=f"{device} is offline.", status=409)
+        try:
+            offset = max(0, int(request.query_params.get("offset", "0") or 0))
+        except ValueError:
+            offset = 0
+        try:
+            result = await self.files.call(
+                device, "read_file", {"path": path, "offset": offset, "length": explorer.PAGE_LINES}
+            )
+        except explorer.ExplorerError as exc:
+            return self._files_screen(
+                request, session, device, "", path=path, roots=found["roots"], is_file=True, error=str(exc),
+                status=403,
+            )
+        shown = str(result.get("path") or path)
+        return self._files_screen(
+            request, session, device, explorer.file_view(device, shown, result), path=shown, roots=found["roots"],
+            is_file=True,
+        )
 
     # -------------------------------------------------------------- usage
 

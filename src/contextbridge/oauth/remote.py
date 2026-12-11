@@ -26,6 +26,7 @@ from ..computer.server import (
 from ..remote.registry import DeviceRegistry
 from .activation import ActivationBroker
 from .dashboard import OwnerDashboard
+from .explorer import DeviceFiles
 from .provider import SCOPE_DESCRIPTIONS, ContextBridgeOAuthProvider, RemoteSettings, _page
 from .store import OAuthStore
 
@@ -124,6 +125,9 @@ def create_remote_server(
             allow_scopes=settings.allow_scopes,
             device_allowed=settings.device_allowed,
             tool_scopes=TOOL_SCOPES,
+            files=DeviceFiles(
+                router, audit, allow_scopes=settings.allow_scopes, device_allowed=settings.device_allowed,
+            ),
         )
         provider.extra_routes.extend(dashboard.routes())
     server.auth = provider
