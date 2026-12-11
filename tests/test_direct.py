@@ -75,10 +75,11 @@ def pair(tmp_path):
 def ticket_for(a, b, path: str, data_path: Path, transfer_id: str, **override) -> dict:
     st = data_path.stat()
     ticket = {
-        "ticket_id": os.urandom(16).hex(), "expires_at": time.time() + 55,
+        "ticket_id": os.urandom(16).hex(), "operation": "copy_file", "expires_at": time.time() + 55,
         "source": {"device_id": "dev-a", "public_key": a[2].public, "path": path, "size": st.st_size,
                    "modified_ns": st.st_mtime_ns, "sha256": sha(data_path.read_bytes())},
-        "receiver": {"device_id": "dev-b", "public_key": b[2].public, "transfer_id": transfer_id},
+        "receiver": {"device_id": "dev-b", "public_key": b[2].public, "transfer_id": transfer_id,
+                     "owner": direct.owner_digest(None)},
     }
     for key, value in override.items():
         ticket[key] = value
@@ -287,15 +288,17 @@ def test_a_connection_without_the_pinned_certificate_is_refused(pair):
     assert wait_for(lambda: finished(a[1], ticket["ticket_id"])) == "done"
 
 
-def test_endpoints_outside_the_source_networks_are_refused(pair):
+def test_endpoints_outside_the_source_networks_are_not_used(pair):
     a, b = pair
     (a[0] / "work" / "e.bin").write_bytes(b"e")
     tid = begin(b, 1, sha(b"e"))
     ticket = ticket_for(a, b, "work/e.bin", a[0] / "work" / "e.bin", tid)
     prepared = a[1].execute("direct_prepare", {"ticket": ticket})
-    with pytest.raises(DirectRefused, match="allowed networks"):
-        a[1].execute("direct_send", {"ticket_id": ticket["ticket_id"], "endpoints": [{"address": "8.8.8.8", "port": 443}],
-                                     "receiver_certificate": prepared["certificate"]})
+    sent = a[1].execute("direct_send", {"ticket_id": ticket["ticket_id"], "endpoints": [{"address": "8.8.8.8", "port": 443}],
+                                        "receiver_certificate": prepared["certificate"]})
+    assert sent["started"] is False and "allowed networks" in sent["reason"]
+    status = a[1].execute("direct_status", {"ticket_id": ticket["ticket_id"]})
+    assert status["state"] == "failed" and status["failure"] == "connectivity"  # the gateway may use the relay
 
 
 # ------------------------------------------------------------------ stopping
@@ -359,8 +362,9 @@ def test_a_device_without_an_allowed_address_does_not_listen(tmp_path):
         tid = begin(b, 1, sha(b"n"))
         ticket = ticket_for(a, b, "work/n.bin", a[0] / "work" / "n.bin", tid)
         prepared = a[1].execute("direct_prepare", {"ticket": ticket})
-        with pytest.raises(DirectRefused, match="no address"):
-            b[1].execute("direct_listen", {"ticket": ticket, "source_certificate": prepared["certificate"]})
+        listening = b[1].execute("direct_listen", {"ticket": ticket, "source_certificate": prepared["certificate"]})
+        assert listening["endpoints"] == [] and "no address" in listening["reason"]
+        assert not b[1].direct.holds(tid)
     finally:
         a[1].shutdown()
         b[1].shutdown()
@@ -378,12 +382,17 @@ class DirectDevices:
             "b": make_device(tmp_path, "b", enabled=b_enabled, addresses=b_addresses),
         }
         self.calls: list[tuple[str, str]] = []
+        self.callers: list[tuple[str, str, str | None]] = []  # device, tool, client the call ran as
+        self.registry_keys: dict[str, str] = {}  # override the key the "registry" reports for a device
+        self.unreachable: set[str] = set()
 
     def engine(self, name):
         return self.devices[name][1]
 
     def device_identity(self, device):
-        return (f"dev-{device}", self.devices[device][2].public) if device in self.devices else None
+        if device not in self.devices:
+            return None
+        return f"dev-{device}", self.registry_keys.get(device, self.devices[device][2].public)
 
     def offers(self, device, tool):
         return tool in self.engine(device).tools
@@ -398,7 +407,14 @@ class DirectDevices:
             raise AuthorizationError(f"Tool '{tool}' is not enabled on device '{device}'.")
 
     async def call(self, device, tool, args):
+        from contextbridge.computer.audit import current_call
+        from contextbridge.remote.hub import DeviceUnavailable
+
+        call = current_call()
         self.calls.append((device, tool))
+        self.callers.append((device, tool, call.client if call is not None else None))
+        if device in self.unreachable:
+            raise DeviceUnavailable(f"Device '{device}' is offline.")
         return await asyncio.to_thread(self.engine(device).execute, tool, args)
 
     def close(self):
@@ -548,3 +564,227 @@ def test_the_dashboard_shows_the_transport():
     many = transfers_listing([{**base, "files": {"done": 3, "total": 3, "skipped": 0, "failed": 0},
                                "transports": {"direct_lan": 2, "relay": 1}}], "c")
     assert "Direct LAN: 2 · Gateway Relay: 1" in many
+
+
+# ------------------------------------------------------------------ hardening (independent review of #116)
+
+
+def slow_writes(engine, seconds=0.02):
+    original = engine.uploads.chunk
+
+    def slow(*args, **kwargs):
+        time.sleep(seconds)
+        return original(*args, **kwargs)
+
+    engine.uploads.chunk = slow
+
+
+def test_both_devices_sign_the_whole_ticket(pair):
+    """A gateway (or anyone between it and a device) cannot give the two sides different authorizations."""
+    a, b = pair
+    data = os.urandom(5000)
+    (a[0] / "work" / "w.bin").write_bytes(data)
+    tid = begin(b, len(data), sha(data))
+    ticket = ticket_for(a, b, "work/w.bin", a[0] / "work" / "w.bin", tid)
+    other = json.loads(json.dumps(ticket))
+    other["expires_at"] = ticket["expires_at"] - 1  # same id, same devices, a different authorization
+    prepared = a[1].execute("direct_prepare", {"ticket": ticket})
+    listening = b[1].execute("direct_listen", {"ticket": other, "source_certificate": prepared["certificate"]})
+    a[1].execute("direct_send", {"ticket_id": ticket["ticket_id"], "endpoints": listening["endpoints"],
+                                 "receiver_certificate": listening["certificate"]})
+    assert wait_for(lambda: finished(b[1], ticket["ticket_id"])) == "failed"
+    receiver = b[1].execute("direct_status", {"ticket_id": ticket["ticket_id"]})
+    assert receiver["failure"] == "authentication"
+    assert b[1].execute("upload_status", {"transfer_id": tid})["received"] == 0
+    assert direct.ticket_digest(ticket) != direct.ticket_digest(other)
+
+
+def test_a_ticket_for_another_owner_is_refused(pair):
+    a, b = pair
+    (a[0] / "work" / "o.bin").write_bytes(b"o")
+    tid = begin(b, 1, sha(b"o"))
+    ticket = ticket_for(a, b, "work/o.bin", a[0] / "work" / "o.bin", tid)
+    ticket["receiver"]["owner"] = direct.owner_digest("someone else")
+    prepared = a[1].execute("direct_prepare", {"ticket": ticket})
+    with pytest.raises(DirectRefused, match="another owner"):
+        b[1].execute("direct_listen", {"ticket": ticket, "source_certificate": prepared["certificate"]})
+
+
+def test_a_lapsed_lease_stops_the_transfer_on_the_device_itself(pair, monkeypatch):
+    """No renewal (gateway gone, caller revoked): both devices stop by themselves, and nothing more is written."""
+    monkeypatch.setattr(direct, "LEASE_SECONDS", 0.4)
+    monkeypatch.setattr(direct, "WATCH_SECONDS", 0.05)
+    a, b = pair
+    data = os.urandom(CHUNK * 40)
+    (a[0] / "work" / "l.bin").write_bytes(data)
+    tid = begin(b, len(data), sha(data))
+    slow_writes(b[1], 0.05)
+    ticket = ticket_for(a, b, "work/l.bin", a[0] / "work" / "l.bin", tid)
+    run_direct(a, b, ticket)
+    assert wait_for(lambda: finished(b[1], ticket["ticket_id"])) == "failed"
+    receiver = b[1].execute("direct_status", {"ticket_id": ticket["ticket_id"]})
+    assert receiver["failure"] == "authorization" and "lease" in receiver["error"]
+    assert wait_for(lambda: not b[1].direct.holds(tid))
+    after = b[1].execute("upload_status", {"transfer_id": tid})["received"]
+    time.sleep(0.3)
+    assert b[1].execute("upload_status", {"transfer_id": tid})["received"] == after < len(data)
+    assert wait_for(lambda: finished(a[1], ticket["ticket_id"])) in ("failed", "aborted")
+
+
+def test_renewals_keep_a_long_transfer_going(pair, monkeypatch):
+    monkeypatch.setattr(direct, "LEASE_SECONDS", 0.4)
+    monkeypatch.setattr(direct, "WATCH_SECONDS", 0.05)
+    a, b = pair
+    data = os.urandom(CHUNK * 20)
+    (a[0] / "work" / "k.bin").write_bytes(data)
+    tid = begin(b, len(data), sha(data))
+    slow_writes(b[1], 0.05)  # about 1 s in all: several leases long
+    ticket = ticket_for(a, b, "work/k.bin", a[0] / "work" / "k.bin", tid)
+    run_direct(a, b, ticket)
+    end = time.monotonic() + 15
+    while time.monotonic() < end and not finished(a[1], ticket["ticket_id"]):
+        a[1].execute("direct_renew_source", {"ticket_id": ticket["ticket_id"]})
+        b[1].execute("direct_renew_receiver", {"ticket_id": ticket["ticket_id"]})
+        time.sleep(0.1)
+    assert finished(a[1], ticket["ticket_id"]) == "done"
+    b[1].execute("upload_commit", {"transfer_id": tid})
+    assert (b[0] / "work" / "out.bin").read_bytes() == data
+
+
+def test_only_the_owner_renews_the_receiver(pair):
+    from contextbridge.computer.audit import CallAudit, bind_call, unbind_call
+
+    a, b = pair
+    (a[0] / "work" / "r2.bin").write_bytes(b"r")
+    tid = begin(b, 1, sha(b"r"))
+    ticket = ticket_for(a, b, "work/r2.bin", a[0] / "work" / "r2.bin", tid)
+    prepared = a[1].execute("direct_prepare", {"ticket": ticket})
+    b[1].execute("direct_listen", {"ticket": ticket, "source_certificate": prepared["certificate"]})
+    binding = bind_call(CallAudit(ComputerAuditLog(b[0] / "a.jsonl", echo=False), "r1", "direct_renew_receiver",
+                                  "mallory", transfer_owner="f" * 64))
+    try:
+        with pytest.raises(DirectRefused, match="owner"):
+            b[1].execute("direct_renew_receiver", {"ticket_id": ticket["ticket_id"]})
+    finally:
+        unbind_call(binding)
+
+
+def test_the_receiver_refuses_relay_writes_while_a_direct_transfer_holds_the_upload(pair):
+    a, b = pair
+    data = os.urandom(CHUNK * 3)
+    (a[0] / "work" / "h.bin").write_bytes(data)
+    tid = begin(b, len(data), sha(data))
+    ticket = ticket_for(a, b, "work/h.bin", a[0] / "work" / "h.bin", tid)
+    prepared = a[1].execute("direct_prepare", {"ticket": ticket})
+    b[1].execute("direct_listen", {"ticket": ticket, "source_certificate": prepared["certificate"]})
+    chunk = base64.b64encode(data[:CHUNK]).decode()
+    for tool, args in (("upload_chunk", {"offset": 0, "data": chunk}), ("upload_commit", {}), ("upload_cancel", {})):
+        with pytest.raises(DirectRefused, match="still holds"):
+            b[1].execute(tool, {"transfer_id": tid, **args})
+    other = ticket_for(a, b, "work/h.bin", a[0] / "work" / "h.bin", tid)
+    with pytest.raises(DirectRefused, match="already holds"):
+        b[1].execute("direct_listen", {"ticket": other, "source_certificate": prepared["certificate"]})
+    stopped = b[1].execute("direct_abort", {"ticket_id": ticket["ticket_id"]})
+    assert stopped["fenced"] is True and not b[1].direct.holds(tid)
+    assert b[1].execute("upload_chunk", {"transfer_id": tid, "offset": 0, "data": chunk})["received"] == CHUNK
+
+
+def test_failures_are_classified():
+    import ssl as _ssl
+
+    assert direct.failure_kind(direct.DirectFailed("x")) == "connectivity"
+    assert direct.failure_kind(ConnectionResetError()) == "connectivity"
+    assert direct.failure_kind(TimeoutError()) == "connectivity"
+    assert direct.failure_kind(asyncio.IncompleteReadError(b"", 5)) == "connectivity"
+    assert direct.failure_kind(direct.DirectAuthFailed("x")) == "authentication"
+    assert direct.failure_kind(_ssl.SSLError()) == "authentication"
+    assert direct.failure_kind(direct.DirectIntegrity("x")) == "integrity"
+    assert direct.failure_kind(direct.DirectRefused("x")) == "authorization"
+    assert direct.failure_kind(PolicyViolation("x")) == "authorization"
+    assert direct.failure_kind(ValueError("x")) == "integrity"  # anything unexpected never falls back
+
+
+def test_a_fully_revoked_caller_still_gets_the_transfer_stopped(jobs_for):
+    """Abort is the gateway's own operation: it reaches both devices after the credential is gone."""
+    router, jobs = jobs_for()
+    data = os.urandom(CHUNK * 30)
+    (router.devices["a"][0] / "work" / "f.bin").write_bytes(data)
+    slow_writes(router.engine("b"))
+    caller = Caller("assistant", lambda d, s: True, "test")
+    polls = {"n": 0}
+
+    async def source():
+        polls["n"] += 1
+        return caller if polls["n"] <= 8 else None  # the token is revoked mid-transfer
+
+    job = copy(jobs, caller=caller, source=source)
+    assert job.state == "failed" and "revoked" in job.error
+    aborts = [(d, who) for d, t, who in router.callers if t == "direct_abort"]
+    assert ("b", "gateway") in aborts and ("a", "gateway") in aborts
+    receiver = router.engine("b").direct
+    assert all(s.state not in direct.ACTIVE for s in receiver._sessions.values()) and not receiver._writing
+    tools = [t for _, t in router.calls]
+    assert "upload_commit" not in tools and "upload_chunk" not in tools
+
+
+def test_no_relay_write_unless_the_receiver_confirms_it_stopped(jobs_for, monkeypatch):
+    router, jobs = jobs_for()
+    data = os.urandom(CHUNK * 6)
+    (router.devices["a"][0] / "work" / "f.bin").write_bytes(data)
+    receiver = router.engine("b")
+    original = receiver.uploads.chunk
+    count = {"n": 0}
+
+    def break_after_two(*args, **kwargs):
+        count["n"] += 1
+        if count["n"] == 3:
+            raise ConnectionResetError("cable pulled")
+        return original(*args, **kwargs)
+
+    receiver.uploads.chunk = break_after_two
+    real_abort = receiver.direct.abort
+    monkeypatch.setattr(receiver.direct, "abort", lambda ticket_id: {**real_abort(ticket_id), "fenced": False})
+    job = copy(jobs)
+    assert job.state == "failed" and job.resumable and "could not be confirmed stopped" in job.error
+    assert "upload_chunk" not in [t for _, t in router.calls]
+
+
+def test_an_unreachable_receiver_is_not_written_by_the_relay(jobs_for):
+    router, jobs = jobs_for()
+    data = os.urandom(CHUNK * 30)
+    (router.devices["a"][0] / "work" / "f.bin").write_bytes(data)
+    slow_writes(router.engine("b"))
+    caller = Caller("assistant", lambda d, s: True, "test")
+    polls = {"n": 0}
+
+    async def source():
+        polls["n"] += 1
+        if polls["n"] > 8:
+            router.unreachable.add("b")  # the gateway loses the receiver mid-transfer
+        return caller
+
+    job = copy(jobs, caller=caller, source=source)
+    assert job.state == "failed" and job.resumable
+    assert "upload_chunk" not in [t for d, t in router.calls if d == "b"]
+
+
+def test_an_authentication_failure_is_not_retried_over_the_relay(jobs_for):
+    router, jobs = jobs_for()
+    data = os.urandom(5000)
+    (router.devices["a"][0] / "work" / "f.bin").write_bytes(data)
+    router.registry_keys["a"] = Key().public  # the receiver is told to expect another source key
+    job = copy(jobs)
+    assert job.state == "failed" and "authentication failure" in job.error and "not retried" in job.error
+    tools = [t for _, t in router.calls]
+    assert "upload_chunk" not in tools and "upload_commit" not in tools and "read_file_bytes" not in tools
+    assert not (router.devices["b"][0] / "work" / "f.bin").exists()
+
+
+def test_renewals_are_authorized_as_the_caller(jobs_for):
+    router, jobs = jobs_for()
+    (router.devices["a"][0] / "work" / "f.bin").write_bytes(os.urandom(CHUNK * 3))
+    job = copy(jobs)
+    assert job.state == "completed"
+    renewals = [(d, t, who) for d, t, who in router.callers if t.startswith("direct_renew")]
+    assert renewals and all(who == "assistant" for _, _, who in renewals)
+    assert all(who == "gateway" for _, t, who in router.callers if t == "direct_abort")

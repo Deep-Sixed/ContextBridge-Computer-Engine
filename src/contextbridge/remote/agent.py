@@ -671,7 +671,8 @@ class Agent:
             )
             future.result(timeout=STARTED_NOTIFY_TIMEOUT_SECONDS)
 
-        call = CallAudit(self.audit, request_id, tool, client, on_started=notify_gateway, transfer_owner=owner)
+        call = CallAudit(self.audit, request_id, tool, client, on_started=notify_gateway, transfer_owner=owner,
+                         owner_claim=transfer_owner if owner is not None else None)
         async with self._calls:
             binding = bind_call(call)
             try:
