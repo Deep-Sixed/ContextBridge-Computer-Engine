@@ -143,7 +143,7 @@ There is no unauthenticated mode. Every MCP request is checked against the token
 
 These checks run on **every tool call**, at the moment it executes:
 
-1. **Token scope.** The bearer token must carry the tool's scope: `computer:read` (file reading, search, system info, hardware and storage discovery, process listing, `list_devices`), `computer:write` (file changes), `computer:execute` (commands and sessions, and `enable_device`/`disable_device`), `computer:process` (`kill_process`), `desktop:observe` (`list_windows`), `media:discover` (`media_inventory`), or `admin:write` (`stop_service`; starting, restarting and reconfiguring services also need `computer:execute`; see [Services](#services)). `auth.scopes` in the config sets what the token carries; without it the token carries the first six (the fixed `LEGACY_SCOPES` set: a scope added in a later release is never granted by default and must be listed), but the shipped `configs/computer.yaml` grants only the four `computer:*` scopes. When a tool needs more than one scope, the token must carry all of them. Tools outside those scopes are hidden from the tool list and refused if called anyway.
+1. **Token scope.** The bearer token must carry the tool's scope: `computer:read` (file reading, search, system info, hardware and storage discovery, process listing, `list_devices`), `computer:write` (file changes), `computer:execute` (commands and sessions, and `enable_device`/`disable_device`), `computer:process` (`kill_process`), `desktop:observe` (`list_windows`), `media:discover` (`media_inventory`), `admin:write` (`stop_service`; starting, restarting and reconfiguring services also need `computer:execute`; see [Services](#services)), `logs:read` (`read_logs`), or `logs:security` (with `logs:read`, the security log; see [Logs](#logs)). `auth.scopes` in the config sets what the token carries; without it the token carries the first six (the fixed `LEGACY_SCOPES` set: a scope added in a later release is never granted by default and must be listed), but the shipped `configs/computer.yaml` grants only the four `computer:*` scopes. When a tool needs more than one scope, the token must carry all of them. Tools outside those scopes are hidden from the tool list and refused if called anyway.
 2. **Device.** A remote (OAuth) client may only use the devices its grant names. The local token reaches every device. The device must exist and be online. Its policy must enable the tool. A remote device must also have been granted the tool's scope when it was paired.
 3. **Device's own scope check.** A remote device's agent checks every call's scopes again itself, independently of the gateway. It works out what the call needs from the tool and its arguments, and refuses it unless every scope is within the device's own `scopes` list in `agent.yaml` and was authorized by the gateway for that call. `scopes` is set only by the device's owner, never by the gateway; without it the device allows the six scopes above, and a scope added in a later release must be listed there. Tools needing a scope outside it are not offered. A gateway that skips a check, disagrees about what a call needs, or is compromised therefore cannot get more on a device than that device's owner allows. What the device does *not* do is authenticate the AI client or check its OAuth grant: it trusts the gateway's statement of which scopes it authorized, so a compromised gateway could claim any scope within the device's list. Keep each device's `scopes` as narrow as its use allows, and treat `computer:execute` as administrative access: commands can do much of what narrower tools do. Details: [trust boundary](docs/phase-1-system-admin-design.md#trust-boundary).
 4. **Policy checks.** The device's engine re-validates every path, command, working directory, and limit before acting. For a remote device, that's the agent on that machine, under its own policy.
@@ -229,6 +229,34 @@ admin:
 - **Outcomes.** Each call has a deadline (60 s, or `max_timeout_seconds` if lower). A write reports `outcome`: `completed` (the OS finished, and `succeeded` says whether the service reached the wanted state), `submitted` (the OS accepted it but it had not finished by the deadline), `indeterminate` (it may or may not have reached the OS), or `cancelled` (nothing was submitted). ContextBridge never retries or undoes a write; check with `get_service`. A read that runs out of time is ended along with every process it started, and nothing changes.
 - **Privileges.** The agent does not elevate. Most Windows services and all Linux system units need rights the logged-in user lacks, and such a refusal is reported as "Denied by the operating system", not as policy. To allow one user to control one service: on Windows, grant it with `sc sdset <service> ...` (add start, stop and query rights for the user's SID); on Linux, add a polkit rule that allows `org.freedesktop.systemd1.manage-units` for that user and `action.lookup("unit")` equal to the unit.
 - **systemctl** is run from `/usr/bin`, `/bin`, `/usr/sbin` or `/sbin`, never found through `PATH`, with an argument list, no shell and a fixed environment. Stops are never forced.
+
+### Logs
+
+`read_logs` is off on every device until its owner turns it on in `admin.logs` (`agent.yaml`, or `computer.yaml` for `local`). Windows reads the System, Application and Security event logs through the Event Log API; Linux reads the systemd journal with `journalctl`. macOS offers no log tool.
+
+```yaml
+admin:
+  logs:
+    read: true                             # read_logs for system and application
+    security: false                        # true: the security log too
+    max_entries: 200                       # per call, at most 1000
+    security_identifiers_additional: []    # Linux, add-only: more identifiers treated as security entries
+    security_units_additional: []          # Linux, add-only: more units treated as security entries
+```
+
+| Log | Needs |
+|---|---|
+| `system`, `application` | `read: true` and `logs:read` |
+| `security` | `read: true`, `security: true`, `logs:read` and `logs:security` |
+
+Both scopes are new: like `admin:write`, they must be granted to the token or OAuth client *and* listed in the device's own `scopes`. Every spelling of `security` (any case or spacing) needs `logs:security`; any other value is refused.
+
+- **Filters only.** A caller picks the log from those three and may add `since`/`until` (ISO 8601, UTC if no zone), `min_level` (`critical`, `error`, `warning`, `info`, `verbose`), `source` (a plain provider or identifier name) and `limit`. It can never name a channel, a query, a `journalctl` match, a file or a directory.
+- **Security entries stay in the security log (Linux).** journald has no separate security log, so every entry is classified: the `auth`/`authpriv` facilities, the audit transport, the identifiers `sudo`, `su`, `sshd`, `sshd-session`, `login`, `polkitd`, `pkexec`, `systemd-logind`, `gdm-password`, `passwd`, `chpasswd`, `useradd`, `usermod`, and the units `sshd`, `ssh` (including per-connection instances), `tailscaled`, `polkit`, `systemd-logind` and `auditd`. `system` and `application` drop every such entry before the limit is applied, whatever the filters (asking for `source: sshd` returns nothing); `security` returns only them. The two `_additional` lists add to the classification; nothing removes from it. On Linux `system` and `application` read the same, general journal.
+- **What is shown.** Time, level, source, unit, process ID, event ID and the message, cut to 4 KB; at most 1 MB per response. Command lines, user and boot IDs, and Windows event data are never shown. Log contents are never written to the audit log, only the log name.
+- **Still sensitive.** General logs can contain tokens, URLs with credentials, paths and user names written by applications. Grant `logs:read` as access to potentially sensitive data.
+- **Privileges.** The agent does not elevate. The Windows Security log needs membership in *Event Log Readers* (or administrator rights); on Linux, the system journal needs membership in `systemd-journal` (or `adm`), and without it only the agent user's own entries are visible (the result says so). A refusal is reported as "Denied by the operating system".
+- **journalctl** is run from `/usr/bin` or `/bin`, never found through `PATH`, with fixed flags plus the validated filters, no shell and a fixed environment, and is ended once the limit is reached or the deadline (60 s) passes.
 
 ### MCP servers on a device (federation)
 

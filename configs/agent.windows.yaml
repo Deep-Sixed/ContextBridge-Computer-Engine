@@ -68,6 +68,10 @@ hardware:
 #     control: [Spooler]
 #     configure: false
 #     protected_additional: []
+#   logs:                          # read_logs; also needs logs:read in `scopes` above (logs:security for security)
+#     read: true                   # system and application logs
+#     security: false              # true: the security log too
+#     max_entries: 200             # per call, at most 1000
 
 # MCP servers this machine runs and offers through the gateway (see "MCP servers on a device" in the README).
 # Only this file can add one; each tool needs `scope` in both the caller's token and this device's grant.

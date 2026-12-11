@@ -10,9 +10,11 @@ SCOPE_DESKTOP_OBSERVE = "desktop:observe"
 SCOPE_MEDIA_DISCOVER = "media:discover"
 # Phase 1 (docs/phase-1-system-admin-design.md). A scope is added here with the first tool that needs it.
 SCOPE_ADMIN_WRITE = "admin:write"
+SCOPE_LOGS_READ = "logs:read"
+SCOPE_LOGS_SECURITY = "logs:security"
 ALL_SCOPES = (
     SCOPE_READ, SCOPE_WRITE, SCOPE_EXECUTE, SCOPE_PROCESS, SCOPE_DESKTOP_OBSERVE, SCOPE_MEDIA_DISCOVER,
-    SCOPE_ADMIN_WRITE,
+    SCOPE_ADMIN_WRITE, SCOPE_LOGS_READ, SCOPE_LOGS_SECURITY,
 )
 
 # The scopes that existed before phase 1 (docs/phase-1-system-admin-design.md). Every default that once

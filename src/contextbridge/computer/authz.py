@@ -31,6 +31,7 @@ from .dispatch import (
     DOCUMENT_WRITE_TOOLS,
     HARDWARE_CONTROL_TOOLS,
     HARDWARE_READ_TOOLS,
+    LOG_TOOL,
     MEDIA_TOOLS,
     PROCESS_KILL_TOOL,
     PROCESS_LIST_TOOL,
@@ -43,12 +44,15 @@ from .dispatch import (
     TRASH_RESTORE_TOOL,
     WRITE_TOOLS,
 )
+from .logs import normalize_log
 from .policy import PolicyError, PolicyViolation
 from .scopes import (
     ALL_SCOPES,
     LEGACY_SCOPES,
     SCOPE_ADMIN_WRITE,
     SCOPE_DESKTOP_OBSERVE,
+    SCOPE_LOGS_READ,
+    SCOPE_LOGS_SECURITY,
     SCOPE_EXECUTE,
     SCOPE_MEDIA_DISCOVER,
     SCOPE_PROCESS,
@@ -87,6 +91,8 @@ _BASE_SCOPE: dict[str, str] = {
     # Stopping an approved service needs admin:write alone (docs/phase-1-system-admin-design.md,
     # "Authorization matrix"); starting one or changing its configuration also needs computer:execute.
     SERVICE_STOP_TOOL: SCOPE_ADMIN_WRITE,
+    # read_logs needs logs:read; the security log also needs logs:security (ARGUMENT_SCOPES below).
+    LOG_TOOL: SCOPE_LOGS_READ,
     **{name: SCOPE_READ for name in DIRECT_READ_TOOLS},
     **{name: SCOPE_WRITE for name in DIRECT_WRITE_TOOLS},
 }
@@ -129,7 +135,14 @@ class ArgumentRule:
     default: Any = None
 
 
-ARGUMENT_SCOPES: dict[str, ArgumentRule] = {}
+def _log_scopes(log: str) -> tuple[str, ...]:
+    return (SCOPE_LOGS_SECURITY,) if log == "security" else ()
+
+
+ARGUMENT_SCOPES: dict[str, ArgumentRule] = {
+    # Every spelling of "security" normalizes to it, so none reads the security log on logs:read alone.
+    LOG_TOOL: ArgumentRule(field="log", normalize=normalize_log, scopes=_log_scopes, default="system"),
+}
 """Argument rules by tool. A tool is listed by its base scopes alone; a call that needs an argument
 scope the caller lacks is denied at the gateway before it reaches a device, and again by the device
 (docs/phase-1-system-admin-design.md, "Catalogue visibility")."""
