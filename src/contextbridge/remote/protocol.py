@@ -63,11 +63,12 @@ AUTH_CONTEXT = b"contextbridge-agent-auth-v1"
 # Optional messages a gateway accepts, announced in "welcome".
 FEATURE_TOOL_UPDATES = "tool_updates"
 FEATURE_CALL_SCOPES = "call_scopes"
-GATEWAY_FEATURES = (FEATURE_TOOL_UPDATES, FEATURE_CALL_SCOPES)
+FEATURE_TRANSFER_OWNER = "transfer_owner_v1"
+GATEWAY_FEATURES = (FEATURE_TOOL_UPDATES, FEATURE_CALL_SCOPES, FEATURE_TRANSFER_OWNER)
 
 # Optional behaviour an agent declares in "auth" capabilities.
 FEATURE_HOST_SCOPES = "host_scopes"  # the agent checks every call's scopes itself (milestone 1.1b)
-AGENT_FEATURES = (FEATURE_HOST_SCOPES,)
+AGENT_FEATURES = (FEATURE_HOST_SCOPES, FEATURE_TRANSFER_OWNER)
 _MAX_FEATURES = 32
 
 
