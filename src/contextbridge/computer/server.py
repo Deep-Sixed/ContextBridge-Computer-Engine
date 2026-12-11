@@ -65,6 +65,7 @@ from .audit import (
     mark_started,
     outcome_fields,
     summarize_args,
+    transfer_owner_key,
     unbind_call,
 )
 from .authz import (
@@ -666,7 +667,8 @@ class ComputerPolicyMiddleware(Middleware):
             self._audit.record("failed", request_id=request_id, tool=name, device=device, reason=str(exc))
             raise ToolError(str(exc)) from exc
 
-        call = CallAudit(self._audit, request_id, name, client, device=device, scopes=authorized)
+        call = CallAudit(self._audit, request_id, name, client, device=device, scopes=authorized,
+                         transfer_owner=transfer_owner_key(self._listener, client))
         binding = bind_call(call)
         try:
             result = await call_next(context)

@@ -49,6 +49,7 @@ from .audit import (
     bind_call,
     outcome_fields,
     summarize_args,
+    transfer_owner_key,
     unbind_call,
 )
 from .authz import required_scopes
@@ -109,6 +110,8 @@ async def authorized_call(
     device: str,
     tool: str,
     args: dict[str, Any],
+    *,
+    upload_owner: str | None = None,
     **context: Any,
 ) -> dict[str, Any]:
     """Run ``tool`` on ``device`` for ``caller``, authorized and audited exactly like an MCP call.
@@ -140,7 +143,8 @@ async def authorized_call(
     except _device_errors() as exc:
         _quiet(audit, "failed", **common, reason=str(exc))
         raise CallFailed(str(exc), "unavailable") from exc
-    call = CallAudit(audit, request_id, tool, caller.client, device=device, scopes=tuple(needs))
+    call = CallAudit(audit, request_id, tool, caller.client, device=device, scopes=tuple(needs),
+                     transfer_owner=upload_owner or transfer_owner_key(caller.listener, caller.client))
     binding = bind_call(call)
     try:
         result = await _invoke(router, device, tool, args)
@@ -223,6 +227,7 @@ class CopyJob:
     source_signatures: dict[str, Any] = field(default_factory=dict, repr=False)
     known: dict[str, Any] = field(default_factory=dict, repr=False)  # unchanged files: their SHA-256, if known
     previous: dict[str, Any] = field(default_factory=dict, repr=False)
+    listener: str = "gateway"
     kind: str = ""  # "file", "directory" or "sync", once the source has been looked at
     state: str = "queued"  # queued, scanning, running, verifying, completed, failed, cancelled
     items: list[FileItem] = field(default_factory=list, repr=False)
@@ -351,13 +356,13 @@ class CopyJobs:
 
     def get(self, caller: Caller, job_id: str) -> CopyJob:
         job = self._jobs.get(str(job_id))
-        if job is None or not (caller.sees_all_jobs or job.client == caller.client):
+        if job is None or not (caller.sees_all_jobs or (job.client, job.listener) == (caller.client, caller.listener)):
             raise CopyError(f"No copy {job_id!r}; copy_file returns the job id.")
         return job
 
     def list(self, caller: Caller) -> list[CopyJob]:
         self._prune()
-        jobs = [j for j in self._jobs.values() if caller.sees_all_jobs or j.client == caller.client]
+        jobs = [j for j in self._jobs.values() if caller.sees_all_jobs or (j.client, j.listener) == (caller.client, caller.listener)]
         return sorted(jobs, key=lambda j: j.created, reverse=True)
 
     # ---------------------------------------------------------- changes
@@ -417,7 +422,7 @@ class CopyJobs:
             destination_device=destination_device, destination_path=destination_path, overwrite=bool(overwrite),
             recursive=bool(recursive) or mode == "sync", mode=mode, delete_extra=bool(delete_extra),
             overwrite_newer=bool(overwrite_newer), dry_run=bool(dry_run), verify=bool(verify), source=source,
-            direction=direction, on_conflict=on_conflict, propagate_deletes=bool(propagate_deletes),
+            direction=direction, on_conflict=on_conflict, propagate_deletes=bool(propagate_deletes), listener=caller.listener,
         )
         self._jobs[job.job_id] = job
         _quiet(
@@ -503,7 +508,8 @@ class CopyJobs:
 
     async def _call(self, job: CopyJob, device: str, tool: str, args: dict[str, Any]) -> dict[str, Any]:
         caller = await self._caller(job)
-        return await authorized_call(self.router, self.audit, caller, device, tool, args, job=job.job_id)
+        return await authorized_call(self.router, self.audit, caller, device, tool, args, job=job.job_id,
+                                     upload_owner=transfer_owner_key(job.listener, job.client, job.job_id))
 
     async def _discard(self, job: CopyJob, item: FileItem, caller: Caller | None = None, *, reset: bool = False) -> None:
         """Delete the destination's staging file of ``item``, if it has one (``reset``: and count it as unsent)."""
@@ -516,7 +522,7 @@ class CopyJobs:
             who = caller or await self._caller(job)
             await authorized_call(
                 self.router, self.audit, who, item.to_device or job.destination_device, "upload_cancel",
-                {"transfer_id": tid}, job=job.job_id,
+                {"transfer_id": tid}, job=job.job_id, upload_owner=transfer_owner_key(job.listener, job.client, job.job_id),
             )
 
     async def _discard_all(self, job: CopyJob, caller: Caller | None = None) -> None:

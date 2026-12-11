@@ -234,3 +234,23 @@ to some device that offers uploads.
 In the dashboard, select files or folders and choose **Copy selected to…**. Then pick the destination device and
 folder, and tick **Replace files with the same name** if needed. **Transfers** shows progress (refreshing
 while copies run), with Cancel and Resume.
+
+## Upload ownership
+
+Ownership is enforced twice, independently:
+
+1. **On the gateway** (PR #109): `transfer-owners.json` records which client began each upload, and the
+   gateway refuses the other session tools from any other client before anything reaches the device. See
+   *Owned by whoever began them* above.
+2. **On the device** (PR #110, below): the device's own upload record stores a namespaced owner, and the
+   agent refuses calls from any other owner itself. This also holds against a second gateway, or a
+   gateway that lost its record. For copy jobs, the device's owner is bound to the job as well as the
+   client, so two copy jobs of one client can't touch each other's uploads.
+
+A call must pass both. The rest of this section describes the device side.
+
+The gateway derives a stable, namespaced owner from the authenticated client identity and listener, never from tool arguments. Internal copy jobs use their own job-bound owner. The authenticated gateway sends that identity in the agent call envelope; the agent namespaces it by gateway and enrolled-device identity and persists it in the existing private upload record. Every chunk, status, commit and cancel checks that owner before accessing the staging file. OAuth refresh for the same client does not change ownership. The ordinary scope, device and filesystem policy checks still apply.
+
+Both peers negotiate `transfer_owner_v1`. A new gateway will not send upload calls to an older agent; a new agent refuses uploads from a gateway that does not supply trusted ownership metadata. Downloads and non-upload tools remain compatible. Ownerless records from earlier releases cannot be claimed; abandoned staging files remain subject to existing expiration cleanup. This does not persist gateway copy-job state across a gateway restart.
+
+The upload state directory (including descendants) and reserved `*.cbpart` staging files are inaccessible through ordinary computer file tools, including search, move and recursive delete. The transfer engine alone can use its staging paths. Unrestricted command execution or an OS administrator remains outside this filesystem-policy boundary.

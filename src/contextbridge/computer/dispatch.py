@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import importlib.util
 from collections.abc import Callable
+from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError, validate_call
@@ -124,8 +126,9 @@ class Engine:
         federation: Federation | None = None,
         transfer_dir: Any = None,
     ) -> None:
-        self.policy = policy
-        self.uploads = transfer.Uploads(policy, transfer_dir)
+        state = Path(transfer_dir if transfer_dir is not None else transfer.default_state_dir()).resolve()
+        self.policy = replace(policy, private_roots=policy.private_roots | {state})
+        self.uploads = transfer.Uploads(self.policy, state)
         self.tools = available_tools(policy)
         self.sessions = SessionManager(policy, on_exit=on_exit) if policy.commands_enabled else None
         self.federation = federation

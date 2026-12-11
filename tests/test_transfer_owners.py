@@ -226,3 +226,56 @@ def test_without_a_record_file_a_restart_means_starting_over(two_clients, worksp
             await client.call_tool("upload_status", {"transfer_id": tid})
 
     run(restarted, resume)
+
+
+# ------------------------------------------------------------------ with the device's own ownership check (PR #110)
+
+
+def test_two_copy_jobs_of_one_client_cannot_touch_each_others_uploads(make_policy, tmp_path):
+    """The gateway record allows the same client; the device's own record is bound to the job as well."""
+    from contextbridge.computer.audit import transfer_owner_key
+    from contextbridge.computer.copyjobs import Caller, CallFailed, authorized_call
+
+    audit = ComputerAuditLog(tmp_path / "audit.jsonl", echo=False)
+    router = build_router(make_policy(), audit=audit)
+    caller = Caller("alice", lambda device, scope: True, "remote")
+
+    async def scenario():
+        first = transfer_owner_key("remote", "alice", "job-1")
+        second = transfer_owner_key("remote", "alice", "job-2")
+        begun = await authorized_call(
+            router, audit, caller, "local", "upload_begin", {"path": "work/j.bin", "size": 3}, upload_owner=first,
+        )
+        tid = begun["transfer_id"]
+        with pytest.raises(CallFailed, match="not owned by this caller"):
+            await authorized_call(router, audit, caller, "local", "upload_cancel", {"transfer_id": tid}, upload_owner=second)
+        done = await authorized_call(router, audit, caller, "local", "upload_cancel", {"transfer_id": tid}, upload_owner=first)
+        return done
+
+    assert anyio.run(scenario)["cancelled"] is True
+
+
+def test_a_folder_holding_an_upload_in_progress_cannot_be_deleted(make_policy, tmp_path, workspace):
+    from contextbridge.computer.audit import transfer_owner_key
+    from contextbridge.computer.copyjobs import Caller, CallFailed, authorized_call
+
+    (workspace / "work" / "busy").mkdir()
+    audit = ComputerAuditLog(tmp_path / "audit.jsonl", echo=False)
+    router = build_router(make_policy(), audit=audit)
+    caller = Caller("alice", lambda device, scope: True, "remote")
+    owner = transfer_owner_key("remote", "alice")
+
+    async def scenario():
+        await authorized_call(
+            router, audit, caller, "local", "upload_begin", {"path": "work/busy/big.bin", "size": 10}, upload_owner=owner,
+        )
+        listed = await authorized_call(router, audit, caller, "local", "list_directory", {"path": "work/busy"}, upload_owner=owner)
+        with pytest.raises(CallFailed):
+            await authorized_call(
+                router, audit, caller, "local", "delete_file", {"path": "work/busy", "recursive": True}, upload_owner=owner,
+            )
+        return listed
+
+    listed = anyio.run(scenario)
+    assert listed["entries"] == []  # the staging file is not shown
+    assert any(p.name.endswith(".cbpart") for p in (workspace / "work" / "busy").iterdir())  # and survived
