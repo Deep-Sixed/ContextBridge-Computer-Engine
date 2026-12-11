@@ -266,6 +266,7 @@ class ComputerPolicy:
     # Enabling and disabling devices (Windows); also needs the computer:execute scope.
     hardware_control: bool = False
     windows: bool = IS_WINDOWS
+    private_roots: frozenset[Path] = frozenset()  # internal state trees, inaccessible through file tools
 
     # ------------------------------------------------------------------ paths
 
@@ -282,11 +283,14 @@ class ComputerPolicy:
         containing = [r for r in self.writable_roots if path == r or path.is_relative_to(r)]
         return max(containing, key=lambda r: len(r.parts)) if containing else None
 
-    def _is_denied(self, path: Path) -> bool:
+    def _is_denied(self, path: Path, *, allow_transfer_staging: bool = False) -> bool:
+        folded = Path(_fold(path))
+        if any(folded.is_relative_to(Path(_fold(root))) for root in self.private_roots):
+            return True
         # Letter case is ignored on every OS: ".SSH" opens ".ssh" on a case-insensitive filesystem.
         for part in path.parts[1:]:
             name = part.casefold()
-            if name == TRASH_DIRNAME:
+            if name == TRASH_DIRNAME or (name.endswith(".cbpart") and not allow_transfer_staging):
                 return True
             for pattern in self.deny:
                 if fnmatch.fnmatchcase(name, pattern.casefold()):
@@ -297,7 +301,10 @@ class ComputerPolicy:
         """True for a path no file tool may read, write, or delete (denied, hidden, or protected)."""
         return self._is_denied(path) or _listed(path, self.protected)
 
-    def resolve(self, raw: str, *, write: bool = False, follow_symlinks: bool = True) -> Path:
+    def resolve(
+        self, raw: str, *, write: bool = False, follow_symlinks: bool = True,
+        allow_transfer_staging: bool = False,
+    ) -> Path:
         """Resolve ``raw`` and verify it is inside the readable (or writable) roots.
 
         Relative paths are taken relative to the first readable root. Symlinks are
@@ -335,7 +342,7 @@ class ComputerPolicy:
         if _within(resolved, roots) is None:
             kind = "writable" if write else "readable"
             raise PolicyViolation(f"{raw} is outside the {kind} roots of this computer.")
-        if self._is_denied(resolved) or _listed(resolved, self.hidden):
+        if self._is_denied(resolved, allow_transfer_staging=allow_transfer_staging) or _listed(resolved, self.hidden):
             raise PolicyViolation(f"{raw} matches a denied path pattern.")
         if write and _listed(resolved, self.protected):
             raise PolicyViolation(f"{raw} is protected and cannot be modified through ContextBridge.")
@@ -348,7 +355,7 @@ class ComputerPolicy:
         if source in self.roots or source in self.writable_roots:
             raise PolicyViolation(f"{source} is a configured root and cannot be moved.")
         folded = Path(_fold(source))
-        if any(Path(_fold(p)).is_relative_to(folded) for p in self.protected | self.hidden):
+        if any(Path(_fold(p)).is_relative_to(folded) for p in self.protected | self.hidden | self.private_roots):
             raise PolicyViolation(f"{source} contains a protected path and cannot be moved.")
 
     def is_visible(self, path: Path) -> bool:

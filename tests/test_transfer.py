@@ -441,3 +441,80 @@ def test_transfers_over_mcp_are_audited_without_file_contents(make_policy, tmp_p
     begin = next(e for e in events if e.get("tool") == "upload_begin" and e["event"] == "requested")
     assert begin["path"] == "work/s.bin" and begin["size"] == len(secret) and begin["sha256"] == sha(secret)
     assert any(e.get("tool") == "upload_commit" and e["event"] == "completed" and e.get("success") for e in events)
+
+
+def test_upload_owner_persists_and_guards_all_session_tools(engine, workspace):
+    from contextbridge.computer.audit import CallAudit, bind_call, unbind_call, transfer_owner_key
+
+    audit = ComputerAuditLog(None, echo=False)
+
+    def call(client, tool, args, *, listener="remote", target=engine):
+        token = bind_call(CallAudit(audit, "test", tool, client,
+                                    transfer_owner=transfer_owner_key(listener, client)))
+        try:
+            return target.execute(tool, args)
+        finally:
+            unbind_call(token)
+
+    data = b"abc"
+    tid = call("alice", "upload_begin", {"path": "work/owned.bin", "size": 3, "sha256": sha(data)})["transfer_id"]
+    restarted = Engine(engine.policy, transfer_dir=engine.uploads.state_dir)
+    for tool, args in [
+        ("upload_status", {}),
+        ("upload_chunk", {"offset": 0, "data": b64(data)}),
+        ("upload_commit", {"sha256": sha(data)}),
+        ("upload_cancel", {}),
+    ]:
+        with pytest.raises(PolicyViolation, match="not owned"):
+            call("bob", tool, {"transfer_id": tid, **args}, target=restarted)
+        with pytest.raises(PolicyViolation, match="not owned"):
+            call("alice", tool, {"transfer_id": tid, **args}, listener="dashboard", target=restarted)
+    assert call("alice", "upload_status", {"transfer_id": tid}, target=restarted)["received"] == 0
+    call("alice", "upload_chunk", {"transfer_id": tid, "offset": 0, "data": b64(data)}, target=restarted)
+    call("alice", "upload_commit", {"transfer_id": tid}, target=restarted)
+    assert (workspace / "work" / "owned.bin").read_bytes() == data
+
+
+def test_legacy_ownerless_upload_cannot_be_claimed(engine):
+    tid = engine.execute("upload_begin", {"path": "work/legacy.bin", "size": 1})["transfer_id"]
+    record = engine.uploads.state_dir / f"{tid}.json"
+    contents = json.loads(record.read_text())
+    del contents["owner"]
+    record.write_text(json.dumps(contents))
+    with pytest.raises(PolicyViolation, match="not owned"):
+        engine.execute("upload_status", {"transfer_id": tid})
+    with pytest.raises(PolicyViolation, match="not owned"):
+        engine.execute("upload_cancel", {"transfer_id": tid})
+
+
+def test_authenticated_call_missing_owner_fails_closed(engine):
+    from contextbridge.computer.audit import CallAudit, bind_call, unbind_call
+
+    token = bind_call(CallAudit(ComputerAuditLog(None, echo=False), "test", "upload_begin", "alice"))
+    try:
+        with pytest.raises(PolicyViolation, match="ownership is missing"):
+            engine.execute("upload_begin", {"path": "work/no-owner.bin", "size": 1})
+    finally:
+        unbind_call(token)
+
+
+def test_private_upload_records_and_staging_are_not_accessible_via_file_tools(make_policy, workspace):
+    state = workspace / "work" / "private-transfers"
+    engine = Engine(make_policy(), transfer_dir=state)
+    tid = engine.execute("upload_begin", {"path": "work/protected.bin", "size": 1})["transfer_id"]
+    record = state / f"{tid}.json"
+    part = next((workspace / "work").glob(f"*{tid}{transfer.PART_SUFFIX}"))
+    for target in (record, part):
+        for tool, args in [
+            ("read_file", {"path": str(target)}),
+            ("write_file", {"path": str(target), "content": "tamper"}),
+            ("read_file_bytes", {"path": str(target)}),
+            ("delete_file", {"path": str(target)}),
+            ("move_file", {"source": str(target), "destination": str(workspace / "work" / "stolen")}),
+        ]:
+            with pytest.raises(PolicyViolation):
+                engine.execute(tool, args)
+    with pytest.raises(PolicyViolation):
+        engine.execute("delete_file", {"path": str(state), "recursive": True})
+    assert engine.execute("upload_status", {"transfer_id": tid})["received"] == 0
+    assert engine.execute("upload_cancel", {"transfer_id": tid})["cancelled"]

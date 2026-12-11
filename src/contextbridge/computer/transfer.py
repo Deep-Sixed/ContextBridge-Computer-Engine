@@ -49,9 +49,9 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .audit import mark_started
+from .audit import current_call, mark_started, transfer_owner_key
 from .files import FileOperationError
-from .policy import ComputerPolicy
+from .policy import ComputerPolicy, PolicyViolation
 
 PROTOCOL_VERSION = 1
 """Reported by every transfer result. A client that needs a newer protocol checks it; a device that
@@ -70,6 +70,17 @@ class TransferError(FileOperationError):
 
 class ChecksumMismatch(TransferError):
     """The bytes received do not have the SHA-256 they were sent with."""
+
+
+def _owner() -> str:
+    call = current_call()
+    if call is None:
+        # Trusted in-process engine use (no network caller).
+        return transfer_owner_key("engine", "local")
+    owner = call.transfer_owner
+    if not isinstance(owner, str) or not _SHA256.fullmatch(owner):
+        raise PolicyViolation("Upload ownership is missing; upgrade the gateway and agent.")
+    return owner
 
 
 def _iso(ts: float) -> str:
@@ -229,6 +240,11 @@ class Uploads:
             raise TransferError(f"The record of upload {transfer_id} is unreadable: {exc}") from None
         if not isinstance(record, dict) or record.get("id") != transfer_id:
             raise TransferError(f"The record of upload {transfer_id} is invalid.")
+        if record.get("owner") != _owner():
+            # Do not disclose the owner, target or progress of another caller.
+            raise PolicyViolation("Upload is not owned by this caller or predates ownership support.")
+        if time.time() - float(record.get("updated", 0)) > SESSION_TTL_SECONDS:
+            raise TransferError("Upload expired; start a new upload.")
         return record
 
     def _save(self, record: dict[str, Any]) -> None:
@@ -242,9 +258,10 @@ class Uploads:
         part = Path(record["part"])
         if part.name.endswith(PART_SUFFIX) and record["id"] in part.name:
             try:
-                if part.is_file() and not part.is_symlink():
+                resolved = self.policy.resolve(str(part), write=True, follow_symlinks=False, allow_transfer_staging=True)
+                if resolved == part and part.is_file() and not part.is_symlink():
                     part.unlink()
-            except FileNotFoundError:
+            except (FileNotFoundError, PolicyViolation):
                 pass
         self._hashes.pop(record["id"], None)
         try:
@@ -259,7 +276,7 @@ class Uploads:
     def _part(self, record: dict[str, Any]) -> Path:
         part = Path(record["part"])
         # The staging file must still be a plain file where this session made it, inside the writable roots.
-        resolved = self.policy.resolve(str(part), write=True, follow_symlinks=False)
+        resolved = self.policy.resolve(str(part), write=True, follow_symlinks=False, allow_transfer_staging=True)
         if resolved != part or part.is_symlink() or not part.is_file():
             raise TransferError(f"The staging file of upload {record['id']} is missing or was replaced; cancel and start again.")
         return part
@@ -304,6 +321,7 @@ class Uploads:
     def begin(self, path: str, size: int, *, overwrite: bool = False, sha256: str | None = None) -> dict[str, Any]:
         if not isinstance(size, int) or isinstance(size, bool) or size < 0:
             raise TransferError("size must be 0 or more bytes.")
+        owner = _owner()
         expected = _sha256_arg(sha256)
         target = self.policy.resolve(path, write=True)
         if os.path.lexists(target) and not target.is_file():
@@ -318,7 +336,7 @@ class Uploads:
             raise TransferError(f"Not enough free space for {path}: {size} bytes needed, {free} available.")
         transfer_id = secrets.token_hex(16)
         part = target.parent / f".{target.name}.{transfer_id}{PART_SUFFIX}"
-        self.policy.resolve(str(part), write=True)  # the staging name must be allowed too
+        self.policy.resolve(str(part), write=True, allow_transfer_staging=True)  # the staging name must be allowed too
         with self._lock:
             self._expire()
             mark_started(path=str(target), size=size, overwrite=bool(overwrite), replacing=exists)
@@ -327,7 +345,7 @@ class Uploads:
             now = time.time()
             record = {
                 "id": transfer_id, "target": str(target), "part": str(part), "size": size,
-                "overwrite": bool(overwrite), "sha256": expected, "created": now, "updated": now,
+                "overwrite": bool(overwrite), "sha256": expected, "created": now, "updated": now, "owner": owner,
             }
             try:
                 self._save(record)
@@ -370,6 +388,7 @@ class Uploads:
     def status(self, transfer_id: str) -> dict[str, Any]:
         with self._lock:
             record = self._load(transfer_id)
+            self._target(record)
             part = self._part(record)
             mark_started(path=record["target"])
             return self._status(record, part.stat().st_size)
@@ -443,6 +462,7 @@ class Uploads:
     def cancel(self, transfer_id: str) -> dict[str, Any]:
         with self._lock:
             record = self._load(transfer_id)
+            self._target(record)
             mark_started(path=record["target"])
             self._drop(record)
         return {"transfer_id": transfer_id, "path": record["target"], "cancelled": True, "protocol": PROTOCOL_VERSION}
