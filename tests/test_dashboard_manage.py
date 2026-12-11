@@ -29,6 +29,12 @@ def q(path) -> str:
 
 @pytest.fixture
 def make_dash(make_policy, tmp_path):
+    return dash_factory(make_policy, tmp_path)
+
+
+def dash_factory(make_policy, tmp_path):
+    """A signed-in dashboard client factory over the ``local`` device (shared with test_dashboard_copy)."""
+
     def _make(*, allow_scopes=(SCOPE_READ, SCOPE_WRITE), delete="trash"):
         policy = make_policy(filesystem={"delete": delete})
         store = OAuthStore(tmp_path / "state" / "oauth.json")

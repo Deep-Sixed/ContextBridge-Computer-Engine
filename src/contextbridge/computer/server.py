@@ -69,6 +69,8 @@ from .audit import (
 )
 from .authz import (
     ARGUMENT_SCOPES,
+    COPY_TOOL_SCOPES,
+    GATEWAY_TOOLS,
     HOST_SCOPE_ENFORCEMENT,
     LIST_DEVICES_TOOL,
     TOOL_SCOPES,
@@ -80,6 +82,7 @@ from .authz import (
     tool_scopes,
 )
 from .commands import CommandError
+from .copyjobs import Caller, CallerSource, CopyError, CopyJobs
 from .dispatch import (
     COMMAND_TOOLS,
     DELETE_TOOL,
@@ -132,7 +135,7 @@ LOCAL_DEVICE = "local"
 DEFAULT_REDIRECT_HOSTS = ("claude.ai", "claude.com", "chatgpt.com")
 
 
-SERVER_TOOLS = ENGINE_TOOLS | {LIST_DEVICES_TOOL}
+SERVER_TOOLS = ENGINE_TOOLS | GATEWAY_TOOLS
 
 
 def _missing(needs: tuple[str, ...], held: Any) -> list[str]:
@@ -165,6 +168,45 @@ base plus argument scopes. Every scope given is required. Returns the caller's c
 DeviceGrant = Callable[..., frozenset[str] | None]
 """Called as ``devices()`` for the devices the current caller may reach at all, or as
 ``devices(scope)`` for those where it holds ``scope``. None means every device."""
+
+
+CallerFactory = Callable[[], "tuple[Caller, CallerSource]"]
+"""Called during a request: who is calling and what they may do now (a :class:`Caller`), and how to
+look that up again later (a :data:`CallerSource`), for copies that run after the request ends."""
+
+
+def snapshot_caller(authorize: Authorizer, devices: DeviceGrant, listener: str) -> CallerFactory:
+    """The caller as this request's authorizer and device grant see it, fixed for the copy's lifetime.
+
+    For credentials that cannot change while the gateway runs (the static owner token). The remote
+    listener passes its own factory, which looks the OAuth grant up again before every device call.
+    """
+
+    def make() -> tuple[Caller, CallerSource]:
+        client = authorize("copy_status")
+        allowed: dict[str, frozenset[str] | None] = {}
+        for scope in ALL_SCOPES:
+            try:
+                authorize("copy_status", scope)
+            except AuthorizationError:
+                continue
+            allowed[scope] = devices(scope)
+        reach = devices()
+
+        def allows(device: str, scope: str) -> bool:
+            if scope not in allowed:
+                return False
+            scoped = allowed[scope]
+            return (reach is None or device in reach) and (scoped is None or device in scoped)
+
+        caller = Caller(client, allows, listener)
+
+        async def source() -> Caller | None:
+            return caller
+
+        return caller, source
+
+    return make
 
 
 def all_devices(scope: str | None = None) -> frozenset[str] | None:
@@ -251,6 +293,7 @@ class DeviceRouter:
     def __init__(self, local: Engine | None, hub: Any | None) -> None:
         self.local = local
         self.hub = hub
+        self.copies: CopyJobs | None = None  # set by build_router
         self.notifier = ToolListNotifier()
         if hub is not None:
             hub.add_tools_listener(self.notifier.changed)
@@ -452,7 +495,7 @@ class ComputerPolicyMiddleware(Middleware):
             raise AuthorizationError(f"Tool '{name}' is not available.")
         # Base scopes only: the authorizer's own lookup (authorize(tool)); argument scopes: pass them all.
         client = self._authorize(name) if needs == tool_scopes(name) else self._authorize(name, needs)
-        if name != LIST_DEVICES_TOOL:
+        if name not in GATEWAY_TOOLS:
             target = device or LOCAL_DEVICE
             self._check_grant(target, name, needs)
             self._router.check(target, name, needs)
@@ -544,8 +587,22 @@ class ComputerPolicyMiddleware(Middleware):
         # Argument scopes never affect listing; a call that needs one is checked when it is made.
         offered_by_scopes: dict[tuple[str, ...], frozenset[str]] = {}
         visible = []
+        can_copy: bool | None = None
         for tool in tools:
-            if tool.name != LIST_DEVICES_TOOL:
+            if tool.name in COPY_TOOL_SCOPES:
+                # Copies need some device to read from and some device to write to, with the transfer tools.
+                if can_copy is None:
+                    readable = self._router.available_tools(self._devices_holding((SCOPE_READ,)), (SCOPE_READ,))
+                    writable = self._router.available_tools(self._devices_holding((SCOPE_WRITE,)), (SCOPE_WRITE,))
+                    can_copy = "read_file_bytes" in readable and "upload_begin" in writable
+                    if can_copy:
+                        try:  # and only for a caller whose token could start one (read and write)
+                            self._authorize("copy_file")
+                        except AuthorizationError:
+                            can_copy = False
+                if not can_copy:
+                    continue
+            elif tool.name not in GATEWAY_TOOLS:
                 scopes = tool_scopes(tool.name)
                 if not scopes:
                     continue
@@ -570,7 +627,7 @@ class ComputerPolicyMiddleware(Middleware):
         request_id = uuid.uuid4().hex[:16]
         arguments = getattr(context.message, "arguments", None) or {}
         device = arguments.get("device") if isinstance(arguments.get("device"), str) else None
-        if name != LIST_DEVICES_TOOL:
+        if name not in GATEWAY_TOOLS:
             device = device or LOCAL_DEVICE
         fields = summarize_args(arguments)
         fields.pop("device", None)
@@ -740,7 +797,9 @@ def build_router(
         )
 
     local = Engine(policy, on_exit=report_exit, federation=federation) if policy is not None else None
-    return DeviceRouter(local, hub)
+    router = DeviceRouter(local, hub)
+    router.copies = CopyJobs(router, audit)
+    return router
 
 
 def create_computer_server(
@@ -753,6 +812,7 @@ def create_computer_server(
     router: DeviceRouter | None = None,
     listener: str = "local",
     name: str = "ContextBridge Computer",
+    caller: CallerFactory | None = None,
 ) -> FastMCP:
     """Build the MCP server. ``policy`` configures the ``local`` device (None for a gateway without one).
 
@@ -764,6 +824,16 @@ def create_computer_server(
     policy = router.local.policy if router.local is not None else None
     server = FastMCP(name=name, version=__version__, instructions=_instructions(policy, router.hub is not None))
     run = functools.partial(_invoke, router)
+    who = caller or snapshot_caller(authorize, devices, listener)
+    if router.copies is None:
+        router.copies = CopyJobs(router, audit)
+    copies = router.copies
+
+    def copy_caller() -> tuple[Caller, CallerSource]:
+        try:
+            return who()
+        except AuthorizationError as exc:
+            raise ToolError(str(exc)) from exc
 
     # ------------------------------------------------------------ read tools
 
@@ -774,6 +844,72 @@ def create_computer_server(
         device other than 'local', or to see what a device allows before a call it might refuse."""
         mark_started()
         return {"devices": router.describe(devices())}
+
+    @server.tool(annotations=_WRITE)
+    async def copy_file(
+        source_path: str,
+        destination_path: str,
+        source_device: str = LOCAL_DEVICE,
+        destination_device: str = LOCAL_DEVICE,
+        overwrite: bool = False,
+        wait_seconds: float = 20,
+    ) -> dict[str, Any]:
+        """Copy a file of any type from one device to another (or within one device). The gateway
+        streams it in chunks and the destination places it only after its SHA-256 matches the
+        source's. Needs read on source_device and write on destination_device. An existing
+        destination file is replaced only with overwrite=true. Returns the job's state and progress
+        (bytes_done of size) after up to wait_seconds; a larger copy keeps running: follow it with
+        copy_status, stop it with copy_cancel, and continue one that failed with copy_resume."""
+        current, source = copy_caller()
+        mark_started(source_device=source_device, destination_device=destination_device)
+        try:
+            job = copies.start(
+                current, source, source_device=source_device, source_path=source_path,
+                destination_device=destination_device, destination_path=destination_path, overwrite=overwrite,
+            )
+        except CopyError as exc:
+            raise ToolError(str(exc)) from exc
+        return (await copies.wait(job, wait_seconds)).public()
+
+    @server.tool(annotations=_READ_ONLY)
+    async def copy_status(job_id: str | None = None, wait_seconds: float = 0) -> dict[str, Any]:
+        """Progress of a copy_file job: state (queued, running, verifying, completed, failed,
+        cancelled), bytes_done of size, percent, bytes_per_second, eta_seconds and any error. When
+        resumable is true, copy_resume continues it. Without job_id, lists your recent copies.
+        wait_seconds waits for the job to finish first."""
+        current, _ = copy_caller()
+        mark_started()
+        if job_id is None:
+            return {"jobs": [j.public() for j in copies.list(current)]}
+        try:
+            job = copies.get(current, job_id)
+        except CopyError as exc:
+            raise ToolError(str(exc)) from exc
+        return (await copies.wait(job, wait_seconds)).public()
+
+    @server.tool(annotations=_RESTORE)
+    async def copy_cancel(job_id: str) -> dict[str, Any]:
+        """Stop a copy_file job. What reached the destination so far is deleted; the destination
+        path is left as it was and the source is never touched."""
+        current, _ = copy_caller()
+        mark_started()
+        try:
+            return (await copies.cancel(current, job_id)).public()
+        except CopyError as exc:
+            raise ToolError(str(exc)) from exc
+
+    @server.tool(annotations=_WRITE)
+    async def copy_resume(job_id: str, wait_seconds: float = 20) -> dict[str, Any]:
+        """Continue a copy_file job that failed (a device went offline, a credential expired) from
+        the bytes the destination already has. If the source file changed meanwhile, the copy
+        starts over with the new version (restarted is then true)."""
+        current, source = copy_caller()
+        mark_started()
+        try:
+            job = copies.resume(current, source, job_id)
+        except CopyError as exc:
+            raise ToolError(str(exc)) from exc
+        return (await copies.wait(job, wait_seconds)).public()
 
     @server.tool(annotations=_READ_ONLY)
     async def list_directory(path: str, depth: int = 1, device: str = LOCAL_DEVICE) -> dict[str, Any]:

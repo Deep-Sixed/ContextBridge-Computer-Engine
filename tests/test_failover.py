@@ -256,6 +256,33 @@ def failed_checks(report: dict) -> list[str]:
     return bad
 
 
+# ---------------------------------------------- copies between devices
+
+COPY_TOOLS = ("copy_file", "copy_status", "copy_cancel", "copy_resume")
+
+
+async def exercise_copies(client, used: dict[str, set[str]]) -> None:
+    """Copy a binary file from each device to the other through the gateway, and check the job tools."""
+
+    async def call(tool: str, **args):
+        return (await client.call_tool(tool, args)).structured_content
+
+    for src, dst in (("local", THANATOS), (THANATOS, "local")):
+        job = await call(
+            "copy_file", source_device=src, source_path="work/failover/blob.bin",
+            destination_device=dst, destination_path=f"work/failover/from-{src}.bin", wait_seconds=60,
+        )
+        assert job["state"] == "completed", job
+        landed = await client.call_tool("file_checksum", {"path": f"work/failover/from-{src}.bin", "device": dst})
+        assert landed.structured_content["sha256"] == job["sha256"]
+        assert (await call("copy_status", job_id=job["job_id"]))["state"] == "completed"
+        assert (await call("copy_cancel", job_id=job["job_id"]))["state"] == "completed"  # too late to cancel
+        with pytest.raises(ToolError, match="already finished"):
+            await client.call_tool("copy_resume", {"job_id": job["job_id"]})
+        for device in (src, dst):
+            used.setdefault(device, set()).update(COPY_TOOLS)
+
+
 # ---------------------------------------------- every tool, on each device
 
 
@@ -525,12 +552,16 @@ def test_failover(tmp_path, jail):
             async def every_tool(client):
                 for device in ("local", THANATOS):
                     await exercise_tools(client, device, used)
+                await exercise_copies(client, used)
 
             run_async(with_client, local_url, COMPUTER_TOKEN, every_tool)
             expected = SERVER_TOOLS - set(NOT_EXERCISED)
             for device in ("local", THANATOS):
                 assert expected <= used[device], (device, expected - used[device])
             assert (thanatos / "work" / "failover" / "log.txt").read_text() == "done\ndone\n"
+            blob = (friday / "work" / "failover" / "blob.bin").read_bytes()
+            assert (thanatos / "work" / "failover" / "from-local.bin").read_bytes() == blob
+            assert (friday / "work" / "failover" / "from-thanatos.bin").read_bytes() == blob
 
             # A Claude/ChatGPT-style client, approved for reading on both machines.
             access = oauth_login(public, store, scopes=[SCOPE_READ], devices=["local", THANATOS])

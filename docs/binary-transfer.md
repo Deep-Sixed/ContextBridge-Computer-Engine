@@ -63,9 +63,45 @@ The Files page (`/devices/files`) uses the same tools through the gateway's rout
   Unfinished uploads are remembered in `localStorage` (names and ids, never contents); choosing the same
   file again in the same folder resumes it. JSON requests carry the CSRF token in a header.
 
-## Device-to-device (planned)
+## Device-to-device copies
 
-The tools are the primitives for gateway-mediated copies and synchronization. Read chunks from device A
-with `read_file_bytes` (pinning `modified_ns`) and feed each one to `upload_chunk` on device B with its
-`sha256`. Commit on B with `file_checksum` from A. B then holds exactly A's bytes, or nothing. Directory
-transfers, synchronization and conflict handling build on the same calls.
+Devices only talk to their gateway, so a copy between two devices is a gateway job
+(`src/contextbridge/computer/copyjobs.py`) that chains the tools above:
+
+1. `file_checksum` on the source gives the size, version (`modified_ns`) and SHA-256.
+2. `upload_begin` on the destination with that SHA-256, so the destination itself refuses any other bytes.
+3. `read_file_bytes` on the source, pinned to that version, then `upload_chunk` on the destination with the
+   chunk's SHA-256. The gateway holds one chunk at a time.
+4. `upload_commit` on the destination verifies the whole file and places it atomically.
+
+| Tool | Scope | What it does |
+|---|---|---|
+| `copy_file(source_path, destination_path, source_device, destination_device, overwrite?, wait_seconds?)` | read on the source, write on the destination | Starts a background copy and returns its progress after up to `wait_seconds` |
+| `copy_status(job_id?, wait_seconds?)` | read | One job's state and progress (`bytes_done`, `percent`, `bytes_per_second`, `eta_seconds`), or your recent jobs |
+| `copy_cancel(job_id)` | write | Stops the copy and deletes the destination's staging file |
+| `copy_resume(job_id, wait_seconds?)` | read and write | Continues a stopped copy from the bytes the destination already has |
+
+- **Authorization per call.** Every device call a job makes is authorized like an assistant's own:
+  read on the source and write on the destination in the caller's grant, `remote.allow_scopes`,
+  `remote.allow_devices`, each device's registry grant, and then each device's own policy and scope
+  ceiling. Before each call the caller's OAuth token is looked up again. A revoked grant, an expired token
+  or a narrowed grant stops the copy at the next chunk, and `copy_resume` continues it with the caller's
+  new token.
+- **Interruptions.** A device going offline stops the copy and leaves it resumable, because the
+  destination keeps its upload session. If the source changed in the meantime, resuming discards the old
+  partial copy and starts over with the new version (`restarted: true`). A source that changes *during*
+  a copy fails it; versions are never mixed.
+- **Privacy.** A client sees and controls only its own jobs. The dashboard, acting as the owner, sees all
+  of them.
+- **Audit.** `copy_started`, `copy_completed`, `copy_failed`, `copy_cancelled` and `copy_resumed` events,
+  plus every underlying device call with the job id. No file contents.
+- **Limits.** Four copies run at once and the rest wait. Jobs live in the gateway's memory: a gateway
+  restart forgets them, and destination staging files then expire after 24 hours. Folders aren't copied
+  yet; directory transfers and synchronization will build on the same jobs.
+
+The copy tools are listed only when the caller can read from some device that offers downloads and write
+to some device that offers uploads.
+
+In the dashboard, select files and choose **Copy selected to…**. Then pick the destination device and
+folder, and tick **Replace files with the same name** if needed. **Transfers** shows progress (refreshing
+while copies run), with Cancel and Resume.
