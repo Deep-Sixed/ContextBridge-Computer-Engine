@@ -281,6 +281,13 @@ async def exercise_copies(client, used: dict[str, set[str]]) -> None:
             await client.call_tool("copy_resume", {"job_id": job["job_id"]})
         for device in (src, dst):
             used.setdefault(device, set()).update(COPY_TOOLS)
+    # A whole folder, gateway to device, verified file by file.
+    folder = await call(
+        "copy_file", source_device="local", source_path="work/failover", destination_device=THANATOS,
+        destination_path="work/failover-from-local", recursive=True, wait_seconds=60,
+    )
+    assert folder["state"] == "completed" and folder["kind"] == "directory", folder
+    assert folder["files"]["failed"] == 0 and folder["files"]["done"] == folder["files"]["total"] > 3
 
 
 # ---------------------------------------------- every tool, on each device
@@ -562,6 +569,15 @@ def test_failover(tmp_path, jail):
             blob = (friday / "work" / "failover" / "blob.bin").read_bytes()
             assert (thanatos / "work" / "failover" / "from-local.bin").read_bytes() == blob
             assert (friday / "work" / "failover" / "from-thanatos.bin").read_bytes() == blob
+            source_tree = {
+                p.relative_to(friday / "work" / "failover").as_posix(): p.read_bytes()
+                for p in (friday / "work" / "failover").rglob("*") if p.is_file()
+            }
+            copied_tree = {
+                p.relative_to(thanatos / "work" / "failover-from-local").as_posix(): p.read_bytes()
+                for p in (thanatos / "work" / "failover-from-local").rglob("*") if p.is_file()
+            }
+            assert copied_tree == source_tree and len(copied_tree) > 3
 
             # A Claude/ChatGPT-style client, approved for reading on both machines.
             access = oauth_login(public, store, scopes=[SCOPE_READ], devices=["local", THANATOS])

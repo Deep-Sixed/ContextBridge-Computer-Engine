@@ -56,7 +56,7 @@ def test_picker_then_copy_runs_in_the_background_and_verifies(make_dash, workspa
         return picker, inside, started, done
 
     picker, inside, started, done = scenario(dash, steps)
-    assert picker.status_code == 200 and "Copy 2 files from local" in picker.text and 'name="dest_device" value="local"' in picker.text
+    assert picker.status_code == 200 and "Copy 2 items from local" in picker.text and 'name="dest_device" value="local"' in picker.text
     assert f"local: {workspace / 'work'}<" in picker.text  # opens in the device's writable folder
     assert f"local: {workspace / 'work' / 'inbox'}" in inside.text
     assert started.status_code == 200 and "Started 2 copies to local." in started.text
@@ -71,16 +71,24 @@ def hashlib_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def test_folders_are_skipped_with_a_note(make_dash, workspace):
+def test_folders_are_copied_with_everything_inside(make_dash, workspace):
+    (workspace / "docs" / "deep" / "deeper").mkdir(parents=True)
+    (workspace / "docs" / "deep" / "deeper" / "x.bin").write_bytes(os.urandom(5000))
+    (workspace / "docs" / "empty").mkdir()
     dash = make_dash()
 
     async def steps(http):
-        return await post(http, "/devices/files/copy", dir=str(workspace), path=str(workspace / "docs"),
-                          dest_device="local", dest_dir=str(workspace / "work"), confirm="yes")
+        started = await post(http, "/devices/files/copy", dir=str(workspace), path=str(workspace / "docs"),
+                             dest_device="local", dest_dir=str(workspace / "work"), confirm="yes")
+        return started, await until_done(http)
 
-    page = scenario(dash, steps)
-    assert page.status_code == 422 and "folder copies are planned" in page.text
-    assert list((workspace / "work").iterdir()) == []
+    started, done = scenario(dash, steps)
+    assert started.status_code == 200 and "Started 1 copy to local." in started.text
+    assert ">Done<" in done.text and "files · " in done.text
+    copied = workspace / "work" / "docs"
+    assert (copied / "notes.md").read_bytes() == (workspace / "docs" / "notes.md").read_bytes()
+    assert (copied / "deep" / "deeper" / "x.bin").read_bytes() == (workspace / "docs" / "deep" / "deeper" / "x.bin").read_bytes()
+    assert (copied / "empty").is_dir()
 
 
 def test_existing_files_are_replaced_only_when_asked(make_dash, workspace):

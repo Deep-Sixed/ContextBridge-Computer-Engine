@@ -432,7 +432,7 @@ def copy_picker(
     )
     names = ", ".join(basename(p) for p in paths[:5]) + (f" and {len(paths) - 5} more" if len(paths) > 5 else "")
     return f"""<section class="panel">
-<div class="list-head stack gap2"><span class="panel-title">Copy {len(paths)} file{"s" if len(paths) != 1 else ""} from {esc(source_device)}</span>
+<div class="list-head stack gap2"><span class="panel-title">Copy {len(paths)} item{"s" if len(paths) != 1 else ""} from {esc(source_device)}</span>
 <span class="small muted mono">{esc(names)}</span></div>
 <form method="post" action="/devices/files/copy">{base}
 <div class="row wrap" style="gap:var(--space-2);padding:var(--space-3) var(--space-6)"><span class="small muted">To device</span>{tabs}</div>
@@ -450,7 +450,7 @@ def copy_picker(
 
 
 _STATE_LABELS = {
-    "queued": "Waiting", "running": "Copying", "verifying": "Verifying", "completed": "Done",
+    "queued": "Waiting", "scanning": "Listing", "running": "Copying", "verifying": "Verifying", "completed": "Done",
     "failed": "Stopped", "cancelled": "Cancelled",
 }
 
@@ -467,8 +467,20 @@ def transfers_listing(jobs: list[dict[str, Any]], csrf: str) -> str:
             detail += f" · {human_size(j['bytes_per_second'])}/s"
             if j.get("eta_seconds") is not None:
                 detail += f" · about {max(1, round(j['eta_seconds']))} s left"
-        if state == "completed":
+        files = j.get("files")
+        if files:
+            counts = f"{files['done']} of {files['total']} files"
+            counts += f" · {files['skipped']} skipped" if files["skipped"] else ""
+            counts += f" · {files['failed']} failed" if files["failed"] else ""
+            detail = f"{counts} · {detail}"
+            if j.get("current") and state == "running":
+                detail += f" · {j['current']}"
+        if state == "completed" and not files:
             detail = f"{human_size(size)} · SHA-256 {j.get('sha256', '')}" + (" · replaced the old file" if j.get("replaced") else "")
+        elif state == "completed":
+            detail = f"{files['done']} files · {human_size(size)} · each checked with SHA-256" + (
+                f" · {files['skipped']} skipped" if files["skipped"] else ""
+            )
         actions = []
         job_field = f'{hidden("csrf", csrf)}{hidden("job", j["job_id"])}'
         if state in ("queued", "running", "verifying") or (state == "failed" and j.get("resumable")):
@@ -482,12 +494,21 @@ def transfers_listing(jobs: list[dict[str, Any]], csrf: str) -> str:
                 '<button class="btn btn-primary btn-sm">Resume</button></form>'
             )
         error = f'<span class="small" style="grid-column:1/-1;color:var(--color-warn,#e0a040)">{esc(j["error"])}</span>' if j.get("error") else ""
+        problems = j.get("problems") or []
+        if problems:
+            listed = "".join(f"<li><span class=mono>{esc(p['path'])}</span>: {esc(p['error'])}</li>" for p in problems)
+            more = (files or {}).get("skipped", 0) + (files or {}).get("failed", 0) - len(problems)
+            error += (
+                f'<details class="small muted" style="grid-column:1/-1"><summary>{len(problems) + max(more, 0)} not copied</summary>'
+                f'<ul style="margin:4px 0 0 1.2em;padding:0">{listed}</ul>'
+                f'{f"<span>and {more} more</span>" if more > 0 else ""}</details>'
+            )
         rows.append(f"""<div class="fx-job" style="padding:var(--space-3) var(--space-6);border-top:1px solid var(--color-neutral-900)">
 <span class="fx-name" title="{esc(j['source_path'])}">{esc(basename(j['source_path']))}
 <span class="small faint" style="font-family:inherit"> {esc(j['source_device'])} → {esc(j['destination_device'])}: {esc(j['destination_path'])}</span></span>
 <span class="row" style="gap:6px"><span class="tag {"tag-accent" if state in ("running", "verifying", "completed") else "tag-neutral"}">{esc(_STATE_LABELS.get(state, state))}</span>{"".join(actions)}</span>
 {progress}<span class="small muted" style="grid-column:1/-1">{esc(detail)}</span>{error}</div>""")
-    body = "".join(rows) or '<div class="item sm muted">No copies yet. Select files in a folder and choose Copy selected to….</div>'
+    body = "".join(rows) or '<div class="item sm muted">No copies yet. Select files or folders and choose Copy selected to….</div>'
     return f"""<section class="panel"><div class="list-head"><span class="panel-title">Transfers</span></div>{body}
 <div class="foot">Copies run on the gateway in the background. One that stopped keeps what arrived: Resume continues it.
 Finished copies are listed for an hour; the list is cleared if the gateway restarts.</div></section>"""

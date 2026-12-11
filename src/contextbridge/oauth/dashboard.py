@@ -1312,13 +1312,13 @@ goes through the device's own policy and is recorded in the audit log.</p></div>
             name = explorer.basename(path)
             try:
                 info = await self.files.call(found["device"], "get_file_info", {"path": path})
-                if info.get("type") != "file":
-                    problems.append(f"{name}: only files can be copied for now; folder copies are planned.")
+                if info.get("type") not in ("file", "directory"):
+                    problems.append(f"{name}: only files and folders can be copied.")
                     continue
                 copies.start(
                     self.files.caller, self.files.caller_source, source_device=found["device"], source_path=path,
                     destination_device=target["device"], destination_path=explorer.join(dest_dir, name),
-                    overwrite=overwrite,
+                    overwrite=overwrite, recursive=info.get("type") == "directory",
                 )
                 started += 1
             except (explorer.ExplorerError, CopyError) as exc:

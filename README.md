@@ -105,7 +105,7 @@ The computer route serves files, search, commands, processes, and documents on t
 | `file_checksum`, `read_file_bytes` | always (read-only): download any file type in chunks, with SHA-256 (see [Binary transfer](docs/binary-transfer.md)) |
 | `write_file`, `edit_block`, `create_directory`, `move_file` | `filesystem.writable_roots` is non-empty |
 | `upload_begin`, `upload_chunk`, `upload_status`, `upload_commit`, `upload_cancel` | `filesystem.writable_roots` is non-empty: resumable uploads of any file type, verified with SHA-256 and placed atomically |
-| `copy_file`, `copy_status`, `copy_cancel`, `copy_resume` | Gateway tools: copy a file between devices (or within one) in the background, needing read on the source and write on the destination (see [Device-to-device copies](docs/binary-transfer.md#device-to-device-copies)) |
+| `copy_file`, `copy_status`, `copy_cancel`, `copy_resume` | Gateway tools: copy a file, or a folder with `recursive=true`, between devices (or within one) in the background, needing read on the source and write on the destination (see [Device-to-device copies](docs/binary-transfer.md#device-to-device-copies)) |
 | `delete_file` | writable roots, and `filesystem.delete` is `trash` (default) or `permanent` |
 | `list_deleted`, `restore_deleted` | writable roots, and `filesystem.delete: trash` |
 | `read_document` | always (read-only) |
