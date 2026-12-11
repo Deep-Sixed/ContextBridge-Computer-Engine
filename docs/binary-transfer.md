@@ -219,7 +219,29 @@ Two-way sync:
   deleted files.
 - Doesn't take `delete_extra` or `overwrite_newer`; `propagate_deletes` and `on_conflict` replace them.
 - Files that differ on both sides with no record (never synced) are treated as conflicts.
-- Removing an empty folder is not propagated.
+- Passes on **folder deletions** with `propagate_deletes=true` (see below).
+
+#### Folder deletions
+
+The sync record also lists the folders both sides held after the last sync. So a folder that exists on
+one side only is either **deleted on the other side since then** (it is in the record) or **new** (it is
+not). A record written before folders were kept lists none, so every folder counts as new and nothing is
+deleted.
+
+- **New folder:** created on the other side.
+- **Deleted folder, without `propagate_deletes`:** put back, like a deleted file.
+- **Deleted folder, with `propagate_deletes`:** deleted on the other side **as one recoverable delete**
+  (to the trash where the device keeps one), only if nothing in it there changed since the last sync.
+  That means every file in it is unchanged, there is no new subfolder and no link, and nothing in it is a
+  conflict. Then `folders_deleted_at_source` or `folders_deleted_at_destination` is counted.
+- **Deleted folder that changed inside on the other side:** the folder is **kept** (`folders_kept`). The
+  new or edited files in it are copied back and recreate the folder where it was deleted. Unchanged files
+  in it follow the deletion one by one.
+- As with files, folders are deleted only after every copy succeeded and while both devices are
+  reachable. A device going offline stops the job before any deletion.
+
+With `verify=true` a two-way sync still uses the record to tell which side changed; it only compares
+every file by SHA-256 instead of trusting unchanged sizes and times.
 
 The two sides are told apart by folder, never by device name, so two folders on one device sync the same
 way as two devices.
