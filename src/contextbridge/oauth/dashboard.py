@@ -51,6 +51,7 @@ from starlette.responses import (
 from starlette.routing import Route
 
 from ..computer.audit import AuditError, ComputerAuditLog
+from ..computer.copyjobs import CopyError
 from ..computer.scopes import ALL_SCOPES, SCOPE_READ
 from ..remote.registry import DeviceRegistry, RegistryError
 from . import explorer
@@ -180,6 +181,10 @@ class OwnerDashboard:
             Route("/devices/files/move", self._move, methods=["POST"]),
             Route("/devices/files/delete", self._delete, methods=["POST"]),
             Route("/devices/files/trash", self._trash_page, methods=["GET"]),
+            Route("/devices/files/copy", self._copy, methods=["POST"]),
+            Route("/devices/files/transfers", self._transfers_page, methods=["GET"]),
+            Route("/devices/files/transfers/cancel", self._transfer_cancel, methods=["POST"]),
+            Route("/devices/files/transfers/resume", self._transfer_resume, methods=["POST"]),
             Route("/devices/files/restore", self._restore, methods=["POST"]),
             Route(TRANSFER_SCRIPT, self._transfer_script, methods=["GET"]),
             Route("/devices/files/upload/begin", self._upload_begin, methods=["POST"]),
@@ -853,11 +858,13 @@ policies and audit log.</p></div></header>
                 continue
             policy = row.get("policy") if isinstance(row.get("policy"), dict) else {}
             roots = [str(r) for r in policy.get("readable_roots") or [] if isinstance(r, str)]
+            writable_roots = [str(r) for r in policy.get("writable_roots") or [] if isinstance(r, str)]
             tools = row.get("tools")
             rows.append({
                 "device": name,
                 "online": bool(row.get("online")),
                 "roots": roots,
+                "writable_roots": writable_roots,
                 "download": explorer.download_capable(tools),
                 "upload": explorer.upload_capable(tools) and self.files.writable(name),
                 "manage": self.files.writable(name) and isinstance(tools, list) and explorer.MANAGE_TOOLS <= set(tools),
@@ -878,9 +885,15 @@ policies and audit log.</p></div></header>
         trail = explorer.breadcrumb(device, path, roots or [], last_is_file=is_file) if device and path else ""
         found = next((d for d in devices if d["device"] == device), None)
         upgrade = explorer.needs_upgrade_note(device) if found and found["outdated"] else ""
+        copies = self._copies()
+        active = len([j for j in copies.list(self.files.caller) if not j.finished]) if copies and self.files else 0
+        transfers = (
+            f'<a class="btn btn-ghost btn-sm" href="/devices/files/transfers">Transfers'
+            f'{f" · {active} running" if active else ""}</a>' if copies is not None else ""
+        )
         content = f"""
-<header class="page-head"><div><h2>Files</h2><p>Browse, download and upload files on your devices. Everything goes
-through the device's own policy and is recorded in the audit log.</p></div></header>
+<header class="page-head"><div><h2>Files</h2><p>Browse, download, upload and copy files between your devices. Everything
+goes through the device's own policy and is recorded in the audit log.</p></div>{transfers}</header>
 {explorer.device_tabs(devices, device)}
 {f'<div class="fx-bar">{trail}</div>' if trail else ""}
 {upgrade}{body}"""
@@ -929,12 +942,19 @@ through the device's own policy and is recorded in the audit log.</p></div></hea
             )
         shown = str(result.get("path") or path)
         csrf = session["csrf"]
+        can_copy = found["download"] and any(d["upload"] and d["online"] for d in self._file_devices())
+        # Writing controls only where the device's policy lets this folder change (when it says which folders do).
+        writable_here = not found["writable_roots"] or explorer.within(shown, found["writable_roots"])
+        manage = found["manage"] and writable_here
         body = explorer.directory_listing(
-            device, result, download=found["download"], manage=found["manage"], delete=found["delete"], csrf=csrf,
+            device, result, download=found["download"], manage=manage, delete=found["delete"],
+            copy=can_copy, csrf=csrf,
         )
-        if found["manage"]:
+        if manage:
             body = explorer.manage_bar(device, shown, csrf, trash=found["trash"]) + body
-        if found["upload"]:
+        elif found["trash"]:
+            body = f'<div class="row" style="justify-content:flex-end"><a class="btn btn-ghost btn-sm" href="{esc(explorer.link("trash", device))}">Trash</a></div>' + body
+        if found["upload"] and writable_here:
             body = explorer.upload_panel(device, shown, csrf) + body
         flash = f'<div class="note note-ok row wrap" role="status" style="justify-content:space-between"><span>{esc(notice)}</span>{extra}</div>' if notice else extra
         return self._files_screen(
@@ -1230,6 +1250,127 @@ through the device's own policy and is recorded in the audit log.</p></div></hea
         if restored == 1 and last:
             note = f"Restored {last}."
         return await self._trash_screen(request, session, found, notice=note, error=" · ".join(failed), status=status)
+
+    # ------------------------------------------------------------ copies between devices
+
+    def _copies(self) -> Any:
+        return getattr(self.files.router, "copies", None) if self.files is not None else None
+
+    async def _copy(self, request: Request) -> Response:
+        """Choose where to copy the selected files (any device that accepts uploads), then start the copies."""
+        session, form = await self._authorized_form(request)
+        if session is None:
+            return self._signed_out()
+        device = str(form.get("device", ""))
+        found = next((d for d in self._file_devices() if d["device"] == device), None)
+        copies = self._copies()
+        if found is None or not found["online"] or not found["download"] or copies is None:
+            return self._files_screen(request, session, "", "", error="Copying from that device is not available.", status=409)
+        paths = self._selection(form)
+        back = str(form.get("dir", "")) or (explorer.parent(paths[0]) if paths else ".")
+        if not paths:
+            return await self._listing(request, session, found, back, error="Select files to copy first.", status=400)
+        targets = [d for d in self._file_devices() if d["upload"] and d["online"]]
+        if not targets:
+            return await self._listing(request, session, found, back, error="No device can receive files right now.", status=409)
+        names = [d["device"] for d in targets]
+        dest = str(form.get("dest_device", ""))
+        dest = dest if dest in names else (device if device in names else names[0])
+        target = next(d for d in targets if d["device"] == dest)
+        if form.get("confirm") == "yes":
+            return await self._start_copies(request, session, found, target, paths, form)
+        default = (target["writable_roots"] or target["roots"] or ["."])[0]
+        # Device tabs send no folder: a new device starts at its first root.
+        here = str(form.get("browse") or form.get("dest_dir") or default)[: explorer.MAX_PATH]
+        try:
+            listed = await self.files.call(dest, "list_directory", {"path": here, "depth": 1})
+        except explorer.ExplorerError as exc:
+            if here == default:
+                return await self._listing(request, session, found, back, error=str(exc), status=403)
+            here = default
+            listed = await self.files.call(dest, "list_directory", {"path": here, "depth": 1})
+        here = str(listed.get("path") or here)
+        folders = sorted(
+            (explorer.join(here, str(e["path"])) for e in listed.get("entries", [])
+             if isinstance(e, dict) and e.get("type") == "directory" and not explorer._hidden_entry(str(e.get("path", "")))),
+            key=str.casefold,
+        )
+        up = explorer.parent(here)
+        up = up if up != here and (not target["roots"] or explorer.within(up, target["roots"])) else None
+        picker = explorer.copy_picker(device, paths, names, dest, here, folders, session["csrf"], up=up, back=back)
+        return self._files_screen(request, session, device, picker, path=back, roots=found["roots"])
+
+    async def _start_copies(
+        self, request: Request, session: dict[str, Any], found: dict[str, Any], target: dict[str, Any],
+        paths: list[str], form: Any,
+    ) -> Response:
+        copies = self._copies()
+        dest_dir = str(form.get("dest_dir", ""))[: explorer.MAX_PATH]
+        overwrite = form.get("overwrite") == "yes"
+        started, problems = 0, []
+        for path in paths:
+            name = explorer.basename(path)
+            try:
+                info = await self.files.call(found["device"], "get_file_info", {"path": path})
+                if info.get("type") != "file":
+                    problems.append(f"{name}: only files can be copied for now; folder copies are planned.")
+                    continue
+                copies.start(
+                    self.files.caller, self.files.caller_source, source_device=found["device"], source_path=path,
+                    destination_device=target["device"], destination_path=explorer.join(dest_dir, name),
+                    overwrite=overwrite,
+                )
+                started += 1
+            except (explorer.ExplorerError, CopyError) as exc:
+                problems.append(f"{name}: {exc}")
+        note = f"Started {started} cop{'ies' if started != 1 else 'y'} to {target['device']}." if started else ""
+        return self._transfers_screen(
+            request, session, notice=note, error=" · ".join(problems), status=422 if problems and not started else 200,
+        )
+
+    def _transfers_screen(
+        self, request: Request, session: dict[str, Any], *, notice: str = "", error: str = "", status: int = 200,
+    ) -> Response:
+        copies = self._copies()
+        jobs = [j.public() for j in copies.list(self.files.caller)] if copies is not None else []
+        busy = any(j["state"] in ("queued", "running", "verifying") for j in jobs)
+        refresh = '<meta http-equiv="refresh" content="2">' if busy else ""
+        flash = f'<div class="note note-ok" role="status">{esc(notice)}</div>' if notice else ""
+        return self._files_screen(
+            request, session, "", refresh + flash + explorer.transfers_listing(jobs, session["csrf"]), error=error,
+            status=status,
+        )
+
+    async def _transfers_page(self, request: Request) -> Response:
+        session = self._session(request)
+        if session is None:
+            return self._signed_out()
+        return self._transfers_screen(request, session)
+
+    async def _transfer_action(self, request: Request, action: str) -> Response:
+        session, form = await self._authorized_form(request)
+        if session is None:
+            return self._signed_out()
+        copies = self._copies()
+        if copies is None:
+            return self._transfers_screen(request, session, error="Copies are not available.", status=409)
+        job_id = str(form.get("job", ""))
+        try:
+            if action == "cancel":
+                job = await copies.cancel(self.files.caller, job_id)
+                note = f"Cancelled the copy of {explorer.basename(job.source_path)}."
+            else:
+                job = copies.resume(self.files.caller, self.files.caller_source, job_id)
+                note = f"Resuming the copy of {explorer.basename(job.source_path)}."
+        except CopyError as exc:
+            return self._transfers_screen(request, session, error=str(exc), status=409)
+        return self._transfers_screen(request, session, notice=note)
+
+    async def _transfer_cancel(self, request: Request) -> Response:
+        return await self._transfer_action(request, "cancel")
+
+    async def _transfer_resume(self, request: Request) -> Response:
+        return await self._transfer_action(request, "resume")
 
     # ------------------------------------------------------------ uploads (JSON, called by transfer.js)
 

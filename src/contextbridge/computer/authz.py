@@ -50,6 +50,15 @@ from .scopes import (
 )
 
 LIST_DEVICES_TOOL = "list_devices"
+# Gateway tools that copy files between devices (computer/copyjobs.py). They name no single device:
+# each device call they make is authorized on its own, read on the source and write on the destination.
+COPY_TOOL_SCOPES: dict[str, tuple[str, ...]] = {
+    "copy_file": ("computer:read", "computer:write"),
+    "copy_status": ("computer:read",),
+    "copy_cancel": ("computer:write",),
+    "copy_resume": ("computer:read", "computer:write"),
+}
+GATEWAY_TOOLS = frozenset({LIST_DEVICES_TOOL, *COPY_TOOL_SCOPES})
 
 _BASE_SCOPE: dict[str, str] = {
     **{name: SCOPE_READ for name in READ_TOOLS | DOCUMENT_READ_TOOLS},
@@ -71,7 +80,10 @@ _BASE_SCOPE: dict[str, str] = {
 ScopeSpec = str | tuple[str, ...] | None
 """A required scope as an authorizer receives it: one scope, several (all required), or None."""
 
-TOOL_SCOPES: dict[str, tuple[str, ...]] = {name: (scope,) for name, scope in _BASE_SCOPE.items()}
+TOOL_SCOPES: dict[str, tuple[str, ...]] = {
+    **{name: (scope,) for name, scope in _BASE_SCOPE.items()},
+    **COPY_TOOL_SCOPES,
+}
 """Each built-in tool's *base* scopes: every call needs all of them, on the device it targets.
 
 Look tools up with :func:`tool_scopes`, never by indexing: a name this side does not know (one a

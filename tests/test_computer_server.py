@@ -39,6 +39,8 @@ from contextbridge.computer.server import (
 
 posix_only = pytest.mark.skipif(os.name == "nt", reason="uses POSIX utilities")
 
+COPY_TOOLS = {"copy_file", "copy_status", "copy_cancel", "copy_resume"}
+
 
 def allow_scopes(*scopes: str):
     """Authorizer standing in for a bearer token that carries ``scopes``."""
@@ -126,7 +128,7 @@ def test_full_policy_surface(make_policy, audit):
     assert computer_tool_names(policy) == expected
     assert (
         set(TOOL_SCOPES)
-        == expected | {"list_devices", "list_windows", "media_inventory"} | HARDWARE_CONTROL_TOOLS
+        == expected | {"list_devices", "list_windows", "media_inventory"} | HARDWARE_CONTROL_TOOLS | COPY_TOOLS
         == SERVER_TOOLS
     )
     server = create_computer_server(policy, audit=audit, authorize=allow_scopes(*ALL_SCOPES))
@@ -134,7 +136,8 @@ def test_full_policy_surface(make_policy, audit):
     async def listed(client):
         return {t.name for t in await client.list_tools()}
 
-    assert run(server, listed) == expected | {"list_devices"}
+    # The copy tools are listed because this device can be both read from and written to.
+    assert run(server, listed) == expected | {"list_devices"} | COPY_TOOLS
 
 
 def test_every_tool_has_a_plain_description(make_policy, audit):
@@ -201,6 +204,11 @@ def test_descriptions_name_only_real_parameters_tools_and_result_fields(make_pol
         results["upload_cancel"] = await call("upload_cancel", {"transfer_id": other["transfer_id"]})
         results["file_checksum"] = await call("file_checksum", {"path": "work/new.bin"})
         results["read_file_bytes"] = await call("read_file_bytes", {"path": "work/new.bin"})
+        copied = await call("copy_file", {"source_path": "docs/notes.md", "destination_path": "work/copied.md"})
+        results["copy_file"] = copied
+        results["copy_status"] = await call("copy_status", {"job_id": copied["job_id"]})
+        results["copy_cancel"] = await call("copy_cancel", {"job_id": copied["job_id"]})
+        results["copy_resume"] = copied
         hardware = await call("list_hardware", {})  # its description names a device field too
         results["list_hardware"] = {**hardware, **hardware["categories"][0]["devices"][0]}
         results["list_deleted"] = (await call("list_deleted", {}))["items"][0]

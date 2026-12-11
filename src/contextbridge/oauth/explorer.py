@@ -25,26 +25,13 @@ deleted. There are no commands on this page.
 
 from __future__ import annotations
 
-import time
-import uuid
 from datetime import datetime
 from typing import Any
 from urllib.parse import urlencode
 
-from fastmcp.exceptions import ToolError
-
-from ..computer.audit import (
-    AuditError,
-    CallAudit,
-    ComputerAuditLog,
-    bind_call,
-    outcome_fields,
-    summarize_args,
-    unbind_call,
-)
-from ..computer.authz import required_scopes
+from ..computer.audit import AuditError, ComputerAuditLog
+from ..computer.copyjobs import Caller, CallFailed, authorized_call
 from ..computer.dispatch import TRANSFER_READ_TOOLS, TRANSFER_WRITE_TOOLS
-from ..computer.policy import PolicyViolation
 from ..computer.scopes import SCOPE_READ, SCOPE_WRITE
 from .dashboard_view import esc, hidden, icon
 
@@ -60,10 +47,6 @@ MAX_PATH = 4096
 
 class ExplorerError(Exception):
     """A listing or read that could not be done; the message is shown to the owner."""
-
-
-def _elapsed_ms(started: float) -> int:
-    return max(0, round((time.monotonic() - started) * 1000))
 
 
 class DeviceFiles:
@@ -103,62 +86,25 @@ class DeviceFiles:
     def _allowed(self, device: str, scope: str) -> bool:
         return self.readable(device) if scope == SCOPE_READ else scope == SCOPE_WRITE and self.writable(device)
 
-    async def call(self, device: str, tool: str, args: dict[str, Any]) -> dict[str, Any]:
-        from ..computer.server import AuthorizationError, _device_errors, _invoke
+    @property
+    def caller(self) -> Caller:
+        """The dashboard as a caller: the owner, limited by config and each device's grant; sees every copy."""
+        return Caller(CLIENT, self._allowed, LISTENER, sees_all_jobs=True)
 
+    async def caller_source(self) -> Caller | None:
+        return self.caller
+
+    async def call(self, device: str, tool: str, args: dict[str, Any]) -> dict[str, Any]:
         if tool not in TOOLS:
             raise ExplorerError(f"The Files page does not use '{tool}'.")
-        started = time.monotonic()
-        request_id = uuid.uuid4().hex[:16]
         try:
-            self.audit.record(
-                "requested", request_id=request_id, tool=tool, device=device, listener=LISTENER, client=CLIENT,
-                **summarize_args(args),
-            )
-        except AuditError as exc:
-            raise ExplorerError("The audit log is unavailable, so nothing was read.") from exc
-        needs = required_scopes(tool, args)
-        try:
-            if not needs:
-                raise AuthorizationError(f"'{tool}' cannot be authorized.")
-            for scope in needs:
-                if not self._allowed(device, scope):
-                    verb = "Uploading to" if scope == SCOPE_WRITE else "Reading files on"
-                    raise AuthorizationError(f"{verb} '{device}' is not allowed from the dashboard.")
-            self.router.check(device, tool, needs)
-        except AuthorizationError as exc:
-            self._quiet("denied", request_id=request_id, tool=tool, device=device, client=CLIENT, reason=str(exc))
+            return await authorized_call(self.router, self.audit, self.caller, device, tool, args)
+        except CallFailed as exc:
             raise ExplorerError(str(exc)) from exc
-        except _device_errors() as exc:
-            self._quiet("failed", request_id=request_id, tool=tool, device=device, client=CLIENT, reason=str(exc))
-            raise ExplorerError(str(exc)) from exc
-        call = CallAudit(self.audit, request_id, tool, CLIENT, device=device, scopes=tuple(needs))
-        binding = bind_call(call)
-        try:
-            result = await _invoke(self.router, device, tool, args)
-        except ToolError as exc:
-            cause = exc.__cause__ or exc
-            event = "completed" if call.started else ("denied" if isinstance(cause, PolicyViolation) else "failed")
-            self._quiet_call(
-                call, event, success=False if event == "completed" else None, detail=type(cause).__name__,
-                reason=str(exc)[:500], elapsed_ms=_elapsed_ms(started),
-            )
-            raise ExplorerError(str(exc)) from exc
-        finally:
-            unbind_call(binding)
-        self._quiet_call(call, "completed", success=True, elapsed_ms=_elapsed_ms(started), **outcome_fields(result))
-        return result
 
     def _quiet(self, event: str, **fields: Any) -> None:
         try:
             self.audit.record(event, **fields)
-        except AuditError:
-            pass
-
-    @staticmethod
-    def _quiet_call(call: CallAudit, event: str, **fields: Any) -> None:
-        try:
-            call.emit(event, **fields)
         except AuditError:
             pass
 
@@ -318,7 +264,7 @@ def _hidden_entry(rel: str) -> bool:
 
 def directory_listing(
     device: str, result: dict[str, Any], *, download: bool = False, manage: bool = False, delete: bool = False,
-    csrf: str = "",
+    copy: bool = False, csrf: str = "",
 ) -> str:
     """The folder's entries. With ``manage``, each row can be selected for Move (and Delete, with ``delete``)
     and renamed; the selection is one form, so the page needs no script."""
@@ -341,12 +287,13 @@ def directory_listing(
             actions.append(f'<a href="{esc(link("download", device, full))}" download aria-label="Download {esc(rel)}">Download</a>')
         if manage:
             actions.append(f'<a href="{esc(link("rename", device, full))}" aria-label="Rename {esc(rel)}">Rename</a>')
+        selectable = manage or copy
         pick = (
             f'<input type="checkbox" name="path" value="{esc(full)}" form="fx-sel" aria-label="Select {esc(rel)}">'
-            if manage else ""
+            if selectable else ""
         )
         rows.append(
-            f'<div class="fx-row{" fx-pick" if manage else ""}">{pick}{name}<span class="s">{esc(human_size(e.get("size")))}</span>'
+            f'<div class="fx-row{" fx-pick" if selectable else ""}">{pick}{name}<span class="s">{esc(human_size(e.get("size")))}</span>'
             f'<span class="m">{esc(short_time(e.get("modified")))}</span><span class="d">{" · ".join(actions)}</span></div>'
         )
     body = "".join(rows) or '<div class="item sm muted">This folder is empty, or everything in it is hidden by the device\'s policy.</div>'
@@ -356,18 +303,19 @@ def directory_listing(
     )
     count = len(entries)
     toolbar = ""
-    if manage:
-        delete_button = (
+    if manage or copy:
+        buttons = "".join([
+            '<button class="btn btn-secondary btn-sm" formaction="/devices/files/copy">Copy selected to…</button>' if copy else "",
+            '<button class="btn btn-secondary btn-sm" formaction="/devices/files/move">Move selected…</button>' if manage else "",
             '<button class="btn btn-secondary btn-sm" formaction="/devices/files/delete">Delete selected…</button>'
-            if delete else ""
-        )
-        toolbar = f"""<form id="fx-sel" method="post" action="/devices/files/move" class="row wrap" style="gap:var(--space-2)">
-{hidden("csrf", csrf)}{hidden("device", device)}{hidden("dir", base)}
-<button class="btn btn-secondary btn-sm">Move selected…</button>{delete_button}</form>"""
-    head_pick = '<span aria-hidden="true"></span>' if manage else ""
+            if manage and delete else "",
+        ])
+        toolbar = f"""<form id="fx-sel" method="post" action="/devices/files/copy" class="row wrap" style="gap:var(--space-2)">
+{hidden("csrf", csrf)}{hidden("device", device)}{hidden("dir", base)}{buttons}</form>"""
+    head_pick = '<span aria-hidden="true"></span>' if manage or copy else ""
     return f"""<section class="panel">
 <div class="list-head row wrap" style="justify-content:space-between"><span class="panel-title">{count} item{"s" if count != 1 else ""}</span>{toolbar}</div>
-<div class="fx-row fx-head{" fx-pick" if manage else ""}">{head_pick}<span>Name</span><span class="s">Size</span><span class="m">Modified</span><span class="d"></span></div>
+<div class="fx-row fx-head{" fx-pick" if manage or copy else ""}">{head_pick}<span>Name</span><span class="s">Size</span><span class="m">Modified</span><span class="d"></span></div>
 {body}{more}
 <div class="foot">Entries the device's policy hides, such as .env files and .ssh folders, are left out.</div></section>"""
 
@@ -459,6 +407,90 @@ def delete_confirm(device: str, directory: str, items: list[dict[str, Any]], csr
 {hidden("csrf", csrf)}{hidden("device", device)}{hidden("dir", directory)}{keep}{hidden("confirm", "yes")}
 <a class="btn btn-secondary btn-sm" href="{esc(link("dir", device, directory))}">Cancel</a>
 <button class="btn btn-primary btn-sm">{"Move to trash" if mode == "trash" else "Delete permanently"}</button></form></section>"""
+
+
+def copy_picker(
+    source_device: str, paths: list[str], devices: list[str], device: str, here: str, folders: list[str], csrf: str,
+    *, up: str | None, back: str,
+) -> str:
+    """Choose a destination device and folder for copying ``paths`` from ``source_device``."""
+    keep = "".join(hidden("path", p) for p in paths)
+    base = f'{hidden("csrf", csrf)}{hidden("device", source_device)}{hidden("dir", back)}{keep}'
+    tabs = "".join(
+        f'<button class="btn btn-{"primary" if d == device else "secondary"} btn-sm" name="dest_device" value="{esc(d)}"'
+        f'{" aria-pressed=true" if d == device else ""}>{esc(d)}</button>'
+        for d in devices
+    )
+    nav = "".join(
+        f'<button class="fx-row fx-folder" name="browse" value="{esc(f)}">'
+        f'<span class="n">{icon("folder")} {esc(basename(f))}{esc(separator(here))}</span><span class="s"></span>'
+        '<span class="m"></span><span class="d"></span></button>'
+        for f in folders
+    ) or '<div class="item sm muted">No folders here.</div>'
+    up_button = (
+        f'<button class="btn btn-ghost btn-sm" name="browse" value="{esc(up)}">{icon("left")}Up</button>' if up else ""
+    )
+    names = ", ".join(basename(p) for p in paths[:5]) + (f" and {len(paths) - 5} more" if len(paths) > 5 else "")
+    return f"""<section class="panel">
+<div class="list-head stack gap2"><span class="panel-title">Copy {len(paths)} file{"s" if len(paths) != 1 else ""} from {esc(source_device)}</span>
+<span class="small muted mono">{esc(names)}</span></div>
+<form method="post" action="/devices/files/copy">{base}
+<div class="row wrap" style="gap:var(--space-2);padding:var(--space-3) var(--space-6)"><span class="small muted">To device</span>{tabs}</div>
+</form>
+<form method="post" action="/devices/files/copy">{base}{hidden("dest_device", device)}
+<div class="row wrap" style="justify-content:space-between;padding:var(--space-3) var(--space-6)">
+<span class="row" style="gap:var(--space-2)">{up_button}<span class="sm mono">{esc(device)}: {esc(here)}</span></span></div>
+{nav}</form>
+<form method="post" action="/devices/files/copy" class="row wrap" style="justify-content:flex-end;gap:var(--space-3);padding:var(--space-4) var(--space-6)">
+{base}{hidden("dest_device", device)}{hidden("dest_dir", here)}{hidden("confirm", "yes")}
+<label class="row small" style="gap:6px"><input type="checkbox" name="overwrite" value="yes"> Replace files with the same name</label>
+<span class="small faint grow" style="min-width:200px">Checked with SHA-256 and placed only when complete. Runs in the background.</span>
+<a class="btn btn-secondary btn-sm" href="{esc(link("dir", source_device, back))}">Cancel</a>
+<button class="btn btn-primary btn-sm">Copy here</button></form></section>"""
+
+
+_STATE_LABELS = {
+    "queued": "Waiting", "running": "Copying", "verifying": "Verifying", "completed": "Done",
+    "failed": "Stopped", "cancelled": "Cancelled",
+}
+
+
+def transfers_listing(jobs: list[dict[str, Any]], csrf: str) -> str:
+    rows = []
+    for j in jobs:
+        state = j["state"]
+        size = j.get("size")
+        done = j.get("bytes_done") or 0
+        progress = f'<progress max="{max(size or 1, 1)}" value="{done if size else 0}"></progress>'
+        detail = f"{human_size(done)} of {human_size(size)}" if size is not None else "Starting…"
+        if state in ("running", "verifying") and j.get("bytes_per_second"):
+            detail += f" · {human_size(j['bytes_per_second'])}/s"
+            if j.get("eta_seconds") is not None:
+                detail += f" · about {max(1, round(j['eta_seconds']))} s left"
+        if state == "completed":
+            detail = f"{human_size(size)} · SHA-256 {j.get('sha256', '')}" + (" · replaced the old file" if j.get("replaced") else "")
+        actions = []
+        job_field = f'{hidden("csrf", csrf)}{hidden("job", j["job_id"])}'
+        if state in ("queued", "running", "verifying") or (state == "failed" and j.get("resumable")):
+            actions.append(
+                f'<form method="post" action="/devices/files/transfers/cancel">{job_field}'
+                '<button class="btn btn-secondary btn-sm">Cancel</button></form>'
+            )
+        if state == "failed":
+            actions.append(
+                f'<form method="post" action="/devices/files/transfers/resume">{job_field}'
+                '<button class="btn btn-primary btn-sm">Resume</button></form>'
+            )
+        error = f'<span class="small" style="grid-column:1/-1;color:var(--color-warn,#e0a040)">{esc(j["error"])}</span>' if j.get("error") else ""
+        rows.append(f"""<div class="fx-job" style="padding:var(--space-3) var(--space-6);border-top:1px solid var(--color-neutral-900)">
+<span class="fx-name" title="{esc(j['source_path'])}">{esc(basename(j['source_path']))}
+<span class="small faint" style="font-family:inherit"> {esc(j['source_device'])} → {esc(j['destination_device'])}: {esc(j['destination_path'])}</span></span>
+<span class="row" style="gap:6px"><span class="tag {"tag-accent" if state in ("running", "verifying", "completed") else "tag-neutral"}">{esc(_STATE_LABELS.get(state, state))}</span>{"".join(actions)}</span>
+{progress}<span class="small muted" style="grid-column:1/-1">{esc(detail)}</span>{error}</div>""")
+    body = "".join(rows) or '<div class="item sm muted">No copies yet. Select files in a folder and choose Copy selected to….</div>'
+    return f"""<section class="panel"><div class="list-head"><span class="panel-title">Transfers</span></div>{body}
+<div class="foot">Copies run on the gateway in the background. One that stopped keeps what arrived: Resume continues it.
+Finished copies are listed for an hour; the list is cleared if the gateway restarts.</div></section>"""
 
 
 def undo_form(device: str, trash_ids: list[str], csrf: str, *, back: str) -> str:
