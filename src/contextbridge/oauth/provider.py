@@ -60,6 +60,7 @@ from ..computer.server import (
     SCOPE_PROCESS,
     SCOPE_READ,
     SCOPE_REGISTRY_READ,
+    SCOPE_DIAGNOSTICS_CRASH,
     SCOPE_DESKTOP_OBSERVE,
     SCOPE_MEDIA_DISCOVER,
     SCOPE_WRITE,
@@ -85,6 +86,10 @@ SCOPE_DESCRIPTIONS = {
     SCOPE_LOGS_READ: "Read system and application logs (not security or sign-in records, but they can still contain sensitive details)",
     SCOPE_LOGS_SECURITY: "Read security and sign-in logs",
     SCOPE_REGISTRY_READ: "Read registry values in allowed locations, which may include stored secrets",
+    SCOPE_DIAGNOSTICS_CRASH: (
+        "Analyze crash dumps on the device. Dumps contain portions of the computer's memory, which can include "
+        "passwords, keys and documents that were open"
+    ),
 }
 
 

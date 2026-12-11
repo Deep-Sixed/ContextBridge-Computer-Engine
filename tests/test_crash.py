@@ -47,9 +47,12 @@ def on(monkeypatch):
     ({"enabled": True, "allow_full_memory_dumps": True}, "needs dump_analysis"),
     ({"enabled": True, "allow_external_upload": True}, "reserved and must be false"),
     ({"enabled": True, "allow_external_upload": "no"}, "true or false"),
-    ({"enabled": True, "symbol_sources": ["http://msdl.microsoft.com/download/symbols"]}, "neither an https URL"),
-    ({"enabled": True, "symbol_sources": ["ftp://x"]}, "neither an https URL"),
-    ({"enabled": True, "symbol_sources": ["symbols"]}, "neither an https URL"),
+    ({"enabled": True, "symbol_sources": ["https://msdl.microsoft.com/download/symbols"]}, "not a local directory"),
+    ({"enabled": True, "symbol_sources": ["http://msdl.microsoft.com/download/symbols"]}, "not a local directory"),
+    ({"enabled": True, "symbol_sources": ["ftp://x"]}, "not a local directory"),
+    ({"enabled": True, "symbol_sources": ["symbols"]}, "not a local directory"),
+    ({"enabled": True, "symbol_sources": ["\\\\server\\symbols"]}, "not a local directory"),
+    ({"enabled": True, "symbol_sources": ["//server/symbols"]}, "not a local directory"),
     ({"enabled": True, "upload_to": "x"}, "unknown setting"),
 ])
 def test_bad_crash_settings_fail_to_load(cfg, message):
@@ -62,19 +65,20 @@ def test_good_settings_load_and_everything_defaults_off():
     assert off.crash.enabled is False and off.crash.dump_analysis is False
     full = load_policy({"filesystem": {"roots": [str(Path.cwd())]}, "diagnostics": {"crash": {
         "enabled": True, "dump_analysis": True, "allow_full_memory_dumps": True, "allow_external_upload": False,
-        "symbol_sources": ["https://msdl.microsoft.com/download/symbols", str(Path.cwd())]}}})
-    assert full.crash.symbol_sources[0].startswith("https://")
+        "symbol_sources": [str(Path.cwd())]}}})
+    assert full.crash.symbol_sources == (str(Path.cwd()),)
 
 
 def test_scopes_and_catalogue(monkeypatch):
     assert tool_scopes(CRASH_READ_TOOL) == (SCOPE_READ,)
     assert all(tool_scopes(t) == (SCOPE_LOGS_READ,) for t in CRASH_LOG_TOOLS)
-    assert "diagnostics:crash" not in ALL_SCOPES  # arrives with analyze_crash_dump (1.7b)
+    assert "diagnostics:crash" in ALL_SCOPES  # added with analyze_crash_dump (1.7b)
     monkeypatch.setattr(crash, "supported", lambda p: True)
     assert not CRASH_TOOLS & available_tools(load_policy({"filesystem": {"roots": [str(Path.cwd())]}}))
     assert not CRASH_TOOLS & available_tools(load_policy({"filesystem": {"roots": [str(Path.cwd())]},
                                                           "diagnostics": {"crash": {"enabled": False}}}))
-    assert CRASH_TOOLS <= available_tools(policy())
+    readers = CRASH_TOOLS - {"analyze_crash_dump"}
+    assert readers <= available_tools(policy()) and "analyze_crash_dump" not in available_tools(policy())
     monkeypatch.setattr(crash, "supported", lambda p: False)
     assert not CRASH_TOOLS & available_tools(policy())
     with pytest.raises(CrashDenied, match="not enabled"):

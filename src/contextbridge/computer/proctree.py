@@ -98,6 +98,8 @@ if IS_WINDOWS:  # pragma: no cover - exercised on Windows CI
     _JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION = 1
     _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
     _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+    _JOB_OBJECT_LIMIT_JOB_TIME = 0x00000004
+    _JOB_OBJECT_LIMIT_PROCESS_MEMORY = 0x00000100
     _CREATE_SUSPENDED = 0x00000004
     _CREATE_NEW_PROCESS_GROUP = 0x00000200
     _CREATE_NO_WINDOW = 0x08000000
@@ -106,12 +108,16 @@ if IS_WINDOWS:  # pragma: no cover - exercised on Windows CI
         code = ctypes.get_last_error()
         return OSError(code, f"{what} failed: {ctypes.FormatError(code).strip()}")
 
-    def _create_job() -> int:
+    def _create_job(resources: Limits | None = None) -> int:
         job = _kernel32.CreateJobObjectW(None, None)
         if not job:
             raise _win_error("CreateJobObject")
         limits = _ExtendedLimits()
         limits.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if resources is not None:
+            limits.BasicLimitInformation.LimitFlags |= _JOB_OBJECT_LIMIT_JOB_TIME | _JOB_OBJECT_LIMIT_PROCESS_MEMORY
+            limits.BasicLimitInformation.PerJobUserTimeLimit = int(resources.cpu_seconds * 10_000_000)  # 100 ns units
+            limits.ProcessMemoryLimit = int(resources.memory_bytes)
         if not _kernel32.SetInformationJobObject(
             job, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, ctypes.byref(limits), ctypes.sizeof(limits)
         ):
@@ -127,6 +133,21 @@ if IS_WINDOWS:  # pragma: no cover - exercised on Windows CI
         ):
             return None
         return int(info.ActiveProcesses)
+
+
+class Limits:
+    """CPU-time and memory limits for a process tree: RLIMIT_CPU / RLIMIT_AS on POSIX, Job Object
+    job-time and per-process memory limits on Windows. A tree that cannot be limited is not started."""
+
+    def __init__(self, cpu_seconds: int, memory_bytes: int) -> None:
+        self.cpu_seconds = int(cpu_seconds)
+        self.memory_bytes = int(memory_bytes)
+
+    def apply_posix(self) -> None:  # runs in the child, before exec
+        import resource
+
+        resource.setrlimit(resource.RLIMIT_CPU, (self.cpu_seconds, self.cpu_seconds))
+        resource.setrlimit(resource.RLIMIT_AS, (self.memory_bytes, self.memory_bytes))
 
 
 # How long release() waits on Windows for a terminated job's processes to be gone.
@@ -145,18 +166,22 @@ class ProcessTree:
         stdin: int | IO[Any] | None,
         stdout: int | IO[Any] | None,
         stderr: int | IO[Any] | None,
+        limits: Limits | None = None,
     ) -> None:
         self._job: int | None = None
         self._group_ended = False
         self.contained = True
         common = {"cwd": cwd, "env": env, "stdin": stdin, "stdout": stdout, "stderr": stderr}
         if not IS_WINDOWS:
-            self.proc = subprocess.Popen(argv, start_new_session=True, **common)
+            preexec = limits.apply_posix if limits is not None else None
+            self.proc = subprocess.Popen(argv, start_new_session=True, preexec_fn=preexec, **common)  # noqa: PLW1509
             return
         flags = _CREATE_NEW_PROCESS_GROUP | _CREATE_NO_WINDOW  # pragma: no cover - Windows
         try:  # pragma: no cover - Windows
-            job = _create_job()
+            job = _create_job(limits)
         except OSError as exc:
+            if limits is not None:
+                raise OSError(f"the process could not be limited, so it was not started: {exc}") from exc
             # No job object (e.g. a restricted parent job): fall back to psutil tree kills.
             print(f"[computer] process containment unavailable: {exc}", file=sys.stderr, flush=True)
             self.contained = False
@@ -170,6 +195,9 @@ class ProcessTree:
             self._job = job
         except OSError as exc:
             _kernel32.CloseHandle(job)
+            if limits is not None:
+                self.proc.kill()
+                raise OSError(f"the process could not be limited, so it was not started: {exc}") from exc
             print(f"[computer] process containment unavailable: {exc}", file=sys.stderr, flush=True)
             self.contained = False
         status = _ntdll.NtResumeProcess(handle)  # pragma: no cover - Windows

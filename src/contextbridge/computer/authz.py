@@ -39,6 +39,7 @@ from .dispatch import (
     TASK_WRITE_TOOLS,
     CRASH_READ_TOOL,
     CRASH_LOG_TOOLS,
+    DUMP_TOOL,
     PROCESS_KILL_TOOL,
     PROCESS_LIST_TOOL,
     READ_TOOLS,
@@ -64,6 +65,7 @@ from .scopes import (
     SCOPE_PROCESS,
     SCOPE_READ,
     SCOPE_REGISTRY_READ,
+    SCOPE_DIAGNOSTICS_CRASH,
     SCOPE_WRITE,
 )
 
@@ -119,6 +121,8 @@ _MULTI_SCOPE: dict[str, tuple[str, ...]] = {
     REGISTRY_WRITE_TOOL: (SCOPE_ADMIN_WRITE, SCOPE_EXECUTE),
     # A scheduled task runs a program.
     **{name: (SCOPE_ADMIN_WRITE, SCOPE_EXECUTE) for name in TASK_WRITE_TOOLS},
+    # Dump analysis reads memory, and its findings include what the crash records show (addendum).
+    DUMP_TOOL: (SCOPE_DIAGNOSTICS_CRASH, SCOPE_LOGS_READ),
 }
 
 TOOL_SCOPES: dict[str, tuple[str, ...]] = {

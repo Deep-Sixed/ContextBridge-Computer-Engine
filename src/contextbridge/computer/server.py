@@ -135,6 +135,7 @@ from .scopes import (
     SCOPE_PROCESS,
     SCOPE_READ,
     SCOPE_REGISTRY_READ,
+    SCOPE_DIAGNOSTICS_CRASH,
     SCOPE_WRITE,
 )
 from .sync_state import SyncStates
@@ -1330,6 +1331,16 @@ def create_computer_server(
         driver and update failures (Windows), or per-boot panics, oopses and machine checks, failed units
         at the previous boot and EDAC memory error counters (Linux). Needs the logs:read scope."""
         return await run(device, "get_system_reliability", {"days": days})
+
+    @server.tool(annotations=_READ_ONLY)
+    async def analyze_crash_dump(id: str, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """Analyze one crash dump from list_system_crashes on the device itself, with the local debugger and
+        local symbols only, and return structured findings: bug-check code and parameters or panic reason,
+        faulting module, stack as module!function+offset, and findings marked suspected or
+        insufficient_evidence. The dump never leaves the device and no memory contents are returned.
+        Needs the diagnostics:crash and logs:read scopes and diagnostics.crash.dump_analysis on the device
+        (allow_full_memory_dumps for anything but a small dump)."""
+        return await run(device, "analyze_crash_dump", {"id": id})
 
     @server.tool(annotations=_READ_ONLY)
     async def media_inventory(device: str = LOCAL_DEVICE) -> dict[str, Any]:

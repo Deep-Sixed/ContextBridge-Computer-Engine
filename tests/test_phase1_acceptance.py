@@ -43,6 +43,7 @@ from contextbridge.computer.scopes import (
     ALL_SCOPES,
     LEGACY_SCOPES,
     SCOPE_ADMIN_WRITE,
+    SCOPE_DIAGNOSTICS_CRASH,
     SCOPE_EXECUTE,
     SCOPE_LOGS_READ,
     SCOPE_LOGS_SECURITY,
@@ -74,9 +75,10 @@ CALLS: list[tuple[str, dict[str, Any], tuple[str, ...]]] = [
     ("list_system_crashes", {}, (SCOPE_LOGS_READ,)),
     ("get_crash_details", {"id": "w-1"}, (SCOPE_LOGS_READ,)),
     ("get_system_reliability", {}, (SCOPE_LOGS_READ,)),
+    ("analyze_crash_dump", {"id": "d-" + "0" * 24}, (SCOPE_DIAGNOSTICS_CRASH, SCOPE_LOGS_READ)),
 ]
 PHASE1_TOOLS = frozenset(tool for tool, _, _ in CALLS)
-PHASE1_SCOPES = (SCOPE_ADMIN_WRITE, SCOPE_LOGS_READ, SCOPE_LOGS_SECURITY, SCOPE_REGISTRY_READ)
+PHASE1_SCOPES = (SCOPE_ADMIN_WRITE, SCOPE_LOGS_READ, SCOPE_LOGS_SECURITY, SCOPE_REGISTRY_READ, SCOPE_DIAGNOSTICS_CRASH)
 INVOLVED = sorted({s for _, _, needs in CALLS for s in needs})
 CALL_IDS = [f"{tool}:{args.get('log', '')}".rstrip(":") for tool, args, _ in CALLS]
 
@@ -435,7 +437,8 @@ def test_secrets_never_reach_outputs_or_either_audit_log_with_every_scope(tmp_pa
 # ------------------------------------------------------------------ criterion 12: no subprocess, no shell
 
 
-PHASE1_MODULES = ("services.py", "_scm.py", "logs.py", "_evt.py", "registry.py", "_winreg.py", "tasks.py", "crash.py")
+PHASE1_MODULES = ("services.py", "_scm.py", "logs.py", "_evt.py", "registry.py", "_winreg.py", "tasks.py", "crash.py",
+                  "dumps.py")
 
 
 @pytest.mark.parametrize("module", PHASE1_MODULES)
@@ -446,7 +449,7 @@ def test_phase1_modules_start_processes_only_through_proctree(module):
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "subprocess":
             assert node.attr not in popen_like, f"{module} calls subprocess.{node.attr}"
-            assert node.attr in {"DEVNULL", "PIPE", "TimeoutExpired", "list2cmdline"}, (module, node.attr)
+            assert node.attr in {"DEVNULL", "PIPE", "STDOUT", "TimeoutExpired", "list2cmdline"}, (module, node.attr)
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "os":
             assert node.attr not in {"system", "popen", "spawnl", "spawnv", "execv", "execl", "startfile"}, module
         if isinstance(node, ast.keyword) and node.arg == "shell":

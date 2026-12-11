@@ -734,9 +734,10 @@ def _load_crash(cfg: dict[str, Any]) -> CrashPolicy:
     if crash.allow_full_memory_dumps and not crash.dump_analysis:
         raise PolicyError("diagnostics.crash.allow_full_memory_dumps needs dump_analysis")
     for source in crash.symbol_sources:
-        local = os.path.isabs(source) and "://" not in source
-        if not (local or re.match(r"^https://[A-Za-z0-9.-]+(:\d+)?(/[^\s]*)?$", source)):
-            raise PolicyError(f"diagnostics.crash.symbol_sources: {source!r} is neither an https URL nor a local directory")
+        # Local symbols only (milestone 1.7b): a symbol server would give the debugger a network path.
+        if not os.path.isabs(source) or "://" in source or source.startswith(("\\\\", "//")):
+            raise PolicyError(f"diagnostics.crash.symbol_sources: {source!r} is not a local directory; only local "
+                              "symbols are used (no symbol servers)")
     return crash
 
 
