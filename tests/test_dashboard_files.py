@@ -94,7 +94,7 @@ def test_files_page_starts_at_the_readable_roots_and_lists_a_folder(make_dash, w
     sep = "\\" if os.name == "nt" else "/"  # folders are shown with the device's own separator
     assert all(f"{name}{sep}</a>" in folder.text for name in ("docs", "src", "work"))
     # The device's policy hides denied entries; the page never sees them.
-    rows = folder.text.split("Modified</span></div>")[1].split('<div class="foot">')[0]
+    rows = folder.text.split("Modified</span><span class=\"d\"></span></div>")[1].split('<div class="foot">')[0]
     assert ".env" not in rows and ".ssh" not in rows
     listed = [e for e in file_events(events) if e.get("tool") == "list_directory"]
     assert [e["event"] for e in listed] == ["requested", "started", "completed"]

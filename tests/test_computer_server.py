@@ -27,14 +27,14 @@ from contextbridge.computer.server import (
     SCOPE_READ,
     SERVER_TOOLS,
     TOOL_SCOPES,
-    as_scopes,
-    tool_scopes,
     WRITE_TOOLS,
     AuthorizationError,
     advertised_tool_names,
+    as_scopes,
     computer_tool_names,
     create_computer_server,
     load_scopes,
+    tool_scopes,
 )
 
 posix_only = pytest.mark.skipif(os.name == "nt", reason="uses POSIX utilities")
@@ -184,6 +184,23 @@ def test_descriptions_name_only_real_parameters_tools_and_result_fields(make_pol
             "read_process_output": await call("read_process_output", {"session_id": session["session_id"]}),
             "list_volumes": (await call("list_volumes", {}))["volumes"][0],
         }
+        import base64
+        import hashlib
+
+        body = b"\x00\x01binary"
+        digest = hashlib.sha256(body).hexdigest()
+        begun = await call("upload_begin", {"path": "work/new.bin", "size": len(body), "sha256": digest})
+        tid = begun["transfer_id"]
+        results["upload_begin"] = begun
+        results["upload_chunk"] = await call(
+            "upload_chunk", {"transfer_id": tid, "offset": 0, "data": base64.b64encode(body).decode()}
+        )
+        results["upload_status"] = await call("upload_status", {"transfer_id": tid})
+        results["upload_commit"] = await call("upload_commit", {"transfer_id": tid})
+        other = await call("upload_begin", {"path": "work/other.bin", "size": 1})
+        results["upload_cancel"] = await call("upload_cancel", {"transfer_id": other["transfer_id"]})
+        results["file_checksum"] = await call("file_checksum", {"path": "work/new.bin"})
+        results["read_file_bytes"] = await call("read_file_bytes", {"path": "work/new.bin"})
         hardware = await call("list_hardware", {})  # its description names a device field too
         results["list_hardware"] = {**hardware, **hardware["categories"][0]["devices"][0]}
         results["list_deleted"] = (await call("list_deleted", {}))["items"][0]

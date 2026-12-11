@@ -19,6 +19,8 @@ and nothing ever touched a tripwire or the network.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 import re
@@ -28,8 +30,8 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
-from types import SimpleNamespace
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import anyio
@@ -335,6 +337,20 @@ async def exercise_tools(client, device: str, used: dict[str, set[str]]) -> None
     assert deleted["trash_id"] in {i["trash_id"] for i in (await call("list_deleted"))["items"]}
     await call("restore_deleted", trash_id=deleted["trash_id"])
     assert "Status: done" in (await call("read_document", path="work/failover/memo.docx"))["content"]
+    # binary transfer: upload in chunks with a checksum, then download and verify
+    blob = bytes(range(256)) * 9
+    digest = hashlib.sha256(blob).hexdigest()
+    up = await call("upload_begin", path="work/failover/blob.bin", size=len(blob), sha256=digest)
+    for start in range(0, len(blob), 1000):
+        piece = blob[start:start + 1000]
+        await call("upload_chunk", transfer_id=up["transfer_id"], offset=start, data=base64.b64encode(piece).decode())
+    assert (await call("upload_status", transfer_id=up["transfer_id"]))["complete"] is True
+    assert (await call("upload_commit", transfer_id=up["transfer_id"]))["sha256"] == digest
+    assert (await call("file_checksum", path="work/failover/blob.bin"))["sha256"] == digest
+    got = await call("read_file_bytes", path="work/failover/blob.bin")
+    assert base64.b64decode(got["data"]) == blob and got["eof"] is True
+    dropped = await call("upload_begin", path="work/failover/dropped.bin", size=5)
+    assert (await call("upload_cancel", transfer_id=dropped["transfer_id"]))["cancelled"] is True
     # get_system_info: the device's policy
     assert (await call("get_system_info"))["policy"]["command_mode"] == "allowlist"
     # hardware discovery: works without any file or command permission

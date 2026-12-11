@@ -802,6 +802,30 @@ def create_computer_server(
         return await run(device, "get_file_info", {"path": path})
 
     @server.tool(annotations=_READ_ONLY)
+    async def file_checksum(path: str, expect_modified_ns: int | None = None, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """SHA-256, size and modification time (modified_ns) of a file of any type. Use it to verify a
+        transfer: before downloading with read_file_bytes, and to compare a file on two devices.
+        expect_modified_ns fails the call if the file changed since you last saw it."""
+        args = {"path": path, "expect_modified_ns": expect_modified_ns}
+        return await run(device, "file_checksum", args)
+
+    @server.tool(annotations=_READ_ONLY)
+    async def read_file_bytes(
+        path: str,
+        offset: int = 0,
+        length: int | None = None,
+        expect_modified_ns: int | None = None,
+        device: str = LOCAL_DEVICE,
+    ) -> dict[str, Any]:
+        """Download part of a file of any type (image, video, archive, executable...) as base64 data,
+        at most the device's read limit per call. Read on from offset + bytes_read until eof. Pass the
+        modified_ns of the first chunk as expect_modified_ns on later ones, so a file that changes
+        mid-transfer fails instead of mixing versions; each chunk carries its own sha256, and
+        file_checksum gives the whole file's. For text, read_file is simpler."""
+        args = {"path": path, "offset": offset, "length": length, "expect_modified_ns": expect_modified_ns}
+        return await run(device, "read_file_bytes", args)
+
+    @server.tool(annotations=_READ_ONLY)
     async def search_files(
         path: str, pattern: str, max_results: int | None = None, device: str = LOCAL_DEVICE
     ) -> dict[str, Any]:
@@ -907,6 +931,46 @@ def create_computer_server(
         create_directory. Each call is limited in size: write a large file as a first part and then
         appends. To change part of an existing file, edit_block is safer than rewriting it."""
         return await run(device, "write_file", {"path": path, "content": content, "mode": mode})
+
+    @server.tool(annotations=_WRITE)
+    async def upload_begin(
+        path: str, size: int, overwrite: bool = False, sha256: str | None = None, device: str = LOCAL_DEVICE
+    ) -> dict[str, Any]:
+        """Start uploading a file of any type to path, size bytes long. Returns transfer_id and
+        chunk_size; send the data with upload_chunk, then upload_commit. An existing file is only
+        replaced with overwrite=true. sha256 (hex) is the whole file's checksum, here or at commit:
+        the file is placed only if what arrived matches it. Nothing appears at path until commit."""
+        args = {"path": path, "size": size, "overwrite": overwrite, "sha256": sha256}
+        return await run(device, "upload_begin", args)
+
+    @server.tool(annotations=_ADDITIVE)
+    async def upload_chunk(
+        transfer_id: str, offset: int, data: str, sha256: str | None = None, device: str = LOCAL_DEVICE
+    ) -> dict[str, Any]:
+        """Send the next part of an upload: data is base64, at most chunk_size bytes once decoded,
+        written at offset, which must equal the bytes already received. Resending a chunk the device
+        already has is harmless. sha256 (hex, optional) of this chunk's bytes catches corruption."""
+        args = {"transfer_id": transfer_id, "offset": offset, "data": data, "sha256": sha256}
+        return await run(device, "upload_chunk", args)
+
+    @server.tool(annotations=_READ_ONLY)
+    async def upload_status(transfer_id: str, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """Progress of an upload: received of size bytes. To resume an interrupted upload, send
+        chunks from offset=received."""
+        return await run(device, "upload_status", {"transfer_id": transfer_id})
+
+    @server.tool(annotations=_WRITE)
+    async def upload_commit(transfer_id: str, sha256: str | None = None, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """Finish an upload: checks every byte arrived and that the file's SHA-256 matches, then puts
+        it at its path in one atomic step. On a mismatch the upload is discarded and the path is left
+        as it was."""
+        return await run(device, "upload_commit", {"transfer_id": transfer_id, "sha256": sha256})
+
+    @server.tool(annotations=_RESTORE)
+    async def upload_cancel(transfer_id: str, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """Abandon an upload and delete what was received. Only the upload's own staging file is
+        removed; the destination is never touched."""
+        return await run(device, "upload_cancel", {"transfer_id": transfer_id})
 
     @server.tool(annotations=_WRITE)
     async def edit_block(

@@ -1,19 +1,22 @@
-"""The dashboard's Files page: browse folders and read text files on a device, read-only.
+"""The dashboard's Files page: browse folders, read text files, and download and upload files of any type.
 
-Nothing here touches a file directly. Every listing and read is the device's own ``list_directory``
-or ``read_file`` tool, sent through the gateway's :class:`DeviceRouter` exactly as an assistant's call
-would be, so the same limits apply in the same order:
+Nothing here touches a file directly. Every listing, read and transfer is one of the device's own tools
+(``list_directory``, ``read_file``, and the binary transfer tools of ``computer/transfer.py``), sent
+through the gateway's :class:`DeviceRouter` exactly as an assistant's call would be, so the same limits
+apply in the same order:
 
-* ``remote.allow_scopes`` must include ``computer:read`` and ``remote.allow_devices`` the device;
-* the device's registry grant must include read, it must be online, and offer the tool;
+* ``remote.allow_scopes`` must include the tool's scope (``computer:read`` to browse and download,
+  ``computer:write`` to upload) and ``remote.allow_devices`` the device;
+* the device's registry grant must include that scope, it must be online, and offer the tool; an agent
+  that predates the transfer tools does not offer them, and the page says it needs upgrading;
 * the device's own policy then resolves the path (symlinks included), refuses anything outside its
-  readable roots, and hides denied entries such as ``.env`` files and ``.ssh`` folders.
+  readable or writable roots, and hides denied entries such as ``.env`` files and ``.ssh`` folders.
 
 Each call is written to the audit log as ``requested`` then ``completed``, ``denied`` or ``failed``,
-with ``client=owner_dashboard`` and ``listener=dashboard``, and counts towards Usage.
+with ``client=owner_dashboard`` and ``listener=dashboard``, and counts towards Usage. File contents are
+never logged: a chunk is recorded by its size and hash.
 
-The page offers no writes, uploads, deletes or commands. Those stay with the assistants, under their
-grants, until the dashboard can confirm and audit them with the same care.
+There are still no deletes, renames or commands on this page.
 """
 
 from __future__ import annotations
@@ -36,13 +39,16 @@ from ..computer.audit import (
     unbind_call,
 )
 from ..computer.authz import required_scopes
+from ..computer.dispatch import TRANSFER_READ_TOOLS, TRANSFER_WRITE_TOOLS
 from ..computer.policy import PolicyViolation
-from ..computer.scopes import SCOPE_READ
+from ..computer.scopes import SCOPE_READ, SCOPE_WRITE
 from .dashboard_view import esc, icon
 
 LISTENER = "dashboard"
 CLIENT = "owner_dashboard"
-READ_TOOLS = frozenset({"list_directory", "read_file"})
+READ_TOOLS = frozenset({"list_directory", "read_file"}) | TRANSFER_READ_TOOLS
+WRITE_TOOLS = TRANSFER_WRITE_TOOLS
+TOOLS = READ_TOOLS | WRITE_TOOLS
 PAGE_LINES = 200
 MAX_PATH = 4096
 
@@ -56,7 +62,7 @@ def _elapsed_ms(started: float) -> int:
 
 
 class DeviceFiles:
-    """Read-only calls from the dashboard to a device's file tools, authorized and audited."""
+    """Calls from the dashboard to a device's file and transfer tools, authorized and audited."""
 
     def __init__(
         self,
@@ -80,10 +86,22 @@ class DeviceFiles:
             and self.router.device_allows(device, SCOPE_READ)
         )
 
+    def writable(self, device: str) -> bool:
+        """Whether the dashboard may upload to ``device`` at all (config and the device's own grant)."""
+        return (
+            SCOPE_WRITE in self.allow_scopes
+            and bool(device)
+            and self.device_allowed(device)
+            and self.router.device_allows(device, SCOPE_WRITE)
+        )
+
+    def _allowed(self, device: str, scope: str) -> bool:
+        return self.readable(device) if scope == SCOPE_READ else scope == SCOPE_WRITE and self.writable(device)
+
     async def call(self, device: str, tool: str, args: dict[str, Any]) -> dict[str, Any]:
         from ..computer.server import AuthorizationError, _device_errors, _invoke
 
-        if tool not in READ_TOOLS:
+        if tool not in TOOLS:
             raise ExplorerError(f"The Files page does not use '{tool}'.")
         started = time.monotonic()
         request_id = uuid.uuid4().hex[:16]
@@ -96,10 +114,12 @@ class DeviceFiles:
             raise ExplorerError("The audit log is unavailable, so nothing was read.") from exc
         needs = required_scopes(tool, args)
         try:
-            if any(s != SCOPE_READ for s in needs):
-                raise AuthorizationError(f"'{tool}' with these arguments needs more than read access.")
-            if not self.readable(device):
-                raise AuthorizationError(f"Reading files on '{device}' is not allowed from the dashboard.")
+            if not needs:
+                raise AuthorizationError(f"'{tool}' cannot be authorized.")
+            for scope in needs:
+                if not self._allowed(device, scope):
+                    verb = "Uploading to" if scope == SCOPE_WRITE else "Reading files on"
+                    raise AuthorizationError(f"{verb} '{device}' is not allowed from the dashboard.")
             self.router.check(device, tool, needs)
         except AuthorizationError as exc:
             self._quiet("denied", request_id=request_id, tool=tool, device=device, client=CLIENT, reason=str(exc))
@@ -107,7 +127,7 @@ class DeviceFiles:
         except _device_errors() as exc:
             self._quiet("failed", request_id=request_id, tool=tool, device=device, client=CLIENT, reason=str(exc))
             raise ExplorerError(str(exc)) from exc
-        call = CallAudit(self.audit, request_id, tool, CLIENT, device=device, scopes=(SCOPE_READ,))
+        call = CallAudit(self.audit, request_id, tool, CLIENT, device=device, scopes=tuple(needs))
         binding = bind_call(call)
         try:
             result = await _invoke(self.router, device, tool, args)
@@ -207,7 +227,8 @@ def short_time(value: Any) -> str:
 
 def link(view: str, device: str, path: str = "", **extra: Any) -> str:
     query = {"device": device, **({"path": path} if path else {}), **{k: v for k, v in extra.items() if v}}
-    return f"/devices/files{'/view' if view == 'file' else ''}?{urlencode(query)}"
+    suffix = {"file": "/view", "download": "/download"}.get(view, "")
+    return f"/devices/files{suffix}?{urlencode(query)}"
 
 
 # ------------------------------------------------------------------ views
@@ -217,17 +238,21 @@ STYLE = """
 .fx-crumbs{display:flex;flex-wrap:wrap;align-items:center;gap:4px;font-size:13px}
 .fx-crumbs .sep{color:var(--color-neutral-500)}
 .fx-crumbs a,.fx-crumbs span.here{font-family:var(--font-mono,monospace)}
-.fx-row{display:grid;grid-template-columns:minmax(0,1fr) 90px 140px;gap:var(--space-3);align-items:center;
+.fx-row{display:grid;grid-template-columns:minmax(0,1fr) 90px 140px 72px;gap:var(--space-3);align-items:center;
  padding:8px var(--space-6);border-top:1px solid var(--color-neutral-900);font-size:13px}
 .fx-row .n{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--font-mono,monospace)}
 .fx-row .s,.fx-row .m{color:var(--color-neutral-500);text-align:right;font-size:12px}
+.fx-row .d{text-align:right;font-size:12px}
+.fx-job{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px var(--space-3);align-items:center;font-size:13px}
+.fx-job progress{grid-column:1/-1;width:100%;height:6px;accent-color:var(--color-accent)}
+.fx-job .fx-name{font-family:var(--font-mono,monospace);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .fx-head{font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:var(--color-neutral-500);border-top:0}
 .fx-pre{margin:0;padding:var(--space-4) var(--space-6);overflow:auto;max-height:70vh;font-size:12.5px;line-height:1.5;
  white-space:pre;tab-size:4}
 .fx-ln{color:var(--color-neutral-500);user-select:none;display:inline-block;min-width:4ch;margin-right:var(--space-4);text-align:right}
 .fx-devs{display:flex;flex-wrap:wrap;gap:var(--space-2)}
 .fx-devs .fx-off{color:var(--color-neutral-500);cursor:default;pointer-events:none}
-@media (max-width:640px){.fx-row{grid-template-columns:minmax(0,1fr) 70px}.fx-row .m{display:none}}
+@media (max-width:640px){.fx-row{grid-template-columns:minmax(0,1fr) 70px 64px}.fx-row .m{display:none}}
 """
 
 
@@ -272,7 +297,7 @@ def roots_listing(device: str, roots: list[str]) -> str:
 {rows}<div class="foot">These are the folders {esc(device)}'s policy lets assistants read. Everything else is out of reach.</div></section>"""
 
 
-def directory_listing(device: str, result: dict[str, Any]) -> str:
+def directory_listing(device: str, result: dict[str, Any], *, download: bool = False) -> str:
     base = str(result.get("path", ""))
     entries = [e for e in result.get("entries", []) if isinstance(e, dict)]
     entries.sort(key=lambda e: (e.get("type") != "directory", str(e.get("path", "")).casefold()))
@@ -287,9 +312,13 @@ def directory_listing(device: str, result: dict[str, Any]) -> str:
             name = f'<a class="n" href="{esc(link("file", device, full))}">{esc(rel)}</a>'
         else:
             name = f'<span class="n faint" title="{esc(kind)}">{esc(rel)}</span>'
+        get = (
+            f'<a class="d" href="{esc(link("download", device, full))}" download aria-label="Download {esc(rel)}">'
+            "Download</a>" if download and kind == "file" else '<span class="d"></span>'
+        )
         rows.append(
             f'<div class="fx-row">{name}<span class="s">{esc(human_size(e.get("size")))}</span>'
-            f'<span class="m">{esc(short_time(e.get("modified")))}</span></div>'
+            f'<span class="m">{esc(short_time(e.get("modified")))}</span>{get}</div>'
         )
     body = "".join(rows) or '<div class="item sm muted">This folder is empty, or everything in it is hidden by the device\'s policy.</div>'
     more = (
@@ -299,12 +328,25 @@ def directory_listing(device: str, result: dict[str, Any]) -> str:
     count = len(entries)
     return f"""<section class="panel">
 <div class="list-head"><span class="panel-title">{count} item{"s" if count != 1 else ""}</span></div>
-<div class="fx-row fx-head"><span>Name</span><span class="s">Size</span><span class="m">Modified</span></div>
+<div class="fx-row fx-head"><span>Name</span><span class="s">Size</span><span class="m">Modified</span><span class="d"></span></div>
 {body}{more}
 <div class="foot">Entries the device's policy hides, such as .env files and .ssh folders, are left out.</div></section>"""
 
 
-def file_view(device: str, path: str, result: dict[str, Any]) -> str:
+def download_button(device: str, path: str) -> str:
+    return (
+        f'<a class="btn btn-primary btn-sm" href="{esc(link("download", device, path))}" download>'
+        f'{icon("download")}Download</a>'
+    )
+
+
+def binary_view(device: str, path: str, message: str, *, download: bool) -> str:
+    action = download_button(device, path) if download else ""
+    return f"""<section class="panel pad row wrap" style="justify-content:space-between">
+<span class="sm muted grow" style="min-width:220px">{esc(message)}</span>{action}</section>"""
+
+
+def file_view(device: str, path: str, result: dict[str, Any], *, download: bool = False) -> str:
     start = int(result.get("start_line") or 0)
     count = int(result.get("lines_returned") or 0)
     total = result.get("total_lines")
@@ -329,5 +371,134 @@ def file_view(device: str, path: str, result: dict[str, Any]) -> str:
     note = f'<div class="note note-warn" role="status">{esc(result["note"])}</div>' if result.get("note") else ""
     return f"""{note}<section class="panel">
 <div class="list-head row" style="justify-content:space-between"><span class="small muted">{esc(meta)}</span>
-<span class="row" style="gap:var(--space-2)">{"".join(nav)}</span></div>
+<span class="row" style="gap:var(--space-2)">{"".join(nav)}{download_button(device, path) if download else ""}</span></div>
 <pre class="fx-pre mono">{numbered}</pre></section>"""
+
+
+# ------------------------------------------------------------------ transfers
+
+MAX_UPLOAD_CHUNK = 8 * 1024 * 1024
+"""The most the gateway accepts in one upload request. The device's own limit (``chunk_size`` from
+``upload_begin``, its ``filesystem.max_write_bytes``) is usually lower and is what the page sends."""
+
+_NAME_FORBIDDEN = set('/\\\x00') | {chr(c) for c in range(32)} | {"\x7f"}
+
+
+def safe_name(name: str) -> str:
+    """A file name to upload as: one path component, no separators or control characters."""
+    name = (name or "").strip()
+    if not name or name in (".", "..") or len(name.encode("utf-8")) > 255 or any(ch in _NAME_FORBIDDEN for ch in name):
+        raise ExplorerError("That file name cannot be used. Rename the file and try again.")
+    return name
+
+
+def basename(path: str) -> str:
+    return path.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1] or "download"
+
+
+def content_disposition(name: str) -> str:
+    """``attachment`` with an ASCII fallback name and the exact UTF-8 name (RFC 6266 / RFC 5987)."""
+    from urllib.parse import quote
+
+    fallback = "".join(ch if ch.isascii() and (ch.isalnum() or ch in "._- ") else "_" for ch in name) or "download"
+    return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(name, safe='')}"
+
+
+def parse_range(header: str | None, size: int) -> tuple[int, int] | None | str:
+    """The single byte range ``header`` asks for as (first, last), None for the whole file, "invalid" for a 416."""
+    if not header:
+        return None
+    unit, _, spec = header.partition("=")
+    if unit.strip().lower() != "bytes" or "," in spec:
+        return None  # not a single byte range: send the whole file, as a server may
+    first_s, _, last_s = spec.strip().partition("-")
+    try:
+        if first_s == "":
+            length = int(last_s)
+            if length <= 0:
+                return "invalid"
+            first, last = max(0, size - length), size - 1
+        else:
+            first = int(first_s)
+            last = int(last_s) if last_s else size - 1
+    except ValueError:
+        return None
+    if first < 0 or first >= size or last < first:
+        return "invalid"
+    return first, min(last, size - 1)
+
+
+def download_capable(tools: Any) -> bool:
+    return isinstance(tools, list) and TRANSFER_READ_TOOLS <= set(tools)
+
+
+def upload_capable(tools: Any) -> bool:
+    return isinstance(tools, list) and TRANSFER_WRITE_TOOLS <= set(tools)
+
+
+async def stream_file(
+    files: DeviceFiles, device: str, info: dict[str, Any], first: int, last: int, *, verify_whole: bool
+):
+    """Yield the bytes ``first``..``last`` of the file ``info`` describes, chunk by chunk from the device.
+
+    Each chunk must match its own SHA-256 and come from the same version of the file (its modification
+    time is pinned). A whole-file download is also hashed as it goes and compared with ``info["sha256"]``
+    at the end; on any mismatch the stream stops with an error, so the browser marks the download failed
+    instead of keeping a corrupt file.
+    """
+    import base64
+    import hashlib
+
+    path, pinned = info["path"], info["modified_ns"]
+    digest = hashlib.sha256() if verify_whole else None
+    offset, sent = first, 0
+    files._quiet("dashboard_download_started", device=device, path=path, client=CLIENT, offset=first, size=info["size"])
+    try:
+        while offset <= last:
+            got = await files.call(
+                device, "read_file_bytes",
+                {"path": path, "offset": offset, "length": last - offset + 1, "expect_modified_ns": pinned},
+            )
+            data = base64.b64decode(got.get("data", ""))
+            if not data or hashlib.sha256(data).hexdigest() != got.get("sha256"):
+                raise ExplorerError("A chunk arrived damaged or empty; the download was stopped.")
+            data = data[: last - offset + 1]
+            if digest is not None:
+                digest.update(data)
+            offset += len(data)
+            sent += len(data)
+            yield data
+        if digest is not None and digest.hexdigest() != info["sha256"]:
+            raise ExplorerError("The downloaded bytes do not match the file's SHA-256; the download was stopped.")
+    except BaseException as exc:
+        files._quiet(
+            "dashboard_download_failed", device=device, path=path, client=CLIENT, bytes=sent,
+            reason=str(exc)[:300] or type(exc).__name__,
+        )
+        raise
+    files._quiet(
+        "dashboard_download_completed", device=device, path=path, client=CLIENT, bytes=sent,
+        sha256=info["sha256"] if verify_whole else None, verified=verify_whole,
+    )
+
+
+def upload_panel(device: str, directory: str, csrf: str) -> str:
+    return f"""<section class="panel pad stack gap3" id="fx-upload-panel">
+<div class="row wrap" style="justify-content:space-between"><span class="panel-title">Upload</span>
+<span class="small faint">Any file type. Checked with SHA-256, placed only when complete. Resumable.</span></div>
+<form id="fx-upload" class="row wrap" style="gap:var(--space-3)" data-device="{esc(device)}" data-dir="{esc(directory)}"
+ data-csrf="{esc(csrf)}">
+ <input type="file" name="files" multiple required class="input" style="flex:1;min-width:220px">
+ <button class="btn btn-primary">Upload</button>
+</form>
+<noscript><div class="note note-warn">Uploading needs JavaScript (it hashes and sends the file in chunks).</div></noscript>
+<div id="fx-pending" class="stack gap2"></div>
+<div id="fx-progress" class="stack gap2" aria-live="polite"></div>
+</section>"""
+
+
+def needs_upgrade_note(device: str) -> str:
+    return (
+        f'<div class="note note-warn" role="status">Downloading and uploading need a newer ContextBridge agent on '
+        f"{esc(device)}. Run the installer on it again to upgrade; it keeps its identity.</div>"
+    )
