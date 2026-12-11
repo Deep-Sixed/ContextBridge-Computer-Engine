@@ -622,13 +622,16 @@ def test_a_lapsed_lease_stops_the_transfer_on_the_device_itself(pair, monkeypatc
     ticket = ticket_for(a, b, "work/l.bin", a[0] / "work" / "l.bin", tid)
     run_direct(a, b, ticket)
     assert wait_for(lambda: finished(b[1], ticket["ticket_id"])) == "failed"
-    receiver = b[1].execute("direct_status", {"ticket_id": ticket["ticket_id"]})
-    assert receiver["failure"] == "authorization" and "lease" in receiver["error"]
+    assert wait_for(lambda: finished(a[1], ticket["ticket_id"])) in ("failed", "aborted")
+    # Whichever lease lapses first (the source's starts a moment earlier) stops it; the other side may only
+    # see the connection drop. The gateway treats the authorization failure as the cause either way.
+    sides = [e.execute("direct_status", {"ticket_id": ticket["ticket_id"]}) for e in (a[1], b[1])]
+    assert any(s.get("failure") == "authorization" and "lease" in s.get("error", "") for s in sides), sides
+    assert all(s.get("failure") in ("authorization", "connectivity") for s in sides), sides
     assert wait_for(lambda: not b[1].direct.holds(tid))
     after = b[1].execute("upload_status", {"transfer_id": tid})["received"]
     time.sleep(0.3)
     assert b[1].execute("upload_status", {"transfer_id": tid})["received"] == after < len(data)
-    assert wait_for(lambda: finished(a[1], ticket["ticket_id"])) in ("failed", "aborted")
 
 
 def test_renewals_keep_a_long_transfer_going(pair, monkeypatch):
