@@ -8,7 +8,12 @@ SCOPE_EXECUTE = "computer:execute"
 SCOPE_PROCESS = "computer:process"
 SCOPE_DESKTOP_OBSERVE = "desktop:observe"
 SCOPE_MEDIA_DISCOVER = "media:discover"
-ALL_SCOPES = (SCOPE_READ, SCOPE_WRITE, SCOPE_EXECUTE, SCOPE_PROCESS, SCOPE_DESKTOP_OBSERVE, SCOPE_MEDIA_DISCOVER)
+# Phase 1 (docs/phase-1-system-admin-design.md). A scope is added here with the first tool that needs it.
+SCOPE_ADMIN_WRITE = "admin:write"
+ALL_SCOPES = (
+    SCOPE_READ, SCOPE_WRITE, SCOPE_EXECUTE, SCOPE_PROCESS, SCOPE_DESKTOP_OBSERVE, SCOPE_MEDIA_DISCOVER,
+    SCOPE_ADMIN_WRITE,
+)
 
 # The scopes that existed before phase 1 (docs/phase-1-system-admin-design.md). Every default that once
 # meant "all scopes" uses this instead, so a scope added to ALL_SCOPES later is never granted to an

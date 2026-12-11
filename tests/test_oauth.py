@@ -27,6 +27,7 @@ from contextbridge.computer.audit import ComputerAuditLog
 from contextbridge.computer.dispatch import available_tools
 from contextbridge.computer.server import (
     ALL_SCOPES,
+    LEGACY_SCOPES,
     LIST_DEVICES_TOOL,
     SCOPE_EXECUTE,
     SCOPE_READ,
@@ -493,7 +494,7 @@ def test_consent_flow_issues_tokens_limited_to_approved_scopes_and_devices(remot
     async def scenario():
         async with await remote.client() as http:
             client_id = (await register(http, name="<script>alert(1)</script>")).json()["client_id"]
-            verifier, page = await start_authorization(http, client_id, scope=" ".join(ALL_SCOPES))
+            verifier, page = await start_authorization(http, client_id, scope=" ".join(LEGACY_SCOPES))
             wrong = await approve(http, page, remote.store, code="12345x")
             # execute is not allowed remotely and thanatos is not offered: both are dropped silently.
             granted = await approve(

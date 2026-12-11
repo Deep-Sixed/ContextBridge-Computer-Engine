@@ -16,7 +16,7 @@ from typing import Any
 
 from pydantic import ValidationError, validate_call
 
-from . import commands, desktop, documents, files, hardware, media, transfer, trash
+from . import commands, desktop, documents, files, hardware, media, services, transfer, trash
 from .audit import digest_args, mark_started
 from .commands import ExitCallback, SessionManager
 from .federation import MAX_ARGUMENT_BYTES, FederatedTool, Federation, McpServerConfig
@@ -52,9 +52,16 @@ DOCUMENT_WRITE_TOOLS = frozenset({"write_document", "edit_document", "write_spre
 DELETE_TOOL = "delete_file"
 TRASH_READ_TOOL = "list_deleted"
 TRASH_RESTORE_TOOL = "restore_deleted"
+SERVICE_READ_TOOLS = frozenset({"list_services", "get_service"})
+SERVICE_STOP_TOOL = "stop_service"
+SERVICE_START_TOOLS = frozenset({"start_service", "restart_service"})
+SERVICE_CONFIGURE_TOOL = "set_service_start_type"
+SERVICE_CONTROL_TOOLS = SERVICE_START_TOOLS | {SERVICE_STOP_TOOL}
+SERVICE_TOOLS = SERVICE_READ_TOOLS | SERVICE_CONTROL_TOOLS | {SERVICE_CONFIGURE_TOOL}
 ENGINE_TOOLS = (
     READ_TOOLS | WRITE_TOOLS | COMMAND_TOOLS | DESKTOP_TOOLS | MEDIA_TOOLS
     | HARDWARE_READ_TOOLS | HARDWARE_CONTROL_TOOLS | DOCUMENT_READ_TOOLS | DOCUMENT_WRITE_TOOLS
+    | SERVICE_TOOLS
     | {PROCESS_LIST_TOOL, PROCESS_KILL_TOOL, DELETE_TOOL, TRASH_READ_TOOL, TRASH_RESTORE_TOOL} | DIRECT_TOOLS
 )
 # Names a federated tool may never take: every built-in tool, including the gateway's own.
@@ -82,6 +89,8 @@ def call_succeeded(tool: str, result: Any) -> bool:
     federated tools: no error result)."""
     if tool == "run_command" and isinstance(result, dict):
         return result.get("exit_code") == 0 and not result.get("timed_out")
+    if tool in SERVICE_CONTROL_TOOLS | {SERVICE_CONFIGURE_TOOL} and isinstance(result, dict):
+        return result.get("outcome") == "completed" and result.get("succeeded") is True
     if tool not in ENGINE_TOOLS and isinstance(result, dict):
         return result.get("is_error") is not True
     return True
@@ -119,6 +128,22 @@ def available_tools(policy: ComputerPolicy) -> frozenset[str]:
         names |= DIRECT_READ_TOOLS
         if policy.can_write:
             names |= DIRECT_WRITE_TOOLS
+    names |= service_tools(policy)
+    return frozenset(names)
+
+
+def service_tools(policy: ComputerPolicy) -> frozenset[str]:
+    """The service tools ``admin.services`` enables, on a platform whose agent implements them."""
+    svc = policy.services
+    if not services.supported(policy):
+        return frozenset()
+    names: set[str] = set()
+    if svc.read:
+        names |= SERVICE_READ_TOOLS
+    if svc.control:
+        names |= SERVICE_CONTROL_TOOLS
+        if svc.configure:
+            names.add(SERVICE_CONFIGURE_TOOL)
     return frozenset(names)
 
 
@@ -528,6 +553,38 @@ def _list_processes(engine: Any, name_filter: str | None = None, limit: int = 20
 @_handler("kill_process")
 def _kill_process(engine: Any, pid: int, force: bool = False) -> dict[str, Any]:
     return commands.kill_process(pid, force=force)
+
+
+@_handler("list_services")
+def _list_services(
+    engine: Any, filter: str | None = None, offset: int = 0, limit: int = services.DEFAULT_LIST_LIMIT
+) -> dict[str, Any]:
+    return services.list_services(engine.policy, filter=filter, offset=offset, limit=limit)
+
+
+@_handler("get_service")
+def _get_service(engine: Any, name: str) -> dict[str, Any]:
+    return services.get_service(engine.policy, name)
+
+
+@_handler("start_service")
+def _start_service(engine: Any, name: str) -> dict[str, Any]:
+    return services.control_service(engine.policy, name, "start")
+
+
+@_handler("stop_service")
+def _stop_service(engine: Any, name: str) -> dict[str, Any]:
+    return services.control_service(engine.policy, name, "stop")
+
+
+@_handler("restart_service")
+def _restart_service(engine: Any, name: str) -> dict[str, Any]:
+    return services.control_service(engine.policy, name, "restart")
+
+
+@_handler("set_service_start_type")
+def _set_service_start_type(engine: Any, name: str, start_type: str) -> dict[str, Any]:
+    return services.set_start_type(engine.policy, name, start_type)
 
 
 if set(_HANDLERS) != ENGINE_TOOLS:

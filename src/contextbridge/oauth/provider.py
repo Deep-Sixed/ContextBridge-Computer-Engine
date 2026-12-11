@@ -52,6 +52,7 @@ from starlette.routing import Route
 from ..computer.audit import AuditError, ComputerAuditLog
 from ..computer.server import (
     ALL_SCOPES,
+    SCOPE_ADMIN_WRITE,
     LEGACY_SCOPES,
     SCOPE_EXECUTE,
     SCOPE_PROCESS,
@@ -77,6 +78,7 @@ SCOPE_DESCRIPTIONS = {
     SCOPE_WRITE: "Create, edit, move, and delete files and documents in writable folders",
     SCOPE_EXECUTE: "Run commands and interactive sessions",
     SCOPE_PROCESS: "Terminate processes",
+    SCOPE_ADMIN_WRITE: 'Stop approved services. Starting services and changing configuration also need "Run commands"',
 }
 
 

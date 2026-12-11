@@ -231,6 +231,86 @@ def _has_unquoted_operator(command: str) -> bool:
     return False
 
 
+# ------------------------------------------------------------------- services
+
+# Services ContextBridge never stops, restarts, disables or reconfigures (docs/phase-1-system-admin-design.md,
+# "Services"). Host policy can add to this list (admin.services.protected_additional), never remove from it.
+# Any service whose name starts with PROTECTED_SERVICE_PREFIX (ContextBridge's own agent and gateway, on
+# either platform, whatever the installer named them) is protected too.
+BUILTIN_PROTECTED_SERVICES: tuple[str, ...] = (
+    # Remote access
+    "tailscaled", "Tailscale", "sshd", "ssh", "TermService",
+    # Logging and audit, so activity cannot be hidden
+    "EventLog", "systemd-journald", "auditd", "rsyslog",
+    # Security
+    "WinDefend", "mpssvc", "SamSs", "polkit",
+    # Services the OS cannot run without
+    "RpcSs", "LSM", "dbus", "systemd-logind",
+)
+PROTECTED_SERVICE_PREFIX = "contextbridge"
+_LINUX_SERVICE_SUFFIX = ".service"
+_OTHER_UNIT_TYPES = frozenset(
+    {"target", "socket", "timer", "mount", "automount", "swap", "path", "slice", "scope", "device"}
+)
+_LINUX_UNIT = re.compile(r"^[A-Za-z0-9:_.\\-]{1,256}$")
+_WINDOWS_SERVICE = re.compile(r"^[^\x00-\x1f/\\\\]{1,256}$")
+
+
+def service_key(name: str, *, windows: bool) -> str:
+    """The form a service name is compared in: case-folded, and on Linux with its ``.service`` suffix.
+
+    Raises :class:`PolicyViolation` for a name that is not a controllable service name on the platform:
+    on Linux anything but a plain ``.service`` unit (targets, sockets, timers, ``@`` templates, paths,
+    names starting with ``-``).
+    """
+    if not isinstance(name, str):
+        raise PolicyViolation("A service name is required.")
+    name = name.strip()
+    if windows:
+        if not _WINDOWS_SERVICE.match(name):
+            raise PolicyViolation(f"{name!r} is not a valid service name.")
+        return name.casefold()
+    if not _LINUX_UNIT.match(name) or name.startswith("-") or "@" in name:
+        raise PolicyViolation(
+            f"{name!r} is not a controllable unit: only plain .service units are (no @ templates)."
+        )
+    if name.rpartition(".")[2].casefold() in _OTHER_UNIT_TYPES:
+        raise PolicyViolation(f"{name!r} is not a .service unit; only services can be inspected or controlled.")
+    key = name.casefold()
+    return key if key.endswith(_LINUX_SERVICE_SUFFIX) else key + _LINUX_SERVICE_SUFFIX
+
+
+def _protected_keys(names: tuple[str, ...], windows: bool) -> frozenset[str]:
+    keys = set()
+    for n in names:
+        try:
+            keys.add(service_key(n, windows=windows))
+        except PolicyViolation:
+            keys.add(n.strip().casefold())
+    return frozenset(keys)
+
+
+@dataclass(frozen=True)
+class ServicePolicy:
+    """``admin.services``: which services may be read and controlled. Everything is off by default."""
+
+    read: bool = False
+    control: tuple[str, ...] = ()
+    configure: bool = False
+    protected_additional: tuple[str, ...] = ()
+
+    def protected_keys(self, *, windows: bool) -> frozenset[str]:
+        """Built-in plus added protected names, compared as :func:`service_key` forms."""
+        return _protected_keys(BUILTIN_PROTECTED_SERVICES + self.protected_additional, windows)
+
+    def is_protected(self, key: str, *, windows: bool) -> bool:
+        """Whether the compared form ``key`` names a protected service."""
+        return key.startswith(PROTECTED_SERVICE_PREFIX) or key in self.protected_keys(windows=windows)
+
+    def control_keys(self, *, windows: bool) -> frozenset[str]:
+        return frozenset(service_key(n, windows=windows) for n in self.control)
+
+
 @dataclass(frozen=True)
 class ComputerPolicy:
     roots: tuple[Path, ...]
@@ -265,6 +345,8 @@ class ComputerPolicy:
     hardware_discover: bool = True
     # Enabling and disabling devices (Windows); also needs the computer:execute scope.
     hardware_control: bool = False
+    # admin.services: service inspection and control (milestone 1.2); everything off unless configured.
+    services: ServicePolicy = ServicePolicy()
     windows: bool = IS_WINDOWS
     # Direct device-to-device transfers (direct.py, docs/p2p-transfers.md): off unless the device opts in.
     direct_enabled: bool = False
@@ -478,6 +560,11 @@ class ComputerPolicy:
             "media_discover": self.media_discover,
             "hardware_discover": self.hardware_discover,
             "hardware_control": self.hardware_control,
+            "services": {
+                "read": self.services.read,
+                "control": list(self.services.control),
+                "configure": self.services.configure,
+            },
         }
 
 
@@ -505,6 +592,36 @@ def _str_list(section: dict[str, Any], key: str, default: tuple[str, ...] = ()) 
     return tuple(value)
 
 
+def _load_services(admin: dict[str, Any], windows: bool) -> ServicePolicy:
+    """``admin.services``; a ``control`` entry that names a protected service is a configuration error."""
+    section = admin.get("services") or {}
+    if not isinstance(section, dict):
+        raise PolicyError("admin.services must be a mapping")
+    unknown = sorted(set(section) - {"read", "control", "configure", "protected_additional"})
+    if unknown:
+        raise PolicyError(f"admin.services: unknown setting(s) {', '.join(unknown)}")
+    for flag in ("read", "configure"):
+        if flag in section and not isinstance(section[flag], bool):
+            raise PolicyError(f"admin.services.{flag} must be true or false")
+    services = ServicePolicy(
+        read=section.get("read", False) is True,
+        control=_str_list(section, "control"),
+        configure=section.get("configure", False) is True,
+        protected_additional=_str_list(section, "protected_additional"),
+    )
+    for name in services.control:
+        try:
+            key = service_key(name, windows=windows)
+        except PolicyViolation as exc:
+            raise PolicyError(f"admin.services.control: {exc}") from None
+        if services.is_protected(key, windows=windows):
+            raise PolicyError(
+                f"admin.services.control names {name!r}, a protected service that ContextBridge never controls; "
+                "remove it from the list"
+            )
+    return services
+
+
 def load_policy(
     cfg: dict[str, Any],
     *,
@@ -523,9 +640,11 @@ def load_policy(
     desktop_cfg = cfg.get("desktop") or {}
     media_cfg = cfg.get("media") or {}
     hardware_cfg = cfg.get("hardware") or {}
+    admin_cfg = cfg.get("admin") or {}
     direct_cfg = cfg.get("direct_transfers") or {}
-    if not all(isinstance(s, dict) for s in (fs, cmds, procs, desktop_cfg, media_cfg, hardware_cfg, direct_cfg)):
-        raise PolicyError("filesystem, commands, and processes must be mappings")
+    if not all(isinstance(s, dict) for s in (fs, cmds, procs, desktop_cfg, media_cfg, hardware_cfg, admin_cfg, direct_cfg)):
+        raise PolicyError("filesystem, commands, processes, admin, and direct_transfers must be mappings")
+    services = _load_services(admin_cfg, windows)
 
     roots: list[Path] = []
     for raw in _str_list(fs, "roots"):
@@ -617,6 +736,7 @@ def load_policy(
         media_discover=media_cfg.get("discover", False) is True,
         hardware_discover=hardware_cfg.get("discover", True) is not False,
         hardware_control=hardware_cfg.get("control", False) is True,
+        services=services,
         windows=windows,
         direct_enabled=direct_enabled,
         direct_networks=direct_networks,

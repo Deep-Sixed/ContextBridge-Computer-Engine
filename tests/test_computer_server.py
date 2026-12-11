@@ -15,9 +15,11 @@ from fastmcp.exceptions import ToolError
 from helpers import PY, assert_no_injection_text
 
 from contextbridge.computer.audit import AuditError, ComputerAuditLog
+from contextbridge.computer.dispatch import SERVICE_TOOLS
 from contextbridge.computer.policy import PolicyError, load_policy
 from contextbridge.computer.server import (
     ALL_SCOPES,
+    LEGACY_SCOPES,
     COMMAND_TOOLS,
     DOCUMENT_READ_TOOLS,
     DOCUMENT_WRITE_TOOLS,
@@ -131,6 +133,7 @@ def test_full_policy_surface(make_policy, audit):
     assert (
         set(TOOL_SCOPES) - DIRECT_TOOLS  # direct-transfer tools are device tools, never MCP tools
         == expected | {"list_devices", "list_windows", "media_inventory"} | HARDWARE_CONTROL_TOOLS | COPY_TOOLS
+        | SERVICE_TOOLS
         == SERVER_TOOLS
     )
     assert DIRECT_TOOLS <= set(TOOL_SCOPES) and not DIRECT_TOOLS & SERVER_TOOLS
@@ -428,7 +431,7 @@ def test_shipped_config_loads():
 
 
 def test_scope_config_defaults_and_validation():
-    assert load_scopes({}) == ALL_SCOPES
+    assert load_scopes({}) == LEGACY_SCOPES  # never a scope added since (admin:write)
     assert load_scopes({"auth": {"scopes": ["computer:read", "computer:read"]}}) == ("computer:read",)
     for bad in ([], ["computer:root"], "computer:read"):
         with pytest.raises(PolicyError):

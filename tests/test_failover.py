@@ -76,6 +76,11 @@ NOT_EXERCISED = {
     "list_disks": "needs lsblk and real block devices, which the jail does not provide",
     "enable_device": "Windows only; the device policies leave hardware control off",
     "disable_device": "Windows only; the device policies leave hardware control off",
+    **{
+        name: "changes or reads system services; the device policies leave admin.services off"
+        for name in ("list_services", "get_service", "start_service", "stop_service", "restart_service",
+                     "set_service_start_type")
+    },
 }
 
 

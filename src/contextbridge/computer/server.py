@@ -37,7 +37,7 @@ import weakref
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import anyio
@@ -117,10 +117,12 @@ from .federation import (
 )
 from .files import FileOperationError
 from .hardware import HardwareError
+from .services import ServiceError
 from .policy import ComputerPolicy, PolicyError, PolicyViolation, load_policy
 from .scopes import (
     ALL_SCOPES,
     LEGACY_SCOPES,
+    SCOPE_ADMIN_WRITE,
     SCOPE_DESKTOP_OBSERVE,
     SCOPE_EXECUTE,
     SCOPE_MEDIA_DISCOVER,
@@ -451,7 +453,7 @@ async def _invoke(router: DeviceRouter, device: str, tool: str, args: dict[str, 
         raise ToolError(f"Audit log unavailable; operation refused: {exc}") from exc
     except (
         FileNotFoundError, FileOperationError, CommandError, UnicodeDecodeError, InvalidArguments, FederationError,
-        HardwareError,
+        HardwareError, ServiceError,
     ) as exc:
         raise ToolError(str(exc)) from exc
     except _device_errors() as exc:
@@ -1136,6 +1138,63 @@ def create_computer_server(
         computer. Processors, system devices and volumes are refused. Needs hardware.control on
         the device and the computer:execute scope. Returns the device's status before and after."""
         return await run(device, "disable_device", {"instance_id": instance_id})
+
+    # ------------------------------------------------------------ services (milestone 1.2)
+
+    @server.tool(annotations=_READ_ONLY)
+    async def list_services(
+        filter: str | None = None, offset: int = 0, limit: int = 200, device: str = LOCAL_DEVICE
+    ) -> dict[str, Any]:
+        """List the computer's services (Windows services, or systemd .service units on Linux).
+        filter matches name or display name; limit (up to 1000) and offset page through them.
+        Each service shows name, display_name, state (running, stopped, starting, stopping, failed,
+        paused), start_type, pid, account, executable_path, and whether it has arguments and how
+        many. Arguments, environment and credentials are never shown. Needs admin.services.read on the device."""
+        return await run(device, "list_services", {"filter": filter, "offset": offset, "limit": limit})
+
+    @server.tool(annotations=_READ_ONLY)
+    async def get_service(name: str, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """Show one service by its name. Each service shows name, display_name, state (running, stopped, starting, stopping, failed,
+        paused), start_type, pid, account, executable_path, and whether it has arguments and how
+        many. Arguments, environment and credentials are never shown."""
+        return await run(device, "get_service", {"name": name})
+
+    @server.tool(annotations=_WRITE)
+    async def stop_service(name: str, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """Stop a service the device's owner approved (admin.services.control). Protected services
+        (remote access, logging, security, ContextBridge itself), and any service whose stop would stop
+        one, are refused. Needs the admin:write scope. outcome is completed (succeeded says whether it reached the wanted state), submitted (accepted
+        by the OS but unfinished at the deadline), indeterminate (may or may not have reached the OS) or
+        cancelled (nothing was submitted); check with get_service."""
+        return await run(device, "stop_service", {"name": name})
+
+    @server.tool(annotations=_EXECUTE)
+    async def start_service(name: str, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """Start a service the device's owner approved (admin.services.control). Needs the admin:write
+        and computer:execute scopes. outcome is completed (succeeded says whether it reached the wanted state), submitted (accepted
+        by the OS but unfinished at the deadline), indeterminate (may or may not have reached the OS) or
+        cancelled (nothing was submitted); check with get_service."""
+        return await run(device, "start_service", {"name": name})
+
+    @server.tool(annotations=_EXECUTE)
+    async def restart_service(name: str, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """Restart a service the device's owner approved (admin.services.control); protected services
+        are refused. Needs the admin:write and computer:execute scopes. outcome is completed (succeeded says whether it reached the wanted state), submitted (accepted
+        by the OS but unfinished at the deadline), indeterminate (may or may not have reached the OS) or
+        cancelled (nothing was submitted); check with get_service."""
+        return await run(device, "restart_service", {"name": name})
+
+    @server.tool(annotations=_EXECUTE)
+    async def set_service_start_type(
+        name: str, start_type: Literal["automatic", "manual", "disabled"], device: str = LOCAL_DEVICE
+    ) -> dict[str, Any]:
+        """Change only the start type of a service the device's owner approved (admin.services.control
+        and admin.services.configure). On Linux automatic enables the unit; manual and disabled both
+        disable it. Protected services are refused. Needs the admin:write and computer:execute scopes.
+        outcome is completed (succeeded says whether it reached the wanted state), submitted (accepted
+        by the OS but unfinished at the deadline), indeterminate (may or may not have reached the OS) or
+        cancelled (nothing was submitted); check with get_service."""
+        return await run(device, "set_service_start_type", {"name": name, "start_type": start_type})
 
     @server.tool(annotations=_READ_ONLY)
     async def media_inventory(device: str = LOCAL_DEVICE) -> dict[str, Any]:

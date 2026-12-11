@@ -416,7 +416,7 @@ def test_federated_tool_with_an_unknown_scope_is_dropped_and_named():
     schema = {"type": "object", "properties": {}}
     raw = [
         {"name": "desk_snap", "server": "desk", "scope": SCOPE_READ, "input_schema": schema},
-        {"name": "desk_admin", "server": "desk", "scope": "admin:write", "input_schema": schema},
+        {"name": "desk_admin", "server": "desk", "scope": "logs:read", "input_schema": schema},
     ]
     unknown: list[str] = []
     tools = tools_from_wire(raw, reserved=frozenset(), unknown_scope=unknown)

@@ -143,7 +143,7 @@ There is no unauthenticated mode. Every MCP request is checked against the token
 
 These checks run on **every tool call**, at the moment it executes:
 
-1. **Token scope.** The bearer token must carry the tool's scope: `computer:read` (file reading, search, system info, hardware and storage discovery, process listing, `list_devices`), `computer:write` (file changes), `computer:execute` (commands and sessions, and `enable_device`/`disable_device`), `computer:process` (`kill_process`), `desktop:observe` (`list_windows`), or `media:discover` (`media_inventory`). `auth.scopes` in the config sets what the token carries; without it the token carries these six (the fixed `LEGACY_SCOPES` set: a scope added in a later release is never granted by default and must be listed), but the shipped `configs/computer.yaml` grants only the four `computer:*` scopes. When a tool needs more than one scope, the token must carry all of them. Tools outside those scopes are hidden from the tool list and refused if called anyway.
+1. **Token scope.** The bearer token must carry the tool's scope: `computer:read` (file reading, search, system info, hardware and storage discovery, process listing, `list_devices`), `computer:write` (file changes), `computer:execute` (commands and sessions, and `enable_device`/`disable_device`), `computer:process` (`kill_process`), `desktop:observe` (`list_windows`), `media:discover` (`media_inventory`), or `admin:write` (`stop_service`; starting, restarting and reconfiguring services also need `computer:execute`; see [Services](#services)). `auth.scopes` in the config sets what the token carries; without it the token carries the first six (the fixed `LEGACY_SCOPES` set: a scope added in a later release is never granted by default and must be listed), but the shipped `configs/computer.yaml` grants only the four `computer:*` scopes. When a tool needs more than one scope, the token must carry all of them. Tools outside those scopes are hidden from the tool list and refused if called anyway.
 2. **Device.** A remote (OAuth) client may only use the devices its grant names. The local token reaches every device. The device must exist and be online. Its policy must enable the tool. A remote device must also have been granted the tool's scope when it was paired.
 3. **Device's own scope check.** A remote device's agent checks every call's scopes again itself, independently of the gateway. It works out what the call needs from the tool and its arguments, and refuses it unless every scope is within the device's own `scopes` list in `agent.yaml` and was authorized by the gateway for that call. `scopes` is set only by the device's owner, never by the gateway; without it the device allows the six scopes above, and a scope added in a later release must be listed there. Tools needing a scope outside it are not offered. A gateway that skips a check, disagrees about what a call needs, or is compromised therefore cannot get more on a device than that device's owner allows. What the device does *not* do is authenticate the AI client or check its OAuth grant: it trusts the gateway's statement of which scopes it authorized, so a compromised gateway could claim any scope within the device's list. Keep each device's `scopes` as narrow as its use allows, and treat `computer:execute` as administrative access: commands can do much of what narrower tools do. Details: [trust boundary](docs/phase-1-system-admin-design.md#trust-boundary).
 4. **Policy checks.** The device's engine re-validates every path, command, working directory, and limit before acting. For a remote device, that's the agent on that machine, under its own policy.
@@ -201,6 +201,34 @@ Seeing what a machine has is separate from reading its files. These tools report
 These need `computer:read` and are on by default; `hardware.discover: false` removes them. Serial numbers are not reported.
 
 **Device control** is off by default. With `hardware.control: true` on a Windows device, **`enable_device`** and **`disable_device`** change one device, named by the exact `instance_id` from `list_hardware` (wildcards are refused), and return its status before and after. They take the `computer:execute` scope because a client that can run commands can already do this with PowerShell; the tools add a structured, audited way to do it, not a new power. Processors, system devices and volumes are refused. Disabling the network adapter the agent connects through takes the device offline. Changing a device needs administrator rights, so the agent must run elevated. The instance ID reaches PowerShell through an environment variable, never as script text.
+
+### Services
+
+Service inspection and control is off on every device until its owner turns it on in the `admin.services` section of `agent.yaml` (or `computer.yaml` for the gateway's own `local` device). Windows uses the Service Control Manager; Linux uses `systemctl` for system `.service` units only (no targets, sockets, timers or `@` templates). macOS offers no service tools.
+
+```yaml
+admin:
+  services:
+    read: true                     # list_services, get_service (computer:read)
+    control: [Spooler, myapp]      # the only services stop/start/restart_service may touch
+    configure: false               # true: set_service_start_type, for services in `control`
+    protected_additional: []       # add-only: more services that are never controlled
+```
+
+| Tool | Needs |
+|---|---|
+| `list_services`, `get_service` | `read: true` and `computer:read` |
+| `stop_service` | the service in `control` and `admin:write` |
+| `start_service`, `restart_service` | the service in `control`, `admin:write` and `computer:execute` |
+| `set_service_start_type` | the service in `control`, `configure: true`, `admin:write` and `computer:execute` |
+
+`admin:write` is new, so no existing token, grant, paired device or OAuth client has it. It must be listed in `auth.scopes`, requested at pairing (`--scopes`), registered and approved by an OAuth client, *and* added to the device's own `scopes` list in `agent.yaml`.
+
+- **Protected services.** ContextBridge never stops, restarts, disables or reconfigures remote-access services (`sshd`/`ssh`, `tailscaled`/`Tailscale`, `TermService`), logging and audit (`EventLog`, `systemd-journald`, `auditd`, `rsyslog`), security (`WinDefend`, `mpssvc`, `SamSs`, `polkit`), services the OS needs (`RpcSs`, `LSM`, `dbus`, `systemd-logind`), or any service whose name starts with `contextbridge`. A config whose `control` list names one fails to load. `protected_additional` adds to the list; nothing removes from it. Names are compared without regard to case. On Linux every alias systemd knows is checked too, so a unit that is the journal under another name is still refused. A stop or restart that would also stop a protected unit through a dependency (`Requires=`, `BindsTo=`, `PartOf=`), or a start that would stop one through a conflict, is refused.
+- **What is shown.** Name, display name, state, start type, process ID, account, executable path, and whether the service has arguments and how many. Arguments, environment variables, credentials and failure actions are never shown, under any scope. When the path cannot be cleanly separated from the arguments (an unquoted Windows path with a space in it, say), it is withheld too, and `executable_path_withheld` says why. To see a service's full command line, use `run_command`, which already has full trust.
+- **Outcomes.** Each call has a deadline (60 s, or `max_timeout_seconds` if lower). A write reports `outcome`: `completed` (the OS finished, and `succeeded` says whether the service reached the wanted state), `submitted` (the OS accepted it but it had not finished by the deadline), `indeterminate` (it may or may not have reached the OS), or `cancelled` (nothing was submitted). ContextBridge never retries or undoes a write; check with `get_service`. A read that runs out of time is ended along with every process it started, and nothing changes.
+- **Privileges.** The agent does not elevate. Most Windows services and all Linux system units need rights the logged-in user lacks, and such a refusal is reported as "Denied by the operating system", not as policy. To allow one user to control one service: on Windows, grant it with `sc sdset <service> ...` (add start, stop and query rights for the user's SID); on Linux, add a polkit rule that allows `org.freedesktop.systemd1.manage-units` for that user and `action.lookup("unit")` equal to the unit.
+- **systemctl** is run from `/usr/bin`, `/bin`, `/usr/sbin` or `/sbin`, never found through `PATH`, with an argument list, no shell and a fixed environment. Stops are never forced.
 
 ### MCP servers on a device (federation)
 

@@ -94,6 +94,27 @@ def summarize_args(arguments: dict[str, Any] | None) -> dict[str, Any]:
     return fields
 
 
+MAX_TARGET_CHARS = 256
+
+
+def bounded_target(text: str) -> str:
+    """An admin tool's target (a service name, say) as it may appear in the audit log.
+
+    Newlines are removed and other control characters escaped; a target longer than
+    :data:`MAX_TARGET_CHARS` is truncated and followed by the SHA-256 of the full value, so it can
+    still be matched.
+    """
+    full = str(text)
+    cleaned = "".join(
+        "" if c in "\r\n" else (c if c.isprintable() else f"\\x{ord(c):02x}" if ord(c) < 0x100 else f"\\u{ord(c):04x}")
+        for c in full
+    )
+    if len(cleaned) <= MAX_TARGET_CHARS:
+        return cleaned
+    digest = hashlib.sha256(full.encode("utf-8", "surrogatepass")).hexdigest()
+    return f"{cleaned[:MAX_TARGET_CHARS]}...(sha256:{digest})"
+
+
 def digest_args(arguments: dict[str, Any]) -> dict[str, Any]:
     """Size and hash of a whole argument object (for tools whose arguments ContextBridge does not know)."""
     data = json.dumps(arguments, default=str, sort_keys=True, separators=(",", ":")).encode("utf-8")

@@ -52,6 +52,16 @@ hardware:
   discover: true
   control: false     # true: enable_device / disable_device (Windows only; needs computer:execute)
 
+# Services (list_services, get_service, start/stop/restart_service, set_service_start_type). Off unless
+# set here; see "Services" in the README. Controlling a service also needs admin:write in `scopes` above.
+# Protected services (remote access, logging, security, ContextBridge itself) can never be listed in control.
+# admin:
+#   services:
+#     read: true
+#     control: [myapp]
+#     configure: false
+#     protected_additional: []
+
 # MCP servers this machine runs and offers through the gateway (see "MCP servers on a device" in the README).
 # Only this file can add one; each tool needs `scope` in both the caller's token and this device's grant.
 # mcp_servers:

@@ -127,7 +127,7 @@ def test_host_requires_every_scope_in_its_ceiling_and_in_the_gateways_authorizat
         host_authorize("run_command", {}, ceiling={SCOPE_READ}, authorized=None)
     # A tool the device cannot resolve requirements for is never authorized.
     with pytest.raises(HostScopeDenied, match="not available"):
-        host_authorize("list_services", {}, ceiling=EVERY, authorized=EVERY)
+        host_authorize("list_scheduled_tasks", {}, ceiling=EVERY, authorized=EVERY)
 
 
 def test_host_enforces_multi_scope_requirements(monkeypatch):

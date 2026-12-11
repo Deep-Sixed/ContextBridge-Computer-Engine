@@ -35,6 +35,10 @@ from .dispatch import (
     PROCESS_KILL_TOOL,
     PROCESS_LIST_TOOL,
     READ_TOOLS,
+    SERVICE_CONFIGURE_TOOL,
+    SERVICE_READ_TOOLS,
+    SERVICE_START_TOOLS,
+    SERVICE_STOP_TOOL,
     TRASH_READ_TOOL,
     TRASH_RESTORE_TOOL,
     WRITE_TOOLS,
@@ -43,6 +47,7 @@ from .policy import PolicyError, PolicyViolation
 from .scopes import (
     ALL_SCOPES,
     LEGACY_SCOPES,
+    SCOPE_ADMIN_WRITE,
     SCOPE_DESKTOP_OBSERVE,
     SCOPE_EXECUTE,
     SCOPE_MEDIA_DISCOVER,
@@ -78,6 +83,10 @@ _BASE_SCOPE: dict[str, str] = {
     TRASH_RESTORE_TOOL: SCOPE_WRITE,
     **{name: SCOPE_EXECUTE for name in COMMAND_TOOLS},
     PROCESS_KILL_TOOL: SCOPE_PROCESS,
+    **{name: SCOPE_READ for name in SERVICE_READ_TOOLS},
+    # Stopping an approved service needs admin:write alone (docs/phase-1-system-admin-design.md,
+    # "Authorization matrix"); starting one or changing its configuration also needs computer:execute.
+    SERVICE_STOP_TOOL: SCOPE_ADMIN_WRITE,
     **{name: SCOPE_READ for name in DIRECT_READ_TOOLS},
     **{name: SCOPE_WRITE for name in DIRECT_WRITE_TOOLS},
 }
@@ -85,8 +94,14 @@ _BASE_SCOPE: dict[str, str] = {
 ScopeSpec = str | tuple[str, ...] | None
 """A required scope as an authorizer receives it: one scope, several (all required), or None."""
 
+_MULTI_SCOPE: dict[str, tuple[str, ...]] = {
+    **{name: (SCOPE_ADMIN_WRITE, SCOPE_EXECUTE) for name in SERVICE_START_TOOLS},
+    SERVICE_CONFIGURE_TOOL: (SCOPE_ADMIN_WRITE, SCOPE_EXECUTE),
+}
+
 TOOL_SCOPES: dict[str, tuple[str, ...]] = {
     **{name: (scope,) for name, scope in _BASE_SCOPE.items()},
+    **_MULTI_SCOPE,
     **COPY_TOOL_SCOPES,
 }
 """Each built-in tool's *base* scopes: every call needs all of them, on the device it targets.
