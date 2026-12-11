@@ -490,6 +490,10 @@ ignores what the last sync of these folders remembered)</label></div>"""
 {buttons}</form></section>"""
 
 
+def _plural(n: int, one: str, many: str) -> str:
+    return f"{n} {one if n == 1 else many}" if n else ""
+
+
 _STATE_LABELS = {
     "queued": "Waiting", "scanning": "Listing", "running": "Copying", "verifying": "Verifying", "completed": "Done",
     "failed": "Stopped", "cancelled": "Cancelled",
@@ -520,6 +524,10 @@ def transfers_listing(jobs: list[dict[str, Any]], csrf: str) -> str:
                 f"{plan['edits_kept']} edits kept over deletions" if plan["edits_kept"] else "",
                 f"{plan['delete_at_source'] + plan['delete_at_destination']} deletions passed on"
                 if plan["delete_at_source"] + plan["delete_at_destination"] else "",
+                _plural(plan.get("folders_deleted_at_source", 0) + plan.get("folders_deleted_at_destination", 0),
+                        "folder deleted", "folders deleted"),
+                _plural(plan.get("folders_kept", 0), "folder kept", "folders kept") + " (changed inside since the last sync)"
+                if plan.get("folders_kept") else "",
                 f"{plan['clashes']} name clashes" if plan["clashes"] else "",
             ]
             summary = " · ".join(p for p in parts if p)

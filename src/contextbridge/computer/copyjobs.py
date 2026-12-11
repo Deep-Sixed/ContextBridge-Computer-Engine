@@ -887,6 +887,7 @@ class CopyJobs:
         b_dirs: dict = {}
         b_others: dict = {}
         previous: dict[str, Any] = {}
+        previous_folders: set[str] = set()
         try:
             b_info = await self._call(job, B, "get_file_info", {"path": job.destination_path})
         except CallFailed as exc:
@@ -900,12 +901,15 @@ class CopyJobs:
             if A == B and (_within(b_root, a_root) or _within(a_root, b_root)):
                 raise CallFailed("The two folders overlap; sync needs two separate folders.", "denied")
             job.sync_key = SyncStates.key(A, a_root, B, b_root)
-            if not job.verify:
-                previous = self.sync_states.load(job.sync_key)
+            # Two ways, the record is what tells an edit from a deletion and a change on one side from a
+            # conflict, so it is always used; verify only makes every file be compared by its contents.
+            previous = self.sync_states.load(job.sync_key)
+            previous_folders = self.sync_states.load_folders(job.sync_key)
             _, b_files, b_dirs, b_others = await self._walk(job, B, job.destination_path)
         counts = dict.fromkeys((
             "to_destination", "to_source", "unchanged", "quick", "hashed", "conflicts", "resolved",
             "delete_at_source", "delete_at_destination", "edits_kept", "clashes",
+            "folders_deleted_at_source", "folders_deleted_at_destination", "folders_kept",
         ), 0)
         items: list[FileItem] = []
         job.previous, job.incremental, job.known = previous, bool(previous), {}
@@ -990,13 +994,16 @@ class CopyJobs:
             if ra and rb:
                 a_moved = last is None or list(signature(ra)) != list(last["src"])
                 b_moved = last is None or list(signature(rb)) != list(last["dst"])
-                if last is not None and not a_moved and not b_moved:
+                if last is not None and not a_moved and not b_moved and not job.verify:
                     counts["unchanged"] += 1
                     counts["quick"] += 1
                     job.known[shown] = last.get("sha256")
                     continue
                 if await same_contents(ra, rb, shown):
                     counts["unchanged"] += 1
+                    continue
+                if last is not None and not a_moved and not b_moved:  # verify: same signatures, other bytes
+                    resolve(parts, ra, rb, "differs on both sides although neither looked changed")
                     continue
                 if last is not None and a_moved and not b_moved:
                     counts["to_destination"] += 1
@@ -1024,17 +1031,56 @@ class CopyJobs:
                 items.append(copy(here, parts, rec, update=False))
         for parts, rec in sorted({**a_others, **b_others}.items()):
             items.append(FileItem(rec["path"], "", "/".join(parts), state="skipped", error=f"{rec['type']}: not synced"))
+        # Folders on one side only: deleted on the other side since the last sync (the record lists them),
+        # or new. A deleted folder is deleted here too only with propagate_deletes, and only if nothing in
+        # it here is new or edited since the last sync; otherwise it is kept and made again over there.
+        deleted_here: dict[str, list[tuple[str, ...]]] = {"a": [], "b": []}
+        for here, dirs, there_dirs, files_here, others_here in (
+            ("a", a_dirs, b_dirs, a_files, a_others), ("b", b_dirs, a_dirs, b_files, b_others),
+        ):
+            gone = sorted((p for p in dirs if p not in there_dirs and "/".join(p) in previous_folders), key=len)
+            for parts in gone:
+                if any(parts[: len(q)] == q for q in deleted_here[here]):
+                    continue  # inside a folder already being deleted
+                if not job.propagate_deletes:
+                    continue
+                inside = [i for i in items if i.rel.split("/")[: len(parts)] == list(parts) and len(i.rel.split("/")) > len(parts)]
+                files_inside = [p for p in files_here if p[: len(parts)] == parts and len(p) > len(parts)]
+                planned_deletes = {i.rel for i in inside if i.action == "delete" and i.to_device == device_of[here]
+                                   and i.state == "pending"}
+                safe = (
+                    all("/".join(p) in planned_deletes for p in files_inside)  # every file unchanged since the sync
+                    and not any(p[: len(parts)] == parts for p in others_here)  # no links in it
+                    and all("/".join(d) in previous_folders for d in dirs if d[: len(parts)] == parts)  # no new folders
+                    and not any(i.state != "pending" or i.action != "delete" for i in inside)  # nothing kept or copied
+                )
+                if not safe:
+                    counts["folders_kept"] += 1
+                    continue
+                deleted_here[here].append(parts)
+                # One recursive delete for the folder replaces the deletes of the files in it.
+                for i in inside:
+                    items.remove(i)
+                    counts["delete_at_source" if here == "a" else "delete_at_destination"] -= 1
+                counts["folders_deleted_at_source" if here == "a" else "folders_deleted_at_destination"] += 1
+                items.append(FileItem("", (path_a if here == "a" else path_b)(parts), "/".join(parts), action="delete",
+                                      is_dir=True, to_device=device_of[here]))
+
+        def under_deleted(parts: tuple[str, ...], side: str) -> bool:
+            return any(parts[: len(q)] == q for q in deleted_here[side])
+
         job.items = items
-        job.folders = [job.destination_path, *(path_b(p) for p in sorted(a_dirs) if p not in b_dirs)]
-        job.source_folders = [path_a(p) for p in sorted(b_dirs) if p not in a_dirs]
+        job.folders = [job.destination_path, *(path_b(p) for p in sorted(a_dirs)
+                                               if p not in b_dirs and not under_deleted(p, "a"))]
+        job.source_folders = [path_a(p) for p in sorted(b_dirs) if p not in a_dirs and not under_deleted(p, "b")]
         job.plan, job.planned = counts, True
         job.state = "running"
 
     async def _remember_two_way(self, job: CopyJob) -> None:
         """Record what both sides now agree on, for the next sync of the pair."""
         A, B = job.source_device, job.destination_device
-        a_root, a_files, _, _ = await self._walk(job, A, job.source_path)
-        b_root, b_files, _, _ = await self._walk(job, B, job.destination_path)
+        a_root, a_files, a_dirs, _ = await self._walk(job, A, job.source_path)
+        b_root, b_files, b_dirs, _ = await self._walk(job, B, job.destination_path)
         key = SyncStates.key(A, a_root, B, b_root)
         a = {"/".join(p): r for p, r in a_files.items()}
         b = {"/".join(p): r for p, r in b_files.items()}
@@ -1050,7 +1096,8 @@ class CopyJobs:
                 files[rel] = {"src": list(signature(a[rel])), "dst": list(signature(b[rel])),
                               "sha256": copied.get(rel) or job.known.get(rel)}
         meta = {"source": {"device": A, "path": a_root}, "destination": {"device": B, "path": b_root}, "direction": "two_way"}
-        self.sync_states.save(key, meta, files)
+        folders = {"/".join(p) for p in a_dirs} & {"/".join(p) for p in b_dirs}
+        self.sync_states.save(key, meta, files, folders=sorted(folders))
 
     async def _make_folders(self, job: CopyJob) -> None:
         made = await self._call(job, job.destination_device, "create_directory", {"path": job.folders[0]})

@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import os
+import shutil
 import stat
 import time
 import tracemalloc
@@ -1253,3 +1254,129 @@ def test_two_way_between_two_folders_on_one_device(setup):
     assert (left / "l.txt").read_bytes() == b"right edit!" == (right / "l.txt").read_bytes()
     kept = [p.name for p in left.glob("l (conflict from a *).txt")]
     assert len(kept) == 1 and (left / kept[0]).read_bytes() == b"left edit" == (right / kept[0]).read_bytes()
+
+
+# ------------------------------------------------------------------ two-way folder deletions
+
+
+def synced_pair(devices, jobs) -> tuple[Path, Path, dict[str, bytes]]:
+    a, b = sides(devices)
+    files = make_tree(a)  # a.txt, photos/one.jpg, photos/2026/two.jpg, docs/report.pdf, empty/inner/
+    run(sync2(jobs))
+    assert tree_of(a) == tree_of(b) == files and (b / "empty" / "inner").is_dir()
+    return a, b, files
+
+
+def trashed(devices, device: str) -> list[str]:
+    return sorted(Path(i["original_path"]).name for i in devices.engines[device].execute("list_deleted", {})["items"])
+
+
+def test_an_empty_folder_deleted_on_one_side_is_deleted_on_the_other(setup):
+    devices, jobs, _ = setup
+    a, b, _ = synced_pair(devices, jobs)
+    shutil.rmtree(b / "empty")
+    job = run(sync2(jobs, propagate_deletes=True))
+    assert job.state == "completed" and job.plan["folders_deleted_at_source"] == 1, job.error
+    assert not (a / "empty").exists() and trashed(devices, "a") == ["empty"]  # recoverable
+    assert run(sync2(jobs)).plan["folders_deleted_at_source"] == 0  # and it stays gone
+
+
+def test_without_propagation_a_deleted_folder_is_put_back(setup):
+    devices, jobs, _ = setup
+    a, b, _ = synced_pair(devices, jobs)
+    shutil.rmtree(b / "empty")
+    job = run(sync2(jobs))
+    assert job.state == "completed" and (b / "empty" / "inner").is_dir() and (a / "empty").is_dir()
+
+
+def test_a_nested_folder_tree_is_deleted_as_one_recoverable_delete(setup):
+    devices, jobs, _ = setup
+    a, b, files = synced_pair(devices, jobs)
+    shutil.rmtree(a / "photos")  # photos/one.jpg and photos/2026/two.jpg
+    job = run(sync2(jobs, propagate_deletes=True))
+    assert job.state == "completed", job.error
+    assert job.plan["folders_deleted_at_destination"] == 1 and job.plan["delete_at_destination"] == 0
+    assert not (b / "photos").exists() and trashed(devices, "b") == ["photos"]
+    deletes = [args for d, t, args in devices.calls if t == "delete_file"]
+    assert len(deletes) == 1 and deletes[0]["recursive"] is True
+    left = {k: v for k, v in files.items() if not k.startswith("photos/")}
+    assert tree_of(a) == tree_of(b) == left
+
+
+def test_an_edit_inside_a_folder_deleted_elsewhere_is_kept(setup):
+    devices, jobs, _ = setup
+    a, b, _ = synced_pair(devices, jobs)
+    shutil.rmtree(a / "photos")
+    (b / "photos" / "2026" / "two.jpg").write_bytes(b"edited on b after a deleted it")
+    later(b / "photos" / "2026" / "two.jpg")
+    job = run(sync2(jobs, propagate_deletes=True))
+    assert job.state == "completed", job.error
+    assert job.plan["folders_kept"] >= 1 and job.plan["folders_deleted_at_destination"] == 0
+    assert job.plan["edits_kept"] == 1
+    edited = b"edited on b after a deleted it"
+    assert (b / "photos" / "2026" / "two.jpg").read_bytes() == edited == (a / "photos" / "2026" / "two.jpg").read_bytes()
+    assert not (b / "photos" / "one.jpg").exists()  # the unchanged file follows the deletion
+
+
+def test_a_new_file_or_folder_inside_a_deleted_folder_keeps_it(setup):
+    devices, jobs, _ = setup
+    a, b, _ = synced_pair(devices, jobs)
+    shutil.rmtree(a / "docs")
+    (b / "docs" / "added.txt").write_bytes(b"new on b")
+    shutil.rmtree(a / "empty")
+    (b / "empty" / "inner" / "brand-new").mkdir()
+    job = run(sync2(jobs, propagate_deletes=True))
+    assert job.state == "completed", job.error
+    assert job.plan["folders_deleted_at_destination"] == 0 and job.plan["folders_kept"] >= 2
+    assert (a / "docs" / "added.txt").read_bytes() == b"new on b" and (b / "docs" / "added.txt").exists()
+    assert (a / "empty" / "inner" / "brand-new").is_dir() and (b / "empty" / "inner" / "brand-new").is_dir()
+
+
+def test_a_folder_created_after_the_last_sync_is_new_not_deleted(setup):
+    devices, jobs, _ = setup
+    a, b, _ = synced_pair(devices, jobs)
+    (a / "fresh" / "deeper").mkdir(parents=True)
+    job = run(sync2(jobs, propagate_deletes=True))
+    assert job.state == "completed" and job.plan["folders_deleted_at_source"] == 0
+    assert (b / "fresh" / "deeper").is_dir() and (a / "fresh" / "deeper").is_dir()
+
+
+def test_no_folder_is_deleted_when_a_device_goes_offline_first(setup):
+    devices, jobs, _ = setup
+    a, b, _ = synced_pair(devices, jobs)
+    shutil.rmtree(a / "photos")
+    (a / "a.txt").write_bytes(b"a change to copy first, much longer than before")
+    later(a / "a.txt")
+    devices.fail_after["b"] = 3  # b drops before the copy phase finishes
+    job = run(sync2(jobs, propagate_deletes=True))
+    assert job.state == "failed" and job.resumable
+    assert (b / "photos" / "one.jpg").exists() and not any(t == "delete_file" for _, t, _ in devices.calls)
+
+
+def test_a_record_without_folders_treats_every_folder_as_new(setup, tmp_path):
+    from contextbridge.computer.sync_state import SyncStates
+
+    devices = TwoDevices(tmp_path / "fresh")
+    a, b = sides(devices)
+    make_tree(a)
+    state = tmp_path / "sync-state"
+    audit = ComputerAuditLog(tmp_path / "audit.jsonl", echo=False)
+    run(sync2(CopyJobs(devices, audit, SyncStates(state))))
+    for record in state.glob("*.json"):  # as written before folders were recorded
+        data = json.loads(record.read_text())
+        data.pop("folders", None)
+        record.write_text(json.dumps(data))
+    shutil.rmtree(b / "empty")
+    job = run(sync2(CopyJobs(devices, audit, SyncStates(state)), propagate_deletes=True))
+    assert job.state == "completed" and job.plan["folders_deleted_at_source"] == 0
+    assert (a / "empty").is_dir() and (b / "empty" / "inner").is_dir()  # put back, never deleted
+
+
+def test_verify_still_knows_which_side_changed(setup):
+    devices, jobs, _ = setup
+    a, b, _ = synced_pair(devices, jobs)
+    (a / "a.txt").write_bytes(b"changed on a only")
+    later(a / "a.txt")
+    job = run(sync2(jobs, verify=True))
+    assert job.plan["to_destination"] == 1 and job.plan["conflicts"] == 0 and job.plan["quick"] == 0
+    assert (b / "a.txt").read_bytes() == b"changed on a only"

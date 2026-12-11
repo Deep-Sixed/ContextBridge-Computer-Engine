@@ -314,6 +314,16 @@ async def exercise_copies(client, used: dict[str, set[str]]) -> None:
     merged = await call("sync_folders", **both, two_way=True)
     assert merged["state"] == "completed" and merged["direction"] == "two_way", merged
     assert merged["plan"]["to_destination"] == 1 and merged["plan"]["to_source"] == 1 and merged["plan"]["conflicts"] == 0
+    # A folder deleted on one device goes from the other too, recoverably, once deletions are passed on.
+    await client.call_tool("create_directory", {"path": "work/failover/old-project/notes", "device": "local"})
+    await client.call_tool("write_file", {"path": "work/failover/old-project/notes/n.txt", "content": "n\n", "device": "local"})
+    await call("sync_folders", **both, two_way=True)
+    gone = await client.call_tool(
+        "delete_file", {"path": "work/failover-from-local/old-project", "recursive": True, "device": THANATOS}
+    )
+    assert gone.structured_content["restorable"] is True
+    followed = await call("sync_folders", **both, two_way=True, propagate_deletes=True)
+    assert followed["state"] == "completed" and followed["plan"]["folders_deleted_at_source"] == 1, followed
 
 
 # ---------------------------------------------- every tool, on each device

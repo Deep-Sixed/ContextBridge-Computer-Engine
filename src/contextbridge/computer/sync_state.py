@@ -46,16 +46,28 @@ class SyncStates:
         assert self.directory is not None
         return self.directory / f"{key}.json"
 
-    def load(self, key: str) -> dict[str, dict[str, Any]]:
-        """The files of the last sync of this pair: ``{relative path: {"src", "dst", "sha256"}}``."""
+    def _data(self, key: str) -> Any:
         with self._lock:
             if self.directory is None:
-                data = self._memory.get(key)
-            else:
-                try:
-                    data = json.loads(self._path(key).read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    return {}  # no record (or an unreadable one): every file is compared in full
+                return self._memory.get(key)
+            try:
+                return json.loads(self._path(key).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return None  # no record (or an unreadable one): every file is compared in full
+
+    def load_folders(self, key: str) -> set[str]:
+        """The folders both sides held after the last sync of this pair (relative paths).
+
+        A folder on one side only is a deletion on the other side when it is listed here, and new
+        otherwise. A record from before folders were kept lists none: every folder then counts as new.
+        """
+        data = self._data(key)
+        folders = data.get("folders") if isinstance(data, dict) else None
+        return {f for f in folders if isinstance(f, str) and f} if isinstance(folders, list) else set()
+
+    def load(self, key: str) -> dict[str, dict[str, Any]]:
+        """The files of the last sync of this pair: ``{relative path: {"src", "dst", "sha256"}}``."""
+        data = self._data(key)
         files = data.get("files") if isinstance(data, dict) else None
         if not isinstance(files, dict):
             return {}
@@ -65,8 +77,12 @@ class SyncStates:
             and isinstance(entry.get("src"), list) and isinstance(entry.get("dst"), list)
         }
 
-    def save(self, key: str, meta: dict[str, Any], files: dict[str, dict[str, Any]]) -> None:
+    def save(
+        self, key: str, meta: dict[str, Any], files: dict[str, dict[str, Any]], folders: list[str] | None = None,
+    ) -> None:
         data = {"version": 1, **meta, "synced_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "files": files}
+        if folders is not None:
+            data["folders"] = sorted(folders)
         with self._lock:
             if self.directory is None:
                 self._memory[key] = data

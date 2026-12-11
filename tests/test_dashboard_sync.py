@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import shutil
 
 import pytest
 from test_dashboard_copy import until_done
@@ -168,3 +169,23 @@ def test_the_picker_offers_both_directions(make_dash, workspace):
 
     picker = scenario(dash, steps)
     assert 'value="two_way"' in picker.text and 'name="on_conflict"' in picker.text and 'name="propagate_deletes"' in picker.text
+
+
+def test_folder_deletions_show_on_the_transfers_page(make_dash, workspace):
+    left = workspace / "work" / "left"
+    mirror = workspace / "work" / "backup" / "left"
+    (left / "old").mkdir(parents=True)
+    (left / "old" / "x.txt").write_text("x", encoding="utf-8")
+    form = {"dir": str(workspace / "work"), "path": str(left), "dest_device": "local",
+            "dest_dir": str(workspace / "work" / "backup"), "confirm": "yes", "direction": "two_way"}
+    dash = make_dash()
+
+    async def steps(http):
+        await post(http, "/devices/files/sync", **form)
+        await until_done(http)
+        shutil.rmtree(left / "old")
+        await post(http, "/devices/files/sync", **{**form, "propagate_deletes": "yes"})
+        return await until_done(http)
+
+    done = scenario(dash, steps)
+    assert "1 folder deleted" in done.text and not (mirror / "old").exists()
