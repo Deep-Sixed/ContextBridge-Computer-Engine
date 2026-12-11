@@ -305,6 +305,15 @@ async def exercise_copies(client, used: dict[str, set[str]]) -> None:
     again = await call("sync_folders", **sync)  # incremental: nothing changed, nothing re-read
     assert again["incremental"] is True and again["plan"]["quick"] == again["plan"]["unchanged"] > 3, again
     assert again["plan"]["hashed"] == 0 and again["plan"]["new"] == again["plan"]["changed"] == 0
+    # Two ways: a new file on each device, one sync, both devices hold both.
+    await client.call_tool("write_file", {"path": "work/failover/from-friday.txt", "content": "f\n", "device": "local"})
+    await client.call_tool(
+        "write_file", {"path": "work/failover-from-local/from-thanatos.txt", "content": "t\n", "device": THANATOS}
+    )
+    both = {k: v for k, v in sync.items() if k != "delete_extra"}
+    merged = await call("sync_folders", **both, two_way=True)
+    assert merged["state"] == "completed" and merged["direction"] == "two_way", merged
+    assert merged["plan"]["to_destination"] == 1 and merged["plan"]["to_source"] == 1 and merged["plan"]["conflicts"] == 0
 
 
 # ---------------------------------------------- every tool, on each device

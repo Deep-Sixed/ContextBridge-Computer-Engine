@@ -992,3 +992,264 @@ def test_an_unreadable_record_means_a_full_comparison(tmp_path):
         record.write_text("{broken", encoding="utf-8")
     job = run(sync(CopyJobs(devices, audit, SyncStates(state))))
     assert job.state == "completed" and job.public()["incremental"] is False and job.plan["hashed"] == 4
+
+
+# ------------------------------------------------------------------ two-way sync
+
+
+async def sync2(jobs, **kw):
+    return await sync(jobs, direction="two_way", **kw)
+
+
+def sides(devices) -> tuple[Path, Path]:
+    return devices.roots["a"] / "work" / "tree", devices.roots["b"] / "work" / "mirror"
+
+
+def test_two_way_merges_both_folders_and_then_has_nothing_to_do(setup):
+    devices, jobs, _ = setup
+    a, b = sides(devices)
+    files = make_tree(a)
+    b.mkdir(parents=True)
+    (b / "from-b.txt").write_bytes(b"made on b")
+    (b / "b-folder" / "inner").mkdir(parents=True)
+    first = run(sync2(jobs))
+    assert first.state == "completed", first.error
+    assert first.plan["to_destination"] == 4 and first.plan["to_source"] == 1
+    merged = {**files, "from-b.txt": b"made on b"}
+    assert tree_of(a) == merged == tree_of(b)
+    assert (a / "b-folder" / "inner").is_dir() and (b / "empty" / "inner").is_dir()  # folders both ways
+    mark = len(devices.calls)
+    second = run(sync2(jobs))
+    assert second.plan["quick"] == 5 and checksums(devices, mark) == 0
+    assert not any(t in ("upload_begin", "delete_file", "move_file") for _, t, _ in devices.calls[mark:])
+
+
+def test_changes_flow_each_way_in_one_sync(setup):
+    devices, jobs, _ = setup
+    a, b = sides(devices)
+    make_tree(a)
+    run(sync2(jobs))
+    (a / "a.txt").write_bytes(b"edited on a")
+    later(a / "a.txt")
+    (b / "docs" / "report.pdf").write_bytes(b"edited on b")
+    later(b / "docs" / "report.pdf")
+    job = run(sync2(jobs))
+    assert job.plan["to_destination"] == 1 and job.plan["to_source"] == 1 and job.plan["conflicts"] == 0
+    assert (b / "a.txt").read_bytes() == b"edited on a" and (a / "docs" / "report.pdf").read_bytes() == b"edited on b"
+    assert tree_of(a) == tree_of(b)
+
+
+def edit_both(a: Path, b: Path, *, newer: str) -> None:
+    (a / "a.txt").write_bytes(b"version from a")
+    (b / "a.txt").write_bytes(b"version from b!")
+    later(a / "a.txt", 10 if newer == "a" else 5)
+    later(b / "a.txt", 10 if newer == "b" else 5)
+
+
+def test_a_conflict_is_left_alone_by_default_and_stays_one(setup):
+    devices, jobs, _ = setup
+    a, b = sides(devices)
+    make_tree(a)
+    run(sync2(jobs))
+    edit_both(a, b, newer="b")
+    first = run(sync2(jobs))
+    assert first.plan["conflicts"] == 1 and first.state == "completed"
+    assert (a / "a.txt").read_bytes() == b"version from a" and (b / "a.txt").read_bytes() == b"version from b!"
+    assert {"path": "a.txt", "state": "skipped", "error": "changed on both sides since the last sync; not changed"} in first.public()["problems"]
+    assert run(sync2(jobs)).plan["conflicts"] == 1  # remembered
+
+
+@pytest.mark.parametrize(("policy", "newer", "expected"), [
+    ("newer", "b", b"version from b!"), ("newer", "a", b"version from a"),
+    ("source", "b", b"version from a"), ("destination", "a", b"version from b!"),
+])
+def test_conflict_policies_pick_one_version(setup, policy, newer, expected):
+    devices, jobs, _ = setup
+    a, b = sides(devices)
+    make_tree(a)
+    run(sync2(jobs))
+    edit_both(a, b, newer=newer)
+    job = run(sync2(jobs, on_conflict=policy))
+    assert job.plan["resolved"] == 1 and job.plan["conflicts"] == 0
+    assert (a / "a.txt").read_bytes() == expected == (b / "a.txt").read_bytes()
+    assert run(sync2(jobs)).plan["conflicts"] == 0
+
+
+def test_keeping_both_versions_loses_nothing(setup):
+    devices, jobs, _ = setup
+    a, b = sides(devices)
+    make_tree(a)
+    run(sync2(jobs))
+    edit_both(a, b, newer="b")
+    job = run(sync2(jobs, on_conflict="both"))
+    assert job.state == "completed" and job.plan["resolved"] == 1, job.error
+    assert (a / "a.txt").read_bytes() == b"version from b!" == (b / "a.txt").read_bytes()  # the newer keeps the name
+    copies_a = sorted(p.name for p in a.glob("a (conflict from a *).txt"))
+    copies_b = sorted(p.name for p in b.glob("a (conflict from a *).txt"))
+    assert len(copies_a) == 1 and copies_a == copies_b
+    assert (a / copies_a[0]).read_bytes() == b"version from a" == (b / copies_b[0]).read_bytes()
+    assert tree_of(a) == tree_of(b)
+    calm = run(sync2(jobs))
+    assert calm.plan["conflicts"] == calm.plan["resolved"] == 0 and calm.plan["to_source"] == calm.plan["to_destination"] == 0
+
+
+def test_a_failed_step_stops_the_rest_of_its_conflict_resolution(setup):
+    devices, jobs, _ = setup
+    a, b = sides(devices)
+    make_tree(a)
+    run(sync2(jobs))
+    edit_both(a, b, newer="b")
+    original = devices.call
+
+    async def no_renames(device, tool, args):
+        if tool == "move_file":
+            from contextbridge.computer.policy import PolicyViolation
+
+            raise PolicyViolation("refused")
+        return await original(device, tool, args)
+
+    devices.call = no_renames
+    job = run(sync2(jobs, on_conflict="both"))
+    assert job.state == "failed" and job.resumable
+    assert (a / "a.txt").read_bytes() == b"version from a" and (b / "a.txt").read_bytes() == b"version from b!"
+    assert not list(a.glob("*conflict*")) and not list(b.glob("*conflict*"))
+
+
+def test_files_that_differ_but_were_never_synced_are_a_conflict(setup):
+    devices, jobs, _ = setup
+    a, b = sides(devices)
+    a.mkdir(parents=True)
+    b.mkdir(parents=True)
+    (a / "same-name.txt").write_bytes(b"from a")
+    (b / "same-name.txt").write_bytes(b"from b")
+    (a / "equal.txt").write_bytes(b"equal")
+    (b / "equal.txt").write_bytes(b"equal")
+    job = run(sync2(jobs))
+    assert job.plan["conflicts"] == 1 and job.plan["unchanged"] == 1
+    problem = job.public()["problems"][0]
+    assert problem["path"] == "same-name.txt" and "never synced" in problem["error"]
+
+
+def test_a_deletion_is_put_back_unless_propagated(setup):
+    devices, jobs, _ = setup
+    a, b = sides(devices)
+    make_tree(a)
+    run(sync2(jobs))
+    (b / "a.txt").unlink()
+    restored = run(sync2(jobs))
+    assert restored.plan["to_destination"] == 1 and (b / "a.txt").read_bytes() == b"alpha"
+    (b / "a.txt").unlink()
+    deleted = run(sync2(jobs, propagate_deletes=True))
+    assert deleted.plan["delete_at_source"] == 1 and not (a / "a.txt").exists()
+    trashed = devices.engines["a"].execute("list_deleted", {})
+    assert [Path(i["original_path"]).name for i in trashed["items"]] == ["a.txt"]  # recoverable
+
+
+def test_an_edit_wins_over_a_deletion(setup):
+    devices, jobs, _ = setup
+    a, b = sides(devices)
+    make_tree(a)
+    run(sync2(jobs))
+    (a / "a.txt").write_bytes(b"edited after b deleted it")
+    later(a / "a.txt")
+    (b / "a.txt").unlink()
+    job = run(sync2(jobs, propagate_deletes=True))
+    assert job.plan["edits_kept"] == 1 and job.plan["delete_at_source"] == 0
+    assert (b / "a.txt").read_bytes() == b"edited after b deleted it" == (a / "a.txt").read_bytes()
+
+
+def test_no_deletion_happens_when_a_copy_failed(setup):
+    devices, jobs, _ = setup
+    a, b = sides(devices)
+    make_tree(a)
+    run(sync2(jobs))
+    (b / "a.txt").unlink()
+    (a / "docs" / "report.pdf").write_bytes(b"changed")
+    later(a / "docs" / "report.pdf")
+    original = devices.call
+
+    async def refuse_b(device, tool, args):
+        if device == "b" and tool == "upload_begin":
+            from contextbridge.computer.policy import PolicyViolation
+
+            raise PolicyViolation("refused")
+        return await original(device, tool, args)
+
+    devices.call = refuse_b
+    job = run(sync2(jobs, propagate_deletes=True))
+    assert job.state == "failed" and "Nothing was deleted yet" in job.error and (a / "a.txt").exists()
+
+
+def test_two_way_needs_read_and_write_on_both_sides_and_its_own_options(setup):
+    _, jobs, _ = setup
+    read_only_source = caller_of(lambda d, s: d == "b" or s == SCOPE_READ)
+    with pytest.raises(CopyError, match="both on 'a'"):
+        run(sync2(jobs, caller=read_only_source))
+    with pytest.raises(CopyError, match="propagate_deletes and on_conflict"):
+        run(sync2(jobs, delete_extra=True))
+    with pytest.raises(CopyError, match="propagate_deletes and on_conflict"):
+        run(sync2(jobs, overwrite_newer=True))
+    with pytest.raises(CopyError, match="on_conflict must be"):
+        run(sync2(jobs, on_conflict="whatever"))
+
+
+def test_two_way_refuses_overlapping_folders(setup):
+    devices, jobs, _ = setup
+    files = make_tree(devices.roots["a"] / "work" / "tree")
+    job = run(sync2(jobs, destination_device="a", destination_path="work/tree/photos", propagate_deletes=True))
+    assert job.state == "failed" and "overlap" in job.error
+    assert tree_of(devices.roots["a"] / "work" / "tree") == files
+
+
+def test_a_two_way_preview_changes_nothing(setup):
+    devices, jobs, _ = setup
+    a, b = sides(devices)
+    make_tree(a)
+    b.mkdir(parents=True)
+    (b / "only-b.txt").write_bytes(b"b")
+    job = run(sync2(jobs, dry_run=True))
+    out = job.public()
+    assert out["direction"] == "two_way" and out["plan"]["to_destination"] == 4 and out["plan"]["to_source"] == 1
+    assert sorted(p.name for p in b.iterdir()) == ["only-b.txt"] and not (a / "only-b.txt").exists()
+
+
+def test_a_two_way_sync_resumes_after_a_side_goes_offline(setup):
+    devices, jobs, _ = setup
+    a, b = sides(devices)
+    files = make_tree(a)
+    b.mkdir(parents=True)
+    (b / "from-b.txt").write_bytes(b"made on b")
+    devices.fail_after["b"] = 12
+
+    async def scenario():
+        job = await sync2(jobs)
+        stopped = job.public()
+        devices.offline.clear()
+        return stopped, await jobs.wait(jobs.resume(caller_of(), source_of(caller_of()), job.job_id), 60)
+
+    stopped, resumed = run(scenario())
+    assert stopped["state"] == "failed" and stopped["resumable"] and resumed.state == "completed"
+    assert tree_of(a) == {**files, "from-b.txt": b"made on b"} == tree_of(b)
+
+
+def test_two_way_between_two_folders_on_one_device(setup):
+    """Both folders on device a: the sides must be told apart by folder, not by device name."""
+    devices, jobs, _ = setup
+    left, right = devices.roots["a"] / "work" / "left", devices.roots["a"] / "work" / "right"
+    left.mkdir(parents=True)
+    right.mkdir(parents=True)
+    (left / "l.txt").write_bytes(b"left")
+    (right / "r.txt").write_bytes(b"right")
+    same = {"destination_device": "a", "source_path": "work/left", "destination_path": "work/right"}
+    first = run(sync2(jobs, **same))
+    assert first.state == "completed" and first.plan["to_destination"] == 1 and first.plan["to_source"] == 1
+    assert tree_of(left) == tree_of(right) == {"l.txt": b"left", "r.txt": b"right"}
+    (left / "l.txt").write_bytes(b"left edit")
+    (right / "l.txt").write_bytes(b"right edit!")
+    later(left / "l.txt", 5)
+    later(right / "l.txt", 10)
+    both = run(sync2(jobs, on_conflict="both", **same))
+    assert both.state == "completed", both.error
+    assert (left / "l.txt").read_bytes() == b"right edit!" == (right / "l.txt").read_bytes()
+    kept = [p.name for p in left.glob("l (conflict from a *).txt")]
+    assert len(kept) == 1 and (left / kept[0]).read_bytes() == b"left edit" == (right / kept[0]).read_bytes()

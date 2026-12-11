@@ -1359,12 +1359,20 @@ goes through the device's own policy and is recorded in the audit log.</p></div>
     ) -> Response:
         dest_dir = str(form.get("dest_dir", ""))[: explorer.MAX_PATH]
         dry_run = form.get("dry_run") == "yes"
+        two_way = form.get("direction") == "two_way"
         try:
+            if two_way and (form.get("delete_extra") == "yes" or form.get("overwrite_newer") == "yes"):
+                raise CopyError(
+                    "The one-way options (deleting extra files, replacing destination edits) do not apply to a "
+                    "two-way sync; use its own options instead."
+                )
             self._copies().start(
                 self.files.caller, self.files.caller_source, source_device=found["device"], source_path=path,
                 destination_device=target["device"], destination_path=explorer.join(dest_dir, explorer.basename(path)),
                 mode="sync", delete_extra=form.get("delete_extra") == "yes",
                 overwrite_newer=form.get("overwrite_newer") == "yes", dry_run=dry_run, verify=form.get("verify") == "yes",
+                direction="two_way" if two_way else "one_way", on_conflict=str(form.get("on_conflict") or "skip"),
+                propagate_deletes=two_way and form.get("propagate_deletes") == "yes",
             )
         except CopyError as exc:
             return self._transfers_screen(request, session, error=str(exc), status=422)
@@ -1385,7 +1393,8 @@ goes through the device's own policy and is recorded in the audit log.</p></div>
                 self.files.caller, self.files.caller_source, source_device=preview.source_device,
                 source_path=preview.source_path, destination_device=preview.destination_device,
                 destination_path=preview.destination_path, mode="sync", delete_extra=preview.delete_extra,
-                overwrite_newer=preview.overwrite_newer, verify=preview.verify,
+                overwrite_newer=preview.overwrite_newer, verify=preview.verify, direction=preview.direction,
+                on_conflict=preview.on_conflict, propagate_deletes=preview.propagate_deletes,
             )
         except CopyError as exc:
             return self._transfers_screen(request, session, error=str(exc), status=409)

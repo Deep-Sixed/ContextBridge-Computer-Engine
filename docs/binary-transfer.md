@@ -186,7 +186,47 @@ state folder keeps it in memory. The next sync of the same pair uses it:
   A tool that rewrites a file and then restores its old modification time and size goes unnoticed;
   `verify=true` catches that.
 
-Two-way sync (copying in both directions and resolving conflicts) is planned on top of this record.
+### Two-way sync
+
+`sync_folders(..., two_way=true, on_conflict?, propagate_deletes?)` sends changes in both directions.
+The record of the pair's last sync is the state both folders last agreed on, so each side's changes since
+then are known:
+
+| Source since last sync | Destination since last sync | Action |
+|---|---|---|
+| changed | unchanged | copied to the destination (`to_destination`) |
+| unchanged | changed | copied to the source (`to_source`) |
+| changed | changed | **conflict**: unchanged if both now hold the same bytes, otherwise settled by `on_conflict` |
+| new | absent | copied over; the same applies the other way |
+| unchanged | deleted | deleted at the source with `propagate_deletes=true`, otherwise copied back |
+| changed | deleted | **the edit wins**: copied back, never deleted (`edits_kept`) |
+
+`on_conflict`:
+- `skip` (default): both versions are left alone and reported, and the file stays a conflict on later
+  syncs until it is resolved.
+- `newer`: the more recently modified version wins on both sides.
+- `source` or `destination`: that side's version wins.
+- `both`: nothing is lost. The newer version keeps the name on both sides, and the other is kept on both
+  sides as `name (conflict from DEVICE YYYY-MM-DD HHMM).ext`. This takes three steps (rename the losing
+  copy, copy the winner over, copy the renamed copy across). If one step fails, the steps after it don't
+  run, and the job stops resumable.
+
+Two-way sync:
+- Needs read and write on **both** devices.
+- Refuses overlapping folders.
+- Creates folders that exist on either side, on the other.
+- Deletes only after every copy succeeded, through `delete_file`, so a device that keeps a trash keeps the
+  deleted files.
+- Doesn't take `delete_extra` or `overwrite_newer`; `propagate_deletes` and `on_conflict` replace them.
+- Files that differ on both sides with no record (never synced) are treated as conflicts.
+- Removing an empty folder is not propagated.
+
+The two sides are told apart by folder, never by device name, so two folders on one device sync the same
+way as two devices.
+
+The dashboard's sync picker offers **One way** or **Both ways**, the conflict choice, and passing on
+deletions. Transfers shows what went each way, conflicts settled or left alone, and edits kept over
+deletions.
 
 The copy tools are listed only when the caller can read from some device that offers downloads and write
 to some device that offers uploads.

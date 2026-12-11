@@ -119,3 +119,52 @@ def test_the_picker_offers_a_full_check(make_dash, workspace):
 
     picker = scenario(dash, steps)
     assert 'name="verify"' in picker.text and "Check every file" in picker.text
+
+
+def test_a_two_way_sync_from_the_dashboard(make_dash, workspace):
+    left = workspace / "work" / "left"
+    mirror = workspace / "work" / "backup" / "left"
+    left.mkdir(parents=True)
+    mirror.mkdir(parents=True)
+    (left / "made-here.txt").write_text("here", encoding="utf-8")
+    (mirror / "made-there.txt").write_text("there", encoding="utf-8")
+    form = {"dir": str(workspace / "work"), "path": str(left), "dest_device": "local",
+            "dest_dir": str(workspace / "work" / "backup"), "confirm": "yes", "direction": "two_way", "on_conflict": "both"}
+    dash = make_dash()
+
+    async def steps(http):
+        await post(http, "/devices/files/sync", **form)
+        done = await until_done(http)
+        mixed = await post(http, "/devices/files/sync", **{**form, "delete_extra": "yes"})
+        return done, mixed
+
+    done, mixed = scenario(dash, steps)
+    assert ">Synced<" in done.text and "Synced: 1 to local · 1 to local" in done.text
+    assert (left / "made-there.txt").read_text(encoding="utf-8") == "there"
+    assert (mirror / "made-here.txt").read_text(encoding="utf-8") == "here"
+    assert mixed.status_code == 422 and "do not apply to a two-way sync" in mixed.text
+
+
+def test_a_two_way_sync_with_a_read_only_side_reports_why(make_dash, workspace):
+    mirror = workspace / "work" / "docs"
+    mirror.mkdir()
+    (mirror / "made-there.txt").write_text("there", encoding="utf-8")
+    dash = make_dash()
+
+    async def steps(http):
+        await post(http, "/devices/files/sync", **sync_form(workspace, direction="two_way"))
+        return await until_done(http)
+
+    done = scenario(dash, steps)
+    assert ">Stopped<" in done.text and "could not be synced" in done.text and "roots" in done.text
+    assert not (workspace / "docs" / "made-there.txt").exists()
+
+
+def test_the_picker_offers_both_directions(make_dash, workspace):
+    dash = make_dash()
+
+    async def steps(http):
+        return await post(http, "/devices/files/sync", dir=str(workspace), path=str(workspace / "docs"))
+
+    picker = scenario(dash, steps)
+    assert 'value="two_way"' in picker.text and 'name="on_conflict"' in picker.text and 'name="propagate_deletes"' in picker.text
