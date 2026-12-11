@@ -62,6 +62,7 @@ MAX_FILES = 20000
 """The most files and folders one folder copy may hold."""
 MAX_PROBLEMS_SHOWN = 20
 MAX_CHANGES_SHOWN = 200
+CONFLICT_POLICIES = ("skip", "newer", "source", "destination", "both")
 KEEP_FINISHED_SECONDS = 3600
 MAX_JOBS = 500
 
@@ -180,8 +181,11 @@ class FileItem:
     error: str = ""
     restarted: bool = False
     replaced: bool = False
-    action: str = "copy"  # copy, update or delete (sync); skipped entries keep the reason in error
+    action: str = "copy"  # copy, update, delete or rename (sync); skipped entries keep the reason in error
     is_dir: bool = False
+    from_device: str | None = None  # two-way sync: per item; otherwise the job's source and destination
+    to_device: str | None = None
+    group: int = 0  # steps of one conflict resolution: a failed step stops the ones after it
 
 
 SYNC_ACTIONS = ("copy", "update", "delete")
@@ -207,6 +211,10 @@ class CopyJob:
     overwrite_newer: bool = False
     dry_run: bool = False
     verify: bool = False
+    direction: str = "one_way"  # sync: one_way, or two_way (changes go both ways)
+    on_conflict: str = "skip"  # two-way: skip, newer, source, destination or both (keep both versions)
+    propagate_deletes: bool = False  # two-way: a file deleted on one side since the last sync is deleted on the other
+    source_folders: list[str] = field(default_factory=list, repr=False)  # two-way: folders to create at the source
     plan: dict[str, int] = field(default_factory=dict)
     planned: bool = False
     incremental: bool = False  # the plan used the record of the last sync of this pair
@@ -271,7 +279,9 @@ class CopyJob:
         if self.mode == "sync":
             out.update({
                 "delete_extra": self.delete_extra, "overwrite_newer": self.overwrite_newer, "dry_run": self.dry_run,
-                "verify": self.verify, "incremental": self.incremental,
+                "verify": self.verify, "incremental": self.incremental, "direction": self.direction,
+                **({"on_conflict": self.on_conflict, "propagate_deletes": self.propagate_deletes}
+                   if self.direction == "two_way" else {}),
                 "plan": dict(self.plan) if self.planned else None,
             })
             if self.dry_run and self.planned:
@@ -368,9 +378,24 @@ class CopyJobs:
         overwrite_newer: bool = False,
         dry_run: bool = False,
         verify: bool = False,
+        direction: str = "one_way",
+        on_conflict: str = "skip",
+        propagate_deletes: bool = False,
     ) -> CopyJob:
         if mode not in ("copy", "sync"):
             raise CopyError("mode must be 'copy' or 'sync'.")
+        if direction not in ("one_way", "two_way"):
+            raise CopyError("direction must be 'one_way' or 'two_way'.")
+        if on_conflict not in CONFLICT_POLICIES:
+            raise CopyError(f"on_conflict must be one of {', '.join(CONFLICT_POLICIES)}.")
+        if direction == "two_way":
+            if delete_extra or overwrite_newer:
+                raise CopyError(
+                    "Two-way sync uses propagate_deletes and on_conflict instead of delete_extra and overwrite_newer."
+                )
+            for device in {source_device, destination_device}:
+                if not (caller.allows(device, SCOPE_READ) and caller.allows(device, SCOPE_WRITE)):
+                    raise CopyError(f"Two-way sync reads and writes both sides: not authorized for both on '{device}'.")
         if not source_path or not destination_path:
             raise CopyError("Both source_path and destination_path are required.")
         if source_device == destination_device and source_path == destination_path:
@@ -392,6 +417,7 @@ class CopyJobs:
             destination_device=destination_device, destination_path=destination_path, overwrite=bool(overwrite),
             recursive=bool(recursive) or mode == "sync", mode=mode, delete_extra=bool(delete_extra),
             overwrite_newer=bool(overwrite_newer), dry_run=bool(dry_run), verify=bool(verify), source=source,
+            direction=direction, on_conflict=on_conflict, propagate_deletes=bool(propagate_deletes),
         )
         self._jobs[job.job_id] = job
         _quiet(
@@ -400,6 +426,9 @@ class CopyJobs:
             destination_device=destination_device, destination_path=destination_path, overwrite=job.overwrite,
             recursive=job.recursive, delete_extra=job.delete_extra if mode == "sync" else None,
             overwrite_newer=job.overwrite_newer if mode == "sync" else None, dry_run=job.dry_run if mode == "sync" else None,
+            direction=direction if mode == "sync" else None,
+            on_conflict=on_conflict if direction == "two_way" else None,
+            propagate_deletes=job.propagate_deletes if direction == "two_way" else None,
         )
         self._launch(job)
         return job
@@ -486,7 +515,8 @@ class CopyJobs:
         with contextlib.suppress(CallFailed):
             who = caller or await self._caller(job)
             await authorized_call(
-                self.router, self.audit, who, job.destination_device, "upload_cancel", {"transfer_id": tid}, job=job.job_id,
+                self.router, self.audit, who, item.to_device or job.destination_device, "upload_cancel",
+                {"transfer_id": tid}, job=job.job_id,
             )
 
     async def _discard_all(self, job: CopyJob, caller: Caller | None = None) -> None:
@@ -747,25 +777,41 @@ class CopyJobs:
 
     async def _sync(self, job: CopyJob) -> None:
         job.kind = "sync"
+        two_way = job.direction == "two_way"
         if not job.planned:
-            await self._plan(job)
+            await (self._plan_two_way(job) if two_way else self._plan(job))
         if job.dry_run:
             job.resumable = False
             self._finish(job, "completed")
             return
         await self._make_folders(job)
+        for folder in job.source_folders:
+            await self._call(job, job.source_device, "create_directory", {"path": folder})
+        stopped: set[int] = set()  # conflict resolutions with a step that did not happen
         for item in job.items:
             if item.state != "pending" or item.action == "delete":
                 continue
             if job.cancel_requested:
                 raise _Cancelled
+            if item.group and item.group in stopped:
+                item.state, item.error = "failed", "not done: an earlier step for this file did not happen"
+                continue
             job.current = item.rel
             try:
-                await self._copy_item(job, item, skip_existing=item.action == "copy", overwrite=item.action == "update")
+                if item.action == "rename":
+                    await self._call(
+                        job, item.to_device or job.destination_device, "move_file",
+                        {"source": item.source, "destination": item.destination},
+                    )
+                    item.state = "done"
+                else:
+                    await self._copy_item(job, item, skip_existing=item.action == "copy", overwrite=item.action == "update")
             except CallFailed as exc:
                 if exc.kind == "unavailable":
                     raise
                 item.state, item.error = "failed", str(exc)
+            if item.group and item.state != "done":
+                stopped.add(item.group)
         if not job._count("failed"):  # delete only once everything else is in place
             for item in job.items:
                 if item.state != "pending" or item.action != "delete":
@@ -775,7 +821,8 @@ class CopyJobs:
                 job.current = item.rel
                 try:
                     done = await self._call(
-                        job, job.destination_device, "delete_file", {"path": item.destination, "recursive": item.is_dir},
+                        job, item.to_device or job.destination_device, "delete_file",
+                        {"path": item.destination, "recursive": item.is_dir},
                     )
                     item.state = "done"
                     item.error = "moved to the trash" if done.get("restorable") else "deleted permanently"
@@ -785,7 +832,7 @@ class CopyJobs:
                     item.state, item.error = "failed", str(exc)
         failed = job._count("failed")
         if not failed:
-            await self._remember(job)
+            await (self._remember_two_way(job) if two_way else self._remember(job))
         if failed:
             job.resumable = True
             waiting = any(i.action == "delete" and i.state == "pending" for i in job.items)
@@ -819,6 +866,192 @@ class CopyJobs:
         }
         self.sync_states.save(key, meta, files)
 
+    # ---------------------------------------------------------- two-way sync
+
+    async def _plan_two_way(self, job: CopyJob) -> None:
+        """Compare both folders with each other and with the record of their last sync, file by file.
+
+        The record says what both sides held when they last agreed, so each side's changes since then
+        are known: a change on one side goes to the other, a change on both is a conflict (resolved by
+        ``on_conflict``), and a deletion on one side is passed on only with ``propagate_deletes``, and
+        never over an edit made since.
+        """
+        job.state = "scanning"
+        A, B = job.source_device, job.destination_device
+        info = await self._call(job, A, "get_file_info", {"path": job.source_path})
+        if info.get("type") != "directory":
+            raise CallFailed(f"{job.source_path} is not a folder; sync works on folders.", "denied")
+        a_root, a_files, a_dirs, a_others = await self._walk(job, A, job.source_path)
+        job.source_root = a_root
+        b_files: dict = {}
+        b_dirs: dict = {}
+        b_others: dict = {}
+        previous: dict[str, Any] = {}
+        try:
+            b_info = await self._call(job, B, "get_file_info", {"path": job.destination_path})
+        except CallFailed as exc:
+            if exc.kind == "unavailable" or "No such file" not in str(exc):
+                raise
+            b_info = None
+        if b_info is not None:
+            if b_info.get("type") != "directory":
+                raise CallFailed(f"{job.destination_path} exists and is not a folder.", "denied")
+            b_root = str(b_info.get("path", ""))
+            if A == B and (_within(b_root, a_root) or _within(a_root, b_root)):
+                raise CallFailed("The two folders overlap; sync needs two separate folders.", "denied")
+            job.sync_key = SyncStates.key(A, a_root, B, b_root)
+            if not job.verify:
+                previous = self.sync_states.load(job.sync_key)
+            _, b_files, b_dirs, b_others = await self._walk(job, B, job.destination_path)
+        counts = dict.fromkeys((
+            "to_destination", "to_source", "unchanged", "quick", "hashed", "conflicts", "resolved",
+            "delete_at_source", "delete_at_destination", "edits_kept", "clashes",
+        ), 0)
+        items: list[FileItem] = []
+        job.previous, job.incremental, job.known = previous, bool(previous), {}
+        stamp = time.strftime("%Y-%m-%d %H%M", time.gmtime())
+        groups = iter(range(1, 10**9))
+
+        def path_a(parts: tuple[str, ...]) -> str:
+            return _join(job.source_path, list(parts))
+
+        def path_b(parts: tuple[str, ...]) -> str:
+            return _join(job.destination_path, list(parts))
+
+        # Sides are "a" (the source folder) and "b" (the destination folder), never told apart by device
+        # name: both folders may be on the same device.
+        device_of = {"a": A, "b": B}
+        path_on = {"a": path_a, "b": path_b}
+        other = {"a": "b", "b": "a"}
+
+        def copy(frm: str, parts: tuple[str, ...], rec: dict[str, Any], *, update: bool, group: int = 0,
+                 source: str | None = None, target: tuple[str, ...] | None = None) -> FileItem:
+            to = other[frm]
+            target = target or parts
+            return FileItem(
+                source or rec["path"], path_on[to](target), "/".join(target), size=rec["size"],
+                action="update" if update else "copy", from_device=device_of[frm], to_device=device_of[to], group=group,
+            )
+
+        async def same_contents(ra: dict[str, Any], rb: dict[str, Any], rel: str) -> bool:
+            if ra["size"] != rb["size"]:
+                return False
+            counts["hashed"] += 1
+            a = await self._call(job, A, "file_checksum", {"path": ra["path"]})
+            b = await self._call(job, B, "file_checksum", {"path": rb["path"]})
+            if a["sha256"] == b["sha256"]:
+                job.known[rel] = a["sha256"]
+                return True
+            return False
+
+        def resolve(parts: tuple[str, ...], ra: dict[str, Any], rb: dict[str, Any], why: str) -> None:
+            shown = "/".join(parts)
+            policy = job.on_conflict
+            if policy == "skip":
+                counts["conflicts"] += 1
+                items.append(FileItem(ra["path"], rb["path"], shown, state="skipped", error=f"{why}; not changed"))
+                return
+            counts["resolved"] += 1
+            if policy == "source":
+                winner = "a"
+            elif policy == "destination":
+                winner = "b"
+            else:  # newer, both: the more recently modified side (the source on a tie)
+                winner = "b" if str(rb.get("modified") or "") > str(ra.get("modified") or "") else "a"
+            loser = other[winner]
+            win_rec, lose_rec = (ra, rb) if winner == "a" else (rb, ra)
+            if policy != "both":
+                items.append(copy(winner, parts, win_rec, update=True))
+                return
+            # Keep both: the winner keeps the name on both sides; the other version is kept, on both
+            # sides, as "name (conflict from DEVICE date).ext".
+            name = parts[-1]
+            stem, dot, ext = name.rpartition(".") if "." in name.lstrip(".") else (name, "", "")
+            conflict_name = f"{stem} (conflict from {device_of[loser]} {stamp}){dot}{ext}"
+            conflict = (*parts[:-1], conflict_name)
+            group = next(groups)
+            items.append(FileItem(
+                lose_rec["path"], path_on[loser](conflict), "/".join(conflict), action="rename",
+                to_device=device_of[loser], group=group,
+            ))
+            items.append(copy(winner, parts, win_rec, update=False, group=group))
+            items.append(copy(loser, parts, lose_rec, update=False, group=group,
+                              source=path_on[loser](conflict), target=conflict))
+
+        for parts in sorted(set(a_files) | set(b_files)):
+            shown = "/".join(parts)
+            ra, rb = a_files.get(parts), b_files.get(parts)
+            if (ra and (parts in b_dirs or parts in b_others)) or (rb and (parts in a_dirs or parts in a_others)):
+                counts["clashes"] += 1
+                items.append(FileItem((ra or rb)["path"], "", shown, state="skipped",
+                                      error="a file on one side and a folder or link on the other"))
+                continue
+            last = previous.get(shown)
+            if ra and rb:
+                a_moved = last is None or list(signature(ra)) != list(last["src"])
+                b_moved = last is None or list(signature(rb)) != list(last["dst"])
+                if last is not None and not a_moved and not b_moved:
+                    counts["unchanged"] += 1
+                    counts["quick"] += 1
+                    job.known[shown] = last.get("sha256")
+                    continue
+                if await same_contents(ra, rb, shown):
+                    counts["unchanged"] += 1
+                    continue
+                if last is not None and a_moved and not b_moved:
+                    counts["to_destination"] += 1
+                    items.append(copy("a", parts, ra, update=True))
+                elif last is not None and b_moved and not a_moved:
+                    counts["to_source"] += 1
+                    items.append(copy("b", parts, rb, update=True))
+                else:
+                    why = "changed on both sides since the last sync" if last else "differs on both sides and was never synced"
+                    resolve(parts, ra, rb, why)
+                continue
+            here, rec, side_sig = ("a", ra, "src") if ra else ("b", rb, "dst")
+            towards = "to_destination" if here == "a" else "to_source"
+            if last is None:  # new on one side
+                counts[towards] += 1
+                items.append(copy(here, parts, rec, update=False))
+            elif list(signature(rec)) != list(last[side_sig]):  # edited here, deleted there: the edit wins
+                counts["edits_kept"] += 1
+                items.append(copy(here, parts, rec, update=False))
+            elif job.propagate_deletes:  # unchanged here, deleted there: delete here too
+                counts["delete_at_source" if here == "a" else "delete_at_destination"] += 1
+                items.append(FileItem("", rec["path"], shown, action="delete", to_device=device_of[here]))
+            else:  # unchanged here, deleted there, deletions not passed on: put it back
+                counts[towards] += 1
+                items.append(copy(here, parts, rec, update=False))
+        for parts, rec in sorted({**a_others, **b_others}.items()):
+            items.append(FileItem(rec["path"], "", "/".join(parts), state="skipped", error=f"{rec['type']}: not synced"))
+        job.items = items
+        job.folders = [job.destination_path, *(path_b(p) for p in sorted(a_dirs) if p not in b_dirs)]
+        job.source_folders = [path_a(p) for p in sorted(b_dirs) if p not in a_dirs]
+        job.plan, job.planned = counts, True
+        job.state = "running"
+
+    async def _remember_two_way(self, job: CopyJob) -> None:
+        """Record what both sides now agree on, for the next sync of the pair."""
+        A, B = job.source_device, job.destination_device
+        a_root, a_files, _, _ = await self._walk(job, A, job.source_path)
+        b_root, b_files, _, _ = await self._walk(job, B, job.destination_path)
+        key = SyncStates.key(A, a_root, B, b_root)
+        a = {"/".join(p): r for p, r in a_files.items()}
+        b = {"/".join(p): r for p, r in b_files.items()}
+        copied = {i.rel: i.sha256 for i in job.items if i.state == "done" and i.action in ("copy", "update")}
+        kept = {i.rel for i in job.items if i.state == "skipped"}
+        files: dict[str, Any] = {}
+        for rel in set(a) & set(b):
+            if rel in kept:
+                if rel in job.previous:  # an unresolved conflict stays one
+                    files[rel] = job.previous[rel]
+                continue
+            if rel in copied or rel in job.known:
+                files[rel] = {"src": list(signature(a[rel])), "dst": list(signature(b[rel])),
+                              "sha256": copied.get(rel) or job.known.get(rel)}
+        meta = {"source": {"device": A, "path": a_root}, "destination": {"device": B, "path": b_root}, "direction": "two_way"}
+        self.sync_states.save(key, meta, files)
+
     async def _make_folders(self, job: CopyJob) -> None:
         made = await self._call(job, job.destination_device, "create_directory", {"path": job.folders[0]})
         if job.source_device == job.destination_device:
@@ -831,7 +1064,7 @@ class CopyJobs:
     async def _copy_item(
         self, job: CopyJob, item: FileItem, *, skip_existing: bool, overwrite: bool | None = None
     ) -> None:
-        src, dst = job.source_device, job.destination_device
+        src, dst = item.from_device or job.source_device, item.to_device or job.destination_device
         info = await self._call(job, src, "file_checksum", {"path": item.source})
         changed = item.sha256 is not None and (info["sha256"], info["modified_ns"]) != (item.sha256, item.modified_ns)
         if changed:

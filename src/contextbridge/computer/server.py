@@ -899,6 +899,9 @@ def create_computer_server(
         overwrite_newer: bool = False,
         dry_run: bool = False,
         verify: bool = False,
+        two_way: bool = False,
+        on_conflict: str = "skip",
+        propagate_deletes: bool = False,
         wait_seconds: float = 20,
     ) -> dict[str, Any]:
         """Make a destination folder match a source folder, one way: copy files that are new or
@@ -910,7 +913,12 @@ def create_computer_server(
         last sync, so files unchanged on both sides since then are not read again, and a file changed
         on both sides is reported as a conflict and kept (unless overwrite_newer=true); verify=true
         compares every file by SHA-256 instead. Needs read on source_device, and read and write on
-        destination_device. Returns the job (plan, files, problems); follow a long sync with
+        destination_device. two_way=true sends changes both ways using that record: a file changed on
+        one side since the last sync goes to the other; one changed on both is a conflict, settled by
+        on_conflict (skip, newer, source, destination, or both, which keeps the other version on both
+        sides as "name (conflict from DEVICE ...)"); a file deleted on one side is deleted on the other
+        only with propagate_deletes=true, and never over an edit. Two-way needs read and write on both
+        devices and does not take delete_extra or overwrite_newer. Returns the job (plan, files, problems); follow a long sync with
         copy_status, stop it with copy_cancel, continue one that failed with copy_resume."""
         current, source = copy_caller()
         mark_started(source_device=source_device, destination_device=destination_device)
@@ -919,6 +927,8 @@ def create_computer_server(
                 current, source, source_device=source_device, source_path=source_path,
                 destination_device=destination_device, destination_path=destination_path, mode="sync",
                 delete_extra=delete_extra, overwrite_newer=overwrite_newer, dry_run=dry_run, verify=verify,
+                direction="two_way" if two_way else "one_way", on_conflict=on_conflict,
+                propagate_deletes=propagate_deletes,
             )
         except CopyError as exc:
             raise ToolError(str(exc)) from exc

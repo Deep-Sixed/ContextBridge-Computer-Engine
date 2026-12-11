@@ -437,13 +437,29 @@ def copy_picker(
     if sync:
         title = f"Sync {esc(names)} from {esc(source_device)}"
         gone = "go to the device's trash" if delete_mode == "trash" else "are deleted permanently"
+        conflict_choices = "".join(
+            f'<option value="{v}">{label}</option>' for v, label in (
+                ("skip", "leave both, report it"), ("both", "keep both versions"), ("newer", "keep the newer"),
+                ("source", "keep the source's"), ("destination", "keep the destination's"),
+            )
+        )
         options = f"""<div class="stack gap2" style="flex-basis:100%">
-<span class="small muted">The folder {esc(basename(paths[0]))} in this folder will be made to match the source: new and changed
-files are copied (each checked with SHA-256), unchanged ones left alone.</span>
+<span class="small muted">Syncs {esc(basename(paths[0]))} with the folder of the same name in this folder. Unchanged files
+are left alone; what is copied is checked with SHA-256.</span>
+<span class="row small" style="gap:var(--space-4)"><label class="row" style="gap:6px"><input type="radio" name="direction"
+value="one_way" checked> One way: the destination follows the source</label>
+<label class="row" style="gap:6px"><input type="radio" name="direction" value="two_way"> Both ways: changes on either side go to
+the other</label></span>
+<span class="small strong">One way</span>
 <label class="row small" style="gap:6px"><input type="checkbox" name="delete_extra" value="yes"> Delete files that are not in the
 source (they {gone}; only after every copy succeeded)</label>
 <label class="row small" style="gap:6px"><input type="checkbox" name="overwrite_newer" value="yes"> Replace files changed at the
 destination since the last sync (including conflicts: changed on both sides)</label>
+<span class="small strong">Both ways</span>
+<label class="row small" style="gap:6px">When a file changed on both sides: <select class="input" name="on_conflict"
+style="width:auto;padding:4px 8px">{conflict_choices}</select></label>
+<label class="row small" style="gap:6px"><input type="checkbox" name="propagate_deletes" value="yes"> Delete on the other side
+files deleted on one side since the last sync (never over an edit; only after every copy succeeded)</label>
 <label class="row small" style="gap:6px"><input type="checkbox" name="verify" value="yes"> Check every file's contents (slower;
 ignores what the last sync of these folders remembered)</label></div>"""
         buttons = (
@@ -495,7 +511,19 @@ def transfers_listing(jobs: list[dict[str, Any]], csrf: str) -> str:
         files = j.get("files")
         plan = j.get("plan")
         summary = ""
-        if plan:
+        if plan and j.get("direction") == "two_way":
+            parts = [
+                f"{plan['to_destination']} to {j['destination_device']}", f"{plan['to_source']} to {j['source_device']}",
+                f"{plan['unchanged']} unchanged" + (f" ({plan['quick']} known from the last sync)" if plan.get("quick") else ""),
+                f"{plan['conflicts']} conflicts (left alone)" if plan["conflicts"] else "",
+                f"{plan['resolved']} conflicts settled ({j.get('on_conflict')})" if plan["resolved"] else "",
+                f"{plan['edits_kept']} edits kept over deletions" if plan["edits_kept"] else "",
+                f"{plan['delete_at_source'] + plan['delete_at_destination']} deletions passed on"
+                if plan["delete_at_source"] + plan["delete_at_destination"] else "",
+                f"{plan['clashes']} name clashes" if plan["clashes"] else "",
+            ]
+            summary = " · ".join(p for p in parts if p)
+        elif plan:
             parts = [
                 f"{plan['new']} new", f"{plan['changed']} changed",
                 f"{plan['unchanged']} unchanged" + (
