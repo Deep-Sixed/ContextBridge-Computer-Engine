@@ -33,6 +33,14 @@ MCP like every other device tool, and the dashboard's Files page is one client o
   The whole file's SHA-256, given at begin or at commit, must match what arrived. On a mismatch the
   staging file is deleted and the destination is left as it was. Downloads pin `expect_modified_ns`, so a
   file that changes during a transfer fails instead of mixing versions.
+- **Owned by whoever began them.** A device can't tell callers apart: the gateway sends it only the tool,
+  its arguments and the authorized scopes. So the gateway records which client ran `upload_begin` and
+  refuses `upload_chunk`, `upload_status`, `upload_commit` and `upload_cancel` from any other client. This
+  applies on every path: MCP, the dashboard and copy jobs. The refusal is audited as `denied`, and nothing
+  reaches the device. The record (`transfer-owners.json`, 0600, written atomically) sits beside the device
+  registry, or the OAuth state if there is no agent listener, so uploads can resume after a gateway
+  restart. A gateway with neither keeps it in memory. A session the gateway has no record of is refused,
+  and the upload must start over. Records end when the upload is committed or cancelled, or after 25 hours.
 - **Resumable.** Session records live in a private per-user directory
   (`$XDG_STATE_HOME/contextbridge/transfers` or `%LOCALAPPDATA%\ContextBridge\transfers`), so an upload
   survives an agent restart. Resume from `upload_status().received`. A chunk the device already has is

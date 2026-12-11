@@ -578,6 +578,9 @@ def test_failover(tmp_path, jail):
                 for p in (thanatos / "work" / "failover-from-local").rglob("*") if p.is_file()
             }
             assert copied_tree == source_tree and len(copied_tree) > 3
+            # The gateway kept who began each upload beside its device registry, and forgot each when it ended.
+            owners_file = gateway_dir / "state" / "transfer-owners.json"
+            assert json.loads(owners_file.read_text(encoding="utf-8"))["owners"] == {}
 
             # A Claude/ChatGPT-style client, approved for reading on both machines.
             access = oauth_login(public, store, scopes=[SCOPE_READ], devices=["local", THANATOS])
