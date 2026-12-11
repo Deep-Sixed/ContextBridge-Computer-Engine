@@ -165,6 +165,11 @@ class CallAudit:
     transfer_owner: str | None = None
     """Opaque stable owner assigned by the authenticated gateway, never a tool argument."""
 
+    owner_claim: str | None = None
+    """On a device, the owner value exactly as the gateway sent it (``transfer_owner`` is derived from it).
+    A direct-transfer ticket names the owner by this value, so the device can check it. None on the
+    gateway, where ``transfer_owner`` is that value."""
+
     def emit(self, event: str, **fields: Any) -> None:
         self.log.record(
             event, request_id=self.request_id, tool=self.tool, device=self.device, client=self.client, **fields

@@ -65,6 +65,7 @@ MAX_FILES = 20000
 MAX_PROBLEMS_SHOWN = 20
 DIRECT_POLL_SECONDS = 1.0  # how often the gateway follows (and re-authorizes) a direct transfer
 DIRECT_STALL_SECONDS = 15.0  # no progress for this long: fall back to the relay
+GATEWAY_ONLY_TOOLS = frozenset({"direct_abort"})  # calls the gateway makes on its own authority (CopyJobs._gateway_call)
 MAX_CHANGES_SHOWN = 200
 CONFLICT_POLICIES = ("skip", "newer", "source", "destination", "both")
 KEEP_FINISHED_SECONDS = 3600
@@ -1127,71 +1128,136 @@ class CopyJobs:
             return False
         if identity(src) is None or identity(dst) is None:
             return False
-        return offers(src, "direct_prepare") and offers(src, "direct_send") and offers(dst, "direct_listen")
+        # The renewal tools came with leases: an agent without them predates the hardening and is not used.
+        return (all(offers(src, t) for t in ("direct_prepare", "direct_send", "direct_renew_source"))
+                and all(offers(dst, t) for t in ("direct_listen", "direct_renew_receiver")))
 
-    async def _direct_abort(self, job: CopyJob, src: str, dst: str, ticket_id: str) -> None:
-        """Stop both sides; once the receiver's abort returns it writes nothing more."""
+    async def _gateway_call(self, job: CopyJob, device: str, tool: str, args: dict[str, Any]) -> dict[str, Any]:
+        """A call the gateway makes on its own authority, not the caller's: only ``direct_abort``.
+
+        Stopping a transfer must work after the caller's credential is revoked (that is when it matters
+        most), and it only ever reduces what happens, so it needs no caller. It is audited as the gateway's.
+        """
+        from fastmcp.exceptions import ToolError
+
+        from .server import _device_errors, _invoke
+
+        if tool not in GATEWAY_ONLY_TOOLS:
+            raise CallFailed(f"'{tool}' is not a gateway operation.", "denied")
+        request_id = uuid.uuid4().hex[:16]
+        common = {"request_id": request_id, "tool": tool, "device": device, "client": "gateway", "job": job.job_id,
+                  "on_behalf_of": job.client}
+        _quiet(self.audit, "requested", listener="gateway", **common, **summarize_args(args))
+        call = CallAudit(self.audit, request_id, tool, "gateway", device=device, scopes=required_scopes(tool, args))
+        binding = bind_call(call)
+        try:
+            result = await _invoke(self.router, device, tool, args)
+        except ToolError as exc:
+            _quiet(self.audit, "failed", **common, reason=str(exc)[:500])
+            cause = exc.__cause__ or exc
+            raise CallFailed(str(exc), "unavailable" if isinstance(cause, _device_errors()) else "failed") from exc
+        finally:
+            unbind_call(binding)
+        _quiet(self.audit, "completed", **common, success=True)
+        return result
+
+    async def _direct_fence(self, job: CopyJob, src: str, dst: str, ticket_id: str) -> bool:
+        """Stop both sides with the gateway's own authority; True only if the receiver confirms it is fenced.
+
+        The relay may write to the upload only after this returns True. The source is stopped too, but the
+        receiver's confirmation is what matters: it refuses direct writes once fenced, and relay writes
+        until then.
+        """
+        fenced = False
         for device in (dst, src):
-            with contextlib.suppress(CallFailed):
-                await self._call(job, device, "direct_abort", {"ticket_id": ticket_id})
+            try:
+                result = await self._gateway_call(job, device, "direct_abort", {"ticket_id": ticket_id})
+            except CallFailed:
+                continue
+            if device == dst:
+                fenced = result.get("fenced") is True
+        return fenced
 
     async def _try_direct(self, job: CopyJob, item: FileItem, src: str, dst: str, received: int) -> int:
         """Move the rest of ``item`` straight from ``src`` to ``dst``; returns what the receiver now holds.
 
-        Whatever happens, the upload session stays the one the gateway began and only the gateway commits.
-        A setup or transfer failure falls back to the relay from the bytes already received; a caller who
-        is no longer authorized, a cancelled job, or a device that went away stops here as it would on the
-        relay.
+        The upload session stays the one the gateway began and only the gateway commits. Each poll
+        re-authorizes the caller and renews both devices' leases; without renewals they stop on their own.
+        Only a connectivity failure falls back to the relay, and only after the receiver confirms it is
+        fenced. Authentication, integrity and authorization failures stop the file (no relay retry); a
+        revoked caller or a device that went away stops the job, as on the relay.
         """
-        from .direct import TICKET_SECONDS
+        from .direct import OPERATION, TICKET_SECONDS, owner_digest
 
         s_id, s_key = self.router.device_identity(src)
         r_id, r_key = self.router.device_identity(dst)
+        owner = transfer_owner_key(job.listener, job.client, job.job_id)
         ticket = {
-            "ticket_id": secrets.token_hex(16), "expires_at": time.time() + TICKET_SECONDS - 5,
+            "ticket_id": secrets.token_hex(16), "operation": OPERATION, "expires_at": time.time() + TICKET_SECONDS - 5,
             "source": {"device_id": s_id, "public_key": s_key, "path": item.source, "size": item.size,
                        "modified_ns": item.modified_ns, "sha256": item.sha256},
-            "receiver": {"device_id": r_id, "public_key": r_key, "transfer_id": item.transfer_id},
+            "receiver": {"device_id": r_id, "public_key": r_key, "transfer_id": item.transfer_id,
+                         "owner": owner_digest(owner)},
         }
         tid = ticket["ticket_id"]
         digest = hashlib.sha256(tid.encode()).hexdigest()[:16]
         common = {"job": job.job_id, "ticket": digest, "source_device": src, "destination_device": dst, "path": item.rel or item.source}
         _quiet(self.audit, "direct_ticket_issued", **common)
 
+        async def stop(reason: str, kind: str) -> None:
+            """Fence both sides; raise unless the receiver confirmed it (then nothing may write the upload)."""
+            fenced = await self._direct_fence(job, src, dst, tid)
+            _quiet(self.audit, "direct_stopped", **common, reason=reason[:300], failure=kind, fenced=fenced)
+            if not fenced:
+                raise CallFailed(
+                    f"A direct transfer to {dst} could not be confirmed stopped ({reason}); resume once it is reachable.",
+                    "unavailable",
+                )
+
         async def fall_back(reason: str) -> int:
-            await self._direct_abort(job, src, dst, tid)
+            await stop(reason, "connectivity")
             item.fallback = reason[:300]
             _quiet(self.audit, "direct_fallback", **common, reason=item.fallback)
             status = await self._call(job, dst, "upload_status", {"transfer_id": item.transfer_id})
             return int(status["received"])
+
+        async def refuse(reason: str, kind: str) -> int:
+            await stop(reason, kind)
+            _quiet(self.audit, "direct_security_failure", **common, reason=reason[:300], failure=kind)
+            raise CallFailed(f"Direct transfer stopped ({kind} failure: {reason}); not retried over the relay.", "failed")
 
         try:
             prepared = await self._call(job, src, "direct_prepare", {"ticket": ticket})
             listening = await self._call(
                 job, dst, "direct_listen", {"ticket": ticket, "source_certificate": prepared["certificate"]},
             )
-            await self._call(job, src, "direct_send", {
+            if not listening.get("endpoints"):
+                return await fall_back(str(listening.get("reason") or "the receiver has no allowed address"))
+            started = await self._call(job, src, "direct_send", {
                 "ticket_id": tid, "endpoints": listening["endpoints"], "receiver_certificate": listening["certificate"],
             })
+            if started.get("started") is not True:
+                return await fall_back(str(started.get("reason") or "the source could not use the receiver's addresses"))
         except CallFailed as exc:
-            if exc.kind == "unavailable":
-                await self._direct_abort(job, src, dst, tid)
+            await stop(f"setup: {exc}", exc.kind)
+            if exc.kind in ("denied", "unavailable"):
                 raise
-            return await fall_back(f"setup: {exc}")
+            return await refuse(f"setup: {exc}", "authorization")
         last, moved_at = received, time.monotonic()
         while True:
             if job.cancel_requested:
-                await self._direct_abort(job, src, dst, tid)
+                await self._direct_fence(job, src, dst, tid)
                 raise _Cancelled
             await asyncio.sleep(DIRECT_POLL_SECONDS)
             try:
-                # Each of these calls re-checks the caller: a revoked or narrowed grant stops the transfer.
+                # Each call re-checks the caller; the renewals are what keep both devices going.
                 status = await self._call(job, dst, "upload_status", {"transfer_id": item.transfer_id})
-                sender = await self._call(job, src, "direct_status", {"ticket_id": tid})
+                receiver = await self._call(job, dst, "direct_renew_receiver", {"ticket_id": tid})
+                sender = await self._call(job, src, "direct_renew_source", {"ticket_id": tid})
             except CallFailed as exc:
+                _quiet(self.audit, "direct_aborted", **common, reason=str(exc)[:300])
+                await stop(f"progress: {exc}", exc.kind)
                 if exc.kind in ("denied", "unavailable"):
-                    await self._direct_abort(job, src, dst, tid)
-                    _quiet(self.audit, "direct_aborted", **common, reason=str(exc)[:300])
                     raise
                 return await fall_back(f"progress: {exc}")
             received = int(status["received"])
@@ -1200,12 +1266,19 @@ class CopyJobs:
                 last, moved_at = received, time.monotonic()
             if sender.get("transport"):
                 item.transport = sender["transport"]  # shown while it runs; a fallback sets "relay"
-            if sender.get("state") == "done" and received >= item.size:
+            if sender.get("state") == "done" and receiver.get("state") == "done" and received >= item.size:
                 item.transport = sender.get("transport") or "direct_lan"
                 _quiet(self.audit, "direct_completed", **common, transport=item.transport, bytes=received)
                 return received
-            if sender.get("state") in ("failed", "aborted"):
-                return await fall_back(str(sender.get("error") or sender.get("state")))
+            ended = [side for side in (receiver, sender) if side.get("state") in ("failed", "aborted", "unknown")]
+            if ended:
+                # The receiver's account comes first: it is the side that verifies what arrives.
+                kinds = [side.get("failure") or "connectivity" for side in ended]
+                reason = "; ".join(f"{side.get('role', '?')}: {side.get('error') or side.get('state')}" for side in ended)
+                serious = [k for k in kinds if k != "connectivity"]
+                if serious:
+                    return await refuse(reason, serious[0])
+                return await fall_back(reason)
             if time.monotonic() - moved_at > DIRECT_STALL_SECONDS:
                 return await fall_back("no progress")
 

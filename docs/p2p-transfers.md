@@ -1,7 +1,10 @@
 # Direct device-to-device transfers
 
-Status: **implemented (`computer/direct.py`), off by default, not yet independently reviewed.** It must
-pass an independent security review before it is merged or deployed. Where the implementation differs
+Status: **implemented (`computer/direct.py`), off by default, not yet independently reviewed.** It was
+merged in PR #116 without the independent security review it required; an independent review then found
+gaps (revocation, fencing, transcript coverage, failure classification), corrected in the hardening PR.
+Do not enable it in production until that review is complete and real Windows and Linux LAN (and
+optional Tailscale) acceptance tests have passed. Where the implementation differs
 from the first draft of this design, this document describes the implementation; see
 [Implementation notes](#implementation-notes).
 
@@ -89,9 +92,9 @@ direct transfers:
 2. **Ticket.** The gateway generates `ticket_id` (128-bit random) and a ticket record:
 
    ```
-   {ticket_id, job, owner, expires_at: now+60s,
+   {ticket_id, operation: "copy_file", expires_at: now+55s,
     source: {device_id, public_key, path, modified_ns, size, sha256},
-    receiver: {device_id, public_key, transfer_id, offset: received}}
+    receiver: {device_id, public_key, transfer_id, owner: sha256(owner value)}}
    ```
 
    The public keys come from the gateway's device registry. Nothing in the ticket comes from a tool
@@ -122,8 +125,11 @@ direct transfers:
    the authenticated control plane. On top of it, each side proves it is the enrolled device the gateway
    named:
    - The source sends `{ticket_id, role: "source", signature}`, signing
-     `"contextbridge-direct-v1" | ticket_id | "source" | sha256(source_cert) | sha256(receiver_cert)`
-     with its **enrolled device key**.
+     `"contextbridge-direct-v1" | ticket_id | sha256(canonical ticket) | "source" | sha256(source_cert) | sha256(receiver_cert)`
+     with its **enrolled device key**. The canonical ticket is its JSON with sorted keys and no spaces,
+     so the signature covers the whole authorization: both devices and keys, the file and its version,
+     the upload session, its owner, the operation and the expiry. If the two devices were handed
+     different tickets under one id, neither signature verifies.
    - The receiver verifies it with the source public key from **its own copy** of the ticket, then answers
      with role `"receiver"`, which the source verifies the same way.
 
@@ -145,26 +151,51 @@ direct transfers:
    (`expect_modified_ns`). The receiver checks each frame's SHA-256 and feeds it to the **existing**
    `upload_chunk` logic: same owner, same offset rule, same size limits, same staging file. It
    acknowledges `received`. Memory stays bounded to one frame.
-7. **Progress and revalidation (gateway).** While the data flows, the gateway polls
-   `upload_status(transfer_id)` on the receiver, and `direct_status` on the source, every second. This shows progress in `copy_status` and on the
-   dashboard. On every poll the gateway re-checks the caller's credential and grant, exactly as it does
-   before each relay chunk. If the caller is no longer authorized, the job is cancelled, or the job's own
-   checks fail, the gateway sends `direct_abort(ticket_id)` to both agents. Each closes the connection,
-   and the receiver discards nothing it already verified.
+7. **Progress, revalidation and leases.** Every second the gateway calls `upload_status` and
+   `direct_renew_receiver` on the receiver and `direct_renew_source` on the source, each authorized as
+   the caller exactly like a relay chunk (read on the source; write, and the upload's owner, on the
+   receiver). Each renewal extends that device's **lease** by 10 s. A device whose lease lapses stops the
+   transfer by itself: a watchdog aborts it, and every frame is checked against the lease before it is
+   sent or written. So a revoked or narrowed grant, a gateway that crashed, or a gateway that lost the
+   device stops the stream within about 10 s even if no abort ever arrives.
+   If the caller is no longer authorized or the job is cancelled, the gateway also sends `direct_abort`.
 8. **Finish (gateway).** When the source reports the stream complete and `upload_status` shows
    `received == size`, the **gateway** calls `upload_commit`, as for the relay. That single commit point
    verifies the whole file's SHA-256 and places it atomically.
 
+### Stopping and fencing
+
+`direct_abort` is a **gateway operation**, not the caller's: the gateway sends it on its own authority
+(audited as client `gateway`, on behalf of the job's client), so it is delivered even after the caller's
+credential was revoked. It only ever stops work. It is the only call made this way.
+
+A receiver session **holds** its upload from `direct_listen` until its stream has ended. While it does, the
+receiver refuses `upload_chunk`, `upload_commit` and `upload_cancel` for that upload, and a second
+`direct_listen` for it (**receiver-side fencing**). `direct_abort` cancels the stream, waits for it to end,
+and only then reports `fenced: true` and releases the upload.
+
 ### Fallback
 
-Any failure before the stream completes triggers the fallback. Failures include: no allowed address, the
-listen call failing, the connect timing out, a certificate or signature mismatch, the ticket being refused,
-the stream breaking, or no progress for 15 s.
+Every failure has a kind:
 
-1. The gateway sends `direct_abort(ticket_id)` to both agents. Each marks the ticket dead, so a late
-   frame can never be written.
-2. The gateway continues the **same upload session** through the relay, from `upload_status().received`.
+| Kind | Examples | Relay fallback |
+|---|---|---|
+| `connectivity` | no allowed address, could not listen, connect timeout or refusal, connection reset, the receiver's listener expired, no progress for 15 s, an agent that restarted | yes |
+| `authentication` | a TLS identity that did not verify, another certificate, a bad device signature, a mismatched greeting | **no** |
+| `integrity` | a damaged, malformed or out-of-order frame, a wrong acknowledgement, a source file that changed or ended early | **no** |
+| `authorization` | a refused ticket (expired, replayed, wrong device or owner), a lapsed lease, an upload owned by someone else | **no** |
+
+Anything not plainly a network problem is not counted as one. On a connectivity failure:
+
+1. The gateway fences both sides with `direct_abort` and requires the receiver to answer `fenced: true`.
+2. Only then does it continue the **same upload session** through the relay, from `upload_status().received`.
+   If the receiver cannot confirm (offline, say), the job stops, resumable, and writes nothing; the
+   receiver's lease ends the stream, and its fencing refuses relay writes until it has.
 3. Commit happens once, by the gateway, regardless of which path delivered the bytes.
+
+Any other kind stops that file, fenced, with an error that says it was not retried over the relay, and
+is audited as `direct_security_failure`. A revoked caller or an unreachable device stops the job as on
+the relay.
 
 So there is never a second upload session for the same file, never a duplicate commit, and no window
 in which both transports write.
@@ -184,8 +215,10 @@ The transport actually used is recorded per file and per job (`transport`): `dir
 | Ticket theft (logs, memory) | Tickets aren't logged (only `ticket_id` digests). A stolen ticket is useless without the named device key |
 | Port scanning or DoS on the listener | The listener exists for at most 60 s, on private addresses only, for one connection. Its port is random. A failed handshake ends the ticket and the copy falls back |
 | Data corruption | Per-frame SHA-256, then the whole-file SHA-256 at the single gateway commit |
-| Authorization revoked mid-transfer | The gateway re-checks every 2 s and aborts both sides |
-| Duplicate commit during fallback | One upload session, one commit by the gateway, aborted tickets refuse late frames |
+| Authorization revoked mid-transfer | The gateway re-checks every second before renewing either lease, and aborts both sides on its own authority. Without renewals each device stops by itself within 10 s |
+| Gateway crash or partition mid-transfer | Leases lapse and both devices stop; the upload stays held until the stream has ended |
+| Duplicate writes or commit during fallback | One upload session, one commit by the gateway. The relay writes only after the receiver confirms it is fenced, and the receiver refuses relay writes while a direct session holds the upload |
+| Forcing a downgrade to the relay | Only connectivity failures fall back; an authentication, integrity or authorization failure stops the file |
 | Public exposure | No public or wildcard binds; non-private addresses are refused even if configured; no port forwarding |
 | A malicious gateway | Out of scope, as today: the gateway is the root of authorization. Devices still enforce their own policy, scope ceiling and upload ownership |
 
@@ -197,10 +230,12 @@ Residual risks for the review to consider:
 
 ## Auditing
 
-- **Gateway:** `direct_ticket_issued` (job, file, devices), `direct_fallback` (reason), `direct_aborted`
+- **Gateway:** `direct_ticket_issued` (job, file, devices), `direct_stopped` (reason, failure, fenced),
+  `direct_security_failure` (reason, failure), `direct_fallback` (reason), `direct_aborted`
   (why), `direct_completed` (transport, bytes), plus the existing copy and upload events. No contents or tickets are logged; ticket ids are logged as digests.
 - **Agents:** `direct_prepared`, `direct_listen_opened` (bound endpoints), `direct_peer_authenticated`
-  (transport) and `direct_peer_refused` (reason), `direct_bytes` totals, `direct_aborted`.
+  (transport) and `direct_peer_refused` (reason, failure), `direct_bytes` totals, `direct_lease_expired`,
+  `direct_aborted` (fenced).
 
 ## Compatibility and rollout
 
@@ -245,11 +280,21 @@ Residual risks for the review to consider:
   verifies the receiver's signed hello, which also carries the resume offset, before sending any data. A
   connection whose TLS certificate is not the pinned one fails the handshake; that does not use up the
   listener.
-- **Abort** cancels the stream and waits for it, so once `direct_abort` returns on the receiver no more
-  bytes are written. The gateway aborts the receiver first.
+- **Abort** cancels the stream and waits for it; it reports `fenced: true` only when the stream has ended.
+  The gateway aborts the receiver first, with its own authority (`CopyJobs._gateway_call`, limited to
+  `direct_abort`).
+- **Leases.** `LEASE_SECONDS = 10`, checked by a watchdog every 0.5 s and before every frame.
+  `direct_renew_source` needs read; `direct_renew_receiver` needs write and is an owned tool, so the
+  receiver renews only for the upload's owner.
+- **Owner in the ticket.** On a device, the owner key is derived from the value the gateway sends; the
+  ticket names the gateway's value (`CallAudit.owner_claim`) by digest, and the receiver checks it.
 - **Tests:** `tests/test_direct.py` covers network rules, tickets and replay, impostor source and receiver,
   an unpinned client, endpoint filtering, abort stopping writes, listener expiry, and copy jobs going
   direct, falling back (no address, a broken stream) with one commit, revocation mid-transfer, and folder
-  transport counts.
+  transport counts. Hardening regression tests: whole-ticket signatures, owner binding, a lapsed lease
+  stopping writes on the device, renewals keeping a long transfer going, owner-only receiver renewal,
+  receiver fencing, failure classification, a fully revoked caller still stopped by the gateway, no
+  relay write without confirmed fencing, an unreachable receiver, and no relay retry after an
+  authentication failure. Each was checked to fail with its fix removed.
 - **Not yet done:** a failover drill with direct enabled, and real-network testing on Windows and Linux
   LANs and Tailscale.

@@ -15,9 +15,21 @@ sessions:
    both certificate hashes with its **enrolled device key**, which the other verifies against the key the
    gateway put in the ticket. Only then does data flow: frames of ``{offset, length, sha256}`` and bytes,
    written by the receiver through the existing upload session (same owner, offsets, limits, checksums).
-4. ``direct_status`` and ``direct_abort`` let the gateway follow and stop a transfer. After ``direct_abort``
-   returns on the receiver, nothing more is written, so the gateway can continue the same upload session
-   through its relay. The gateway alone commits.
+4. ``direct_renew_source`` / ``direct_renew_receiver`` renew each side's **lease** (``LEASE_SECONDS``). The
+   gateway renews only after re-authorizing the caller; a side whose lease lapses (revocation, a gateway
+   that went away, a lost connection to it) stops on its own, and every frame is checked against the lease
+   before it is sent or written.
+5. ``direct_abort`` stops a transfer. It is a gateway operation, not the caller's, so it still works after
+   the caller's credential is revoked. It reports ``fenced: true`` only once the stream has really stopped.
+   While a direct session holds an upload, the receiver refuses relay writes, commit and cancel for it
+   (**receiver-side fencing**), so the relay can never write alongside a direct stream. The gateway alone
+   commits.
+
+Both signatures cover the SHA-256 of the whole canonical ticket (devices, keys, file version, upload
+session, owner, operation, expiry), so the two devices provably act on the same authorization.
+
+Each failure has a ``failure`` kind: ``connectivity`` (the gateway may fall back to the relay) or
+``authentication``, ``integrity``, ``authorization`` (it must not).
 
 Each device runs this on its own event-loop thread, so the engine's synchronous tool handlers can start
 and stop listeners and transfers whatever thread they run on.
@@ -47,8 +59,14 @@ from .audit import CallAudit, bind_call, current_call, unbind_call
 from .files import FileOperationError
 from .policy import PolicyViolation
 
-DIRECT_TOOLS = frozenset({"direct_prepare", "direct_listen", "direct_send", "direct_status", "direct_abort"})
+DIRECT_TOOLS = frozenset({
+    "direct_prepare", "direct_listen", "direct_send", "direct_status", "direct_abort",
+    "direct_renew_source", "direct_renew_receiver",
+})
+OPERATION = "copy_file"
 TICKET_SECONDS = 60
+LEASE_SECONDS = 10.0
+WATCH_SECONDS = 0.5
 LISTEN_SECONDS = 60
 CONNECT_TIMEOUT = 3.0
 HANDSHAKE_TIMEOUT = 10.0
@@ -61,11 +79,46 @@ _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
 
 class DirectRefused(PolicyViolation):
-    """A direct transfer this device will not take part in (ticket, policy, peer); audited as denied."""
+    """A direct transfer this device will not take part in (ticket, policy, lease); audited as denied."""
+
+    failure = "authorization"
+
+
+class DirectAuthFailed(DirectRefused):
+    """The peer did not prove it is the device the ticket names."""
+
+    failure = "authentication"
 
 
 class DirectFailed(FileOperationError):
-    """A direct transfer that could not be done (network, peer went away); the gateway falls back."""
+    """A direct transfer that could not be done (network, peer went away); the gateway may fall back."""
+
+    failure = "connectivity"
+
+
+class DirectIntegrity(DirectFailed):
+    """Damaged, malformed or out-of-order data, or a source file that changed; never retried on the relay."""
+
+    failure = "integrity"
+
+
+ACTIVE = frozenset({"prepared", "listening", "connecting", "connected", "streaming"})
+
+
+def failure_kind(exc: BaseException) -> str:
+    """How a failure is classified; anything not plainly a network problem is not one (fails closed)."""
+    kind = getattr(exc, "failure", None)
+    if isinstance(kind, str):
+        return kind
+    if isinstance(exc, ssl.SSLError):
+        return "authentication"
+    if isinstance(exc, PolicyViolation):
+        return "authorization"
+    if isinstance(exc, asyncio.LimitOverrunError):
+        return "integrity"
+    if isinstance(exc, (asyncio.IncompleteReadError, ConnectionError, TimeoutError, OSError)):
+        return "connectivity"
+    return "integrity"
 
 
 # ------------------------------------------------------------------ networks
@@ -182,8 +235,23 @@ def _tls_context(*, server: bool, own: tuple[str, str], peer_pem: str) -> ssl.SS
     return ctx
 
 
-def transcript(ticket_id: str, role: str, source_hash: str, receiver_hash: str) -> bytes:
-    return b"\n".join([CONTEXT, ticket_id.encode(), role.encode(), source_hash.encode(), receiver_hash.encode()])
+def ticket_digest(ticket: dict[str, Any]) -> str:
+    """SHA-256 of the canonical ticket: what both devices sign, so they provably agree on all of it."""
+    canonical = json.dumps(ticket, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    return hashlib.sha256(canonical.encode("ascii")).hexdigest()
+
+
+def owner_digest(owner: str | None) -> str:
+    """How a ticket names the upload's owner without carrying the owner key itself."""
+    return hashlib.sha256(f"contextbridge-direct-owner\n{owner or ''}".encode()).hexdigest()
+
+
+def transcript(ticket: dict[str, Any], role: str, source_hash: str, receiver_hash: str) -> bytes:
+    """What ``role`` signs: the whole ticket (by digest), its role and both TLS certificates."""
+    return b"\n".join([
+        CONTEXT, ticket["ticket_id"].encode(), ticket_digest(ticket).encode(), role.encode(),
+        source_hash.encode(), receiver_hash.encode(),
+    ])
 
 
 def verify_signature(public_key: str, signature: str, payload: bytes) -> bool:
@@ -209,6 +277,12 @@ def check_ticket(ticket: Any, role: str, device_id: str) -> dict[str, Any]:
     expires = ticket.get("expires_at")
     if not isinstance(ticket_id, str) or not _HEX32.match(ticket_id):
         raise DirectRefused("The transfer ticket id is malformed.")
+    if ticket.get("operation") != OPERATION:
+        raise DirectRefused("The transfer ticket is for an operation this device does not do.")
+    try:
+        ticket_digest(ticket)
+    except (TypeError, ValueError):
+        raise DirectRefused("The transfer ticket is malformed.") from None
     now = time.time()
     if not isinstance(expires, (int, float)) or not (now < expires <= now + TICKET_SECONDS + 5):
         raise DirectRefused("The transfer ticket has expired (or claims too long a life).")
@@ -227,6 +301,8 @@ def check_ticket(ticket: Any, role: str, device_id: str) -> dict[str, Any]:
         raise DirectRefused("The transfer ticket's file version is malformed.")
     if not isinstance(receiver.get("transfer_id"), str) or not _HEX32.match(receiver["transfer_id"]):
         raise DirectRefused("The transfer ticket's upload is malformed.")
+    if not isinstance(receiver.get("owner"), str) or not _HEX64.match(receiver["owner"]):
+        raise DirectRefused("The transfer ticket's owner is malformed.")
     return ticket
 
 
@@ -237,8 +313,10 @@ def check_ticket(ticket: Any, role: str, device_id: str) -> dict[str, Any]:
 class Session:
     ticket: dict[str, Any]
     role: str
-    state: str = "prepared"  # prepared, listening, connected, streaming, done, failed, aborted
+    state: str = "prepared"  # prepared, listening, connecting, connected, streaming, done, failed, aborted
     error: str = ""
+    failure: str = ""  # connectivity, authentication, integrity, authorization (see failure_kind)
+    lease_until: float = field(default_factory=lambda: time.monotonic() + LEASE_SECONDS)
     bytes: int = 0
     transport: str | None = None
     own: tuple[str, str] | None = field(default=None, repr=False)
@@ -254,19 +332,34 @@ class Session:
         return {
             "ticket_id": self.ticket["ticket_id"], "role": self.role, "state": self.state, "bytes": self.bytes,
             "transport": self.transport, **({"error": self.error} if self.error else {}),
+            **({"failure": self.failure} if self.failure else {}),
         }
+
+    def fail(self, exc: BaseException | str, kind: str | None = None) -> None:
+        if self.state in ("aborted", "done", "failed"):
+            return
+        error = exc if isinstance(exc, str) else (str(exc) or type(exc).__name__)
+        kind = kind or ("connectivity" if isinstance(exc, str) else failure_kind(exc))
+        if kind == "connectivity" and time.monotonic() >= self.lease_until:
+            # The peer stopped because the lease lapsed there too: that, not the network, is the cause.
+            kind, error = "authorization", f"The gateway stopped renewing this transfer's lease ({error})."
+        self.state, self.error, self.failure = "failed", error[:300], kind
+
+    def check_lease(self) -> None:
+        if time.monotonic() >= self.lease_until:
+            raise DirectRefused("The gateway stopped renewing this transfer's lease.")
 
 
 async def _read_message(reader: asyncio.StreamReader, timeout: float) -> dict[str, Any]:
     line = await asyncio.wait_for(reader.readuntil(b"\n"), timeout)
     if len(line) > MAX_HEADER:
-        raise DirectFailed("A peer message was too long.")
+        raise DirectIntegrity("A peer message was too long.")
     try:
         message = json.loads(line)
     except ValueError:
-        raise DirectFailed("A peer message was not valid JSON.") from None
+        raise DirectIntegrity("A peer message was not valid JSON.") from None
     if not isinstance(message, dict):
-        raise DirectFailed("A peer message was malformed.")
+        raise DirectIntegrity("A peer message was malformed.")
     return message
 
 
@@ -294,10 +387,27 @@ class DirectService:
         self.addresses = addresses
         self._sessions: dict[tuple[str, str], Session] = {}
         self._used: dict[tuple[str, str], float] = {}
+        self._writing: dict[str, str] = {}  # transfer_id -> ticket_id of the receiver session that holds it
         self._lock = threading.Lock()
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._loop.run_forever, name="contextbridge-direct", daemon=True)
         self._thread.start()
+        asyncio.run_coroutine_threadsafe(self._start_watch(), self._loop).result(5)
+
+    async def _start_watch(self) -> None:
+        self._loop.create_task(self._watch())
+
+    async def _watch(self) -> None:
+        """Stop every session whose lease lapsed: the gateway went away or stopped authorizing it."""
+        while True:
+            await asyncio.sleep(WATCH_SECONDS)
+            now = time.monotonic()
+            with self._lock:
+                expired = [s for s in self._sessions.values() if s.state in ACTIVE and now >= s.lease_until]
+            for session in expired:
+                session.fail("The gateway stopped renewing this transfer's lease.", "authorization")
+                self.log("direct_lease_expired", ticket=_digest(session.ticket["ticket_id"]), role=session.role)
+                await self._abort(session, log=False)
 
     # ---------------------------------------------------------- plumbing
 
@@ -320,6 +430,24 @@ class DirectService:
                 if tid == ticket_id and (role is None or r == role):
                     return session
         raise DirectRefused("No direct transfer with that ticket on this device.")
+
+    def holds(self, transfer_id: Any) -> bool:
+        """True while a direct receiver session may still write ``transfer_id`` (receiver-side fencing)."""
+        with self._lock:
+            return transfer_id in self._writing
+
+    def fence(self, transfer_id: Any) -> None:
+        """Refuse a relay write, commit or cancel of an upload a direct session still holds."""
+        if self.holds(transfer_id):
+            raise DirectRefused("A direct transfer still holds this upload; it must be stopped first.")
+
+    def _release(self, session: Session) -> None:
+        if session.role != "receiver":
+            return
+        transfer_id = session.ticket["receiver"]["transfer_id"]
+        with self._lock:
+            if self._writing.get(transfer_id) == session.ticket["ticket_id"]:
+                del self._writing[transfer_id]
 
     def _networks(self) -> tuple[Any, ...]:
         return self.policy.direct_networks
@@ -370,21 +498,37 @@ class DirectService:
         status = self.engine.uploads.status(receiver["transfer_id"])  # refused unless the caller owns it
         if status["size"] != ticket["source"]["size"]:
             raise DirectRefused("The upload session does not match the ticket's file size.")
+        call = current_call()
+        claim = (call.owner_claim or call.transfer_owner) if call is not None else None
+        if owner_digest(claim) != receiver["owner"]:
+            raise DirectRefused("The transfer ticket names another owner for this upload.")
         endpoints = [a for a in self.addresses() if self._transport(a)]
         if not endpoints:
-            raise DirectRefused("This device has no address in its allowed direct-transfer networks.")
+            return {"endpoints": [], "reason": "This device has no address in its allowed direct-transfer networks."}
         self._claim(ticket, "receiver")
-        call = current_call()
+        with self._lock:
+            if receiver["transfer_id"] in self._writing:
+                raise DirectRefused("Another direct transfer already holds this upload.")
+            self._writing[receiver["transfer_id"]] = ticket["ticket_id"]
         session = Session(
             ticket, "receiver", own=ephemeral_certificate("receiver"), peer_pem=source_certificate,
             call=None if call is None else CallAudit(
                 call.log, call.request_id, "direct_listen", call.client, device=call.device, started=True,
-                scopes=call.scopes, transfer_owner=call.transfer_owner,
+                scopes=call.scopes, transfer_owner=call.transfer_owner, owner_claim=call.owner_claim,
             ),
         )
         with self._lock:
             self._sessions[(ticket["ticket_id"], "receiver")] = session
-        bound = self._run(self._listen(session, endpoints))
+        try:
+            bound = self._run(self._listen(session, endpoints))
+        except BaseException:
+            session.fail("Could not listen.", "connectivity")
+            self._release(session)
+            raise
+        if not bound:
+            session.fail("Could not listen on any allowed address.", "connectivity")
+            self._release(session)
+            return {"endpoints": [], "reason": "Could not listen on any allowed address."}
         self.log("direct_listen_opened", ticket=_digest(ticket["ticket_id"]), endpoints=bound)
         return {"endpoints": bound, "certificate": session.own[0], "protocol": 1}
 
@@ -404,7 +548,10 @@ class DirectService:
             if well_formed and self._transport(ep["address"]) and 0 < ep["port"] < 65536:  # only our allowed networks
                 usable.append((ep["address"], ep["port"]))
         if not usable:
-            raise DirectRefused("None of the receiver's addresses is in this device's allowed networks.")
+            reason = "None of the receiver's addresses is in this device's allowed networks."
+            session.fail(reason, "connectivity")
+            return {"started": False, "ticket_id": ticket_id, "reason": reason}
+        session.check_lease()
         session.peer_pem = receiver_certificate
         session.state = "connecting"
 
@@ -417,14 +564,40 @@ class DirectService:
     def status(self, ticket_id: Any) -> dict[str, Any]:
         return self._session(ticket_id).public()
 
+    def renew(self, ticket_id: Any, role: str) -> dict[str, Any]:
+        """Extend ``role``'s lease (the gateway re-authorized the caller) and report its state.
+
+        An unknown ticket (this agent restarted, say) reports ``state: unknown`` so the gateway treats it
+        as a lost connection. The receiver's lease is renewed only for the upload's owner.
+        """
+        try:
+            session = self._session(ticket_id, role)
+        except DirectRefused:
+            return {"ticket_id": ticket_id, "role": role, "state": "unknown", "failure": "connectivity"}
+        if role == "receiver":
+            call = current_call()
+            owner = call.transfer_owner if call is not None else None
+            held = session.call.transfer_owner if session.call is not None else None
+            if owner != held:
+                raise DirectRefused("Only the upload's owner can renew this transfer.")
+        if session.state in ACTIVE:
+            session.lease_until = time.monotonic() + LEASE_SECONDS
+        return session.public()
+
     def abort(self, ticket_id: Any) -> dict[str, Any]:
-        """Stop a transfer; on the receiver, nothing more is written once this returns."""
+        """Stop a transfer. ``fenced`` is true only once nothing more can be sent or written for it."""
         try:
             session = self._session(ticket_id)
         except DirectRefused:
-            return {"ticket_id": ticket_id, "aborted": True, "state": "unknown"}
-        self._run(self._abort(session), timeout=15)
-        return {"aborted": True, **session.public()}
+            return {"ticket_id": ticket_id, "aborted": True, "state": "unknown", "fenced": True}
+        sessions = [s for (tid, _), s in list(self._sessions.items()) if tid == ticket_id] or [session]
+        fenced = True
+        for each in sessions:
+            try:
+                fenced = self._run(self._abort(each), timeout=15) and fenced
+            except Exception:  # noqa: BLE001 -- not confirmed stopped is reported, never assumed
+                fenced = False
+        return {"aborted": True, **session.public(), "fenced": fenced}
 
     # ---------------------------------------------------------- receiver
 
@@ -443,14 +616,17 @@ class DirectService:
             try:
                 await self._receive(session, reader, writer)
             except asyncio.CancelledError:
-                session.state = "aborted"
+                if session.state in ACTIVE:
+                    session.state = "aborted"
                 raise
-            except Exception as exc:  # noqa: BLE001 -- any failure ends this transfer; the gateway falls back
+            except Exception as exc:  # noqa: BLE001 -- any failure ends this transfer
                 if session.state != "aborted":
-                    session.state, session.error = "failed", str(exc)[:300] or type(exc).__name__
-                    self.log("direct_peer_refused", ticket=_digest(session.ticket["ticket_id"]), reason=session.error)
+                    session.fail(exc)
+                    self.log("direct_peer_refused", ticket=_digest(session.ticket["ticket_id"]),
+                             reason=session.error, failure=session.failure)
             finally:
                 writer.close()
+                self._release(session)
 
         bound = []
         for address in addresses:
@@ -461,7 +637,7 @@ class DirectService:
             session.servers.append(server)
             bound.append({"address": address, "port": server.sockets[0].getsockname()[1]})
         if not bound:
-            raise DirectFailed("Could not listen on any allowed address.")
+            return []
         session.state = "listening"
 
         async def close_unused() -> None:
@@ -470,7 +646,8 @@ class DirectService:
                 for server in session.servers:
                     server.close()
                 if session.state == "listening":
-                    session.state, session.error = "failed", "No peer connected in time."
+                    session.fail("No peer connected in time.", "connectivity")
+                self._release(session)
 
         self._loop.create_task(close_unused())
         return bound
@@ -481,18 +658,19 @@ class DirectService:
         source_hash = hashlib.sha256(peer_cert).hexdigest()
         receiver_hash = certificate_hash(session.own[0])  # type: ignore[index]
         if source_hash != certificate_hash(session.peer_pem):
-            raise DirectRefused("The peer presented another certificate.")
+            raise DirectAuthFailed("The peer presented another certificate.")
         hello = await _read_message(reader, HANDSHAKE_TIMEOUT)
         if hello.get("t") != "hello" or hello.get("role") != "source" or hello.get("ticket_id") != ticket["ticket_id"]:
-            raise DirectRefused("The peer's greeting does not match the ticket.")
-        payload = transcript(ticket["ticket_id"], "source", source_hash, receiver_hash)
+            raise DirectAuthFailed("The peer's greeting does not match the ticket.")
+        payload = transcript(ticket, "source", source_hash, receiver_hash)
         if not verify_signature(ticket["source"]["public_key"], str(hello.get("signature", "")), payload):
-            raise DirectRefused("The peer is not the source device named in the ticket.")
+            raise DirectAuthFailed("The peer is not the source device named in the ticket.")
+        session.check_lease()
         transfer_id = ticket["receiver"]["transfer_id"]
         binding = bind_call(session.call) if session.call is not None else None
         try:
             received = self.engine.uploads.status(transfer_id)["received"]
-            own_sig = self.sign(transcript(ticket["ticket_id"], "receiver", source_hash, receiver_hash))
+            own_sig = self.sign(transcript(ticket, "receiver", source_hash, receiver_hash))
             _send_message(writer, {
                 "t": "hello", "role": "receiver", "ticket_id": ticket["ticket_id"], "signature": own_sig,
                 "offset": received, "chunk": self.policy.max_write_bytes,
@@ -503,21 +681,27 @@ class DirectService:
             while True:
                 header = await _read_message(reader, IDLE_TIMEOUT)
                 if header.get("t") == "end":
+                    if received != ticket["source"]["size"]:
+                        raise DirectIntegrity("The source ended before the whole file arrived.")
+                    session.state = "done"
+                    self._release(session)  # before "done" goes out, so the gateway can commit at once
                     _send_message(writer, {"t": "done", "received": received})
                     await writer.drain()
-                    session.state = "done"
                     self.log("direct_bytes", ticket=_digest(ticket["ticket_id"]), bytes=session.bytes)
                     return
                 offset, length, digest = header.get("offset"), header.get("length"), header.get("sha256")
                 if header.get("t") != "data" or not isinstance(offset, int) or not isinstance(length, int):
-                    raise DirectFailed("Malformed data frame.")
+                    raise DirectIntegrity("Malformed data frame.")
                 if not (0 < length <= self.policy.max_write_bytes):
-                    raise DirectFailed("A data frame exceeds this device's write limit.")
+                    raise DirectIntegrity("A data frame exceeds this device's write limit.")
+                if offset != received:
+                    raise DirectIntegrity("A data frame arrived out of order.")
                 data = await asyncio.wait_for(reader.readexactly(length), IDLE_TIMEOUT)
                 if hashlib.sha256(data).hexdigest() != digest:
-                    raise DirectFailed("A data frame arrived damaged.")
+                    raise DirectIntegrity("A data frame arrived damaged.")
                 if session.state != "streaming":
-                    raise DirectFailed("The transfer was stopped.")
+                    raise DirectRefused("The transfer was stopped.")
+                session.check_lease()  # enforced here, on the device, before every write
                 result = self.engine.uploads.chunk(
                     transfer_id, offset, base64.b64encode(data).decode("ascii"), sha256=digest,
                 )
@@ -537,6 +721,7 @@ class DirectService:
             ctx = _tls_context(server=False, own=session.own, peer_pem=session.peer_pem)  # type: ignore[arg-type]
             reader = writer = None
             last_error = "no endpoint answered"
+            tls_refused = False
             for address, port in endpoints:
                 try:
                     reader, writer = await asyncio.wait_for(
@@ -544,72 +729,79 @@ class DirectService:
                     )
                     session.transport = self._transport(address)
                     break
-                except (OSError, ssl.SSLError, TimeoutError) as exc:
+                except ssl.SSLError as exc:
+                    tls_refused, last_error = True, f"{address}:{port}: {type(exc).__name__}"
+                except (OSError, TimeoutError) as exc:
                     last_error = f"{address}:{port}: {type(exc).__name__}"
             if writer is None or reader is None:
+                if tls_refused:  # something answered but could not prove it is the receiver
+                    raise DirectAuthFailed(f"The receiver's TLS identity did not verify ({last_error}).")
                 raise DirectFailed(f"Could not reach the receiver ({last_error}).")
             session.writer, session.state = writer, "connected"
             source_hash = certificate_hash(session.own[0])  # type: ignore[index]
             receiver_hash = hashlib.sha256(writer.get_extra_info("ssl_object").getpeercert(binary_form=True)).hexdigest()
             if receiver_hash != certificate_hash(session.peer_pem):
-                raise DirectRefused("The receiver presented another certificate.")
+                raise DirectAuthFailed("The receiver presented another certificate.")
             _send_message(writer, {
                 "t": "hello", "role": "source", "ticket_id": ticket["ticket_id"],
-                "signature": self.sign(transcript(ticket["ticket_id"], "source", source_hash, receiver_hash)),
+                "signature": self.sign(transcript(ticket, "source", source_hash, receiver_hash)),
             })
             await writer.drain()
             # TLS 1.3 checks the client certificate after the client considers the handshake done: no
             # data goes out until the receiver has proved who it is.
             hello = await _read_message(reader, HANDSHAKE_TIMEOUT)
-            payload = transcript(ticket["ticket_id"], "receiver", source_hash, receiver_hash)
+            payload = transcript(ticket, "receiver", source_hash, receiver_hash)
             if hello.get("t") != "hello" or hello.get("role") != "receiver" or not verify_signature(
                 ticket["receiver"]["public_key"], str(hello.get("signature", "")), payload,
             ):
-                raise DirectRefused("The peer is not the receiving device named in the ticket.")
+                raise DirectAuthFailed("The peer is not the receiving device named in the ticket.")
             offset, chunk = hello.get("offset"), hello.get("chunk")
-            if not isinstance(offset, int) or not isinstance(chunk, int) or offset < 0 or chunk < 1:
-                raise DirectFailed("The receiver's greeting is malformed.")
+            if not isinstance(offset, int) or not isinstance(chunk, int) or not (0 <= offset <= ticket["source"]["size"]) or chunk < 1:
+                raise DirectIntegrity("The receiver's greeting is malformed.")
             session.state = "streaming"
             source = ticket["source"]
             path = self.policy.resolve(source["path"])
             chunk = min(chunk, self.policy.max_read_bytes)
             with path.open("rb") as fh:
                 if os.fstat(fh.fileno()).st_mtime_ns != source["modified_ns"]:
-                    raise DirectFailed(f"{source['path']} changed since the transfer began.")
+                    raise DirectIntegrity(f"{source['path']} changed since the transfer began.")
                 fh.seek(offset)
                 position = offset
                 while position < source["size"]:
                     data = fh.read(min(chunk, source["size"] - position))
                     if not data:
-                        raise DirectFailed(f"{source['path']} ended early.")
+                        raise DirectIntegrity(f"{source['path']} ended early.")
+                    session.check_lease()
                     _send_message(writer, {
                         "t": "data", "offset": position, "length": len(data), "sha256": hashlib.sha256(data).hexdigest(),
                     })
                     writer.write(data)
                     await writer.drain()
                     ack = await _read_message(reader, IDLE_TIMEOUT)
-                    if ack.get("t") != "ack" or not isinstance(ack.get("received"), int):
-                        raise DirectFailed("The receiver did not acknowledge a frame.")
+                    if ack.get("t") != "ack" or ack.get("received") != position + len(data):
+                        raise DirectIntegrity("The receiver did not acknowledge a frame.")
                     position = ack["received"]
                     session.bytes += len(data)
             _send_message(writer, {"t": "end"})
             await writer.drain()
             done = await _read_message(reader, IDLE_TIMEOUT)
             if done.get("t") != "done":
-                raise DirectFailed("The receiver did not confirm the end of the transfer.")
+                raise DirectIntegrity("The receiver did not confirm the end of the transfer.")
             session.state = "done"
         except asyncio.CancelledError:
-            session.state = "aborted"
+            if session.state in ACTIVE:
+                session.state = "aborted"
             raise
-        except Exception as exc:  # noqa: BLE001 -- any failure ends this transfer; the gateway falls back
-            if session.state != "aborted":
-                session.state, session.error = "failed", str(exc)[:300] or type(exc).__name__
+        except Exception as exc:  # noqa: BLE001 -- any failure ends this transfer
+            session.fail(exc)
         finally:
             if session.writer is not None:
                 session.writer.close()
 
-    async def _abort(self, session: Session) -> None:
-        session.state = "aborted" if session.state not in ("done",) else session.state
+    async def _abort(self, session: Session, *, log: bool = True) -> bool:
+        """Stop ``session``; True once its stream task has ended, so nothing more is sent or written."""
+        if session.state in ACTIVE:
+            session.state = "aborted"
         for server in session.servers:
             server.close()
         if session.writer is not None:
@@ -619,7 +811,12 @@ class DirectService:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await asyncio.wait_for(asyncio.shield(task), 10)
-        self.log("direct_aborted", ticket=_digest(session.ticket["ticket_id"]), role=session.role)
+        stopped = task is None or task.done() or task is asyncio.current_task()
+        if stopped:
+            self._release(session)
+        if log:
+            self.log("direct_aborted", ticket=_digest(session.ticket["ticket_id"]), role=session.role, fenced=stopped)
+        return stopped
 
 
 def _digest(ticket_id: str) -> str:

@@ -30,8 +30,8 @@ TRANSFER_WRITE_TOOLS = frozenset({"upload_begin", "upload_chunk", "upload_status
 # Direct device-to-device transfers (direct.py): offered only where the device's policy enables them, and
 # reached only from gateway copy jobs. direct_listen writes into an upload session, so it carries the
 # upload's owner like the upload tools do.
-DIRECT_READ_TOOLS = frozenset({"direct_prepare", "direct_send", "direct_status", "direct_abort"})
-DIRECT_WRITE_TOOLS = frozenset({"direct_listen"})
+DIRECT_READ_TOOLS = frozenset({"direct_prepare", "direct_send", "direct_status", "direct_abort", "direct_renew_source"})
+DIRECT_WRITE_TOOLS = frozenset({"direct_listen", "direct_renew_receiver"})
 DIRECT_TOOLS = DIRECT_READ_TOOLS | DIRECT_WRITE_TOOLS
 OWNED_TOOLS = TRANSFER_WRITE_TOOLS | DIRECT_WRITE_TOOLS
 READ_TOOLS = frozenset(
@@ -225,6 +225,7 @@ def _upload_begin(
 
 @_handler("upload_chunk")
 def _upload_chunk(engine: Any, transfer_id: str, offset: int, data: str, sha256: str | None = None) -> dict[str, Any]:
+    _fence(engine, transfer_id)
     return engine.uploads.chunk(transfer_id, offset, data, sha256=sha256)
 
 
@@ -235,12 +236,20 @@ def _upload_status(engine: Any, transfer_id: str) -> dict[str, Any]:
 
 @_handler("upload_commit")
 def _upload_commit(engine: Any, transfer_id: str, sha256: str | None = None) -> dict[str, Any]:
+    _fence(engine, transfer_id)
     return engine.uploads.commit(transfer_id, sha256=sha256)
 
 
 @_handler("upload_cancel")
 def _upload_cancel(engine: Any, transfer_id: str) -> dict[str, Any]:
+    _fence(engine, transfer_id)
     return engine.uploads.cancel(transfer_id)
+
+
+def _fence(engine: Any, transfer_id: Any) -> None:
+    """Receiver-side fencing: no relay write, commit or cancel while a direct transfer holds the upload."""
+    if getattr(engine, "direct", None) is not None:
+        engine.direct.fence(transfer_id)
 
 
 def _direct(engine: Any) -> Any:
@@ -267,6 +276,16 @@ def _direct_send(engine: Any, ticket_id: str, endpoints: list[dict[str, Any]], r
 @_handler("direct_status")
 def _direct_status(engine: Any, ticket_id: str) -> dict[str, Any]:
     return _direct(engine).status(ticket_id)
+
+
+@_handler("direct_renew_source")
+def _direct_renew_source(engine: Any, ticket_id: str) -> dict[str, Any]:
+    return _direct(engine).renew(ticket_id, "source")
+
+
+@_handler("direct_renew_receiver")
+def _direct_renew_receiver(engine: Any, ticket_id: str) -> dict[str, Any]:
+    return _direct(engine).renew(ticket_id, "receiver")
 
 
 @_handler("direct_abort")
