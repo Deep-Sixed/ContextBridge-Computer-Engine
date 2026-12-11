@@ -525,7 +525,9 @@ def device_calls(monkeypatch) -> list[dict]:
     """Every read that reached the device's engine."""
     calls: list[dict] = []
     monkeypatch.setattr(logs, "supported", lambda policy: True)
-    monkeypatch.setattr(logs, "read_journal", lambda policy, f, d: calls.append(f.__dict__) or {"log": f.log, "entries": []})
+    fake_read = lambda policy, f, d: calls.append(f.__dict__) or {"log": f.log, "entries": []}
+    monkeypatch.setattr(logs, "read_journal", fake_read)
+    monkeypatch.setattr(logs, "read_windows", fake_read)  # the device's own platform reader
     return calls
 
 
@@ -577,7 +579,9 @@ def test_agent_refuses_a_security_read_the_gateway_should_have_refused(tmp_path,
 
     monkeypatch.setattr(logs, "supported", lambda policy: True)
     seen: list[str] = []
-    monkeypatch.setattr(logs, "read_journal", lambda policy, f, d: seen.append(f.log) or {"log": f.log, "entries": []})
+    fake_read = lambda policy, f, d: seen.append(f.log) or {"log": f.log, "entries": []}
+    monkeypatch.setattr(logs, "read_journal", fake_read)
+    monkeypatch.setattr(logs, "read_windows", fake_read)  # the device's own platform reader
     admin = {"logs": {"read": True, "security": True}}
 
     async def scenario():
@@ -614,7 +618,9 @@ def test_agent_with_the_default_ceiling_never_offers_read_logs(tmp_path, workspa
 
 
 def test_engine_routes_read_logs(workspace, monkeypatch, supported):
-    monkeypatch.setattr(logs, "read_journal", lambda policy, f, d: {"log": f.log, "entries": []})
+    fake_read = lambda policy, f, d: {"log": f.log, "entries": []}
+    monkeypatch.setattr(logs, "read_journal", fake_read)
+    monkeypatch.setattr(logs, "read_windows", fake_read)  # the device's own platform reader
     engine = Engine(policy_with(workspace, {"read": True}))
     assert engine.execute(READ_LOGS_TOOL, {"log": "application"})["log"] == "application"
     with pytest.raises(LogDenied):
