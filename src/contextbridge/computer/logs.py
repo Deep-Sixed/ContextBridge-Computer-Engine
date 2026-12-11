@@ -307,9 +307,19 @@ def journal_entry(entry: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+# The only fields journalctl is asked to print: those classification and the returned entry read. Every
+# other field (_CMDLINE, _EXE, _HOSTNAME, ...) never leaves journalctl. A field read anywhere in
+# is_security_entry or journal_entry must be listed here, or classification would silently miss it; a
+# test checks the two functions against this list.
+JOURNAL_FIELDS: tuple[str, ...] = (
+    "__REALTIME_TIMESTAMP", "PRIORITY", "MESSAGE", "_PID",
+    "SYSLOG_FACILITY", "_TRANSPORT", "SYSLOG_IDENTIFIER", "_COMM", "_SYSTEMD_UNIT", "UNIT", "OBJECT_SYSTEMD_UNIT",
+)
+
+
 def journal_argv(executable: str, query: Query) -> list[str]:
     """``journalctl``'s arguments: fixed flags plus validated filters, nothing else."""
-    argv = [executable, "--no-pager", "--output=json", "--reverse"]
+    argv = [executable, "--no-pager", "--output=json", f"--output-fields={','.join(JOURNAL_FIELDS)}", "--reverse"]
     if query.since is not None:
         argv.append(f"--since=@{int(query.since.timestamp())}")
     if query.until is not None:
