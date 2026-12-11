@@ -126,6 +126,7 @@ from .scopes import (
     SCOPE_READ,
     SCOPE_WRITE,
 )
+from .transfer_owners import TransferOwners
 
 TOKEN_ENV = "CONTEXTBRIDGE_COMPUTER_TOKEN"
 FS_TOKEN_ENV = "CONTEXTBRIDGE_FS_AUTH_TOKEN"
@@ -290,9 +291,11 @@ class ToolListNotifier:
 class DeviceRouter:
     """Sends each tool call to the local engine or to a remote agent."""
 
-    def __init__(self, local: Engine | None, hub: Any | None) -> None:
+    def __init__(self, local: Engine | None, hub: Any | None, owners: TransferOwners | None = None) -> None:
         self.local = local
         self.hub = hub
+        # Who started each upload session; only they may continue, finish or cancel it (transfer_owners.py).
+        self.owners = owners if owners is not None else TransferOwners()
         self.copies: CopyJobs | None = None  # set by build_router
         self.notifier = ToolListNotifier()
         if hub is not None:
@@ -380,9 +383,17 @@ class DeviceRouter:
             raise AuthorizationError(f"Tool '{tool}' is not enabled on device '{device}'.")
 
     async def call(self, device: str, tool: str, args: dict[str, Any]) -> dict[str, Any]:
+        call = current_call()
+        client = call.client if call is not None else None
+        # Every caller reaches devices through here, authorized and bound to a call: MCP tools, the
+        # dashboard and copy jobs. A refusal is a PolicyViolation, audited as denied.
+        self.owners.check(device, tool, args, client)
         if device == LOCAL_DEVICE:
-            return await anyio.to_thread.run_sync(self.local.execute, tool, args)
-        return await self.hub.call(device, tool, args, current_call())
+            result = await anyio.to_thread.run_sync(self.local.execute, tool, args)
+        else:
+            result = await self.hub.call(device, tool, args, call)
+        self.owners.record(device, tool, args, result, client)
+        return result
 
     def describe(self, devices: frozenset[str] | None = None) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
@@ -781,6 +792,7 @@ def build_router(
     audit: ComputerAuditLog,
     hub: Any | None = None,
     federation: Federation | None = None,
+    transfer_owners: str | Path | None = None,
 ) -> DeviceRouter:
     """The devices one or more MCP servers share: ``local`` under ``policy`` (if any) plus the hub's agents.
 
@@ -797,7 +809,7 @@ def build_router(
         )
 
     local = Engine(policy, on_exit=report_exit, federation=federation) if policy is not None else None
-    router = DeviceRouter(local, hub)
+    router = DeviceRouter(local, hub, TransferOwners(transfer_owners))
     router.copies = CopyJobs(router, audit)
     return router
 
@@ -1717,7 +1729,15 @@ def main(argv: list[str] | None = None) -> None:
     if federation is not None:
         federation.start()
         audit.record("mcp_servers_started", servers=federation.describe(), tools=sorted(federation.tools))
-    router = build_router(policy, audit=audit, hub=hub, federation=federation)
+    # Upload owners are kept with the gateway's other state, so uploads can resume after a restart.
+    state_home = (
+        Path(listener.registry).parent if listener is not None
+        else Path(remote.state).parent if remote is not None else None
+    )
+    router = build_router(
+        policy, audit=audit, hub=hub, federation=federation,
+        transfer_owners=state_home / "transfer-owners.json" if state_home is not None else None,
+    )
     server = create_computer_server(None, audit=audit, router=router, name=name)
     remote_server = None
     if remote is not None:
