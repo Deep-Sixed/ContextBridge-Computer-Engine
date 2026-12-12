@@ -10,7 +10,7 @@ requires-python = ">=3.11"
 # The gateways hook fastmcp 3's middleware and server internals; fastmcp 4 reworked
 # that API (it also removed fastmcp.tools.tool). anyio 4.1 added abandon_on_cancel.
 dependencies = [
-    "fastmcp>=3,<4",
+    "fastmcp>=3,<5",
     "mcp>=1.24,<2",
     "anyio>=4.1",
     "pyyaml",
