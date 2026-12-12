@@ -1,6 +1,6 @@
 # Phase 2 — Desktop interaction (design)
 
-Status: **design for review, revision 3** (Windows capture decided: GDI `BitBlt`; two access levels with separate permissions: chosen applications and the whole desktop). This document sets the design and acceptance criteria only. Implementation, permission changes, agent upgrades and deployment each need separate approval. It expands [`phase-2-desktop-plan.md`](phase-2-desktop-plan.md), whose milestone 1 (`list_windows` under `desktop:observe`) is implemented.
+Status: **design for review, revision 4** (Windows capture decided: GDI `BitBlt`; two access levels with separate permissions: chosen applications and the whole desktop; locking the screen has its own scope, `desktop:lock`). This document sets the design and acceptance criteria only. Implementation, permission changes, agent upgrades and deployment each need separate approval. It expands [`phase-2-desktop-plan.md`](phase-2-desktop-plan.md), whose milestone 1 (`list_windows` under `desktop:observe`) is implemented.
 
 ## Goal
 
@@ -78,9 +78,9 @@ Every capture and input tool takes a `level` argument, `application` (the defaul
 | Scroll | `scroll` | same as `click` | same as `click` |
 | Invoke an element's accessibility action (press, toggle, select, set value) | `invoke_element` | same as `click` | same as `click` |
 | Focus, minimize, restore a window | `focus_window` | same as `click` | same as `click` |
-| Lock the screen | `lock_screen` | `desktop:observe` (no level) | — |
+| Lock the screen | `lock_screen` | `desktop:lock` (no level) | — |
 
-- **Why `lock_screen` needs only `desktop:observe`:** it can only take access away. Locking is never paired with unlocking: no tool unlocks a screen or types into a sign-in prompt.
+- **Why `lock_screen` has its own scope, `desktop:lock`:** it can only take access away, and locking is never paired with unlocking: no tool unlocks a screen or types into a sign-in prompt. But it interrupts the person at the computer, and a client allowed to read window titles could otherwise lock the screen repeatedly. So locking needs `desktop:lock`, which is not in `LEGACY_SCOPES` (revision 4, after review of milestone 2.2).
 - **Why input still needs `computer:execute` at application level:** many applications can run programs (a browser that opens downloads, an office suite with macros, a code editor), so confining input to them narrows where it reaches, not how powerful it can be.
 
 ## Host policy
@@ -89,7 +89,7 @@ Everything defaults to off. The section sits beside `admin:` in `agent.yaml` / `
 
 ```yaml
 desktop:
-  observe: true                 # existing: list_windows; also get_desktop_session, lock_screen
+  observe: true                 # existing: list_windows; also get_desktop_session, and lock_screen with desktop:lock
   capture: off                  # off | application | desktop: the highest level capture may use
   act: off                      # off | application | desktop: the highest level input may use
   applications:                 # the chosen applications, by full executable path
@@ -229,7 +229,7 @@ Two engine questions need the owner's decision (see Open questions 3 and 4):
 
 Implemented for Thanatos (Windows) first; Linux reports its session but cannot lock yet.
 
-- **Tools.** `get_desktop_session` and `lock_screen` need `desktop:observe` and the host's `desktop.observe: true`, like `list_windows`. Both are new tools needing only a legacy scope, so a device runs them only for a gateway that sends the scopes it authorized (`EXPLICIT_LEGACY_SCOPE_TOOLS`). An existing grant holding `desktop:observe` gains them; the consent and dashboard descriptions now say so.
+- **Tools.** Both need the host's `desktop.observe: true`. `get_desktop_session` needs `desktop:observe`, like `list_windows`; it is a new tool needing only a legacy scope, so a device runs it only for a gateway that sends the scopes it authorized (`EXPLICIT_LEGACY_SCOPE_TOOLS`). `lock_screen` needs `desktop:lock`, a scope of its own that no existing grant or device ceiling has (changed after review: it was first under `desktop:observe`).
 - **Windows session state** comes from `ProcessIdToSessionId`, the window station's name (`WinSta0` and a session other than 0 means interactive), `WTSQuerySessionInformationW` (connection state, client protocol, and the lock flag from `WTSSessionInfoEx`, which is not trusted before Windows 8 because Windows 7 reports it reversed), and `OpenInputDesktop`: a desktop other than `Default`, or one the agent cannot open, means the lock screen or the secure desktop is showing. Monitors come from `EnumDisplayMonitors` and `GetDpiForMonitor`. The agent does not yet declare per-monitor DPI awareness (milestone 2.3), so `dpi_aware` reports what the process is, and monitor sizes are physical only when it is true.
 - **Linux session state** comes from the environment (`XDG_SESSION_TYPE`, `DISPLAY`, `WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP`) and `loginctl show-session` from a fixed path, with the session id from `XDG_SESSION_ID` only when it looks like one and cannot be read as an option.
 - **Backends** are reported, never enabled: capture (GDI; Xlib on X11), input (`SendInput`; XTest), OCR (`Windows.Media.Ocr` from Windows 10; Tesseract), accessibility (UI Automation through `comtypes`; AT-SPI through PyGObject). Wayland reports capture and input as waiting for open question 4.
@@ -250,7 +250,7 @@ Implemented for Thanatos (Windows) first; Linux reports its session but cannot l
 10. Two concurrent desktop calls to one device are serialized; a call never holds the desktop lock past its deadline.
 11. `type_text` content never appears in either audit log; its length and hash do.
 12. Non-ASCII text typed by `type_text` arrives intact (tested with a non-Latin script).
-13. `lock_screen` works with `desktop:observe` alone; no tool unlocks a session or types into a sign-in prompt.
+13. `lock_screen` needs `desktop:lock`, and is denied with `desktop:observe` alone; no tool unlocks a session or types into a sign-in prompt.
 14. Capture and text sizes are bounded and marked when truncated.
 15. On Windows, a capture of a window covered by another window shows the covering window, not the hidden content; a capture while the session is locked returns `capture_unavailable`.
 16. Every capture and input tool is denied at `level: desktop` without the desktop scope (`desktop:capture` or `desktop:act`), and at any level without the application-level scope, at the gateway naming the missing scope and again by the device. Every spelling of `level` is normalized; any other value is denied.

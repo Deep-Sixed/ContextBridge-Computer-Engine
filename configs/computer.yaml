@@ -102,7 +102,8 @@ processes:
   allow_kill: false
 
 # Phase 2: window titles can reveal sensitive information. Disabled unless opted in. observe also offers
-# get_desktop_session (session state, never the screen) and, on Windows, lock_screen.
+# get_desktop_session (session state, never the screen) and, on Windows, lock_screen (which also needs
+# desktop:lock in `scopes`: locking interrupts the person at the computer).
 desktop:
   observe: false
 

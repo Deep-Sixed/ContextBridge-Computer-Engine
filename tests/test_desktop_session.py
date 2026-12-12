@@ -28,7 +28,9 @@ from contextbridge.computer.desktop import (
 from contextbridge.computer.dispatch import Engine, available_tools
 from contextbridge.computer.policy import PolicyViolation
 from contextbridge.computer.scopes import (
+    ALL_SCOPES,
     LEGACY_SCOPES,
+    SCOPE_DESKTOP_LOCK,
     SCOPE_DESKTOP_OBSERVE,
     SCOPE_READ,
 )
@@ -49,19 +51,34 @@ def _windows(**changes):
 
 # ------------------------------------------------------------------------------------------- authorization
 
-def test_both_tools_need_desktop_observe_and_explicit_gateway_authorization():
-    for tool in ("get_desktop_session", "lock_screen"):
-        assert required_scopes(tool) == (SCOPE_DESKTOP_OBSERVE,)
-        assert needs_explicit_authorization(tool)
-        with pytest.raises(HostScopeDenied):
-            host_authorize(tool, {}, ceiling=LEGACY_SCOPES, authorized=None)
-        with pytest.raises(HostScopeDenied, match="desktop:observe"):
-            host_authorize(tool, {}, ceiling=LEGACY_SCOPES, authorized=[SCOPE_READ])
-        with pytest.raises(HostScopeDenied, match="desktop:observe"):
-            host_authorize(tool, {}, ceiling=[SCOPE_READ], authorized=[SCOPE_DESKTOP_OBSERVE])
-        assert host_authorize(tool, {}, ceiling=LEGACY_SCOPES, authorized=[SCOPE_DESKTOP_OBSERVE]) == {}
+def test_session_needs_desktop_observe_and_explicit_gateway_authorization():
+    tool = "get_desktop_session"
+    assert required_scopes(tool) == (SCOPE_DESKTOP_OBSERVE,)
+    assert needs_explicit_authorization(tool)
+    with pytest.raises(HostScopeDenied):
+        host_authorize(tool, {}, ceiling=LEGACY_SCOPES, authorized=None)
+    with pytest.raises(HostScopeDenied, match="desktop:observe"):
+        host_authorize(tool, {}, ceiling=LEGACY_SCOPES, authorized=[SCOPE_READ])
+    with pytest.raises(HostScopeDenied, match="desktop:observe"):
+        host_authorize(tool, {}, ceiling=[SCOPE_READ], authorized=[SCOPE_DESKTOP_OBSERVE])
+    assert host_authorize(tool, {}, ceiling=LEGACY_SCOPES, authorized=[SCOPE_DESKTOP_OBSERVE]) == {}
     # list_windows keeps its pre-phase-2 compatibility.
     assert not needs_explicit_authorization("list_windows")
+
+
+def test_lock_needs_its_own_scope_which_no_existing_grant_has():
+    assert SCOPE_DESKTOP_LOCK in ALL_SCOPES and SCOPE_DESKTOP_LOCK not in LEGACY_SCOPES
+    assert required_scopes("lock_screen") == (SCOPE_DESKTOP_LOCK,)
+    assert needs_explicit_authorization("lock_screen")
+    # A grant that can observe the desktop cannot lock it.
+    with pytest.raises(HostScopeDenied, match="desktop:lock"):
+        host_authorize("lock_screen", {}, ceiling=ALL_SCOPES, authorized=[SCOPE_DESKTOP_OBSERVE])
+    # Nor can a device whose own scope list (default: the legacy scopes) leaves it out.
+    with pytest.raises(HostScopeDenied, match="desktop:lock"):
+        host_authorize("lock_screen", {}, ceiling=LEGACY_SCOPES, authorized=[SCOPE_DESKTOP_LOCK])
+    with pytest.raises(HostScopeDenied):
+        host_authorize("lock_screen", {}, ceiling=ALL_SCOPES, authorized=None)
+    assert host_authorize("lock_screen", {}, ceiling=ALL_SCOPES, authorized=[SCOPE_DESKTOP_LOCK]) == {}
 
 
 def test_tools_need_the_host_policy(make_policy, monkeypatch):

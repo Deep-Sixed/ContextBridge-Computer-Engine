@@ -26,6 +26,7 @@ from .dispatch import (
     DIRECT_READ_TOOLS,
     DIRECT_WRITE_TOOLS,
     DELETE_TOOL,
+    DESKTOP_LOCK_TOOL,
     DESKTOP_TOOLS,
     DOCUMENT_READ_TOOLS,
     DOCUMENT_WRITE_TOOLS,
@@ -58,6 +59,7 @@ from .scopes import (
     ALL_SCOPES,
     LEGACY_SCOPES,
     SCOPE_ADMIN_WRITE,
+    SCOPE_DESKTOP_LOCK,
     SCOPE_DESKTOP_OBSERVE,
     SCOPE_LOGS_READ,
     SCOPE_LOGS_SECURITY,
@@ -86,6 +88,8 @@ _BASE_SCOPE: dict[str, str] = {
     **{name: SCOPE_READ for name in READ_TOOLS | DOCUMENT_READ_TOOLS},
     PROCESS_LIST_TOOL: SCOPE_READ,
     **{name: SCOPE_DESKTOP_OBSERVE for name in DESKTOP_TOOLS},
+    # Locking changes the person's session, so it needs its own scope, which no existing grant has.
+    DESKTOP_LOCK_TOOL: SCOPE_DESKTOP_LOCK,
     **{name: SCOPE_MEDIA_DISCOVER for name in MEDIA_TOOLS},
     **{name: SCOPE_READ for name in HARDWARE_READ_TOOLS},
     # Enabling or disabling a device is what a command could already do, so it takes the same scope.
@@ -250,7 +254,7 @@ def host_allows(scopes: Iterable[str], ceiling: Collection[str]) -> bool:
 
 # Tools added after devices began checking scopes themselves that need only a legacy scope: no gateway that
 # sends no authorized scopes ever offered them, so a device never runs them for one.
-EXPLICIT_LEGACY_SCOPE_TOOLS = frozenset({"get_desktop_session", "lock_screen"})
+EXPLICIT_LEGACY_SCOPE_TOOLS = frozenset({"get_desktop_session"})
 
 
 def needs_explicit_authorization(tool: str, needs: tuple[str, ...] | None = None) -> bool:
