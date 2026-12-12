@@ -133,7 +133,8 @@ def test_full_policy_surface(make_policy, audit):
     assert (
         # direct-transfer tools and send_wake_packet are device tools only the gateway calls, never MCP tools
         set(TOOL_SCOPES) - DIRECT_TOOLS - {"send_wake_packet"}
-        == expected | {"list_devices", "list_windows", "media_inventory", "wake_device"} | HARDWARE_CONTROL_TOOLS | COPY_TOOLS
+        == expected | {"list_devices", "list_windows", "get_desktop_session", "lock_screen", "media_inventory"}
+        | {"wake_device"} | HARDWARE_CONTROL_TOOLS | COPY_TOOLS
         | SERVICE_TOOLS | {"read_logs", "read_registry", "write_registry"}
         | {"list_scheduled_tasks", "create_scheduled_task", "delete_scheduled_task"}
         | {"get_reboot_history", "list_system_crashes", "get_crash_details", "get_system_reliability",

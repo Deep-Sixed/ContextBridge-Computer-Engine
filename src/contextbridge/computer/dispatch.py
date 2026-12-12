@@ -62,7 +62,9 @@ WRITE_TOOLS = frozenset({"write_file", "edit_block", "create_directory", "move_f
 COMMAND_TOOLS = frozenset(
     {"run_command", "start_process", "read_process_output", "interact_with_process", "force_terminate", "list_sessions"}
 )
-DESKTOP_TOOLS = frozenset({"list_windows"})
+DESKTOP_READ_TOOLS = frozenset({"list_windows", "get_desktop_session"})
+DESKTOP_LOCK_TOOL = "lock_screen"
+DESKTOP_TOOLS = DESKTOP_READ_TOOLS | {DESKTOP_LOCK_TOOL}
 MEDIA_TOOLS = frozenset({"media_inventory"})
 HARDWARE_READ_TOOLS = frozenset({"list_hardware", "list_disks", "list_volumes", "list_drivers", "list_memory", "list_gpus",
                                  "get_disk_health"})
@@ -150,7 +152,9 @@ def available_tools(policy: ComputerPolicy) -> frozenset[str]:
     if policy.media_discover:
         names |= MEDIA_TOOLS
     if policy.desktop_observe:
-        names |= DESKTOP_TOOLS
+        names |= DESKTOP_READ_TOOLS
+        if policy.windows and desktop.lock_supported():
+            names.add(DESKTOP_LOCK_TOOL)
     if policy.hardware_discover:
         names |= HARDWARE_READ_TOOLS
     if policy.hardware_control and hardware.device_control_supported(policy):
@@ -575,6 +579,16 @@ def _media_inventory(engine: Any) -> dict[str, Any]:
 @_handler("list_windows")
 def _list_windows(engine: Any) -> dict[str, Any]:
     return desktop.list_windows(authorized=engine.policy.desktop_observe)
+
+
+@_handler("get_desktop_session")
+def _get_desktop_session(engine: Any) -> dict[str, Any]:
+    return desktop.get_desktop_session(authorized=engine.policy.desktop_observe)
+
+
+@_handler(DESKTOP_LOCK_TOOL)
+def _lock_screen(engine: Any) -> dict[str, Any]:
+    return desktop.lock_screen(authorized=engine.policy.desktop_observe)
 
 
 @_handler("list_hardware")

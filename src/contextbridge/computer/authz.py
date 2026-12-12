@@ -253,6 +253,11 @@ def host_allows(scopes: Iterable[str], ceiling: Collection[str]) -> bool:
     return bool(needs) and all(s in ceiling for s in needs)
 
 
+# Tools added after devices began checking scopes themselves that need only a legacy scope: no gateway that
+# sends no authorized scopes ever offered them, so a device never runs them for one.
+EXPLICIT_LEGACY_SCOPE_TOOLS = frozenset({"get_desktop_session", "lock_screen"})
+
+
 def needs_explicit_authorization(tool: str, needs: tuple[str, ...] | None = None) -> bool:
     """Whether a call of ``tool`` (requiring ``needs``; a built-in's base scopes by default) may only run
     with the gateway's explicit authorization.
@@ -263,7 +268,8 @@ def needs_explicit_authorization(tool: str, needs: tuple[str, ...] | None = None
     check scopes itself, and an agent never runs it for a gateway that sends no authorized scopes.
     """
     needs = tool_scopes(tool) if needs is None else needs
-    return len(needs) != 1 or needs[0] not in LEGACY_SCOPES or tool in ARGUMENT_SCOPES
+    return (len(needs) != 1 or needs[0] not in LEGACY_SCOPES or tool in ARGUMENT_SCOPES
+            or tool in EXPLICIT_LEGACY_SCOPE_TOOLS)
 
 
 def check_authorization(needs: tuple[str, ...], authorized: Any) -> None:
