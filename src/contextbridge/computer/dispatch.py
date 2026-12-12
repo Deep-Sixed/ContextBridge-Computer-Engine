@@ -19,6 +19,7 @@ from pydantic import ValidationError, validate_call
 from . import (
     commands,
     crash,
+    dumps,
     desktop,
     documents,
     files,
@@ -81,7 +82,8 @@ TASK_WRITE_TOOLS = frozenset({"create_scheduled_task", "delete_scheduled_task"})
 TASK_TOOLS = TASK_WRITE_TOOLS | {TASK_READ_TOOL}
 CRASH_READ_TOOL = "get_reboot_history"
 CRASH_LOG_TOOLS = frozenset({"list_system_crashes", "get_crash_details", "get_system_reliability"})
-CRASH_TOOLS = CRASH_LOG_TOOLS | {CRASH_READ_TOOL}
+DUMP_TOOL = "analyze_crash_dump"
+CRASH_TOOLS = CRASH_LOG_TOOLS | {CRASH_READ_TOOL, DUMP_TOOL}
 ENGINE_TOOLS = (
     READ_TOOLS | WRITE_TOOLS | COMMAND_TOOLS | DESKTOP_TOOLS | MEDIA_TOOLS
     | HARDWARE_READ_TOOLS | HARDWARE_CONTROL_TOOLS | DOCUMENT_READ_TOOLS | DOCUMENT_WRITE_TOOLS
@@ -167,7 +169,9 @@ def available_tools(policy: ComputerPolicy) -> frozenset[str]:
     if policy.scheduled_tasks == "manage" and tasks.manage_supported(policy):
         names |= TASK_WRITE_TOOLS
     if policy.crash.enabled and crash.supported(policy):
-        names |= CRASH_TOOLS
+        names |= CRASH_TOOLS - {DUMP_TOOL}
+        if policy.crash.dump_analysis and dumps.supported(policy):
+            names.add(DUMP_TOOL)
     return frozenset(names)
 
 
@@ -696,6 +700,11 @@ def _list_system_crashes(engine: Any, limit: int = 50) -> dict[str, Any]:
 @_handler("get_crash_details")
 def _get_crash_details(engine: Any, id: str) -> dict[str, Any]:
     return crash.get_crash_details(engine.policy, id)
+
+
+@_handler("analyze_crash_dump")
+def _analyze_crash_dump(engine: Any, id: str) -> dict[str, Any]:
+    return dumps.analyze_crash_dump(engine.policy, id)
 
 
 @_handler("get_system_reliability")

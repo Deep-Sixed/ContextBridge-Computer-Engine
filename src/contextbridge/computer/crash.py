@@ -219,8 +219,27 @@ def windows_crash(event: dict[str, Any]) -> dict[str, Any]:
     return crash
 
 
+def dump_id(path: Path, st: os.stat_result) -> str:
+    """A dump's id: a digest of where it is and which version of it was listed."""
+    return "d-" + hashlib.sha256(f"{path}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:24]
+
+
+def _dump_entry(path: Path, st: os.stat_result, location: str, name: str) -> dict[str, Any]:
+    return {"id": dump_id(path, st), "location": location, "name": clean(name, 64), "size": st.st_size,
+            "time": _iso(dt.datetime.fromtimestamp(st.st_mtime, tz=dt.UTC))}
+
+
+def listed_dumps(policy: ComputerPolicy) -> list[tuple[dict[str, Any], Path]]:
+    """Every dump this agent lists itself, with its path: the only files analyze_crash_dump may use."""
+    return _windows_dump_paths() if policy.windows else _kdump_paths()
+
+
 def windows_dumps(limit: int) -> list[dict[str, Any]]:
     """The dumps present: location, size and time from a directory listing; never opened."""
+    return [entry for entry, _ in _windows_dump_paths()][:limit]
+
+
+def _windows_dump_paths() -> list[tuple[dict[str, Any], Path]]:
     found = []
     for location, folder, pattern in WINDOWS_DUMPS:
         try:
@@ -234,13 +253,9 @@ def windows_dumps(limit: int) -> list[dict[str, Any]]:
                 continue
             if not path.is_file() or path.is_symlink():
                 continue
-            found.append({
-                "id": "d-" + hashlib.sha256(f"{path}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:24],
-                "location": location, "name": clean(path.name, 64), "size": st.st_size,
-                "time": _iso(dt.datetime.fromtimestamp(st.st_mtime, tz=dt.UTC)),
-            })
-    found.sort(key=lambda d: d["time"], reverse=True)
-    return found[:limit]
+            found.append((_dump_entry(path, st, location, path.name), path))
+    found.sort(key=lambda d: d[0]["time"], reverse=True)
+    return found
 
 
 def _whea(events: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -347,6 +362,10 @@ def _pstore() -> list[dict[str, Any]]:
 
 
 def _kdumps() -> list[dict[str, Any]]:
+    return [entry for entry, _ in _kdump_paths()]
+
+
+def _kdump_paths() -> list[tuple[dict[str, Any], Path]]:
     out = []
     try:
         folders = sorted(LINUX_KDUMP.iterdir())
@@ -363,11 +382,7 @@ def _kdumps() -> list[dict[str, Any]]:
                 continue
             if path.is_symlink() or not path.is_file():
                 continue
-            out.append({
-                "id": "d-" + hashlib.sha256(f"{path}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:24],
-                "location": "kdump", "name": clean(f"{folder.name}/{name}", 64), "size": st.st_size,
-                "time": _iso(dt.datetime.fromtimestamp(st.st_mtime, tz=dt.UTC)),
-            })
+            out.append((_dump_entry(path, st, "kdump", f"{folder.name}/{name}"), path))
     return out
 
 
@@ -464,7 +479,7 @@ def get_crash_details(policy: ComputerPolicy, id: str) -> dict[str, Any]:
     mark_started(target=bounded_target(crash_id))
     kind, _, rest = crash_id.partition("-")
     if kind == "d":
-        raise CrashDenied("That is a dump; its contents are only read by analyze_crash_dump (not yet available).")
+        raise CrashDenied("That is a dump; its contents are only read by analyze_crash_dump.")
     if policy.windows:
         if kind != "w" or not rest.isdigit():
             raise CrashDenied("id must be a crash id from list_system_crashes.")

@@ -24,7 +24,7 @@ enrolled agent connected over websockets.
 | 14 | Filesystem roots, `secret_paths` and the credential-stripped environment unchanged | `test_phase1_acceptance::test_existing_boundaries_hold_with_every_admin_setting_on` (traversal and `.ssh` with every admin setting on); the credential-stripped child environment is covered by the existing command suites, which phase 1 does not change |
 | 15 | CI on Ubuntu and Windows | `.github/workflows`: Ubuntu and Windows, Python 3.11 and 3.13–3.15. Windows-only rules are unit-tested through the `windows` flag, and the real-API tests above run on the Windows jobs |
 
-Milestone 1.7a (crash records) is checked by `tests/test_crash.py`, and its four tools are in `test_phase1_acceptance`'s matrix. Of the addendum's criteria, 1, 3 (for the `logs:read` tools), 5, 9 (ids), 12, 13, 14 and 19 are covered; the rest concern `analyze_crash_dump` (1.7b).
+Milestone 1.7 is checked by `tests/test_crash.py` (records) and `tests/test_dumps.py` (dump analysis), and all five tools are in `test_phase1_acceptance`'s matrix (layers, bypass, opt-in). Addendum criteria: 1–7, 9–16 and 18–20 are covered (6: a marker in the dump never appears in findings or the audit log; 7 and 20: types from headers; 9: unlisted ids, paths, links, hard links and swapped files; 10: the tree ended at the deadline; 11: fixed path, fixed arguments and standard input; 16: local symbols only, `_NT_*` not inherited). 8 is covered as "no network symbol source and no upload path"; 17 does not apply (no symbol servers).
 
 ## Known gaps
 
