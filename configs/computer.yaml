@@ -112,7 +112,7 @@ media:
 # never file contents. Every volume is listed whether or not filesystem.roots can read it.
 hardware:
   discover: true
-  control: false     # true: enable_device / disable_device (Windows only; needs computer:execute)
+  control: false     # true: enable_device / disable_device (Windows; Linux PCI/USB, needs root; needs computer:execute)
 
 # MCP servers this machine runs and offers through the gateway (see "MCP servers on a device" in the README).
 # Only this file can add one; each tool needs `scope` in both the caller's token and this device's grant.

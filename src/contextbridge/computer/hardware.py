@@ -5,7 +5,7 @@ the way Device Manager and Disk Management do, without opening any file: a drive
 here whether or not the file tools may read it. Whether files on it can be read is still
 decided by ``filesystem.roots``; each volume says so in ``readable``.
 
-Device control (``enable_device``, ``disable_device``) is Windows-only, off unless the
+Device control (``enable_device``, ``disable_device``) is Windows and Linux (PCI and USB), off unless the
 policy sets ``hardware.control: true``, and needs the ``computer:execute`` scope, because a
 client that can run commands can already do the same with PowerShell.
 
@@ -1037,6 +1037,107 @@ ConvertTo-Json -Compress -InputObject ([pscustomobject]@{
 """
 
 
+# ------------------------------------------------------------------------------ Linux device control
+
+
+_LINUX_PCI_ID = re.compile(r"^pci/([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7])$")
+_LINUX_USB_ID = re.compile(r"^usb/(\d{1,3}-\d{1,3}(?:\.\d{1,3}){0,6})$")
+# PCI classes never changed: storage, bridges, memory and system controllers, processors, and the
+# ones whose loss stops the machine or its disks.
+_LINUX_PROTECTED_PCI = {0x01: "a storage controller", 0x05: "a memory controller", 0x06: "a bridge",
+                        0x08: "a system peripheral", 0x0B: "a processor"}
+
+
+def _sysfs_write(path: Path, value: str) -> None:
+    """Write one value to a sysfs attribute (the kernel acts on the write)."""
+    try:
+        with open(path, "w", encoding="ascii") as fh:
+            fh.write(value)
+    except PermissionError:
+        raise HardwareError(f"Denied by the operating system: writing {path.name} needs root; the agent does not "
+                            "elevate.") from None
+    except OSError as exc:
+        raise HardwareError(f"the kernel refused the change ({exc.strerror or exc})") from None
+
+
+def _default_route_interfaces() -> set[str]:
+    """Interfaces that carry a default route (IPv4 and IPv6): turning their device off disconnects this computer."""
+    found = set()
+    for line in (_read(PROC / "net" / "route") or "").splitlines()[1:]:
+        fields = line.split()
+        if len(fields) > 2 and fields[1] == "00000000":
+            found.add(fields[0])
+    for line in (_read(PROC / "net" / "ipv6_route") or "").splitlines():
+        fields = line.split()
+        if len(fields) >= 10 and fields[0] == "0" * 32 and fields[1] == "00":
+            found.add(fields[9])
+    return found
+
+
+def _interfaces_under(dev: Path) -> set[str]:
+    names = set()
+    for net in [dev / "net", *dev.glob("*/net")]:
+        if net.is_dir():
+            names.update(p.name for p in net.iterdir())
+    return names
+
+
+def _linux_set_device(instance_id: str, enabled: bool) -> dict[str, Any]:
+    pci, usb = _LINUX_PCI_ID.match(instance_id), _LINUX_USB_ID.match(instance_id)
+    if not pci and not usb:
+        raise HardwareError("on Linux only PCI and USB devices from list_hardware can be enabled or disabled "
+                            "(instance_id pci/<slot> or usb/<port>)")
+    if pci:
+        dev = SYS / "bus" / "pci" / "devices" / pci.group(1)
+        if not dev.is_dir():
+            raise HardwareError(f"no PCI device {pci.group(1)}")
+        try:
+            base = int(_read(dev / "class") or "0", 16) >> 16
+        except ValueError:
+            base = -1
+        if base in _LINUX_PROTECTED_PCI:
+            raise HardwareError(f"refusing to change {_LINUX_PROTECTED_PCI[base]}")
+    else:
+        dev = SYS / "bus" / "usb" / "devices" / usb.group(1)  # type: ignore[union-attr]
+        if not dev.is_dir() or not (dev / "authorized").exists():
+            raise HardwareError(f"no USB device {usb.group(1)}")  # type: ignore[union-attr]
+        if (_read(dev / "bDeviceClass") or "") == "09":
+            raise HardwareError("refusing to change a USB hub: everything connected through it would go too")
+    carrying = _interfaces_under(dev) & _default_route_interfaces()
+    if not enabled and carrying:
+        raise HardwareError(f"refusing to disable the network adapter for {', '.join(sorted(carrying))}: it carries "
+                            "this computer's default route, so the agent would lose its connection")
+
+    def state() -> str:
+        if usb:
+            return "OK" if _read(dev / "authorized") == "1" else "Disabled"
+        return "OK" if _driver(dev) else "Disabled"
+
+    before = state()
+    if usb:
+        _sysfs_write(dev / "authorized", "1" if enabled else "0")
+    elif enabled:
+        if not _driver(dev):
+            _sysfs_write(SYS / "bus" / "pci" / "drivers_probe", pci.group(1))  # type: ignore[union-attr]
+    elif _driver(dev):
+        _sysfs_write(dev / "driver" / "unbind", pci.group(1))  # type: ignore[union-attr]
+    after = state()
+    return {
+        "instance_id": instance_id, "name": _read(dev / "product") if usb else None,
+        "category": "Universal Serial Bus devices" if usb else _PCI_CATEGORIES.get(base, OTHER_DEVICES),
+        "status_before": before, "status": after,
+        "problem": None if (after == "OK") == enabled else "the device did not change state",
+        "enabled": enabled,
+    }
+
+
+def device_control_supported(policy: ComputerPolicy) -> bool:
+    """Windows always; Linux where sysfs is present."""
+    if policy.windows:
+        return True
+    return (SYS / "bus").is_dir()
+
+
 def set_device_enabled(policy: ComputerPolicy, instance_id: str, enabled: bool) -> dict[str, Any]:
     """Enable or disable one device by its exact instance ID (from list_hardware)."""
     if not policy.hardware_control:
@@ -1044,7 +1145,8 @@ def set_device_enabled(policy: ComputerPolicy, instance_id: str, enabled: bool) 
     if not _INSTANCE_ID.match(instance_id or ""):
         raise HardwareError("instance_id must be one exact device instance ID from list_hardware (no wildcards)")
     if not IS_WINDOWS:
-        raise HardwareError("enabling and disabling devices is implemented on Windows only")
+        mark_started()
+        return _linux_set_device(instance_id, enabled)
     mark_started()
     result = _powershell(policy, _WIN_SET_DEVICE, {
         "CB_HW_INSTANCE_ID": instance_id,
