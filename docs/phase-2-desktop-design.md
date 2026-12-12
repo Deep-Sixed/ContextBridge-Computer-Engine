@@ -1,6 +1,6 @@
 # Phase 2 — Desktop interaction (design)
 
-Status: **design for review, revision 3** (Windows capture decided: GDI `BitBlt`; two access levels with separate permissions: chosen applications and the whole desktop). This document sets the design and acceptance criteria only. Implementation, permission changes, agent upgrades and deployment each need separate approval. It expands [`phase-2-desktop-plan.md`](phase-2-desktop-plan.md), whose milestone 1 (`list_windows` under `desktop:observe`) is implemented.
+Status: **design for review, revision 4** (Windows capture decided: GDI `BitBlt`; two access levels with separate permissions; the person at the computer is told it is an AI and must agree before any viewing or control). This document sets the design and acceptance criteria only. Implementation, permission changes, agent upgrades and deployment each need separate approval. It expands [`phase-2-desktop-plan.md`](phase-2-desktop-plan.md), whose milestone 1 (`list_windows` under `desktop:observe`) is implemented.
 
 ## Goal
 
@@ -41,6 +41,9 @@ Phase 1's principles hold unchanged: AND-combined scopes, nothing gained by defa
 6. **One desktop operation at a time, for a bounded time.** A per-device desktop lock serializes calls; no call holds it longer than its deadline.
 7. **No unattended capture.** Nothing is captured except to answer a call: no recording, streaming or background sampling.
 8. **Two levels, separate permissions.** Application-level access is confined to the owner's chosen applications by the device itself, not by the client's good behaviour. Whole-desktop access needs its own scopes in addition to the application-level ones, so a client's grant alone shows which level it has.
+9. **The person at the computer is told it is an AI, and must say yes.** Permissions say what a client *may* be allowed. Before any capture or input actually happens, the person sitting at the computer sees a prompt saying that an AI assistant is asking to view or control the computer, and must click to agree. This mirrors remote-support tools (Quick Assist, TeamViewer), where the technician needs the person's consent. The difference is that the prompt must say plainly that the "technician" is an AI, because the person may not know.
+   - The prompt cannot be turned off by any setting, answered by the AI itself, or skipped when nobody answers.
+   - The agreement covers what was shown (view or control, which applications, how long) and nothing more.
 
 ## Scope model
 
@@ -79,7 +82,10 @@ Every capture and input tool takes a `level` argument, `application` (the defaul
 | Invoke an element's accessibility action (press, toggle, select, set value) | `invoke_element` | same as `click` | same as `click` |
 | Focus, minimize, restore a window | `focus_window` | same as `click` | same as `click` |
 | Lock the screen | `lock_screen` | `desktop:observe` (no level) | — |
+| Ask the person at the computer for access (shows the consent prompt) | `request_desktop_access` | the scopes of the access asked for: `desktop:app_capture` to view; also `desktop:app_act` + `computer:execute` to control | as `application`, plus `desktop:capture` (view) or `desktop:act` (control) |
+| End an access session early | `end_desktop_access` | `desktop:observe` (no level) | — |
 
+- **Every capture and input call also needs an access session** granted by the person at the computer through `request_desktop_access` (see "Consent from the person at the computer"). Scopes are checked first, at the gateway and on the device; the session is checked on the device. A call outside a live session, or beyond what the session covers, is refused with `consent_required`.
 - **Why `lock_screen` needs only `desktop:observe`:** it can only take access away. Locking is never paired with unlocking: no tool unlocks a screen or types into a sign-in prompt.
 - **Why input still needs `computer:execute` at application level:** many applications can run programs (a browser that opens downloads, an office suite with macros, a code editor), so confining input to them narrows where it reaches, not how powerful it can be.
 
@@ -95,7 +101,10 @@ desktop:
   applications:                 # the chosen applications, by full executable path
     - path: C:\Program Files\Microsoft Office\root\Office16\EXCEL.EXE
     - path: C:\Windows\System32\notepad.exe
-  approval: per_session         # act only: off | per_session | per_call (milestone 2.5)
+  consent:                      # the person at the computer agrees before any capture or input; it cannot be turned off
+    prompt_timeout_seconds: 60  # an unanswered prompt is a refusal
+    max_minutes: 60             # the longest session a person can grant (they pick 15, 30 or 60, up to this)
+    confirm_each_action: false  # true: during a control session, each input call also shows what it will do and waits for a click
   sensitive_windows:            # never captured, read or acted on; matched on process name or title
     - process: KeePassXC
     - process: 1Password
@@ -132,7 +141,7 @@ The device enforces application-level confinement itself, on every call, from th
 
   It also watches for foreground changes (`SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` on Windows) and stops the call as soon as focus leaves a chosen application. A stopped call reports `indeterminate` with the number of events sent.
 - **Keys that leave the application** are refused at application level: any combination with the Windows key, `Alt+Tab`, `Alt+Esc`, `Ctrl+Esc` and `Ctrl+Shift+Esc`. `focus_window` at application level accepts only a chosen application's window. There is no tool that starts an application: the person at the computer opens it.
-- **Remaining risk, stated plainly.** Another window can take focus in the instant between the device's check and an input event being delivered, for example a pop-up or a notification. Small batches, the re-check and the foreground watch keep this to at most one batch, but no user-mode check can close the gap entirely. The docs say so, and recommend whole-desktop approval prompts (milestone 2.5) for machines where that matters.
+- **Remaining risk, stated plainly.** Another window can take focus in the instant between the device's check and an input event being delivered, for example a pop-up or a notification. Small batches, the re-check and the foreground watch keep this to at most one batch, but no user-mode check can close the gap entirely. The docs say so, and recommend `consent.confirm_each_action` for machines where that matters.
 
 ## Coordinates and screenshots
 
@@ -186,17 +195,71 @@ Two engine questions need the owner's decision (see Open questions 3 and 4):
 - recommend them over federating a desktop-control server;
 - warn that a federated screenshot tool should map to `desktop:capture`, and an input tool to `computer:execute` at least.
 
-## Human interruption, approval and indicator
+## Consent from the person at the computer
+
+Scopes and host policy decide what a client *may* ask for. The person at the computer decides whether it actually happens, each time. Like a remote-support session (Quick Assist, TeamViewer), access starts with a request that a human at the machine must accept. Unlike those tools, the requester is an AI, and the person may not know it.
+
+**The request.** The client calls `request_desktop_access` with:
+- `mode`: `view` or `control`;
+- `level`: `application` or `desktop`;
+- `minutes`: 15, 30 or 60, no more than `consent.max_minutes`;
+- `reason`: up to 200 characters, plain text.
+
+The call returns `granted` (with an access id and its expiry), `view_only` (the person allowed viewing but not control), `denied`, or `no_one_answered`.
+
+**The prompt.** It opens on the computer's screen, in front of everything, and says:
+
+> **An AI assistant is asking to [see your screen | control your mouse and keyboard].**
+>
+> This is an AI system, not a person, connected through ContextBridge on behalf of **<device owner>**. The client calls itself "**<client name>**".
+>
+> It will be able to: [see only **Excel, Notepad** | see everything on your screen] [and type and click in them | and type and click anywhere], for **15 minutes**.
+>
+> The AI's reason (written by the AI): "<reason>"
+>
+> You can stop it at any time with **Ctrl+Alt+Shift+S** or the Stop button on the banner.
+>
+> [ Deny ] [ Allow viewing only ] [ Allow control ]
+
+- **It always says "AI".** The wording "AI assistant" and "not a person" is fixed. The client's name appears only in quotes, after "calls itself", so a client named "Help Desk Technician" can't pass as a human.
+- **The reason is shown, not trusted.** It is the AI's own text, bounded to 200 characters, stripped of control characters, and labelled as written by the AI.
+- **Only what can be granted is offered.** For a view request, the "control" button is absent. "Deny" is focused by default, and Enter alone does nothing: a deliberate click or Tab-and-Space is needed.
+- **The AI cannot answer its own prompt.** While a prompt is open:
+  - every ContextBridge input tool is refused, and the prompt is a sensitive window, never captured;
+  - the prompt also accepts only physical input: on Windows, a click counts only if `GetCurrentInputMessageSource` reports hardware, not injected input; on Linux X11, events from the XTEST virtual device are ignored.
+- **Nobody there means no.** Each of these is a refusal, never consent:
+  - no answer within `prompt_timeout_seconds`;
+  - a locked session;
+  - the secure desktop showing;
+  - no interactive session at all.
+- **No setting turns it off.** There is no "approval: off". An owner who wants an unattended machine controlled by an AI has to change this design, not a config value.
+
+**The session.** A granted session is bound to:
+- the device;
+- the client (OAuth client or token);
+- the mode and level;
+- the chosen applications at that moment;
+- its expiry.
+
+While it is live:
+- **Banner.** A banner stays on screen naming the AI client, the mode and the time left, with a Stop button, and the stop hotkey works as before.
+- **Ending it.** Stop, the hotkey, locking the screen, signing out, or `end_desktop_access` ends the session at once.
+- **Expiry.** When it expires, the next call needs a new prompt.
+- **Changes need a new prompt.** Any wider ask needs a new prompt: control after view, desktop after application, or more time.
+- **Per-action confirmation.** With `consent.confirm_each_action: true`, each input call in a control session also shows a small "The AI wants to: type 42 characters into Excel — Allow / Stop" confirmation.
+
+**Who answers.** The prompt can't tell who is sitting at the computer, only that someone with physical access clicked. That is the same standard as Quick Assist. The audit log records what can be known:
+- the signed-in user of the session;
+- the decision and the button pressed;
+- the mode, level, applications and duration granted;
+- the client.
+
+## Human interruption and indicator
 
 - **Indicator.** While a capture or input call runs, an always-on-top marker shows on the target monitor. While `act` is enabled it cannot be turned off.
 - **Stop hotkey.** It ends the running desktop call and refuses further desktop calls for a cool-down (default 5 minutes). The refusal names the reason.
-- **Approval** (milestone 2.5), owner-selected, separately for each level:
-  - `off`: host policy alone gates input.
-  - `per_session`: the first input call opens a prompt on the computer, for example "Allow <client> to use Excel for 15 minutes?" at application level, or "Allow <client> to control this computer for 15 minutes?" at desktop level.
-  - `per_call`: each input call shows what it will do and waits for a click.
-
-  An unanswered prompt times out as a refusal, and approval prompts are themselves sensitive windows. When nobody is at the computer, the prompt refuses; ContextBridge never treats silence as consent.
-- **Lock and secure desktop.** Input is refused while the session is locked, the secure desktop (UAC, Ctrl+Alt+Del) is showing, or a ContextBridge approval prompt is open.
+- **Consent** comes first. See "Consent from the person at the computer": every capture and input call needs a live access session the person granted.
+- **Lock and secure desktop.** Input is refused while the session is locked, the secure desktop (UAC, Ctrl+Alt+Del) is showing, or a ContextBridge consent prompt is open. Locking ends any access session.
 
 ## Limits, cancellation and audit
 
@@ -216,14 +279,15 @@ Two engine questions need the owner's decision (see Open questions 3 and 4):
 | | Milestone | Depends on |
 |---|---|---|
 | 2.2 | `get_desktop_session` and `lock_screen`; a read-only readiness report (`contextbridge-doctor desktop`) on each target machine | — |
-| 2.3 | Application-level capture (`desktop:app_capture`): `capture_screen`, `read_screen_text`, `get_ui_elements` confined to the chosen applications; sensitive-window redaction; capture ids | 2.2 |
-| 2.4 | Application-level input (`desktop:app_act`): input tools bound to capture ids and element ids; foreground confinement; indicator; stop hotkey; locked and secure-desktop refusal; desktop lock | 2.3 |
-| 2.5 | Approval prompts; per-session and per-call modes; cross-host acceptance tests | 2.4 |
+| 2.3 | Consent for viewing (`request_desktop_access` with `mode: view`, the AI-disclosure prompt, banner, `end_desktop_access`), then application-level capture (`desktop:app_capture`): `capture_screen`, `read_screen_text`, `get_ui_elements` confined to the chosen applications; sensitive-window redaction; capture ids | 2.2 |
+| 2.4 | Consent for control (`mode: control`), then application-level input (`desktop:app_act`): input tools bound to capture ids and element ids; foreground confinement; indicator; stop hotkey; locked and secure-desktop refusal; desktop lock | 2.3 |
+| 2.5 | Per-action confirmation (`consent.confirm_each_action`); cross-host acceptance tests | 2.4 |
 | 2.6 | Whole-desktop level (`desktop:capture`, `desktop:act`), on top of everything above | 2.5 |
 
 - **One PR per milestone,** each with its own approval, as in phase 1.
 - **2.2 is the safe first step.** It changes nothing on screen except a lock the caller asks for, and its readiness report also answers which Linux path Friday can use.
-- **Whole-desktop access comes last** (2.6), after confinement, interruption and approval are proven at application level.
+- **Consent ships with the first capture.** Nothing can be viewed before the consent prompt exists, so the prompt is part of 2.3, not a later milestone.
+- **Whole-desktop access comes last** (2.6), after confinement, interruption and consent are proven at application level.
 
 ### Milestone 2.2 implementation notes
 
@@ -244,9 +308,9 @@ Implemented for Thanatos (Windows) first; Linux reports its session but cannot l
 4. `act` set higher than `capture` fails to load. So does an `applications` entry that is the desktop shell, a command line or terminal, or in a folder the agent's account can write to.
 5. A sensitive window is blank in every capture (checked by pixel), absent from every text and tree result, and refuses input by element id and by coordinates inside it. No setting removes a built-in entry.
 6. Coordinates are mapped through the capture's scale and origin: a click at image (x, y) on a downscaled multi-monitor capture lands on the right physical pixel. A stale capture id, or one from a moved or closed window, is refused.
-7. Input is refused while the session is locked or the secure desktop is showing, and while an approval prompt is open.
+7. Input is refused while the session is locked or the secure desktop is showing, and while a consent prompt is open.
 8. The stop hotkey ends a running input call within 250 ms and refuses desktop calls for the cool-down.
-9. An unanswered or dismissed approval prompt is a refusal. No path treats a timeout as approval.
+9. An unanswered or dismissed consent prompt is a refusal, as is a prompt on a locked session or with nobody at the computer. No path treats a timeout as consent.
 10. Two concurrent desktop calls to one device are serialized; a call never holds the desktop lock past its deadline.
 11. `type_text` content never appears in either audit log; its length and hash do.
 12. Non-ASCII text typed by `type_text` arrives intact (tested with a non-Latin script).
@@ -256,7 +320,11 @@ Implemented for Thanatos (Windows) first; Linux reports its session but cannot l
 16. Every capture and input tool is denied at `level: desktop` without the desktop scope (`desktop:capture` or `desktop:act`), and at any level without the application-level scope, at the gateway naming the missing scope and again by the device. Every spelling of `level` is normalized; any other value is denied.
 17. An application-level capture shows nothing outside the chosen applications' visible windows (checked by pixel), including a non-chosen window placed over a chosen one. Text and element results come only from the chosen applications.
 18. Application-level input is refused when the foreground window isn't a chosen application, when a click or scroll target lies outside one, and for keys that leave the application. When focus moves to another program during `type_text`, the call stops within one batch and reports `indeterminate` with the count sent.
-19. CI covers the platform-independent rules (scope matrix for both levels, coordinate mapping, redaction and confinement geometry, policy validation) on Ubuntu and Windows. Real capture and input run in a Windows CI job with an interactive desktop where available, and are otherwise listed as manual acceptance steps.
+19. Every capture and input call outside a live access session, or beyond what it covers (control in a view session, the desktop in an application session, after expiry or after Stop), is refused with `consent_required`. A session ends when the screen locks.
+20. The consent prompt always contains the fixed AI disclosure ("an AI assistant", "not a person"). The client's name appears only after "calls itself". The AI's reason is bounded, stripped of control characters and labelled as the AI's. No configuration value removes the prompt or its wording.
+21. Injected input cannot answer the prompt. A click sent by ContextBridge's own input tools (and by `SendInput` from any process, on Windows) is ignored, and ContextBridge input tools are refused while it is open. A physical click works.
+22. Each consent decision is audited with the session's signed-in user, the button pressed, the mode, level, applications and duration, and the client.
+23. CI covers the platform-independent rules (scope matrix for both levels, coordinate mapping, redaction and confinement geometry, consent-session rules, prompt wording, policy validation) on Ubuntu and Windows. Real capture and input run in a Windows CI job with an interactive desktop where available, and are otherwise listed as manual acceptance steps.
 
 ## Out of scope for phase 2
 
@@ -273,6 +341,6 @@ Implemented for Thanatos (Windows) first; Linux reports its session but cannot l
 2. **Input needs `computer:execute` at both levels** (recommended, principle 1), or should application-level input (`desktop:app_act`) be allowed without it when the owner's application list contains no program that can run others? Recommended: keep it, because few everyday applications are truly unable to (browsers, office suites, editors all can).
 3. **Windows UI Automation:** `comtypes` as an optional extra (recommended: pure Python, maintained), a bundled .NET helper, or coordinates and OCR only at first?
 4. **Linux engine:** bundle computer-use-linux behind ContextBridge's typed tools (recommended in its review for Wayland and compositor coverage), or native Python and X11 only at first? Milestone 2.2's readiness report on Friday should come first either way.
-5. **Default approval mode for input:** `per_session` (recommended), `per_call`, or `off`?
+5. **Decided (revision 4):** consent from the person at the computer is always required for viewing and control, with a fixed AI disclosure; there is no `off`. Remaining choice: should `confirm_each_action` default to on for control sessions at the whole-desktop level (recommended), and off at application level?
 6. **Programs that can't be listed at application level:** the built-in refusal list (desktop shell, command lines, terminals, system consoles) is recommended. Should browsers be on it too, since they can download and open files, or left to the owner with a warning (recommended)?
 7. **First target machine:** Thanatos (Windows; the agent already runs in the interactive session at logon), Friday (Linux; session type unknown), or both together?
