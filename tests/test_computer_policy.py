@@ -280,15 +280,19 @@ def test_allowlist_warns_about_programs_that_print_other_processes_environments(
                                                                            "python3": "runs other programs",
                                                                            "env": "runs other programs",
                                                                            "git": "runs other programs"}),
+        (["claude", "/usr/local/bin/codex", "uptime"], False, {"claude": "runs other programs",
+                                                               "codex": "runs other programs"}),
         (["sudo", "doas", "whoami"], False, {"sudo": "another user", "doas": "another user"}),
         (["mkfs.ext4", "dd", "crontab", "df"], False, {"mkfs.ext4": "changes the machine", "dd": "changes the machine",
                                                        "crontab": "changes the machine"}),
-        (["PowerShell.exe", "RUNAS", "reg.exe", "schtasks", "ipconfig"], True, {"powershell": "runs other programs",
-                                                                                 "runas": "another user",
-                                                                                 "reg": "changes the machine",
-                                                                                 "schtasks": "changes the machine"}),
+        (
+            ["PowerShell.exe", "RUNAS", "reg.exe", "schtasks", "ipconfig", "Claude.exe"],
+            True,
+            {"powershell": "runs other programs", "claude": "runs other programs", "runas": "another user",
+             "reg": "changes the machine", "schtasks": "changes the machine"},
+        ),
     ],
-    ids=["programs that run others", "another user", "machine changes", "windows names"],
+    ids=["programs that run others", "coding agents", "another user", "machine changes", "windows names"],
 )
 def test_allowlist_warns_about_programs_that_reach_past_it(workspace, allow, windows, flagged):
     """Allowlist mode limits which programs start, not what they do: these reach past it."""
