@@ -340,3 +340,140 @@ def test_powershell_timeout(policy, monkeypatch):
     from contextbridge.remote.hub import AgentHub
 
     assert hardware.POWERSHELL_TIMEOUT_SECONDS < inspect.signature(AgentHub).parameters["call_timeout_seconds"].default
+
+
+# ------------------------------------------------------------ drivers, memory and GPUs
+
+SERIAL = "SN-SECRET-12345"
+
+
+def smbios_17(*, size_mb=16384, mem_type=0x22, form=0x09, speed=4800, configured=4400, strings=None) -> bytes:
+    """A synthetic SMBIOS type 17 structure (length 0x28) with its string table."""
+    body = bytearray(0x28)
+    body[0], body[1] = 17, 0x28
+    body[0x0C:0x0E] = (size_mb if size_mb < 0x7FFF else 0x7FFF).to_bytes(2, "little")
+    body[0x0E] = form
+    body[0x10], body[0x11] = 1, 2  # device locator, bank locator
+    body[0x12] = mem_type
+    body[0x15:0x17] = speed.to_bytes(2, "little")
+    body[0x17], body[0x18], body[0x1A] = 3, 4, 5  # manufacturer, serial number, part number
+    if size_mb >= 0x7FFF:
+        body[0x1C:0x20] = size_mb.to_bytes(4, "little")
+    body[0x20:0x22] = configured.to_bytes(2, "little")
+    table = strings or ["DIMM_A1", "BANK 0", "Samsung", SERIAL, "M425R2GA3BB0-CQKOD"]
+    return bytes(body) + b"\0".join(s.encode() for s in table) + b"\0\0"
+
+
+def test_smbios_memory_devices_are_parsed_without_serial_numbers():
+    module = hardware.parse_smbios_memory_device(smbios_17())
+    assert module == {"slot": "DIMM_A1", "bank": "BANK 0", "size_bytes": 16 * 1024 ** 3, "type": "DDR5",
+                      "form_factor": "DIMM", "speed_mts": 4800, "configured_speed_mts": 4400,
+                      "manufacturer": "Samsung", "part_number": "M425R2GA3BB0-CQKOD"}
+    assert SERIAL not in json.dumps(module)
+    big = hardware.parse_smbios_memory_device(smbios_17(size_mb=65536, mem_type=0x1A, form=0x0D))
+    assert big["size_bytes"] == 64 * 1024 ** 3 and big["type"] == "DDR4" and big["form_factor"] == "SODIMM"
+    assert hardware.parse_smbios_memory_device(smbios_17(size_mb=0))["size_bytes"] is None  # an empty slot
+    assert hardware.parse_smbios_memory_device(b"\x10\x04") is None
+    odd = bytearray(smbios_17())
+    odd[0x17] = 99  # a string index past the table
+    assert hardware.parse_smbios_memory_device(bytes(odd))["manufacturer"] is None
+
+
+@pytest.mark.skipif(os.name == "nt", reason="builds a fake sysfs")
+def test_linux_memory_from_dmi_edac_or_meminfo(policy, on_linux, monkeypatch, tmp_path):
+    sys_root, proc = tmp_path / "sys", tmp_path / "proc"
+    proc.mkdir()
+    (proc / "meminfo").write_text("MemTotal:       32768000 kB\nMemFree: 1 kB\n")
+    monkeypatch.setattr(hardware, "SYS", sys_root)
+    monkeypatch.setattr(hardware, "PROC", proc)
+    bare = hardware.list_memory(policy)
+    assert bare["total_bytes"] == 32768000 * 1024 and bare["modules"] == [] and "root" in bare["note"]
+    dimm = sys_root / "devices" / "system" / "edac" / "mc" / "mc0" / "dimm0"
+    dimm.mkdir(parents=True)
+    (dimm / "size").write_text("16384\n")
+    (dimm / "dimm_label").write_text("CPU_SrcID#0_Channel#0_DIMM#0\n")
+    (dimm / "dimm_mem_type").write_text("Unbuffered-DDR4\n")
+    edac = hardware.list_memory(policy)
+    assert edac["source"] == "edac" and edac["modules"][0]["size_bytes"] == 16 * 1024 ** 3
+    for i, raw in enumerate((smbios_17(), smbios_17(size_mb=0))):
+        entry = sys_root / "firmware" / "dmi" / "entries" / f"17-{i}"
+        entry.mkdir(parents=True)
+        (entry / "raw").write_bytes(raw)
+    dmi = hardware.list_memory(policy)
+    assert dmi["source"] == "smbios" and dmi["slots"] == 2 and len(dmi["modules"]) == 1
+    assert SERIAL not in json.dumps(dmi)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="builds a fake sysfs")
+def test_linux_drivers_are_loaded_modules_with_signing_and_taints(policy, on_linux, monkeypatch, tmp_path):
+    sys_root, proc = tmp_path / "sys", tmp_path / "proc"
+    (proc / "sys" / "kernel").mkdir(parents=True)
+    (proc / "modules").write_text(
+        "nvidia 56827904 1 nvidia_modeset, Live 0x0000000000000000 (POE)\n"
+        "e1000e 352256 0 - Live 0x0000000000000000\n"
+        "snd_hda_intel 61440 3 - Live 0x0000000000000000\n"
+    )
+    (proc / "sys" / "kernel" / "tainted").write_text(str((1 << 0) | (1 << 12) | (1 << 13)))
+    for name, taint, version in (("nvidia", "POE", "550.54"), ("e1000e", "", "3.2.6-k"), ("snd_hda_intel", "", None)):
+        module = sys_root / "module" / name
+        module.mkdir(parents=True)
+        (module / "taint").write_text(taint + "\n")
+        if version:
+            (module / "version").write_text(version + "\n")
+    monkeypatch.setattr(hardware, "SYS", sys_root)
+    monkeypatch.setattr(hardware, "PROC", proc)
+    report = hardware.list_drivers(policy)
+    by = {d["module"]: d for d in report["drivers"]}
+    assert by["nvidia"] == {"module": "nvidia", "version": "550.54", "size_bytes": 56827904,
+                            "used_by": ["nvidia_modeset"], "state": "live", "signed": False,
+                            "out_of_tree": True, "proprietary": True}
+    assert by["e1000e"]["signed"] is True and by["e1000e"]["used_by"] == []
+    assert report["kernel_taints"] == ["proprietary_module", "out_of_tree_module", "unsigned_module"]
+    assert report["unsigned_or_third_party"] == 1
+    assert [d["module"] for d in hardware.list_drivers(policy, problems_only=True)["drivers"]] == ["nvidia"]
+    assert [d["module"] for d in hardware.list_drivers(policy, filter="E1000")["drivers"]] == ["e1000e"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="sysfs names contain ':' and the fixture needs symlinks")
+def test_linux_gpus_from_sysfs(policy, on_linux, monkeypatch, tmp_path):
+    _sysfs(tmp_path / "sys")
+    sys_root = tmp_path / "sys"
+    monkeypatch.setattr(hardware, "SYS", sys_root)
+    monkeypatch.setattr(hardware, "_lspci_names", lambda: {"0000:01:00.0": ("NVIDIA Corporation", "GP107 [GeForce GTX 1050 Ti]")})
+    gpus = hardware.list_gpus(policy)["gpus"]
+    assert [g["name"] for g in gpus] == ["GP107 [GeForce GTX 1050 Ti]"]
+    assert gpus[0]["vendor"] == "NVIDIA Corporation" and gpus[0]["problem"] == "no driver bound"
+
+
+def test_windows_drivers_memory_and_gpus(policy, on_windows, monkeypatch):
+    fake_powershell(monkeypatch, [
+        {"device": "Intel(R) Ethernet", "class": "Net", "version": "12.19.2.45", "date": "2024-03-01",
+         "provider": "Intel", "signed": True, "signer": "Microsoft Windows Hardware Compatibility Publisher",
+         "inf": "oem12.inf"},
+        {"device": "Old Gadget", "class": "", "version": "1.0", "date": None, "provider": "Acme", "signed": False,
+         "signer": "", "inf": "oem3.inf"},
+    ])
+    drivers = hardware.list_drivers(policy)
+    assert drivers["drivers"][0]["category"] == "Network adapters" and drivers["unsigned_or_third_party"] == 1
+    assert "kernel_taints" not in drivers
+    assert [d["device"] for d in hardware.list_drivers(policy, problems_only=True)["drivers"]] == ["Old Gadget"]
+    fake_powershell(monkeypatch, {"total_bytes": 34359738368, "slots": 4, "max_bytes": 137438953472, "modules": [
+        {"slot": "DIMM 1", "bank": "BANK 0", "size_bytes": 17179869184, "speed_mts": 5600, "configured_speed_mts": 4800,
+         "type_code": 34, "form_factor_code": 8, "manufacturer": "Kingston ", "part_number": "KF556C40-16 "}]})
+    memory = hardware.list_memory(policy)
+    assert memory["modules"][0]["type"] == "DDR5" and memory["modules"][0]["manufacturer"] == "Kingston"
+    assert memory["slots"] == 4 and memory["total_bytes"] == 34359738368
+    fake_powershell(monkeypatch, {"name": "NVIDIA GeForce RTX 4070", "vendor": "NVIDIA", "driver_version": "32.0.15.6094",
+                                  "driver_date": "2024-09-01", "memory_bytes": 4293918720, "status": "OK", "problem": 0,
+                                  "width": 2560, "height": 1440, "refresh_hz": 144, "instance_id": "PCI\\VEN_10DE"})
+    gpu = hardware.list_gpus(policy)["gpus"][0]
+    assert gpu["resolution"] == "2560x1440" and gpu["memory_at_least"] is True and gpu["problem"] is None
+
+
+def test_new_discovery_follows_hardware_discover(make_policy, policy):
+    assert {"list_drivers", "list_memory", "list_gpus"} <= HARDWARE_READ_TOOLS <= available_tools(policy)
+    off = make_policy(hardware={"discover": False})
+    assert not {"list_drivers", "list_memory", "list_gpus"} & available_tools(off)
+    for fn in (hardware.list_drivers, hardware.list_memory, hardware.list_gpus):
+        with pytest.raises(PolicyViolation, match="hardware.discover"):
+            fn(off)

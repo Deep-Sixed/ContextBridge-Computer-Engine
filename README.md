@@ -198,6 +198,10 @@ Seeing what a machine has is separate from reading its files. These tools report
 - **`list_volumes`** lists mounted volumes with label, file system, size, free space and health. `readable` says whether the file tools may read anything on a volume and `readable_roots` names the allowed folders there.
 - **`get_system_info`** now lists every mounted volume under `disks`, each with `readable`, instead of only the volumes that hold a readable root.
 
+- **`list_drivers`** lists device drivers. Windows: each installed driver's device, Device Manager category, version, date, provider, and whether it is signed and by whom (`Win32_PnPSignedDriver`). Linux: each loaded kernel module's version, size, users, and whether it is signed, out-of-tree or proprietary (from its taint), plus the kernel's taint flags. `problems_only` keeps unsigned or third-party drivers; `filter` matches device, module or provider.
+- **`list_memory`** lists installed memory: total, slots, and each module's slot, bank, size, type (DDR4, DDR5...), form factor, speed, manufacturer and part number, from SMBIOS (`Win32_PhysicalMemory` on Windows; `/sys/firmware/dmi` on Linux, which only root can read on most systems, else EDAC, else the total alone, with a note saying so).
+- **`list_gpus`** lists graphics adapters: name, vendor, driver and its version, memory, current resolution (Windows) or connected displays (Linux), and any problem such as no driver bound. Windows reports adapter memory as a 32-bit value; `memory_at_least: true` marks a 4 GB or larger card read as 4 GB.
+
 These need `computer:read` and are on by default; `hardware.discover: false` removes them. Serial numbers are not reported.
 
 **Device control** is off by default. With `hardware.control: true` on a Windows device, **`enable_device`** and **`disable_device`** change one device, named by the exact `instance_id` from `list_hardware` (wildcards are refused), and return its status before and after. They take the `computer:execute` scope because a client that can run commands can already do this with PowerShell; the tools add a structured, audited way to do it, not a new power. Processors, system devices and volumes are refused. Disabling the network adapter the agent connects through takes the device offline. Changing a device needs administrator rights, so the agent must run elevated. The instance ID reaches PowerShell through an environment variable, never as script text.
@@ -760,7 +764,7 @@ Do not forward ports 8791, 8792, or 8794 to the internet. Publish 8793 only thro
 6. ~~Failover acceptance test (drill + jailed CI test)~~
 7. ~~Native delete (trash with restore) and document tools (PDF, Word, Excel)~~
 8. ~~MCP federation, phase 1: MCP servers a device runs, offered through the gateway with a `device` argument~~
-9. Hardware and system discovery: ~~devices, disks, partitions and volumes (`list_hardware`, `list_disks`, `list_volumes`), Windows device enable/disable~~; next: drivers, memory modules, GPUs, services, hardware health (SMART), Linux device control
+9. Hardware and system discovery: ~~devices, disks, partitions and volumes (`list_hardware`, `list_disks`, `list_volumes`), Windows device enable/disable, drivers, memory modules and GPUs (`list_drivers`, `list_memory`, `list_gpus`), services (phase 1)~~; next: hardware health (SMART), Linux device control
 
 ## Documentation
 

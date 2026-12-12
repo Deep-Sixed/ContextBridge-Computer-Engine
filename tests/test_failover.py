@@ -441,6 +441,9 @@ async def exercise_tools(client, device: str, used: dict[str, set[str]]) -> None
     # hardware discovery: works without any file or command permission
     assert "categories" in await call("list_hardware")
     assert "volumes" in await call("list_volumes")
+    assert "drivers" in await call("list_drivers")
+    assert "modules" in await call("list_memory")
+    assert "gpus" in await call("list_gpus")
     # list_devices
     devices = (await client.call_tool("list_devices", {})).structured_content["devices"]
     seen.add("list_devices")
