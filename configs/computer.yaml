@@ -125,6 +125,17 @@ hardware:
   discover: true
   control: false     # true: enable_device / disable_device (Windows; Linux PCI/USB, needs root; needs computer:execute)
 
+# Wake-on-LAN (see "Wake-on-LAN" in the README). relay: true lets this computer ("local") send wake packets.
+# targets: the enrolled computers wake_device may wake, each with its wired adapter's MAC address, its subnet's
+# broadcast address, and the devices on its LAN that may send the packet (each with wake.relay: true).
+wake:
+  relay: false
+  # targets:
+  #   friday:
+  #     mac: e0:3f:49:7a:ad:e6
+  #     broadcast: 10.0.0.255
+  #     relays: [thanatos, p70]
+
 # MCP servers this machine runs and offers through the gateway (see "MCP servers on a device" in the README).
 # Only this file can add one; each tool needs `scope` in both the caller's token and this device's grant.
 # mcp_servers:

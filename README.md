@@ -120,6 +120,7 @@ The computer route serves files, search, commands, processes, and documents on t
 | `media_inventory` | `media.discover: true` |
 | `list_hardware`, `list_disks`, `list_volumes` | `hardware.discover` is not `false` (on by default; read-only) |
 | `enable_device`, `disable_device` | `hardware.control: true`, on Windows or Linux (see [Hardware and storage discovery](#hardware-and-storage-discovery)) |
+| `wake_device` | Gateway tool: wakes an offline computer listed under `wake.targets` in the gateway's config, through a relay device on its network that set `wake.relay: true` (see [Wake-on-LAN](#wake-on-lan)) |
 | `list_devices` | always |
 
 ### Running it
@@ -243,6 +244,36 @@ These need `computer:read` and are on by default; `hardware.discover: false` rem
 **Device control** is off by default. With `hardware.control: true` on a Windows device, **`enable_device`** and **`disable_device`** change one device, named by the exact `instance_id` from `list_hardware` (wildcards are refused), and return its status before and after. They take the `computer:execute` scope because a client that can run commands can already do this with PowerShell; the tools add a structured, audited way to do it, not a new power. Processors, system devices and volumes are refused. Disabling the network adapter the agent connects through takes the device offline. Changing a device needs administrator rights, so the agent must run elevated. The instance ID reaches PowerShell through an environment variable, never as script text.
 
 **On Linux**, the same tools change a PCI device (`pci/<slot>`, by detaching its driver and, to enable it, asking the kernel to bind one again through `drivers_probe`) or a USB device (`usb/<port>`, through its `authorized` flag). Storage, memory and system controllers, bridges, processors, USB hubs, and any network adapter carrying the default route (it would cut the agent off) are refused, as are disks, network interfaces and processors listed by other means. The sysfs writes need root; the agent does not elevate, so otherwise the result is "Denied by the operating system". Nothing is run: the agent writes the one value to the one sysfs file.
+
+### Wake-on-LAN
+
+A computer that is asleep or powered off runs no agent, so the gateway cannot reach it. **`wake_device`** wakes it with Wake-on-LAN: the gateway asks another device on the same network, a *relay*, to broadcast the magic packet for it. It returns `state`: `already_online` (nothing was sent), `sent`, or `online` when the computer's agent connected within `wait_seconds` (at most 120), with which relays sent the packet. `list_devices` marks each computer that can be woken with `wakeable: true`.
+
+It is off until two owners opt in. The gateway's config names each computer that may be woken, its adapter's MAC address, the broadcast address to send to, and the devices allowed to relay for it, in order:
+
+```yaml
+# computer.yaml (the gateway)
+wake:
+  targets:
+    friday:
+      mac: e0:3f:49:7a:ad:e6     # the wired adapter of the computer to wake
+      broadcast: 10.0.0.255      # its subnet's broadcast address (default 255.255.255.255)
+      port: 9                    # 7 or 9 (default 9)
+      relays: [thanatos, p70]    # devices on the same LAN; "local" is the gateway's own computer
+```
+
+Each relay opts in in its own `agent.yaml` with `wake: {relay: true}`, which adds the `send_wake_packet` tool. That tool is never offered to MCP clients: only the gateway calls it, with a target's configured values, and the relay checks them itself (an adapter's MAC address, `255.255.255.255` or an address on a private network, port 7 or 9, at most 5 packets), so a gateway cannot use it to send anything else. The packet is built in Python and sent from a UDP socket; nothing is run. A relay needs an agent with this change.
+
+**Who may wake what.** A caller needs `computer:execute` on the computer being woken, the scope that already lets it shut that computer down or restart it, and that computer's registry record must hold it too. The caller names only the device; the address and relays always come from the gateway's config, and an unauthorized caller is not told whether a device is set up. The relay call is made on the gateway's authority, because the gateway's owner and the relay's owner both chose that relay; it still needs `computer:execute` in the relay's registry record and in its own scope ceiling. Each target can be sent at most 6 wake requests per 10 minutes. The gateway audits `wake_device` under the caller, and each relay call as `client: "gateway"` with `on_behalf_of` (the caller) and `target`; the relay's own log records the MAC address and address it sent to.
+
+**Before relying on it**, enable Wake-on-LAN on the computer to be woken, and test it once while you can still reach the machine:
+
+- **Firmware:** turn on "Wake on LAN" or "Power on by PCI-E" in the BIOS/UEFI setup, and turn off deep-sleep or ErP modes that cut power to the network adapter.
+- **Linux:** `sudo ethtool <adapter>` shows `Wake-on: g` when it is armed; `d` means disabled. `sudo ethtool -s <adapter> wol g` arms it until the next restart. Make it persistent with NetworkManager (`nmcli connection modify <connection> 802-3-ethernet.wake-on-lan magic`) or netplan (`wakeonlan: true`).
+- **Windows:** in Device Manager, the adapter's Advanced tab ("Wake on Magic Packet": Enabled) and Power Management tab ("Only allow a magic packet to wake the computer"), and turn off Fast Startup.
+- **Network:** use the wired adapter's MAC address; most Wi-Fi adapters cannot be woken. The packet is a LAN broadcast: it does not cross routers or VPN overlays such as Tailscale, so each relay must be on the target's network, and a subnet broadcast address (`10.0.0.255`) is more reliable than `255.255.255.255` on a relay with several adapters.
+
+Wake-on-LAN wakes a computer from sleep, hibernation or soft-off. It cannot recover one that has frozen, crashed without restarting, or lost power; those need someone at the machine, a hardware watchdog, or a remote power switch.
 
 ### Services
 

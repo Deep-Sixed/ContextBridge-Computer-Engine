@@ -415,6 +415,8 @@ class ComputerPolicy:
     direct_enabled: bool = False
     direct_networks: tuple[Any, ...] = ()
     direct_tailscale: bool = False
+    # wake.relay: send Wake-on-LAN packets for the gateway's wake_device (wake.py); off unless the device opts in.
+    wake_relay: bool = False
     private_roots: frozenset[Path] = frozenset()  # internal state trees, inaccessible through file tools
 
     # ------------------------------------------------------------------ paths
@@ -630,6 +632,7 @@ class ComputerPolicy:
             "media_discover": self.media_discover,
             "hardware_discover": self.hardware_discover,
             "hardware_control": self.hardware_control,
+            "wake_relay": self.wake_relay,
             "services": {
                 "read": self.services.read,
                 "control": list(self.services.control),
@@ -917,8 +920,9 @@ def load_policy(
     hardware_cfg = cfg.get("hardware") or {}
     admin_cfg = cfg.get("admin") or {}
     direct_cfg = cfg.get("direct_transfers") or {}
-    if not all(isinstance(s, dict) for s in (fs, cmds, procs, desktop_cfg, media_cfg, hardware_cfg, admin_cfg, direct_cfg)):
-        raise PolicyError("filesystem, commands, processes, admin, and direct_transfers must be mappings")
+    wake_cfg = cfg.get("wake") or {}
+    if not all(isinstance(s, dict) for s in (fs, cmds, procs, desktop_cfg, media_cfg, hardware_cfg, admin_cfg, direct_cfg, wake_cfg)):
+        raise PolicyError("filesystem, commands, processes, admin, direct_transfers, and wake must be mappings")
     services = _load_services(admin_cfg, windows)
     desktop_policy = _load_desktop(desktop_cfg, windows)
     logs = _load_logs(admin_cfg)
@@ -1036,5 +1040,6 @@ def load_policy(
         direct_enabled=direct_enabled,
         direct_networks=direct_networks,
         direct_tailscale=direct_tailscale,
+        wake_relay=wake_cfg.get("relay", False) is True,
     )
     return policy
