@@ -280,15 +280,19 @@ def test_allowlist_warns_about_programs_that_print_other_processes_environments(
                                                                            "python3": "runs other programs",
                                                                            "env": "runs other programs",
                                                                            "git": "runs other programs"}),
-        (["claude", "/usr/local/bin/codex", "uptime"], False, {"claude": "runs other programs",
-                                                               "codex": "runs other programs"}),
+        (["claude", "/usr/local/bin/codex", "uptime"], False,
+         {"claude": "is a coding agent whose caller chooses its tools and permission mode on the command line"
+                    " (for example `claude --dangerously-skip-permissions`)",
+          "codex": "is a coding agent whose caller chooses its tools and permission mode on the command line"
+                   " (for example `codex --dangerously-bypass-approvals-and-sandbox`)"}),
         (["sudo", "doas", "whoami"], False, {"sudo": "another user", "doas": "another user"}),
         (["mkfs.ext4", "dd", "crontab", "df"], False, {"mkfs.ext4": "changes the machine", "dd": "changes the machine",
                                                        "crontab": "changes the machine"}),
         (
             ["PowerShell.exe", "RUNAS", "reg.exe", "schtasks", "ipconfig", "Claude.exe"],
             True,
-            {"powershell": "runs other programs", "claude": "runs other programs", "runas": "another user",
+            {"powershell": "runs other programs", "claude": "is a coding agent whose caller chooses its tools and permission mode on the command line"
+                       " (for example `claude --dangerously-skip-permissions`)", "runas": "another user",
              "reg": "changes the machine", "schtasks": "changes the machine"},
         ),
     ],
