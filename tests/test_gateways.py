@@ -550,3 +550,15 @@ def test_discovery_fetch_bounds_size_and_time():
 
     result = asyncio.run(fetch_discovery(OMNI, ALLOWED, resolve=slow, timeout=0.05))
     assert not result.ok and "no answer within" in result.detail
+
+
+def test_a_grant_replaced_on_reconnect_reads_as_superseded(store):
+    """Forward compatible with PR #91, which marks a grant a reconnect replaced with ``replaced``."""
+    gid, _, _ = approve(store, hosted("chatgpt", client_id="a"))
+    with store.update() as state:
+        state["grants"][gid]["revoked_at"] = time.time()
+        state["grants"][gid]["replaced"] = True
+    (gw,) = federate(store.clients(), ALLOWED).gateways
+    assert gw.members[0].grants[0].status == SUPERSEDED
+    touch(store)
+    assert store.get_client("a")["ended_grants"][0]["reason"] == "superseded"

@@ -220,7 +220,7 @@ def _grant_views(client: dict[str, Any], now: float) -> list[GrantView]:
         expired = grant.get("refresh_expires_at", 0) <= now
         if revoked is None and not expired:
             status = ACTIVE
-        elif grant.get("superseded_by"):
+        elif grant.get("superseded_by") or grant.get("replaced"):
             status = SUPERSEDED
         elif revoked is not None:
             status = REVOKED

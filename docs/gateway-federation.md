@@ -202,4 +202,49 @@ Protections (`gateways.fetch_discovery`):
 5. Whether legacy matching should be pinned to a configured gateway origin (for example a new
    `remote.gateway_origins` setting), so that a legacy-shaped registration on another host stays with direct
    connections. Not done, to keep 7b free of new configuration.
-6. Whether other gateways than OmniLink (another `software_id`) should be recognised; today only `omnilink-acp`.
+6. Draft PR #91: which merges first, and whether to adopt the proposal above (7b's classification first, #91's
+   connection panels and "Revoke idle connections" only within direct access, and the principal as the
+   connection name for gateway delegations).
+7. Whether other gateways than OmniLink (another `software_id`) should be recognised; today only `omnilink-acp`.
+
+## Relationship to draft PR #91
+
+Draft PR #91 ("One panel per assistant account; reconnecting replaces its old access", branch
+`claude/dashboard-group-assistants`, last updated 2026-11-19, based on an older `main`) also touches client
+grouping and replacing old access. 7b is **independent of it in design and compatible in behaviour, but the two
+conflict textually**. 7b does not build on #91 and does not change or close it.
+
+What #91 does: the consent page asks the owner to name the *connection* an approval is for; when the new token
+is issued, every other active grant of the same **assistant** with the same connection name is revoked at once
+(`replaced: true`). An assistant is identified by `assistant_key` = (lower-cased `client_name`, redirect hosts).
+The Endpoints page then shows one panel per named connection.
+
+Interactions checked:
+
+- **OmniLink principals are not merged.** Each principal registers its own `client_name`
+  (`OmniLink for chatgpt`, `OmniLink for claude`, ...), so they have different `assistant_key`s even though they
+  share one redirect origin. #91 never replaces one principal's grant when another principal is approved.
+- **#91 and OmniLink's re-link never revoke the new grant.** On re-link OmniLink registers a new client (same name,
+  same host, so the same assistant for #91), the owner approves it, and then OmniLink revokes the old grant
+  with RFC 7009 using the *old* refresh token. If the owner picked the existing connection on the consent page,
+  #91 has already revoked the old grant; OmniLink's `/revoke` then finds nothing (`find_refresh` and
+  `find_access` skip revoked grants) and is a no-op. If the owner named a new connection, #91 leaves the old
+  grant and OmniLink's `/revoke` ends it. Either way the revocation is keyed by the old token, so it can only ever
+  reach the old grant.
+- **Legacy and 7a registrations of one principal** share an `assistant_key` (same name and host), so with #91 a
+  re-link replaces the legacy grant at consent time, which is the intended outcome.
+- **Statuses.** 7b reads #91's `replaced` flag as *superseded*, both live and in ended-grant records.
+
+Where they conflict:
+
+1. **Textual conflicts** in `store.create_grant`, `dashboard._grants` / `_endpoints_page`, and (for #91 only)
+   the consent form. Whichever merges second has to be rebased.
+2. **Two groupings on one page.** #91 groups the whole access list by named connection; 7b first separates
+   gateway delegations from direct connections. Proposal: apply 7b's classification first, and #91's
+   per-connection panels only inside **Direct assistant access**. Gateway delegations stay one entry per
+   principal and registration, because the gateway already names the principal.
+3. **"Revoke idle connections"** in #91 must be limited to the direct section, so it cannot reach a gateway's
+   grants. This is the same mix-up as the 2026-12-12 incident.
+4. **The consent question.** #91 asks the owner to pick a connection for every approval of an assistant that
+   already has one. For a gateway delegation (classified `GATEWAY` by 7b's rule) the principal is the natural
+   connection name, so the page could preselect it. Either way the owner still approves.

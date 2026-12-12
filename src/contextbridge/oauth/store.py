@@ -216,7 +216,7 @@ class OAuthStore:
         """
         if client is None:
             return
-        if grant.get("superseded_by"):
+        if grant.get("superseded_by") or grant.get("replaced"):  # "replaced": a reconnect replaced it (PR #91)
             reason = "superseded"
         elif grant["revoked_at"] is not None:
             reason = "revoked"
