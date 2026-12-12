@@ -177,6 +177,26 @@ def test_windows_lock_state():
     assert windows_lock_state(1, (6, 1)) is None
 
 
+def _info_ex(*dwords):
+    return b"".join(int(v).to_bytes(4, "little", signed=True) for v in dwords) + bytes(212)
+
+
+def test_session_flags_follow_the_aligned_layout():
+    # Bytes read from Thanatos (Windows 10 19044), unlocked console session 1: Level, padding, SessionId,
+    # SessionState (0 = active), SessionFlags (1 = unlocked). Reading offset 12 took the state for the flags
+    # and reported every active session as locked.
+    unlocked = _info_ex(1, 0, 1, 0, 1, 7274563)
+    assert desktop.session_flags(unlocked, 1) == 1
+    assert windows_lock_state(desktop.session_flags(unlocked, 1), (10, 0)) is False
+    locked = _info_ex(1, 0, 1, 0, 0)
+    assert windows_lock_state(desktop.session_flags(locked, 1), (10, 0)) is True
+    # Another session's answer, another level, or a short buffer gives no answer rather than a guess.
+    assert desktop.session_flags(unlocked, 2) is None
+    assert desktop.session_flags(_info_ex(2, 0, 1, 0, 1), 1) is None
+    assert desktop.session_flags(unlocked[:16], 1) is None
+    assert desktop.session_flags(None, 1) is None
+
+
 def test_windows_lock_calls_lock_workstation_once(monkeypatch):
     calls = []
     monkeypatch.setattr(desktop, "_windows_session", lambda: _windows())
