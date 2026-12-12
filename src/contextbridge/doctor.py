@@ -7,6 +7,7 @@ still helps when the agent is offline, which is when it is needed most:
     contextbridge-doctor --config agent.yaml   # or name the config
     contextbridge-doctor --json                # machine-readable, for health reports
     contextbridge-doctor --offline             # skip the network checks
+    contextbridge-doctor desktop               # could desktop tools work here? (run it in the desktop session)
 
 It checks, in order: this Python and package; the startup definition (Windows scheduled task or systemd unit)
 and the config it starts the agent with; the config itself; the enrollment identity; whether an agent is
@@ -497,6 +498,132 @@ class Doctor:
         return {0: OK, 1: WARN, 2: FAIL}[worst]
 
 
+# ------------------------------------------------------------------------------------------ desktop readiness
+
+_DESKTOP_BACKENDS = ("capture", "input", "ocr", "accessibility", "lock", "windows")
+
+
+def desktop_startup_findings(startups: list[Startup]) -> list[Finding]:
+    """Whether the way this machine starts the agent puts it in the signed-in user's desktop session."""
+    out = []
+    for startup in startups:
+        d, name = startup.details, startup.name
+        if startup.kind == "windows-task":
+            logon = d.get("logon") or "?"
+            kinds = [t.get("kind", "") for t in d.get("triggers") or [] if t.get("enabled", True)]
+            if logon != "Interactive":
+                out.append(Finding("startup", FAIL, f"task '{name}' runs the agent with logon type {logon}, so it runs in "
+                                   "session 0, which has no desktop",
+                                   "re-run scripts/install-agent.ps1 -AtLogOn, which runs the agent in the user's session at sign-in"))
+            elif "MSFT_TaskLogonTrigger" not in kinds:
+                out.append(Finding("startup", WARN, f"task '{name}' has no sign-in trigger, so the agent may not be in the desktop session",
+                                   "re-run scripts/install-agent.ps1 -AtLogOn"))
+            else:
+                out.append(Finding("startup", OK, f"task '{name}' starts the agent at sign-in in the user's session"))
+        elif startup.kind == "systemd-system":
+            out.append(Finding("startup", FAIL, f"unit {name} is a system unit, which runs outside any desktop session",
+                               "run the agent from a systemd user unit (systemctl --user) in the signed-in user's session"))
+        elif startup.kind == "systemd-user":
+            out.append(Finding("startup", INFO, f"unit {name} is a user unit; it sees the desktop only if DISPLAY or "
+                               "WAYLAND_DISPLAY is in the user manager's environment (systemctl --user show-environment)"))
+    return out
+
+
+def desktop_session_findings(session: dict[str, Any]) -> list[Finding]:
+    """Findings from get_desktop_session's report of the session the doctor runs in."""
+    out = []
+    reason = session.get("reason")
+    if session.get("platform") == "windows":
+        where = f"session {session.get('session_id')}, {session.get('connection') or 'unknown connection'}"
+        if not session.get("interactive"):
+            out.append(Finding("session", FAIL, f"{where}: {reason}",
+                               "run this doctor, and the agent, in the signed-in user's session"))
+        elif session.get("usable"):
+            out.append(Finding("session", OK, f"{where}: interactive and unlocked"))
+        else:
+            out.append(Finding("session", INFO, f"{where}: {reason}; capture and input will be refused until that changes"))
+        if session.get("remote"):
+            out.append(Finding("session", WARN, "this is a remote desktop session: closing or minimizing the remote window "
+                               "stops the session drawing, and capture then fails",
+                               "use the console session, or keep the remote window open"))
+        monitors = session.get("monitors") or []
+        if session.get("interactive"):
+            sizes = ", ".join(f"{m['width']}x{m['height']}" + (f" @{m['dpi']}dpi" if m.get("dpi") else "") for m in monitors)
+            out.append(Finding("monitors", OK if monitors else WARN, f"{len(monitors)} monitor(s){': ' + sizes if sizes else ''}"))
+    else:
+        kind = session.get("session_type") or "no graphical session"
+        detail = f"{kind}{', ' + session['desktop'] if session.get('desktop') else ''}"
+        if not session.get("graphical"):
+            out.append(Finding("session", FAIL, f"{detail}: {reason}",
+                               "run this doctor, and the agent, inside the signed-in user's graphical session"))
+        elif session.get("usable"):
+            out.append(Finding("session", OK if kind == "x11" else WARN, f"{detail}: graphical and unlocked"
+                               + ("" if kind == "x11" else "; Wayland needs an engine decision before capture or input"),
+                               None if kind == "x11" else "see open question 4 in docs/phase-2-desktop-design.md"))
+        else:
+            out.append(Finding("session", INFO, f"{detail}: {reason}"))
+        if session.get("remote"):
+            out.append(Finding("session", INFO, "loginctl reports this session as remote"))
+    for name in _DESKTOP_BACKENDS:
+        backend = (session.get("backends") or {}).get(name)
+        if not backend:
+            continue
+        engine = backend.get("engine") or "no engine"
+        state = "available" if backend.get("available") else f"not available: {backend.get('reason')}"
+        status = OK if backend.get("available") else INFO
+        later = "" if backend.get("enabled") else " (not enabled in this release)"
+        out.append(Finding("backend", status, f"{name} ({engine}): {state}{later}"))
+    return out
+
+
+class DesktopDoctor(Doctor):
+    """contextbridge-doctor desktop: a read-only report on whether phase 2 desktop tools could work here.
+
+    It describes the session the doctor itself runs in, so run it where the agent runs: in the signed-in
+    user's desktop session, as that user. It never captures the screen, sends input or locks anything."""
+
+    def __init__(self, *args: Any, describe: Callable[[], dict[str, Any]] | None = None, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.describe = describe
+
+    def examine(self) -> list[Finding]:
+        from .computer import desktop
+        from .remote.agent import load_agent_config
+
+        startups = self.startups if self.startups is not None else discover(self.run)
+        self.add(Finding("desktop", INFO, "this report describes the session the doctor runs in; run it in the session the agent runs in"))
+        try:
+            session = (self.describe or (lambda: desktop.get_desktop_session(authorized=True)))()
+        except desktop.DesktopUnavailable as exc:
+            self.add(Finding("session", FAIL, str(exc), "run this doctor inside the signed-in user's desktop session"))
+            session = None
+        if session is not None:
+            self.add(*desktop_session_findings(session))
+        if not startups:
+            self.add(Finding("startup", INFO, "no scheduled task or systemd unit starts a ContextBridge agent here"))
+        self.add(*desktop_startup_findings(startups))
+
+        config_path = Path(self.config_arg).expanduser().resolve() if self.config_arg else None
+        if config_path is None:
+            configs = {s.config for s in startups if s.config}
+            config_path = Path(configs.pop()).expanduser().resolve() if len(configs) == 1 else None
+        if config_path is None:
+            self.add(Finding("policy", INFO, "no agent config found, so the desktop policy was not checked (pass --config)"))
+            return self.findings
+        try:
+            config = load_agent_config(config_path)
+        except Exception as exc:  # noqa: BLE001 -- any load failure is a finding, not a crash
+            self.add(Finding("policy", FAIL, f"{config_path} does not load: {exc}", "run contextbridge-doctor for details"))
+            return self.findings
+        self.device = config.name
+        if config.policy.desktop_observe:
+            self.add(Finding("policy", OK, f"{config_path}: desktop.observe is on (list_windows, get_desktop_session, lock_screen)"))
+        else:
+            self.add(Finding("policy", INFO, f"{config_path}: desktop.observe is off, so no desktop tool is offered",
+                             "set desktop: {observe: true} in the agent config to offer them"))
+        return self.findings
+
+
 def last_error(lines: list[str]) -> str | None:
     """The agent's own stop message, or the last line of a traceback or SystemExit, from its --log-file."""
     for line in reversed(lines):
@@ -525,12 +652,14 @@ def render(doctor: Doctor) -> str:
 
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description="Diagnose the ContextBridge agent on this machine. Changes nothing.")
+    ap.add_argument("check", nargs="?", choices=("agent", "desktop"), default="agent",
+                    help="agent (default): the agent's install and connection; desktop: whether desktop tools could work here")
     ap.add_argument("--config", help="agent config (default: the one its scheduled task or systemd unit uses)")
     ap.add_argument("--offline", action="store_true", help="skip the DNS, TCP, TLS and clock checks")
     ap.add_argument("--json", action="store_true", help="print the findings as JSON")
     args = ap.parse_args(argv)
     started = time.monotonic()
-    doctor = Doctor(args.config, offline=args.offline)
+    doctor = DesktopDoctor(args.config) if args.check == "desktop" else Doctor(args.config, offline=args.offline)
     try:
         doctor.examine()
     except Exception as exc:  # noqa: BLE001 -- the doctor itself must not die with a traceback

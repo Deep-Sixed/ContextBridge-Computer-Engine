@@ -46,7 +46,8 @@ processes:
   command_lines: false    # true shows each process's arguments, which often hold tokens or passwords
   allow_kill: false        # critical Windows processes (lsass, csrss, winlogon, ...) are refused regardless
 
-# Phase 2: window titles can reveal sensitive information. Disabled unless opted in.
+# Phase 2: window titles can reveal sensitive information. Disabled unless opted in. observe also offers
+# get_desktop_session (session state, never the screen) and, on Windows, lock_screen.
 desktop:
   observe: false
 
@@ -58,7 +59,7 @@ media:
 # never file contents. Every volume is listed whether or not filesystem.roots can read it.
 hardware:
   discover: true
-  control: false     # true: enable_device / disable_device (Windows only; needs computer:execute)
+  control: false     # true: enable_device / disable_device (Windows; Linux PCI/USB, needs root; needs computer:execute)
 
 # Services (list_services, get_service, start/stop/restart_service, set_service_start_type). Off unless
 # set here; see "Services" in the README. Controlling a service also needs admin:write in `scopes` above.

@@ -121,6 +121,7 @@ from .logs import LogError
 from .registry import RegistryError
 from .tasks import TaskError
 from .crash import CrashError
+from .desktop import DesktopUnavailable
 from .services import ServiceError
 from .policy import ComputerPolicy, PolicyError, PolicyViolation, load_policy
 from .scopes import (
@@ -461,7 +462,7 @@ async def _invoke(router: DeviceRouter, device: str, tool: str, args: dict[str, 
         raise ToolError(f"Audit log unavailable; operation refused: {exc}") from exc
     except (
         FileNotFoundError, FileOperationError, CommandError, UnicodeDecodeError, InvalidArguments, FederationError,
-        HardwareError, ServiceError, LogError, RegistryError, TaskError, CrashError,
+        HardwareError, ServiceError, LogError, RegistryError, TaskError, CrashError, DesktopUnavailable,
     ) as exc:
         raise ToolError(str(exc)) from exc
     except _device_errors() as exc:
@@ -1104,6 +1105,20 @@ def create_computer_server(
         return await run(device, "list_windows", {})
 
     @server.tool(annotations=_READ_ONLY)
+    async def get_desktop_session(device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """Describe the desktop session the device's agent runs in: whether it is interactive, console or
+        remote desktop (Windows) or X11 or Wayland (Linux), locked, or showing the secure desktop; its monitors;
+        and which screen capture, input, text recognition and accessibility backends could work there (none of
+        them is enabled yet). Reads session state only, never the screen. Needs desktop:observe."""
+        return await run(device, "get_desktop_session", {})
+
+    @server.tool(annotations=_ADDITIVE)
+    async def lock_screen(device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """Lock the device's desktop session, as Windows+L does (Windows only for now). It can only take access
+        away: no tool unlocks a session or types into the sign-in screen. Needs desktop:observe."""
+        return await run(device, "lock_screen", {})
+
+    @server.tool(annotations=_READ_ONLY)
     async def list_hardware(
         category: str | None = None,
         problems_only: bool = False,
@@ -1166,17 +1181,19 @@ def create_computer_server(
 
     @server.tool(annotations=_EXECUTE)
     async def enable_device(instance_id: str, device: str = LOCAL_DEVICE) -> dict[str, Any]:
-        """Enable one hardware device on a Windows computer, by the exact instance_id that
-        list_hardware shows. Needs hardware.control on the device and the computer:execute scope.
-        Returns the device's status before and after."""
+        """Enable one hardware device by the exact instance_id that list_hardware shows (Windows; on
+        Linux a PCI or USB device, pci/<slot> or usb/<port>). Needs hardware.control on the device and the
+        computer:execute scope. Returns the device's status before and after."""
         return await run(device, "enable_device", {"instance_id": instance_id})
 
     @server.tool(annotations=_EXECUTE)
     async def disable_device(instance_id: str, device: str = LOCAL_DEVICE) -> dict[str, Any]:
-        """Disable one hardware device on a Windows computer, by the exact instance_id that
-        list_hardware shows. Disabling the network adapter the agent uses disconnects the
-        computer. Processors, system devices and volumes are refused. Needs hardware.control on
-        the device and the computer:execute scope. Returns the device's status before and after."""
+        """Disable one hardware device by the exact instance_id that list_hardware shows (Windows; on
+        Linux a PCI device's driver is detached, a USB device deauthorized). Processors, system devices and
+        volumes are refused; on Linux also storage, memory and system controllers, bridges, USB hubs, and the
+        network adapter carrying the default route. On Windows, disabling the adapter the agent uses
+        disconnects the computer. Needs hardware.control and the computer:execute scope. Returns the status
+        before and after."""
         return await run(device, "disable_device", {"instance_id": instance_id})
 
     # ------------------------------------------------------------ services (milestone 1.2)
