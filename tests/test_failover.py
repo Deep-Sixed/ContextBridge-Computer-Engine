@@ -76,6 +76,7 @@ NOT_EXERCISED = {
     "list_disks": "needs lsblk and real block devices, which the jail does not provide",
     "enable_device": "changes real hardware; the device policies leave hardware control off",
     "disable_device": "changes real hardware; the device policies leave hardware control off",
+    "wake_device": "broadcasts on a real network; the deployment configures no wake.targets (tests/test_wake.py)",
     **{
         name: "changes or reads system services; the device policies leave admin.services off"
         for name in ("list_services", "get_service", "start_service", "stop_service", "restart_service",

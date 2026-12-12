@@ -31,6 +31,7 @@ from . import (
     tasks,
     transfer,
     trash,
+    wake,
 )
 from .audit import digest_args, mark_started
 from .commands import ExitCallback, SessionManager
@@ -48,6 +49,11 @@ TRANSFER_WRITE_TOOLS = frozenset({"upload_begin", "upload_chunk", "upload_status
 DIRECT_READ_TOOLS = frozenset({"direct_prepare", "direct_send", "direct_status", "direct_abort", "direct_renew_source"})
 DIRECT_WRITE_TOOLS = frozenset({"direct_listen", "direct_renew_receiver"})
 DIRECT_TOOLS = DIRECT_READ_TOOLS | DIRECT_WRITE_TOOLS
+# Sends a Wake-on-LAN packet for the gateway's wake_device (wake.py): offered only where the device's policy
+# opts in (wake.relay), and called only by the gateway, with a configured target's values.
+WAKE_RELAY_TOOL = wake.RELAY_TOOL
+# Device tools only the gateway calls; never offered to, or callable by, MCP clients.
+INTERNAL_TOOLS = DIRECT_TOOLS | {WAKE_RELAY_TOOL}
 OWNED_TOOLS = TRANSFER_WRITE_TOOLS | DIRECT_WRITE_TOOLS
 READ_TOOLS = frozenset(
     {"list_directory", "read_file", "get_file_info", "search_files", "search_code", "get_system_info"}
@@ -89,7 +95,7 @@ ENGINE_TOOLS = (
     READ_TOOLS | WRITE_TOOLS | COMMAND_TOOLS | DESKTOP_TOOLS | MEDIA_TOOLS
     | HARDWARE_READ_TOOLS | HARDWARE_CONTROL_TOOLS | DOCUMENT_READ_TOOLS | DOCUMENT_WRITE_TOOLS
     | SERVICE_TOOLS | {LOG_TOOL} | REGISTRY_TOOLS | TASK_TOOLS | CRASH_TOOLS
-    | {PROCESS_LIST_TOOL, PROCESS_KILL_TOOL, DELETE_TOOL, TRASH_READ_TOOL, TRASH_RESTORE_TOOL} | DIRECT_TOOLS
+    | {PROCESS_LIST_TOOL, PROCESS_KILL_TOOL, DELETE_TOOL, TRASH_READ_TOOL, TRASH_RESTORE_TOOL} | INTERNAL_TOOLS
 )
 # Names a federated tool may never take: every built-in tool, including the gateway's own.
 RESERVED_TOOL_NAMES = ENGINE_TOOLS | {"list_devices"}
@@ -157,6 +163,8 @@ def available_tools(policy: ComputerPolicy) -> frozenset[str]:
         names |= DIRECT_READ_TOOLS
         if policy.can_write:
             names |= DIRECT_WRITE_TOOLS
+    if policy.wake_relay:
+        names.add(WAKE_RELAY_TOOL)
     names |= service_tools(policy)
     if policy.logs.read and logs.supported(policy):
         names.add(LOG_TOOL)
@@ -360,6 +368,17 @@ def _direct_renew_receiver(engine: Any, ticket_id: str) -> dict[str, Any]:
 @_handler("direct_abort")
 def _direct_abort(engine: Any, ticket_id: str) -> dict[str, Any]:
     return _direct(engine).abort(ticket_id)
+
+
+@_handler(WAKE_RELAY_TOOL)
+def _send_wake_packet(
+    engine: Any,
+    mac: str,
+    broadcast: str = wake.LIMITED_BROADCAST,
+    port: int = wake.DEFAULT_PORT,
+    count: int = wake.PACKETS_PER_RELAY,
+) -> dict[str, Any]:
+    return wake.send_wake_packet(engine.policy, mac, broadcast=broadcast, port=port, count=count)
 
 
 @_handler("get_file_info")

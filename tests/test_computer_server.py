@@ -131,8 +131,9 @@ def test_full_policy_surface(make_policy, audit):
     from contextbridge.computer.direct import DIRECT_TOOLS
 
     assert (
-        set(TOOL_SCOPES) - DIRECT_TOOLS  # direct-transfer tools are device tools, never MCP tools
-        == expected | {"list_devices", "list_windows", "media_inventory"} | HARDWARE_CONTROL_TOOLS | COPY_TOOLS
+        # direct-transfer tools and send_wake_packet are device tools only the gateway calls, never MCP tools
+        set(TOOL_SCOPES) - DIRECT_TOOLS - {"send_wake_packet"}
+        == expected | {"list_devices", "list_windows", "media_inventory", "wake_device"} | HARDWARE_CONTROL_TOOLS | COPY_TOOLS
         | SERVICE_TOOLS | {"read_logs", "read_registry", "write_registry"}
         | {"list_scheduled_tasks", "create_scheduled_task", "delete_scheduled_task"}
         | {"get_reboot_history", "list_system_crashes", "get_crash_details", "get_system_reliability",
@@ -140,6 +141,7 @@ def test_full_policy_surface(make_policy, audit):
         == SERVER_TOOLS
     )
     assert DIRECT_TOOLS <= set(TOOL_SCOPES) and not DIRECT_TOOLS & SERVER_TOOLS
+    assert "send_wake_packet" in TOOL_SCOPES and "send_wake_packet" not in SERVER_TOOLS
     server = create_computer_server(policy, audit=audit, authorize=allow_scopes(*ALL_SCOPES))
 
     async def listed(client):

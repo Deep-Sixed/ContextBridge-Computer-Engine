@@ -52,6 +52,11 @@ hardware:
   discover: true
   control: false     # true: enable_device / disable_device (Windows; Linux PCI/USB, needs root; needs computer:execute)
 
+# Wake-on-LAN relay (send_wake_packet): send the magic packet for the gateway's wake_device when the gateway's
+# wake.targets names this device as a relay. Only the gateway calls it; needs computer:execute. See "Wake-on-LAN".
+wake:
+  relay: false
+
 # Services (list_services, get_service, start/stop/restart_service, set_service_start_type). Off unless
 # set here; see "Services" in the README. Controlling a service also needs admin:write in `scopes` above.
 # Protected services (remote access, logging, security, ContextBridge itself) can never be listed in control.

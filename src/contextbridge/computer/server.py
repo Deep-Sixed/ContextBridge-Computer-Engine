@@ -75,6 +75,7 @@ from .authz import (
     HOST_SCOPE_ENFORCEMENT,
     LIST_DEVICES_TOOL,
     TOOL_SCOPES,
+    WAKE_TOOL,
     ArgumentRule,
     ScopeSpec,
     as_scopes,
@@ -100,6 +101,7 @@ from .dispatch import (
     READ_TOOLS,
     TRASH_READ_TOOL,
     TRASH_RESTORE_TOOL,
+    WAKE_RELAY_TOOL,
     WRITE_TOOLS,
     Engine,
     InvalidArguments,
@@ -140,6 +142,7 @@ from .scopes import (
 )
 from .sync_state import SyncStates
 from .transfer_owners import TransferOwners
+from .wake import WakeError, Waker, WakeTarget, load_wake_targets
 
 TOKEN_ENV = "CONTEXTBRIDGE_COMPUTER_TOKEN"
 FS_TOKEN_ENV = "CONTEXTBRIDGE_FS_AUTH_TOKEN"
@@ -149,9 +152,10 @@ LOCAL_DEVICE = "local"
 DEFAULT_REDIRECT_HOSTS = ("claude.ai", "claude.com", "chatgpt.com")
 
 
-# The tools MCP clients can call. The direct-transfer tools are device tools the gateway's copy jobs use
-# between devices; they are never offered to, or callable by, MCP clients.
-SERVER_TOOLS = (ENGINE_TOOLS - DIRECT_TOOLS) | GATEWAY_TOOLS
+# The tools MCP clients can call. The direct-transfer tools (used by the gateway's copy jobs between devices)
+# and send_wake_packet (used by wake_device) are device tools only the gateway calls; they are never offered
+# to, or callable by, MCP clients.
+SERVER_TOOLS = (ENGINE_TOOLS - DIRECT_TOOLS - {WAKE_RELAY_TOOL}) | GATEWAY_TOOLS
 
 
 def _missing(needs: tuple[str, ...], held: Any) -> list[str]:
@@ -163,6 +167,7 @@ _WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint
 _ADDITIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 _EXECUTE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
 _RESTORE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
+_WAKE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True)
 _DEVICE_DOC = " device: 'local' (default) or a name from list_devices."
 
 
@@ -312,6 +317,7 @@ class DeviceRouter:
         # Who started each upload session; only they may continue, finish or cancel it (transfer_owners.py).
         self.owners = owners if owners is not None else TransferOwners()
         self.copies: CopyJobs | None = None  # set by build_router
+        self.waker: Waker | None = None  # set by build_router when the config lists wake targets
         self.notifier = ToolListNotifier()
         if hub is not None:
             hub.add_tools_listener(self.notifier.changed)
@@ -360,6 +366,12 @@ class DeviceRouter:
             return self.local is not None and tool in self.local.tools
         conn = self.hub.connection(device) if self.hub is not None else None
         return conn is not None and tool in conn.tools
+
+    def connected(self, device: str) -> bool:
+        """Whether ``device`` is reachable now (``local``: whenever this gateway has one)."""
+        if device == LOCAL_DEVICE:
+            return self.local is not None
+        return self.hub is not None and self.hub.connection(device) is not None
 
     def offline(self, device: str) -> bool:
         """Whether ``device`` is an enrolled remote device that is not connected."""
@@ -440,6 +452,10 @@ class DeviceRouter:
                 rows[-1]["mcp_tools"] = sorted(self.local.federated)
         if self.hub is not None:
             rows.extend(self.hub.describe())
+        if self.waker is not None:
+            for row in rows:
+                if row["device"] in self.waker.targets:
+                    row["wakeable"] = True  # wake_device can wake it when it is offline
         return [row for row in rows if devices is None or row["device"] in devices]
 
 
@@ -461,7 +477,7 @@ async def _invoke(router: DeviceRouter, device: str, tool: str, args: dict[str, 
         raise ToolError(f"Audit log unavailable; operation refused: {exc}") from exc
     except (
         FileNotFoundError, FileOperationError, CommandError, UnicodeDecodeError, InvalidArguments, FederationError,
-        HardwareError, ServiceError, LogError, RegistryError, TaskError, CrashError,
+        HardwareError, ServiceError, LogError, RegistryError, TaskError, CrashError, WakeError,
     ) as exc:
         raise ToolError(str(exc)) from exc
     except _device_errors() as exc:
@@ -641,6 +657,11 @@ class ComputerPolicyMiddleware(Middleware):
                         except AuthorizationError:
                             can_copy = False
                 if not can_copy:
+                    continue
+            elif tool.name == WAKE_TOOL:
+                # Listed when some computer the caller may wake (execute there) is set up to be woken.
+                waker = getattr(self._router, "waker", None)
+                if waker is None or not waker.wakeable(self._devices_holding(tool_scopes(WAKE_TOOL))):
                     continue
             elif tool.name not in GATEWAY_TOOLS:
                 scopes = tool_scopes(tool.name)
@@ -824,10 +845,12 @@ def build_router(
     federation: Federation | None = None,
     transfer_owners: str | Path | None = None,
     sync_state: str | Path | None = None,
+    wake_targets: dict[str, WakeTarget] | None = None,
 ) -> DeviceRouter:
     """The devices one or more MCP servers share: ``local`` under ``policy`` (if any) plus the hub's agents.
 
     ``federation`` adds the MCP servers the gateway's own config runs to the ``local`` device.
+    ``wake_targets`` (``wake.targets`` in the config) are the computers ``wake_device`` may wake.
     """
 
     def report_exit(status: dict[str, Any]) -> None:
@@ -842,6 +865,8 @@ def build_router(
     local = Engine(policy, on_exit=report_exit, federation=federation) if policy is not None else None
     router = DeviceRouter(local, hub, TransferOwners(transfer_owners))
     router.copies = CopyJobs(router, audit, SyncStates(sync_state))
+    if wake_targets:
+        router.waker = Waker(router, audit, wake_targets)
     return router
 
 
@@ -1004,6 +1029,26 @@ def create_computer_server(
         except CopyError as exc:
             raise ToolError(str(exc)) from exc
         return (await copies.wait(job, wait_seconds)).public()
+
+    @server.tool(annotations=_WAKE)
+    async def wake_device(device: str, wait_seconds: float = 0) -> dict[str, Any]:
+        """Wake a computer that is asleep or powered off, with Wake-on-LAN: another online device on
+        its network (a relay the owner chose) sends the wake packet. Works only for devices the owner
+        set up for waking; list_devices marks them wakeable. Returns state: already_online (nothing
+        was sent), sent, or online (it connected within wait_seconds, at most 120), and which relays
+        sent the packet. Starting up can take a few minutes. Needs computer:execute on the device. A
+        computer that froze or lost power cannot be woken this way."""
+        current, _ = copy_caller()
+        try:
+            if router.waker is None:
+                raise WakeError("No computers are set up to be woken on this gateway (wake.targets).")
+            return await router.waker.wake(current, device, wait_seconds=wait_seconds)
+        except PolicyViolation as exc:
+            raise ToolError(f"Denied by policy: {exc}") from exc
+        except AuditError as exc:
+            raise ToolError(f"Audit log unavailable; operation refused: {exc}") from exc
+        except WakeError as exc:
+            raise ToolError(str(exc)) from exc
 
     @server.tool(annotations=_READ_ONLY)
     async def list_directory(path: str, depth: int = 1, device: str = LOCAL_DEVICE) -> dict[str, Any]:
@@ -1654,6 +1699,24 @@ def create_computer_server(
     return server
 
 
+def wake_warnings(targets: dict[str, WakeTarget], policy: ComputerPolicy | None, registry: Any) -> list[str]:
+    """Problems in ``wake.targets`` that leave a target impossible to wake, for the startup log."""
+    warnings: list[str] = []
+    for target in targets.values():
+        if registry is not None and registry.by_name(target.device) is None:
+            warnings.append(f"wake.targets.{target.device}: no enrolled device has that name.")
+        for relay in target.relays:
+            if relay == LOCAL_DEVICE:
+                if policy is None or not policy.wake_relay:
+                    warnings.append(
+                        f"wake.targets.{target.device}: relay 'local' needs wake.relay: true (and filesystem) "
+                        "in this config."
+                    )
+            elif registry is not None and registry.by_name(relay) is None:
+                warnings.append(f"wake.targets.{target.device}: relay '{relay}' is not an enrolled device.")
+    return warnings
+
+
 def advertised_tool_names(server: FastMCP) -> set[str]:
     async def _names() -> set[str]:
         tools = await server.list_tools(run_middleware=False)
@@ -1949,8 +2012,11 @@ def main(argv: list[str] | None = None) -> None:
             load_policy(cfg, protected=tuple(protected), hidden=tuple(hidden)) if "filesystem" in cfg else None
         )
         mcp_servers = load_mcp_servers(cfg, base=base)
+        wake_targets = load_wake_targets(cfg)
     except PolicyError as exc:
         raise SystemExit(f"{config_path}: {exc}") from None
+    if wake_targets and listener is None:
+        raise SystemExit(f"{config_path}: wake.targets name enrolled devices; enable agents too.")
     if mcp_servers and policy is None:
         raise SystemExit(f"{config_path}: mcp_servers run on the local device; configure filesystem too.")
     if policy is None and listener is None:
@@ -2012,7 +2078,10 @@ def main(argv: list[str] | None = None) -> None:
         policy, audit=audit, hub=hub, federation=federation,
         transfer_owners=state_home / "transfer-owners.json" if state_home is not None else None,
         sync_state=state_home / "sync-state" if state_home is not None else None,
+        wake_targets=wake_targets,
     )
+    for warning in wake_warnings(wake_targets, policy, hub.registry if hub is not None else None):
+        print(f"[computer] WARNING: {warning}", file=sys.stderr, flush=True)
     server = create_computer_server(None, audit=audit, router=router, name=name)
     remote_server = None
     if remote is not None:

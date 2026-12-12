@@ -49,6 +49,7 @@ from .dispatch import (
     SERVICE_STOP_TOOL,
     TRASH_READ_TOOL,
     TRASH_RESTORE_TOOL,
+    WAKE_RELAY_TOOL,
     WRITE_TOOLS,
 )
 from .logs import normalize_log
@@ -79,7 +80,10 @@ COPY_TOOL_SCOPES: dict[str, tuple[str, ...]] = {
     "copy_cancel": ("computer:write",),
     "copy_resume": ("computer:read", "computer:write"),
 }
-GATEWAY_TOOLS = frozenset({LIST_DEVICES_TOOL, *COPY_TOOL_SCOPES})
+# The gateway tool that wakes an offline computer through a relay on its LAN (computer/wake.py). Like the copy
+# tools it names no device it runs on: the caller needs computer:execute on the computer being woken.
+WAKE_TOOL = "wake_device"
+GATEWAY_TOOLS = frozenset({LIST_DEVICES_TOOL, WAKE_TOOL, *COPY_TOOL_SCOPES})
 
 _BASE_SCOPE: dict[str, str] = {
     **{name: SCOPE_READ for name in READ_TOOLS | DOCUMENT_READ_TOOLS},
@@ -89,6 +93,10 @@ _BASE_SCOPE: dict[str, str] = {
     **{name: SCOPE_READ for name in HARDWARE_READ_TOOLS},
     # Enabling or disabling a device is what a command could already do, so it takes the same scope.
     **{name: SCOPE_EXECUTE for name in HARDWARE_CONTROL_TOOLS},
+    # Waking a computer needs what shutting it down or restarting it already needs. The relay's packet is
+    # sent on the gateway's authority, but only to a device whose registry record and ceiling allow execute.
+    WAKE_TOOL: SCOPE_EXECUTE,
+    WAKE_RELAY_TOOL: SCOPE_EXECUTE,
     LIST_DEVICES_TOOL: SCOPE_READ,
     TRASH_READ_TOOL: SCOPE_READ,
     **{name: SCOPE_WRITE for name in WRITE_TOOLS | DOCUMENT_WRITE_TOOLS},
