@@ -1166,17 +1166,19 @@ def create_computer_server(
 
     @server.tool(annotations=_EXECUTE)
     async def enable_device(instance_id: str, device: str = LOCAL_DEVICE) -> dict[str, Any]:
-        """Enable one hardware device on a Windows computer, by the exact instance_id that
-        list_hardware shows. Needs hardware.control on the device and the computer:execute scope.
-        Returns the device's status before and after."""
+        """Enable one hardware device by the exact instance_id that list_hardware shows (Windows; on
+        Linux a PCI or USB device, pci/<slot> or usb/<port>). Needs hardware.control on the device and the
+        computer:execute scope. Returns the device's status before and after."""
         return await run(device, "enable_device", {"instance_id": instance_id})
 
     @server.tool(annotations=_EXECUTE)
     async def disable_device(instance_id: str, device: str = LOCAL_DEVICE) -> dict[str, Any]:
-        """Disable one hardware device on a Windows computer, by the exact instance_id that
-        list_hardware shows. Disabling the network adapter the agent uses disconnects the
-        computer. Processors, system devices and volumes are refused. Needs hardware.control on
-        the device and the computer:execute scope. Returns the device's status before and after."""
+        """Disable one hardware device by the exact instance_id that list_hardware shows (Windows; on
+        Linux a PCI device's driver is detached, a USB device deauthorized). Processors, system devices and
+        volumes are refused; on Linux also storage, memory and system controllers, bridges, USB hubs, and the
+        network adapter carrying the default route. On Windows, disabling the adapter the agent uses
+        disconnects the computer. Needs hardware.control and the computer:execute scope. Returns the status
+        before and after."""
         return await run(device, "disable_device", {"instance_id": instance_id})
 
     # ------------------------------------------------------------ services (milestone 1.2)

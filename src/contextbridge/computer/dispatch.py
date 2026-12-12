@@ -147,7 +147,7 @@ def available_tools(policy: ComputerPolicy) -> frozenset[str]:
         names |= DESKTOP_TOOLS
     if policy.hardware_discover:
         names |= HARDWARE_READ_TOOLS
-    if policy.hardware_control and policy.windows:
+    if policy.hardware_control and hardware.device_control_supported(policy):
         names |= HARDWARE_CONTROL_TOOLS
     if policy.list_processes:
         names.add(PROCESS_LIST_TOOL)

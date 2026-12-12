@@ -116,7 +116,7 @@ The computer route serves files, search, commands, processes, and documents on t
 | `list_windows` | `desktop.observe: true` (see [Desktop and media inventory](#desktop-and-media-inventory)) |
 | `media_inventory` | `media.discover: true` |
 | `list_hardware`, `list_disks`, `list_volumes` | `hardware.discover` is not `false` (on by default; read-only) |
-| `enable_device`, `disable_device` | `hardware.control: true`, on Windows (see [Hardware and storage discovery](#hardware-and-storage-discovery)) |
+| `enable_device`, `disable_device` | `hardware.control: true`, on Windows or Linux (see [Hardware and storage discovery](#hardware-and-storage-discovery)) |
 | `list_devices` | always |
 
 ### Running it
@@ -207,6 +207,8 @@ Seeing what a machine has is separate from reading its files. These tools report
 These need `computer:read` and are on by default; `hardware.discover: false` removes them. Serial numbers are not reported.
 
 **Device control** is off by default. With `hardware.control: true` on a Windows device, **`enable_device`** and **`disable_device`** change one device, named by the exact `instance_id` from `list_hardware` (wildcards are refused), and return its status before and after. They take the `computer:execute` scope because a client that can run commands can already do this with PowerShell; the tools add a structured, audited way to do it, not a new power. Processors, system devices and volumes are refused. Disabling the network adapter the agent connects through takes the device offline. Changing a device needs administrator rights, so the agent must run elevated. The instance ID reaches PowerShell through an environment variable, never as script text.
+
+**On Linux**, the same tools change a PCI device (`pci/<slot>`, by detaching its driver and, to enable it, asking the kernel to bind one again through `drivers_probe`) or a USB device (`usb/<port>`, through its `authorized` flag). Storage, memory and system controllers, bridges, processors, USB hubs, and any network adapter carrying the default route (it would cut the agent off) are refused, as are disks, network interfaces and processors listed by other means. The sysfs writes need root; the agent does not elevate, so otherwise the result is "Denied by the operating system". Nothing is run: the agent writes the one value to the one sysfs file.
 
 ### Services
 
@@ -766,7 +768,7 @@ Do not forward ports 8791, 8792, or 8794 to the internet. Publish 8793 only thro
 6. ~~Failover acceptance test (drill + jailed CI test)~~
 7. ~~Native delete (trash with restore) and document tools (PDF, Word, Excel)~~
 8. ~~MCP federation, phase 1: MCP servers a device runs, offered through the gateway with a `device` argument~~
-9. Hardware and system discovery: ~~devices, disks, partitions and volumes (`list_hardware`, `list_disks`, `list_volumes`), Windows device enable/disable, drivers, memory modules and GPUs (`list_drivers`, `list_memory`, `list_gpus`), services (phase 1), disk health (`get_disk_health`)~~; next: Linux device control
+9. Hardware and system discovery: ~~devices, disks, partitions and volumes (`list_hardware`, `list_disks`, `list_volumes`), Windows device enable/disable, drivers, memory modules and GPUs (`list_drivers`, `list_memory`, `list_gpus`), services (phase 1), disk health (`get_disk_health`), Linux device control (PCI and USB)~~
 
 ## Documentation
 

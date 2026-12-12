@@ -63,11 +63,16 @@ def test_discovery_can_be_turned_off(make_policy):
         hardware.list_volumes(policy)
 
 
-def test_control_tools_are_offered_only_on_windows(make_policy):
+def test_control_tools_are_offered_on_windows_and_on_linux_with_sysfs(make_policy, monkeypatch, tmp_path):
     policy = make_policy(hardware={"control": True})
     assert policy.hardware_control is True
     assert HARDWARE_CONTROL_TOOLS <= available_tools(_with(policy, windows=True))
+    monkeypatch.setattr(hardware, "SYS", tmp_path / "no-sysfs")
     assert not HARDWARE_CONTROL_TOOLS & available_tools(_with(policy, windows=False))
+    (tmp_path / "sys" / "bus").mkdir(parents=True)
+    monkeypatch.setattr(hardware, "SYS", tmp_path / "sys")
+    assert HARDWARE_CONTROL_TOOLS <= available_tools(_with(policy, windows=False))
+    assert not HARDWARE_CONTROL_TOOLS & available_tools(make_policy())
 
 
 def _with(policy, **changes):
@@ -279,9 +284,99 @@ def test_control_refuses_anything_but_one_exact_id(make_policy, on_windows, monk
     assert calls == []
 
 
-def test_control_is_windows_only(make_policy, on_linux):
-    with pytest.raises(HardwareError, match="Windows"):
-        hardware.set_device_enabled(make_policy(hardware={"control": True}), "pci/0000:03:00.0", True)
+def _control_sysfs(root: Path) -> None:
+    """PCI: a NIC (bound, carrying eth0), a GPU (bound), a SATA controller, a bridge; USB: a keyboard, a hub."""
+    pci = root / "bus" / "pci" / "devices"
+    drivers = root / "bus" / "pci" / "drivers"
+    for slot, cls, driver, iface in (("0000:00:1f.6", "0x020000", "e1000e", "eth0"), ("0000:01:00.0", "0x030000", "nvidia", None),
+                                     ("0000:00:17.0", "0x010601", "ahci", None), ("0000:00:1c.0", "0x060400", "pcieport", None)):
+        dev = pci / slot
+        dev.mkdir(parents=True)
+        (dev / "class").write_text(cls + "\n")
+        (drivers / driver).mkdir(parents=True, exist_ok=True)
+        (drivers / driver / "unbind").write_text("")
+        (dev / "driver").symlink_to(drivers / driver)
+        if iface:
+            (dev / "net" / iface).mkdir(parents=True)
+    (root / "bus" / "pci" / "drivers_probe").write_text("")
+    usb = root / "bus" / "usb" / "devices"
+    for port, cls, product in (("1-2", "00", "USB Keyboard"), ("1-1", "09", "USB2.0 Hub")):
+        dev = usb / port
+        dev.mkdir(parents=True)
+        (dev / "authorized").write_text("1\n")
+        (dev / "bDeviceClass").write_text(cls + "\n")
+        (dev / "product").write_text(product + "\n")
+
+
+@pytest.fixture
+def linux_control(make_policy, on_linux, monkeypatch, tmp_path):
+    """A fake sysfs whose 'kernel' applies writes the way Linux does."""
+    root, proc = tmp_path / "sys", tmp_path / "proc"
+    _control_sysfs(root)
+    (proc / "net").mkdir(parents=True)
+    (proc / "net" / "route").write_text("Iface\tDestination\tGateway\neth0\t00000000\t0101A8C0\n")
+    monkeypatch.setattr(hardware, "SYS", root)
+    monkeypatch.setattr(hardware, "PROC", proc)
+    writes = []
+
+    def kernel(path, value):
+        writes.append((str(path.relative_to(root)), value))
+        if path.name == "authorized":
+            path.write_text(value + "\n")
+        elif path.name == "unbind":
+            (root / "bus" / "pci" / "devices" / value / "driver").unlink()
+        elif path.name == "drivers_probe":
+            dev = root / "bus" / "pci" / "devices" / value
+            (dev / "driver").symlink_to(root / "bus" / "pci" / "drivers" / "nvidia")
+
+    monkeypatch.setattr(hardware, "_sysfs_write", kernel)
+    return make_policy(hardware={"control": True}), writes
+
+
+@pytest.mark.skipif(os.name == "nt", reason="builds a fake sysfs with symlinks")
+def test_linux_usb_devices_are_deauthorized_and_reauthorized(linux_control):
+    policy, writes = linux_control
+    off = hardware.set_device_enabled(policy, "usb/1-2", False)
+    assert off == {"instance_id": "usb/1-2", "name": "USB Keyboard", "category": "Universal Serial Bus devices",
+                   "status_before": "OK", "status": "Disabled", "problem": None, "enabled": False}
+    assert hardware.set_device_enabled(policy, "usb/1-2", True)["status"] == "OK"
+    assert writes == [("bus/usb/devices/1-2/authorized", "0"), ("bus/usb/devices/1-2/authorized", "1")]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="builds a fake sysfs with symlinks")
+def test_linux_pci_devices_are_unbound_and_probed(linux_control):
+    policy, writes = linux_control
+    off = hardware.set_device_enabled(policy, "pci/0000:01:00.0", False)
+    assert off["status_before"] == "OK" and off["status"] == "Disabled" and off["category"] == "Display adapters"
+    on = hardware.set_device_enabled(policy, "pci/0000:01:00.0", True)
+    assert on["status"] == "OK" and on["problem"] is None
+    assert writes == [("bus/pci/devices/0000:01:00.0/driver/unbind", "0000:01:00.0"), ("bus/pci/drivers_probe", "0000:01:00.0")]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="builds a fake sysfs with symlinks")
+@pytest.mark.parametrize("instance_id, message", [
+    ("pci/0000:00:17.0", "storage controller"), ("pci/0000:00:1c.0", "bridge"), ("usb/1-1", "USB hub"),
+    ("pci/0000:00:1f.6", "default route"), ("block/sda", "only PCI and USB"), ("net/eth0", "only PCI and USB"),
+    ("cpu/0", "only PCI and USB"), ("usb/usb1", "only PCI and USB"), ("pci/../../../etc", "only PCI and USB"),
+    ("pci/0000:09:00.0", "no PCI device"), ("usb/3-9", "no USB device"),
+])
+def test_linux_refuses_devices_that_must_not_change(linux_control, instance_id, message):
+    policy, writes = linux_control
+    with pytest.raises(HardwareError, match=message):
+        hardware.set_device_enabled(policy, instance_id, False)
+    assert writes == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX permissions")
+def test_sysfs_writes_report_the_operating_system_refusing(tmp_path):
+    target = tmp_path / "authorized"
+    target.write_text("1")
+    hardware._sysfs_write(target, "0")
+    assert target.read_text() == "0"
+    target.chmod(0o444)
+    if os.geteuid() != 0:
+        with pytest.raises(HardwareError, match="Denied by the operating system"):
+            hardware._sysfs_write(target, "1")
 
 
 def test_enable_passes_the_id_outside_the_script(make_policy, on_windows, monkeypatch):
