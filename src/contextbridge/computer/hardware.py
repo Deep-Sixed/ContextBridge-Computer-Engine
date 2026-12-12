@@ -445,6 +445,292 @@ def list_disks(policy: ComputerPolicy) -> dict[str, Any]:
     }
 
 
+# ---------------------------------------------------------------------------------------- list_drivers
+
+
+MAX_DRIVERS = 2000
+_WIN_DRIVERS = r"""
+$out = foreach ($d in (Get-CimInstance Win32_PnPSignedDriver)) {
+  [pscustomobject]@{
+    device = [string]$d.DeviceName; class = [string]$d.DeviceClass; version = [string]$d.DriverVersion;
+    date = if ($d.DriverDate) { $d.DriverDate.ToString('yyyy-MM-dd') } else { $null };
+    provider = [string]$d.DriverProviderName; manufacturer = [string]$d.Manufacturer;
+    signed = [bool]$d.IsSigned; signer = [string]$d.Signer; inf = [string]$d.InfName
+  }
+}
+ConvertTo-Json -InputObject @($out) -Depth 3 -Compress
+"""
+# Kernel taint flags (Documentation/admin-guide/tainted-kernels.rst) worth naming.
+_TAINT_FLAGS = {0: "proprietary_module", 12: "out_of_tree_module", 13: "unsigned_module", 9: "kernel_warning",
+                7: "kernel_died", 5: "bad_page", 4: "machine_check"}
+
+
+def _windows_drivers(policy: ComputerPolicy) -> list[dict[str, Any]]:
+    drivers = []
+    for row in _as_list(_powershell(policy, _WIN_DRIVERS)):
+        if not isinstance(row, dict) or not (row.get("device") or row.get("inf")):
+            continue
+        drivers.append({
+            "device": row.get("device") or None, "category": CLASS_LABELS.get(row.get("class") or "", row.get("class") or None),
+            "version": row.get("version") or None, "date": row.get("date") or None,
+            "provider": row.get("provider") or None, "signed": bool(row.get("signed")),
+            "signer": row.get("signer") or None, "inf": row.get("inf") or None,
+        })
+    return drivers
+
+
+def _linux_drivers() -> tuple[list[dict[str, Any]], list[str]]:
+    """Loaded kernel modules, and the kernel's taint flags."""
+    drivers = []
+    for line in (_read(PROC / "modules") or "").splitlines():
+        fields = line.split()
+        if len(fields) < 5:
+            continue
+        name = fields[0]
+        module = SYS / "module" / name
+        taint = _read(module / "taint") or ""
+        users = [u for u in fields[3].split(",") if u and u != "-"]
+        drivers.append({
+            "module": name, "version": _read(module / "version"), "size_bytes": int(fields[1]) if fields[1].isdigit() else None,
+            "used_by": users, "state": fields[4].lower(),
+            "signed": None if not (module / "taint").exists() else "E" not in taint,
+            "out_of_tree": "O" in taint, "proprietary": "P" in taint,
+        })
+    raw = _read(PROC / "sys" / "kernel" / "tainted") or "0"
+    mask = int(raw) if raw.isdigit() else 0
+    taints = [label for bit, label in sorted(_TAINT_FLAGS.items()) if mask & (1 << bit)]
+    return drivers, taints
+
+
+def list_drivers(policy: ComputerPolicy, problems_only: bool = False, filter: str | None = None) -> dict[str, Any]:
+    """Installed device drivers (Windows) or loaded kernel modules (Linux), with version and signing."""
+    if not policy.hardware_discover:
+        raise PolicyViolation("hardware discovery is disabled on this computer (hardware.discover)")
+    mark_started()
+    if IS_WINDOWS:
+        drivers, taints = _windows_drivers(policy), None
+        unsigned = [d for d in drivers if not d["signed"]]
+    else:
+        drivers, taints = _linux_drivers()
+        unsigned = [d for d in drivers if d["signed"] is False or d["out_of_tree"] or d["proprietary"]]
+    if problems_only:
+        drivers = unsigned
+    if filter:
+        needle = filter.casefold()
+        drivers = [d for d in drivers if any(needle in str(d.get(k) or "").casefold()
+                                             for k in ("device", "module", "provider", "category"))]
+    result: dict[str, Any] = {"drivers": drivers[:MAX_DRIVERS], "count": min(len(drivers), MAX_DRIVERS),
+                              "unsigned_or_third_party": len(unsigned), "truncated": len(drivers) > MAX_DRIVERS}
+    if taints is not None:
+        result["kernel_taints"] = taints
+    return result
+
+
+# ----------------------------------------------------------------------------------------- list_memory
+
+
+_WIN_MEMORY = r"""
+$cs = Get-CimInstance Win32_ComputerSystem
+$arrays = @(Get-CimInstance Win32_PhysicalMemoryArray)
+$out = [pscustomobject]@{
+  total_bytes = [int64]$cs.TotalPhysicalMemory;
+  slots = ($arrays | Measure-Object -Property MemoryDevices -Sum).Sum;
+  max_bytes = ($arrays | Measure-Object -Property MaxCapacityEx -Sum).Sum * 1024;
+  modules = @(foreach ($m in (Get-CimInstance Win32_PhysicalMemory)) {
+    [pscustomobject]@{
+      slot = [string]$m.DeviceLocator; bank = [string]$m.BankLabel; size_bytes = [int64]$m.Capacity;
+      speed_mts = [int]$m.Speed; configured_speed_mts = [int]$m.ConfiguredClockSpeed;
+      type_code = [int]$m.SMBIOSMemoryType; form_factor_code = [int]$m.FormFactor;
+      manufacturer = [string]$m.Manufacturer; part_number = [string]$m.PartNumber
+    }
+  })
+}
+ConvertTo-Json -InputObject $out -Depth 4 -Compress
+"""
+# SMBIOS type 17 memory type and form factor codes.
+MEMORY_TYPES = {0x12: "DDR", 0x13: "DDR2", 0x14: "DDR2 FB-DIMM", 0x18: "DDR3", 0x1A: "DDR4", 0x1B: "LPDDR",
+                0x1C: "LPDDR2", 0x1D: "LPDDR3", 0x1E: "LPDDR4", 0x20: "HBM", 0x21: "HBM2", 0x22: "DDR5",
+                0x23: "LPDDR5", 0x24: "HBM3"}
+FORM_FACTORS = {0x09: "DIMM", 0x0D: "SODIMM", 0x0F: "FB-DIMM", 0x10: "Die"}
+
+
+def _smbios_strings(raw: bytes, length: int) -> list[str]:
+    tail = raw[length:].split(b"\0\0", 1)[0]
+    return [s.decode("ascii", "replace").strip() for s in tail.split(b"\0")]
+
+
+def parse_smbios_memory_device(raw: bytes) -> dict[str, Any] | None:
+    """An SMBIOS type 17 (Memory Device) structure as shown: never the serial number or asset tag."""
+    if len(raw) < 0x15 or raw[0] != 17:
+        return None
+    length = raw[1]
+    strings = _smbios_strings(raw, length)
+
+    def text(index_offset: int) -> str | None:
+        if index_offset >= length:
+            return None
+        index = raw[index_offset]
+        if not 0 < index <= len(strings):
+            return None
+        return strings[index - 1] or None
+
+    def word(offset: int) -> int | None:
+        return int.from_bytes(raw[offset:offset + 2], "little") if offset + 2 <= length else None
+
+    size = word(0x0C)
+    if size in (None, 0, 0xFFFF):
+        size_bytes = None  # empty slot or unknown
+    elif size == 0x7FFF and length >= 0x20:
+        size_bytes = int.from_bytes(raw[0x1C:0x20], "little") * 1024 * 1024
+    else:
+        size_bytes = (size & 0x7FFF) * (1024 if size & 0x8000 else 1024 * 1024)
+    speed = word(0x15)
+    configured = word(0x20)
+    return {
+        "slot": text(0x10), "bank": text(0x11), "size_bytes": size_bytes,
+        "type": MEMORY_TYPES.get(raw[0x12]) if length > 0x12 else None,
+        "form_factor": FORM_FACTORS.get(raw[0x0E]) if length > 0x0E else None,
+        "speed_mts": speed or None, "configured_speed_mts": configured or None,
+        "manufacturer": text(0x17), "part_number": text(0x1A),
+    }
+
+
+def _linux_memory() -> dict[str, Any]:
+    total = None
+    for line in (_read(PROC / "meminfo") or "").splitlines():
+        if line.startswith("MemTotal:"):
+            parts = line.split()
+            total = int(parts[1]) * 1024 if len(parts) > 1 and parts[1].isdigit() else None
+    modules: list[dict[str, Any]] = []
+    source = None
+    entries = SYS / "firmware" / "dmi" / "entries"
+    slots = 0
+    for entry in sorted(entries.glob("17-*")) if entries.is_dir() else []:
+        try:
+            raw = (entry / "raw").read_bytes()
+        except OSError:
+            continue  # the DMI tables are readable by root only on most systems
+        parsed = parse_smbios_memory_device(raw)
+        if parsed is None:
+            continue
+        slots += 1
+        source = "smbios"
+        if parsed["size_bytes"]:
+            modules.append(parsed)
+    if source is None:  # EDAC exposes installed modules without root
+        for dimm in sorted((SYS / "devices" / "system" / "edac" / "mc").glob("mc*/dimm*")):
+            size_mb = _read(dimm / "size")
+            if not size_mb or not size_mb.isdigit() or int(size_mb) == 0:
+                continue
+            source = "edac"
+            modules.append({"slot": _read(dimm / "dimm_label") or dimm.name, "bank": None,
+                            "size_bytes": int(size_mb) * 1024 * 1024, "type": _read(dimm / "dimm_mem_type"),
+                            "form_factor": None, "speed_mts": None, "configured_speed_mts": None,
+                            "manufacturer": None, "part_number": None})
+    result: dict[str, Any] = {"total_bytes": total, "modules": modules, "slots": slots or None, "source": source}
+    if source is None:
+        result["note"] = ("Module details need the DMI tables, which only root can read here, or EDAC; "
+                          "the total comes from /proc/meminfo. The agent does not elevate.")
+    return result
+
+
+def list_memory(policy: ComputerPolicy) -> dict[str, Any]:
+    """Installed memory: total, slots, and each module's size, type, speed, maker and part number."""
+    if not policy.hardware_discover:
+        raise PolicyViolation("hardware discovery is disabled on this computer (hardware.discover)")
+    mark_started()
+    if not IS_WINDOWS:
+        return _linux_memory()
+    row = _powershell(policy, _WIN_MEMORY)
+    row = row if isinstance(row, dict) else {}
+    modules = []
+    for m in _as_list(row.get("modules")):
+        if not isinstance(m, dict):
+            continue
+        modules.append({
+            "slot": m.get("slot") or None, "bank": m.get("bank") or None, "size_bytes": m.get("size_bytes") or None,
+            "type": MEMORY_TYPES.get(m.get("type_code") or 0), "form_factor": FORM_FACTORS.get(m.get("form_factor_code") or 0),
+            "speed_mts": m.get("speed_mts") or None, "configured_speed_mts": m.get("configured_speed_mts") or None,
+            "manufacturer": (m.get("manufacturer") or "").strip() or None,
+            "part_number": (m.get("part_number") or "").strip() or None,
+        })
+    return {"total_bytes": row.get("total_bytes"), "modules": modules, "slots": row.get("slots") or None,
+            "max_bytes": row.get("max_bytes") or None, "source": "smbios"}
+
+
+# ------------------------------------------------------------------------------------------- list_gpus
+
+
+_WIN_GPUS = r"""
+$out = foreach ($g in (Get-CimInstance Win32_VideoController)) {
+  [pscustomobject]@{
+    name = [string]$g.Name; vendor = [string]$g.AdapterCompatibility; driver_version = [string]$g.DriverVersion;
+    driver_date = if ($g.DriverDate) { $g.DriverDate.ToString('yyyy-MM-dd') } else { $null };
+    memory_bytes = [int64]$g.AdapterRAM; status = [string]$g.Status; problem = [int]$g.ConfigManagerErrorCode;
+    width = [int]$g.CurrentHorizontalResolution; height = [int]$g.CurrentVerticalResolution;
+    refresh_hz = [int]$g.CurrentRefreshRate; instance_id = [string]$g.PNPDeviceID
+  }
+}
+ConvertTo-Json -InputObject @($out) -Depth 3 -Compress
+"""
+
+
+def _linux_gpus() -> list[dict[str, Any]]:
+    names = _lspci_names()
+    gpus = []
+    pci = SYS / "bus" / "pci" / "devices"
+    for dev in sorted(pci.iterdir()) if pci.is_dir() else []:
+        try:
+            code = int(_read(dev / "class") or "0", 16)
+        except ValueError:
+            continue
+        if code >> 16 != 0x03:  # display controllers
+            continue
+        vendor, device = names.get(dev.name, (None, None))
+        vram = None
+        displays = 0
+        for card in (dev / "drm").glob("card*") if (dev / "drm").is_dir() else []:
+            total = _read(dev / "mem_info_vram_total")
+            vram = int(total) if total and total.isdigit() else vram
+            for connector in (SYS / "class" / "drm").glob(f"{card.name}-*"):
+                if _read(connector / "status") == "connected":
+                    displays += 1
+        gpus.append({
+            "name": device or f"PCI device {_read(dev / 'vendor')}:{_read(dev / 'device')}", "vendor": vendor,
+            "driver": _driver(dev), "driver_version": _read(SYS / "module" / (_driver(dev) or "-") / "version"),
+            "memory_bytes": vram, "boot_display": _read(dev / "boot_vga") == "1", "displays_connected": displays,
+            "slot": dev.name, "problem": None if _driver(dev) else "no driver bound",
+        })
+    return gpus
+
+
+def list_gpus(policy: ComputerPolicy) -> dict[str, Any]:
+    """Graphics adapters: name, vendor, driver and its version, memory, displays and any problem."""
+    if not policy.hardware_discover:
+        raise PolicyViolation("hardware discovery is disabled on this computer (hardware.discover)")
+    mark_started()
+    if not IS_WINDOWS:
+        gpus = _linux_gpus()
+    else:
+        gpus = []
+        for row in _as_list(_powershell(policy, _WIN_GPUS)):
+            if not isinstance(row, dict):
+                continue
+            memory = row.get("memory_bytes") or None
+            gpus.append({
+                "name": row.get("name") or "Unknown display adapter", "vendor": row.get("vendor") or None,
+                "driver": None, "driver_version": row.get("driver_version") or None,
+                "driver_date": row.get("driver_date") or None,
+                # Win32_VideoController reports memory as a 32-bit value: 4 GB or more reads as at most 4 GB.
+                "memory_bytes": memory, "memory_at_least": bool(memory and memory >= 0xFFF00000),
+                "resolution": f"{row['width']}x{row['height']}" if row.get("width") and row.get("height") else None,
+                "refresh_hz": row.get("refresh_hz") or None, "status": row.get("status") or None,
+                "problem": None if not row.get("problem") else f"Device Manager code {row['problem']}",
+                "instance_id": row.get("instance_id") or None,
+            })
+    return {"gpus": gpus, "count": len(gpus)}
+
+
 # --------------------------------------------------------------------------------------- list_volumes
 
 

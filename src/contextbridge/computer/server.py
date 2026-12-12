@@ -1126,6 +1126,29 @@ def create_computer_server(
         return await run(device, "list_disks", {})
 
     @server.tool(annotations=_READ_ONLY)
+    async def list_drivers(
+        problems_only: bool = False, filter: str | None = None, device: str = LOCAL_DEVICE
+    ) -> dict[str, Any]:
+        """List device drivers: on Windows each installed driver's device, category, version, date,
+        provider and whether it is signed (and by whom); on Linux each loaded kernel module's version,
+        users, and whether it is signed, out-of-tree or proprietary, plus the kernel's taint flags.
+        problems_only keeps unsigned or third-party ones; filter matches device, module or provider. Read-only."""
+        return await run(device, "list_drivers", {"problems_only": problems_only, "filter": filter})
+
+    @server.tool(annotations=_READ_ONLY)
+    async def list_memory(device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """List installed memory: total, slots, and each module's slot, size, type (DDR4, DDR5...),
+        form factor, speed, manufacturer and part number. Serial numbers are not reported. On Linux,
+        module details need readable DMI tables or EDAC; otherwise only the total is shown. Read-only."""
+        return await run(device, "list_memory", {})
+
+    @server.tool(annotations=_READ_ONLY)
+    async def list_gpus(device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """List graphics adapters: name, vendor, driver and version, memory, current resolution or
+        connected displays, and any problem (such as no driver). Read-only."""
+        return await run(device, "list_gpus", {})
+
+    @server.tool(annotations=_READ_ONLY)
     async def list_volumes(device: str = LOCAL_DEVICE) -> dict[str, Any]:
         """List mounted volumes (drive letters or mount points) with label, file system, size, free
         space and health. readable says whether the file tools may read anything on the volume;
