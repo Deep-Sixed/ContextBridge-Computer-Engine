@@ -17,6 +17,7 @@ from typing import Any
 from pydantic import ValidationError, validate_call
 
 from . import (
+    capture,
     commands,
     crash,
     dumps,
@@ -65,6 +66,7 @@ COMMAND_TOOLS = frozenset(
 DESKTOP_READ_TOOLS = frozenset({"list_windows", "get_desktop_session"})
 DESKTOP_LOCK_TOOL = "lock_screen"
 DESKTOP_TOOLS = DESKTOP_READ_TOOLS | {DESKTOP_LOCK_TOOL}
+CAPTURE_TOOL = "capture_screen"
 MEDIA_TOOLS = frozenset({"media_inventory"})
 HARDWARE_READ_TOOLS = frozenset({"list_hardware", "list_disks", "list_volumes", "list_drivers", "list_memory", "list_gpus",
                                  "get_disk_health"})
@@ -95,7 +97,7 @@ CRASH_LOG_TOOLS = frozenset({"list_system_crashes", "get_crash_details", "get_sy
 DUMP_TOOL = "analyze_crash_dump"
 CRASH_TOOLS = CRASH_LOG_TOOLS | {CRASH_READ_TOOL, DUMP_TOOL}
 ENGINE_TOOLS = (
-    READ_TOOLS | WRITE_TOOLS | COMMAND_TOOLS | DESKTOP_TOOLS | MEDIA_TOOLS
+    READ_TOOLS | WRITE_TOOLS | COMMAND_TOOLS | DESKTOP_TOOLS | {CAPTURE_TOOL} | MEDIA_TOOLS
     | HARDWARE_READ_TOOLS | HARDWARE_CONTROL_TOOLS | DOCUMENT_READ_TOOLS | DOCUMENT_WRITE_TOOLS
     | SERVICE_TOOLS | {LOG_TOOL} | REGISTRY_TOOLS | TASK_TOOLS | CRASH_TOOLS
     | {PROCESS_LIST_TOOL, PROCESS_KILL_TOOL, DELETE_TOOL, TRASH_READ_TOOL, TRASH_RESTORE_TOOL, TRASH_EMPTY_TOOL}
@@ -159,6 +161,8 @@ def available_tools(policy: ComputerPolicy) -> frozenset[str]:
         names |= DESKTOP_READ_TOOLS
         if policy.windows and desktop.lock_supported():
             names.add(DESKTOP_LOCK_TOOL)
+    if policy.desktop.capture == "application" and policy.windows and capture.capture_supported():
+        names.add(CAPTURE_TOOL)
     if policy.hardware_discover:
         names |= HARDWARE_READ_TOOLS
     if policy.hardware_control and hardware.device_control_supported(policy):
@@ -592,7 +596,31 @@ def _list_windows(engine: Any) -> dict[str, Any]:
 
 @_handler("get_desktop_session")
 def _get_desktop_session(engine: Any) -> dict[str, Any]:
-    return desktop.get_desktop_session(authorized=engine.policy.desktop_observe)
+    result = desktop.get_desktop_session(authorized=engine.policy.desktop_observe)
+    backend = (result.get("backends") or {}).get("capture")
+    if isinstance(backend, dict):
+        backend["enabled"] = CAPTURE_TOOL in engine.tools
+        if backend["enabled"]:
+            backend["level"] = engine.policy.desktop.capture
+    return result
+
+
+def chooser(policy: ComputerPolicy) -> capture.Chooser:
+    """What application-level capture may show on this device: its chosen programs, minus sensitive windows."""
+    return capture.Chooser(
+        applications=frozenset(policy.desktop.applications),
+        sensitive_processes=capture.BUILTIN_SENSITIVE_PROCESSES | frozenset(policy.desktop.sensitive_processes),
+        sensitive_titles=capture.BUILTIN_SENSITIVE_TITLES + policy.desktop.sensitive_titles,
+        case_insensitive=policy.windows,
+    )
+
+
+@_handler(CAPTURE_TOOL)
+def _capture_screen(engine: Any, monitor: int | None = None, window: str | None = None) -> dict[str, Any]:
+    if engine.policy.desktop.capture != "application":
+        raise PolicyViolation("screen capture is disabled on this computer")
+    return capture.capture_screen(chooser(engine.policy), max_pixels=engine.policy.desktop.max_capture_pixels,
+                                  monitor=monitor, window=window)
 
 
 @_handler(DESKTOP_LOCK_TOOL)

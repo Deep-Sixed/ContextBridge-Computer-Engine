@@ -116,6 +116,7 @@ The computer route serves files, search, commands, processes, and documents on t
 | `kill_process` | `processes.allow_kill: true` |
 | `list_windows`, `get_desktop_session` | `desktop.observe: true` (see [Desktop and media inventory](#desktop-and-media-inventory)) |
 | `lock_screen` | `desktop.observe: true`, on Windows, and `desktop:lock` in the device's `scopes` |
+| `capture_screen` | `desktop.capture: application`, on Windows (see [Screen capture](#screen-capture)) |
 | `media_inventory` | `media.discover: true` |
 | `list_hardware`, `list_disks`, `list_volumes` | `hardware.discover` is not `false` (on by default; read-only) |
 | `enable_device`, `disable_device` | `hardware.control: true`, on Windows or Linux (see [Hardware and storage discovery](#hardware-and-storage-discovery)) |
@@ -146,7 +147,7 @@ There is no unauthenticated mode. Every MCP request is checked against the token
 
 These checks run on **every tool call**, at the moment it executes:
 
-1. **Token scope.** The bearer token must carry the tool's scope: `computer:read` (file reading, search, system info, hardware and storage discovery, process listing, `list_devices`), `computer:write` (file changes), `computer:execute` (commands and sessions, and `enable_device`/`disable_device`), `computer:process` (`kill_process`), `desktop:observe` (`list_windows`, `get_desktop_session`), `desktop:lock` (`lock_screen`), `media:discover` (`media_inventory`), `admin:write` (`stop_service`; starting, restarting and reconfiguring services also need `computer:execute`; see [Services](#services)), `logs:read` (`read_logs`), `logs:security` (with `logs:read`, the security log; see [Logs](#logs)), or `registry:read` (`read_registry`; `write_registry` needs `admin:write` and `computer:execute`; see [Registry](#registry)). `auth.scopes` in the config sets what the token carries; without it the token carries the first six (the fixed `LEGACY_SCOPES` set: a scope added in a later release is never granted by default and must be listed), but the shipped `configs/computer.yaml` grants only the four `computer:*` scopes. When a tool needs more than one scope, the token must carry all of them. Tools outside those scopes are hidden from the tool list and refused if called anyway.
+1. **Token scope.** The bearer token must carry the tool's scope: `computer:read` (file reading, search, system info, hardware and storage discovery, process listing, `list_devices`), `computer:write` (file changes), `computer:execute` (commands and sessions, and `enable_device`/`disable_device`), `computer:process` (`kill_process`), `desktop:observe` (`list_windows`, `get_desktop_session`), `desktop:lock` (`lock_screen`), `desktop:app_capture` (`capture_screen`), `media:discover` (`media_inventory`), `admin:write` (`stop_service`; starting, restarting and reconfiguring services also need `computer:execute`; see [Services](#services)), `logs:read` (`read_logs`), `logs:security` (with `logs:read`, the security log; see [Logs](#logs)), or `registry:read` (`read_registry`; `write_registry` needs `admin:write` and `computer:execute`; see [Registry](#registry)). `auth.scopes` in the config sets what the token carries; without it the token carries the first six (the fixed `LEGACY_SCOPES` set: a scope added in a later release is never granted by default and must be listed), but the shipped `configs/computer.yaml` grants only the four `computer:*` scopes. When a tool needs more than one scope, the token must carry all of them. Tools outside those scopes are hidden from the tool list and refused if called anyway.
 2. **Device.** A remote (OAuth) client may only use the devices its grant names. The local token reaches every device. The device must exist and be online. Its policy must enable the tool. A remote device must also have been granted the tool's scope when it was paired.
 3. **Device's own scope check.** A remote device's agent checks every call's scopes again itself, independently of the gateway. It works out what the call needs from the tool and its arguments, and refuses it unless every scope is within the device's own `scopes` list in `agent.yaml` and was authorized by the gateway for that call. `scopes` is set only by the device's owner, never by the gateway; without it the device allows the six scopes above, and a scope added in a later release must be listed there. Tools needing a scope outside it are not offered. A gateway that skips a check, disagrees about what a call needs, or is compromised therefore cannot get more on a device than that device's owner allows. What the device does *not* do is authenticate the AI client or check its OAuth grant: it trusts the gateway's statement of which scopes it authorized, so a compromised gateway could claim any scope within the device's list. Keep each device's `scopes` as narrow as its use allows, and treat `computer:execute` as administrative access: commands can do much of what narrower tools do. Details: [trust boundary](docs/phase-1-system-admin-design.md#trust-boundary).
 4. **Policy checks.** The device's engine re-validates every path, command, working directory, and limit before acting. For a remote device, that's the agent on that machine, under its own policy.
@@ -197,7 +198,31 @@ These tools are off by default. None of them captures the screen, sends input, r
 
 **Desktop readiness.** `contextbridge-doctor desktop` reports, changing nothing, whether desktop tools could work on a machine: the session (as `get_desktop_session` sees it), each backend, whether the agent's scheduled task or systemd unit puts it in the signed-in user's session (a Windows task must run with the Interactive logon type, as `install-agent.ps1 -AtLogOn` registers it), and whether `desktop.observe` is on. It describes the session it runs in, so run it in the desktop session the agent uses, as that user. `--config` and `--json` work as for the agent checks.
 
-`docs/phase-2-desktop-design.md` describes the next steps (screen capture, input, approval prompts), none of which exist yet.
+### Screen capture
+
+`capture_screen` (Windows only for now) takes a screenshot that shows only the programs the device's owner chose. It is off unless the agent config turns it on, and it needs the `desktop:app_capture` scope, which no existing grant has: a client that can list windows (`desktop:observe`) still cannot see the screen.
+
+```yaml
+desktop:
+  capture: application        # off (default) | application. The whole screen is not available yet.
+  applications:               # the chosen programs, by full path
+    - path: C:\Program Files\Microsoft Office\root\Office16\EXCEL.EXE
+  sensitive_windows:          # never shown, even in a chosen program; adds to the built-in list
+    - process: KeePassXC
+    - title_contains: Online Banking
+  max_capture_pixels: 3686400 # larger captures are scaled down (2560x1440 by default)
+```
+
+- **What is shown.** Only the visible parts of the chosen programs' windows. The device fills everything else before the image is encoded and before it leaves the device: the desktop, the taskbar, every other program's windows, and any window lying on top of a chosen one. Which program owns a window comes from Windows itself, not from the caller.
+- **Sensitive windows** are blanked even in a chosen program: those matching `sensitive_windows`, plus a built-in list that settings can't remove: UAC prompts, Windows credential prompts, the sign-in and lock screens, and any window whose title contains "ContextBridge" (the dashboard and consent pages).
+- **Programs that can't be chosen.** The desktop shell (`explorer.exe`), command lines and terminals (`cmd`, `powershell`, `pwsh`, Windows Terminal, `conhost`), `mmc`, `regedit`, Task Manager, Control Panel, `rundll32` and the script hosts are refused, because choosing them would amount to whole-desktop control or a command line. So is any program in a folder the agent's account can write to: a client with `computer:write` could otherwise replace it. Both are configuration errors, so the agent does not start with them. An agent running with administrator rights can write to Program Files, so it can't choose programs there.
+- **Arguments.** `monitor` is an index from `get_desktop_session`'s monitor list (default: the primary monitor). `window` is an id from `list_windows` and must belong to a chosen program.
+- **Result.** The image (PNG, or JPEG if PNG would exceed 2 MB), plus a `capture_id` that is valid for 30 seconds, and `origin` and `scale`: a point in the image is at screen position `origin + point / scale`, in physical pixels. It also lists the chosen windows in view and how many sensitive windows were hidden.
+- **When it refuses.** A capture is refused with `capture_unavailable` while the session is locked or the secure desktop is showing, when no chosen program is visible, when the result is entirely black (protected video, say), and when windows keep moving while the capture is taken (it retries twice first).
+- **Audit.** The audit log records the target, the chosen programs shown and the number of sensitive windows hidden, never the image.
+- **Known limits.** Windows that DWM doesn't draw (on another virtual desktop, or a suspended app) are ignored. A pop-up that appears in the instant between the window check and the pixel copy is caught by re-checking after the copy, and the capture is retried.
+
+Reading on-screen text (`read_screen_text`) and accessibility trees (`get_ui_elements`) come next (milestone 2.3b), and input after that. `docs/phase-2-desktop-design.md` describes them.
 
 ### Hardware and storage discovery
 
@@ -762,7 +787,7 @@ No process is killed, and the only file deleted is the drill's own. The exit sta
 
 Then the test checks each of these:
 - **Drill:** passes on both devices, including `--write`.
-- **Every tool:** every computer tool works on both devices, apart from `list_windows`, `get_desktop_session`, `lock_screen` and `media_inventory`, which the test's device policies leave off.
+- **Every tool:** every computer tool works on both devices, apart from `list_windows`, `get_desktop_session`, `lock_screen`, `capture_screen` and `media_inventory`, which the test's device policies leave off.
 - **Remote client:** a Claude/ChatGPT-style OAuth client reads from both devices and is refused anything it wasn't granted.
 - **Restart:** after a gateway restart, the agent reconnects on its own and the OAuth token still works.
 - **Audit:** both machines' audit logs show the same requests.
@@ -814,7 +839,7 @@ Do not forward ports 8791, 8792, or 8794 to the internet. Publish 8793 only thro
 
 The files in `docs/` are planning documents. The filesystem and computer routes implement the roadmap's filesystem operations; the filesystem route now also offers asynchronous file and content search. The computer route covers search, commands, processes, remote devices, documents (PDF, Word, Excel) and native recoverable delete. Synchronization remains unimplemented. The documents refer to Friday (Linux) and Thanatos (Windows).
 
-- `docs/phase-2-desktop-plan.md` plans desktop interaction. Its first step, `list_windows`, is implemented, and so is milestone 2.2 of `docs/phase-2-desktop-design.md` (`get_desktop_session`, `lock_screen` and `contextbridge-doctor desktop`; see [Desktop and media inventory](#desktop-and-media-inventory)); the rest is not. Its phase numbers are its own and don't match the [Roadmap](#roadmap) above.
+- `docs/phase-2-desktop-plan.md` plans desktop interaction. Its first step, `list_windows`, is implemented, and so are milestone 2.2 of `docs/phase-2-desktop-design.md` (`get_desktop_session`, `lock_screen` and `contextbridge-doctor desktop`; see [Desktop and media inventory](#desktop-and-media-inventory)) and the capture part of 2.3 (`capture_screen`; see [Screen capture](#screen-capture)); the rest is not. Its phase numbers are its own and don't match the [Roadmap](#roadmap) above.
 - `docs/capability-roadmap.pdf` lists the capabilities ContextBridge targets, with an implementation checklist. The checklist is a blank tracker, not a status report. It is generated by `scripts/build-roadmap-pdf.py`.
 - `docs/vps-gateway.md` runs the gateway on a Linux VPS behind Cloudflare Tunnel, with agents connecting from any network without Tailscale, and migrates an existing gateway's devices and client approvals to it.
 - `docs/local-health-check.md` is the on-host checklist for Friday and Thanatos: deployed revision, service and enrollment state, exposure, and crash, restart, reboot and half-open recovery tests. Its scripts are in `scripts/healthcheck/`.

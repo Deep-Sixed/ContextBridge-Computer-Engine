@@ -6,11 +6,13 @@ calling this module.
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import os
 import re
 import shutil
 import subprocess
+from collections.abc import Iterator
 from typing import Any
 
 from .audit import mark_started
@@ -96,6 +98,7 @@ _UOI_NAME = 2
 _DESKTOP_READOBJECTS = 0x0001
 _MONITORINFOF_PRIMARY = 1
 _MAX_MONITORS = 16
+_PER_MONITOR_AWARE_V2 = -4
 # The input desktop of an unlocked, signed-in session. Anything else (Winlogon: the lock screen, sign-in or the
 # Ctrl+Alt+Del screen; a UAC prompt; a screen saver) means capture and input would not work.
 _DEFAULT_DESKTOP = "default"
@@ -214,6 +217,27 @@ def _windows_monitors(user32: Any) -> list[dict[str, Any]]:
     return monitors
 
 
+@contextlib.contextmanager
+def per_monitor_dpi() -> Iterator[bool]:
+    """Make this thread per-monitor DPI aware (V2) inside the block, so window rectangles, monitor bounds and
+    captured pixels are all physical pixels; yields whether that worked. Restores the thread's awareness after.
+    Thread-level, so the rest of the agent is unaffected."""
+    import ctypes
+
+    setter = getattr(ctypes.windll.user32, "SetThreadDpiAwarenessContext", None)
+    if setter is None:  # before Windows 10 1703
+        yield False
+        return
+    setter.restype = ctypes.c_void_p
+    setter.argtypes = [ctypes.c_void_p]
+    previous = setter(ctypes.c_void_p(_PER_MONITOR_AWARE_V2))
+    try:
+        yield bool(previous)
+    finally:
+        if previous:
+            setter(ctypes.c_void_p(previous))
+
+
 def _windows_session() -> dict[str, Any]:
     import ctypes
     import sys
@@ -267,12 +291,16 @@ def _windows_session() -> dict[str, Any]:
             finally:
                 user32.CloseDesktop(handle)
 
-    monitors = _windows_monitors(user32) if interactive else []
+    physical = False
+    monitors: list[dict[str, Any]] = []
+    if interactive:
+        with per_monitor_dpi() as physical:
+            monitors = _windows_monitors(user32)
     version = sys.getwindowsversion()
     return describe_windows_session(
         session_id=session_id, console_session_id=console_id, window_station=station_name, interactive=interactive,
         connect_state=state, protocol=protocol, locked=locked, input_desktop=input_desktop, monitors=monitors,
-        dpi_aware=bool(user32.IsProcessDPIAware()), build=version.build,
+        dpi_aware=physical, build=version.build,
         ui_automation=importlib.util.find_spec("comtypes") is not None,
     )
 

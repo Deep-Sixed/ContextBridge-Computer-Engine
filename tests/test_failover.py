@@ -74,6 +74,7 @@ NOT_EXERCISED = {
     "list_windows": "needs a graphical session; the device policies leave desktop observation off",
     "get_desktop_session": "the device policies leave desktop observation off",
     "lock_screen": "locks the desktop; Windows only, and the device policies leave desktop observation off",
+    "capture_screen": "needs an interactive Windows desktop; the device policies leave desktop capture off",
     "media_inventory": "the device policies leave media discovery off",
     "empty_trash": "permanent; the device policies leave filesystem.empty_trash off",
     "list_disks": "needs lsblk and real block devices, which the jail does not provide",

@@ -26,6 +26,7 @@ from .dispatch import (
     DIRECT_READ_TOOLS,
     DIRECT_WRITE_TOOLS,
     DELETE_TOOL,
+    CAPTURE_TOOL,
     DESKTOP_LOCK_TOOL,
     DESKTOP_TOOLS,
     DOCUMENT_READ_TOOLS,
@@ -60,6 +61,7 @@ from .scopes import (
     ALL_SCOPES,
     LEGACY_SCOPES,
     SCOPE_ADMIN_WRITE,
+    SCOPE_DESKTOP_APP_CAPTURE,
     SCOPE_DESKTOP_LOCK,
     SCOPE_DESKTOP_OBSERVE,
     SCOPE_LOGS_READ,
@@ -92,6 +94,8 @@ _BASE_SCOPE: dict[str, str] = {
     **{name: SCOPE_READ for name in READ_TOOLS | DOCUMENT_READ_TOOLS},
     PROCESS_LIST_TOOL: SCOPE_READ,
     **{name: SCOPE_DESKTOP_OBSERVE for name in DESKTOP_TOOLS},
+    # Screen content needs its own scope, which no existing grant has (phase 2, milestone 2.3).
+    CAPTURE_TOOL: SCOPE_DESKTOP_APP_CAPTURE,
     # Locking changes the person's session, so it needs its own scope, which no existing grant has.
     DESKTOP_LOCK_TOOL: SCOPE_DESKTOP_LOCK,
     **{name: SCOPE_MEDIA_DISCOVER for name in MEDIA_TOOLS},
