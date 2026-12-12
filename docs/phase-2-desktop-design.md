@@ -1,0 +1,267 @@
+# Phase 2 — Desktop interaction (design)
+
+Status: **design for review, revision 3** (Windows capture decided: GDI `BitBlt`; two access levels with separate permissions: chosen applications and the whole desktop). This document sets the design and acceptance criteria only. Implementation, permission changes, agent upgrades and deployment each need separate approval. It expands [`phase-2-desktop-plan.md`](phase-2-desktop-plan.md), whose milestone 1 (`list_windows` under `desktop:observe`) is implemented.
+
+## Goal
+
+Let an AI client see a computer's screen and operate its desktop (read text, click, type, switch windows) when the device's owner allows it, on Windows and Linux. Every request is authorized at the gateway and again on the device, audited, bounded, and interruptible by the person at the computer.
+
+Access comes at two levels, each with its own permissions:
+
+- **Chosen applications.** The client sees and operates only the applications the device's owner listed, for example Excel and Notepad. Everything else on the screen is hidden from it and out of its reach.
+- **The whole desktop.** The client sees the full screen and can use the taskbar, the Start menu, the file manager and any application.
+
+The application level is the default and the recommended starting point. The whole desktop is a separate, additional grant.
+
+Desktop control is the most powerful capability ContextBridge has offered. Typing `Win+R`, `powershell`, `Enter` runs any command. A screenshot shows whatever is open: messages, documents, a password being typed. The design treats both accordingly.
+
+Background:
+
+- **winremote-mcp** (v0.4.24) is a functional reference and a security case study, as in phase 1. Its desktop tools taught five things:
+  - its element detection (`EnumChildWindows`) finds nothing in Electron, Chromium, Flutter and Qt apps;
+  - screenshots can be downscaled while clicks are not, so clicks land in the wrong place;
+  - one tool can hold the desktop lock indefinitely;
+  - it disables pyautogui's emergency stop;
+  - its "read-only" Tier 1 treats screen capture and clipboard reading as harmless.
+- **agent-sh/computer-use-linux** (Rust, MIT) is reviewed in `docs/computer-use-linux-review.pdf` as a strong Linux engine (AT-SPI, Wayland portals, compositor backends) that has no authorization of its own.
+
+## Principles
+
+Phase 1's principles hold unchanged: AND-combined scopes, nothing gained by default, no shell, no elevation, fail closed. In addition:
+
+1. **Acting on the desktop is executing.** Every input call needs `computer:execute` as well as its input scope (`desktop:app_act`, plus `desktop:act` for the whole desktop). Keyboard input can start programs, even inside many ordinary applications, so it is never available to a caller who could not run a command.
+2. **Seeing the screen is a separate permission from listing windows.** `desktop:observe` (window titles) is in `LEGACY_SCOPES`, so every existing grant holds it. Screen content (pixels, recognized text, accessibility trees) gets new scopes that no existing grant has: `desktop:app_capture` for the chosen applications, plus `desktop:capture` for the whole desktop.
+3. **Semantic first, coordinates second.** The agent addresses UI elements by the platform accessibility API (UI Automation on Windows, AT-SPI on Linux), which also covers Electron and Chromium. Coordinates are the fallback, and are bound to the screenshot they came from.
+4. **The person at the computer stays in charge.**
+   - Any desktop activity shows a visible indicator.
+   - A local hotkey stops it.
+   - The screen can be locked remotely; nothing can unlock it.
+   - Input is refused while the screen is locked or the secure desktop is showing (UAC, sign-in).
+5. **Owner-configured sensitive windows are never seen or touched.** Windows matching the owner's patterns (a password manager, a banking site) are blanked in captures, left out of trees and text, and refuse input.
+6. **One desktop operation at a time, for a bounded time.** A per-device desktop lock serializes calls; no call holds it longer than its deadline.
+7. **No unattended capture.** Nothing is captured except to answer a call: no recording, streaming or background sampling.
+8. **Two levels, separate permissions.** Application-level access is confined to the owner's chosen applications by the device itself, not by the client's good behaviour. Whole-desktop access needs its own scopes in addition to the application-level ones, so a client's grant alone shows which level it has.
+
+## Scope model
+
+Four new scopes, added to `ALL_SCOPES` with their first tools, never to `LEGACY_SCOPES`:
+
+| Scope | Level | Consent-screen description |
+|---|---|---|
+| `desktop:app_capture` | chosen applications | See the windows of the applications this device's owner has chosen, and nothing else on the screen |
+| `desktop:app_act` | chosen applications | Use the mouse and keyboard in the applications this device's owner has chosen. **Some applications can run programs**, so this needs "Run commands" too |
+| `desktop:capture` | whole desktop | See everything on the screen. **Includes anything open, such as messages, documents and passwords being typed**. Needs the application-level permission too |
+| `desktop:act` | whole desktop | Control the mouse and keyboard anywhere on the desktop, including the taskbar, Start menu and every application. **As powerful as running commands**. Needs "Run commands" and the application-level permission too |
+
+- **Whole-desktop access adds to application access; it doesn't replace it.** A whole-desktop call needs the application-level scope and the desktop scope, so every client using a desktop tool holds the application-level scope. The consent screen shows the whole desktop as an extra tick.
+- **Existing scopes.** `desktop:act` was already reserved by the phase 1 design (principle 4, scope table). The other three are new here, for the reason in principle 2. `desktop:observe` keeps its current meaning: window titles and ids only.
+
+## Authorization matrix
+
+Every capture and input tool takes a `level` argument, `application` (the default) or `desktop`. The required scopes depend on it, using the argument-dependent mechanism phase 1 built for `read_logs` (`log` = `security`):
+
+- The value is normalized (case and surrounding space ignored).
+- Any other value is denied.
+- The tool is listed to a caller holding its application-level scopes, and its schema is the same for every caller.
+- A `desktop` call without the desktop scope is refused at the gateway with the missing scope named, and again by the device.
+
+| Operation | Tool | `level: application` (all of) | `level: desktop` (all of) |
+|---|---|---|---|
+| Describe the desktop session (interactive or not, locked, console or RDP, X11 or Wayland, which backends work) | `get_desktop_session` | `desktop:observe` (no level) | — |
+| List windows (implemented) | `list_windows` | `desktop:observe` (no level) | — |
+| Screenshot of a monitor or a window | `capture_screen` | `desktop:app_capture` | `desktop:app_capture` + `desktop:capture` |
+| On-screen text (OCR) of a monitor or window | `read_screen_text` | `desktop:app_capture` | `desktop:app_capture` + `desktop:capture` |
+| Accessibility tree of a window, with element ids | `get_ui_elements` | `desktop:app_capture` | `desktop:app_capture` + `desktop:capture` |
+| Click, double-click, right-click (element id or screenshot coordinates) | `click` | `desktop:app_act` + `computer:execute` | `desktop:app_act` + `desktop:act` + `computer:execute` |
+| Type text | `type_text` | same as `click` | same as `click` |
+| Press a key combination | `press_keys` | same as `click` | same as `click` |
+| Scroll | `scroll` | same as `click` | same as `click` |
+| Invoke an element's accessibility action (press, toggle, select, set value) | `invoke_element` | same as `click` | same as `click` |
+| Focus, minimize, restore a window | `focus_window` | same as `click` | same as `click` |
+| Lock the screen | `lock_screen` | `desktop:observe` (no level) | — |
+
+- **Why `lock_screen` needs only `desktop:observe`:** it can only take access away. Locking is never paired with unlocking: no tool unlocks a screen or types into a sign-in prompt.
+- **Why input still needs `computer:execute` at application level:** many applications can run programs (a browser that opens downloads, an office suite with macros, a code editor), so confining input to them narrows where it reaches, not how powerful it can be.
+
+## Host policy
+
+Everything defaults to off. The section sits beside `admin:` in `agent.yaml` / `computer.yaml`:
+
+```yaml
+desktop:
+  observe: true                 # existing: list_windows; also get_desktop_session, lock_screen
+  capture: off                  # off | application | desktop: the highest level capture may use
+  act: off                      # off | application | desktop: the highest level input may use
+  applications:                 # the chosen applications, by full executable path
+    - path: C:\Program Files\Microsoft Office\root\Office16\EXCEL.EXE
+    - path: C:\Windows\System32\notepad.exe
+  approval: per_session         # act only: off | per_session | per_call (milestone 2.5)
+  sensitive_windows:            # never captured, read or acted on; matched on process name or title
+    - process: KeePassXC
+    - process: 1Password
+    - title_contains: "Online Banking"
+  indicator: true               # show the on-screen indicator while capture or act is in use (cannot be turned off while act is on)
+  stop_hotkey: ctrl+alt+shift+s # the person at the computer ends all desktop activity
+  max_capture_pixels: 3686400   # e.g. 2560x1440 after scaling
+  max_text_chars: 20000
+```
+
+- **Levels.** `desktop` also allows `application`. `act` may not be higher than `capture`: an agent acting blind can't be checked against what it saw, so `act: application` with `capture: off`, or `act: desktop` with `capture: application`, is a configuration error.
+- **The application list.** Application-level capture and input with an empty `applications` list are refused with that reason. Rules for listing an application:
+  - Paths are absolute and compared case-insensitively on Windows, after resolving links.
+  - A listed program in a folder the agent's own account can write to is a configuration error. Otherwise a client with `computer:write` could replace the program with another one.
+  - **Some programs can't be listed.** Listing them would amount to whole-desktop control or a command line. Refused at application level, whatever the config says:
+    - Windows: `explorer.exe` (the desktop, taskbar and file manager), `cmd.exe`, `powershell.exe`, `pwsh.exe`, `WindowsTerminal.exe`, `conhost.exe`, `mmc.exe`, `regedit.exe`, `taskmgr.exe`, `control.exe`, `rundll32.exe`;
+    - Linux: the desktop shell (for example `gnome-shell`, `plasmashell`, `cinnamon`), terminal emulators, and shells.
+
+    Using them needs the whole-desktop level.
+- `sensitive_windows` is add-only over a built-in list: system credential prompts, ContextBridge's own dashboard and consent pages, and the Windows secure desktop, which cannot be captured anyway.
+
+## Chosen applications: how the device confines access
+
+The device enforces application-level confinement itself, on every call, from the operating system's own record of which program owns each window:
+
+- **Which windows belong to an application.** Its top-level windows are those owned by a process whose executable is on the list, plus the dialogs those windows own (`GetWindow(GW_OWNER)`). A window from any other process doesn't count, even one that appears on behalf of the application (an out-of-process print or credential dialog, say). Process ownership comes from:
+  - Windows: `GetWindowThreadProcessId` and `QueryFullProcessImageNameW`;
+  - Linux on X11: `_NET_WM_PID` and `/proc/<pid>/exe`;
+  - Linux on Wayland: from the engine; see Open question 4.
+- **Capture.** An application-level capture shows only the visible parts of the chosen applications' windows. Everything else is filled before encoding: the desktop, the taskbar, other windows, and any window lying on top of a chosen one. Text and element trees come only from the chosen applications' windows.
+- **Input.** Before every small batch of input events (at most 16), the device checks two things, and stops the call before the batch if either fails:
+  - the foreground window belongs to a chosen application;
+  - for clicks and scrolls, the target point lies in a visible part of a chosen application's window (`WindowFromPoint`, then its root owner).
+
+  It also watches for foreground changes (`SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` on Windows) and stops the call as soon as focus leaves a chosen application. A stopped call reports `indeterminate` with the number of events sent.
+- **Keys that leave the application** are refused at application level: any combination with the Windows key, `Alt+Tab`, `Alt+Esc`, `Ctrl+Esc` and `Ctrl+Shift+Esc`. `focus_window` at application level accepts only a chosen application's window. There is no tool that starts an application: the person at the computer opens it.
+- **Remaining risk, stated plainly.** Another window can take focus in the instant between the device's check and an input event being delivered, for example a pop-up or a notification. Small batches, the re-check and the foreground watch keep this to at most one batch, but no user-mode check can close the gap entirely. The docs say so, and recommend whole-desktop approval prompts (milestone 2.5) for machines where that matters.
+
+## Coordinates and screenshots
+
+1. **Bound coordinates.** `capture_screen` returns an opaque `capture_id`, the image, and the image-to-screen scale and monitor origin. `click` and `scroll` by coordinates take a `capture_id` plus image coordinates; the agent maps them to screen coordinates itself.
+2. **Stale captures are refused.** A capture is too old after a set age (default 30 s), or when the target window has moved, resized or closed since it was taken. The caller re-captures.
+3. **DPI.** The agent declares per-monitor DPI awareness on Windows, so captures and input use physical pixels. Scale and origin are reported per monitor.
+4. **Element ids.** Element ids from `get_ui_elements` are scoped to the window and capture they came from. An id from another window, or a window that has since changed, is refused rather than guessed.
+5. **Sensitive windows.** A sensitive window's region is filled before the image is encoded, never after. Text and trees leave it out entirely, and coordinates that fall inside it refuse input. This applies at both levels. At application level it also covers a chosen application's own window if it matches a sensitive pattern.
+
+## Platform mapping
+
+| Capability | Windows | Linux |
+|---|---|---|
+| Session | `WTSQuerySessionInformation`, `OpenInputDesktop` (secure desktop detection), lock state | `XDG_SESSION_TYPE`, `loginctl show-session`, compositor detection |
+| Capture | GDI `BitBlt` via ctypes (decided; see below) | X11: XGetImage via xlib; Wayland: screenshot portal / compositor API (engine choice below) |
+| OCR | `Windows.Media.Ocr` (built in, no download) | Tesseract if installed, otherwise not offered |
+| Accessibility | UI Automation (dependency choice below) | AT-SPI over D-Bus |
+| Input | `SendInput` via ctypes | X11: XTest; Wayland: RemoteDesktop portal or `ydotool` (engine choice below) |
+| Lock | `LockWorkStation` | `loginctl lock-session` |
+| Indicator | Topmost click-through window | Tray/notification or overlay, compositor-dependent |
+
+**Windows capture: GDI `BitBlt` (decided).** It needs no new dependency and runs in-process through `ctypes`, like phase 1's native calls.
+
+- **How a capture is taken:**
+  - Copy from the screen device context (`GetDC(NULL)`) into a compatible bitmap, with `SRCCOPY | CAPTUREBLT` so layered windows are included.
+  - Read the pixels with `GetDIBits` as 32-bit top-down rows.
+  - Encode as PNG with the standard library (`zlib`); Pillow, already installed through `reportlab`, may be used for JPEG and scaling.
+  - Every GDI handle is released in a `finally` block.
+- **Monitors.** Monitor bounds come from `EnumDisplayMonitors` and `GetMonitorInfoW`, in virtual-screen coordinates, which can be negative left of or above the primary monitor. The process is per-monitor DPI aware, so the bitmap holds physical pixels. Scale and origin are returned per capture (see "Coordinates and screenshots").
+- **One window.** A window is captured as the window's on-screen rectangle cropped from a screen capture, not by rendering the window itself. The image therefore shows exactly what the person sees, including anything covering the window. Redaction is applied to that image, so a sensitive window overlapping the target is blanked too.
+- **Known limits, reported rather than worked around:**
+  - Capture works only in the interactive desktop session the agent runs in (Thanatos's agent starts at logon); a service session cannot capture.
+  - The lock screen and the secure desktop come back black, and input is refused there anyway.
+  - Copy-protected video, and some full-screen exclusive-mode games, come back black.
+
+  A capture that is entirely black, or a call made while the session is locked, returns `capture_unavailable` with the reason instead of an image.
+- **Not used:** `PrintWindow`, which renders hidden or covered windows the person cannot see. Also not used: Desktop Duplication and Windows.Graphics.Capture. Adopting any of them is a design change, not an implementation detail.
+
+Two engine questions need the owner's decision (see Open questions 3 and 4):
+
+- **Windows UI Automation.** Its COM interface is impractical through raw ctypes. Options:
+  - `comtypes`, pure Python, offered as an optional extra;
+  - a small bundled .NET helper;
+  - coordinates and OCR only at first.
+- **Linux.** Options:
+  - bundle computer-use-linux as a locally supervised stdio subprocess behind ContextBridge's own typed tools, so authorization, redaction, coordinates and audit stay in ContextBridge;
+  - build natively in Python (python-xlib, AT-SPI via `gi`) and support X11 only at first.
+
+**Federated desktop servers.** The README's agent-desktop federation example maps its tools to `desktop:observe`. Federation keeps a single configured scope per tool and bypasses this design's sensitive-window redaction, coordinate binding and indicator. Once phase 2's native tools exist, the docs will:
+
+- recommend them over federating a desktop-control server;
+- warn that a federated screenshot tool should map to `desktop:capture`, and an input tool to `computer:execute` at least.
+
+## Human interruption, approval and indicator
+
+- **Indicator.** While a capture or input call runs, an always-on-top marker shows on the target monitor. While `act` is enabled it cannot be turned off.
+- **Stop hotkey.** It ends the running desktop call and refuses further desktop calls for a cool-down (default 5 minutes). The refusal names the reason.
+- **Approval** (milestone 2.5), owner-selected, separately for each level:
+  - `off`: host policy alone gates input.
+  - `per_session`: the first input call opens a prompt on the computer, for example "Allow <client> to use Excel for 15 minutes?" at application level, or "Allow <client> to control this computer for 15 minutes?" at desktop level.
+  - `per_call`: each input call shows what it will do and waits for a click.
+
+  An unanswered prompt times out as a refusal, and approval prompts are themselves sensitive windows. When nobody is at the computer, the prompt refuses; ContextBridge never treats silence as consent.
+- **Lock and secure desktop.** Input is refused while the session is locked, the secure desktop (UAC, Ctrl+Alt+Del) is showing, or a ContextBridge approval prompt is open.
+
+## Limits, cancellation and audit
+
+| Limit | Value |
+|---|---|
+| Capture size | `max_capture_pixels`, downscaled to fit; JPEG or PNG; ≤ 2 MB per image |
+| Text | `max_text_chars` per call; element trees capped at 2,000 elements, depth 30 |
+| `type_text` | ≤ 2,000 characters per call; non-ASCII typed by Unicode input (Windows `KEYEVENTF_UNICODE`), never dropped |
+| `press_keys` | one combination per call, from a validated key vocabulary |
+| Desktop lock | one desktop call at a time per device; each call's deadline bounds how long it holds the lock |
+
+- **Cancellation.** Phase 1's outcomes apply to input. An input call cancelled before any event is sent is `cancelled`; one with some events sent is `indeterminate`, with the count sent. Input is sent in small batches so a cancel stops it promptly. (Caller-initiated cancellation still depends on the gateway-to-agent cancel channel tracked in #98.)
+- **Audit.** Each call records its level, its target (application path, window title bounded to 256 characters, element role and name, capture id) and its outcome. `type_text` content is recorded only as length and SHA-256, never as text. Images and recognized text are never written to the audit log.
+
+## Milestones
+
+| | Milestone | Depends on |
+|---|---|---|
+| 2.2 | `get_desktop_session` and `lock_screen`; a read-only readiness report (`contextbridge-doctor desktop`) on each target machine | — |
+| 2.3 | Application-level capture (`desktop:app_capture`): `capture_screen`, `read_screen_text`, `get_ui_elements` confined to the chosen applications; sensitive-window redaction; capture ids | 2.2 |
+| 2.4 | Application-level input (`desktop:app_act`): input tools bound to capture ids and element ids; foreground confinement; indicator; stop hotkey; locked and secure-desktop refusal; desktop lock | 2.3 |
+| 2.5 | Approval prompts; per-session and per-call modes; cross-host acceptance tests | 2.4 |
+| 2.6 | Whole-desktop level (`desktop:capture`, `desktop:act`), on top of everything above | 2.5 |
+
+- **One PR per milestone,** each with its own approval, as in phase 1.
+- **2.2 is the safe first step.** It changes nothing on screen except a lock the caller asks for, and its readiness report also answers which Linux path Friday can use.
+- **Whole-desktop access comes last** (2.6), after confinement, interruption and approval are proven at application level.
+
+## Acceptance criteria
+
+1. With the host policy absent, no capture or input tool is advertised or callable, for any caller.
+2. The four new scopes are not in `LEGACY_SCOPES` and are never granted by default. An existing grant holding `desktop:observe` cannot capture.
+3. Every input tool is denied with `desktop:act` alone, and with `computer:execute` alone, at the gateway and again by the device with the gateway bypassed.
+4. `act` set higher than `capture` fails to load. So does an `applications` entry that is the desktop shell, a command line or terminal, or in a folder the agent's account can write to.
+5. A sensitive window is blank in every capture (checked by pixel), absent from every text and tree result, and refuses input by element id and by coordinates inside it. No setting removes a built-in entry.
+6. Coordinates are mapped through the capture's scale and origin: a click at image (x, y) on a downscaled multi-monitor capture lands on the right physical pixel. A stale capture id, or one from a moved or closed window, is refused.
+7. Input is refused while the session is locked or the secure desktop is showing, and while an approval prompt is open.
+8. The stop hotkey ends a running input call within 250 ms and refuses desktop calls for the cool-down.
+9. An unanswered or dismissed approval prompt is a refusal. No path treats a timeout as approval.
+10. Two concurrent desktop calls to one device are serialized; a call never holds the desktop lock past its deadline.
+11. `type_text` content never appears in either audit log; its length and hash do.
+12. Non-ASCII text typed by `type_text` arrives intact (tested with a non-Latin script).
+13. `lock_screen` works with `desktop:observe` alone; no tool unlocks a session or types into a sign-in prompt.
+14. Capture and text sizes are bounded and marked when truncated.
+15. On Windows, a capture of a window covered by another window shows the covering window, not the hidden content; a capture while the session is locked returns `capture_unavailable`.
+16. Every capture and input tool is denied at `level: desktop` without the desktop scope (`desktop:capture` or `desktop:act`), and at any level without the application-level scope, at the gateway naming the missing scope and again by the device. Every spelling of `level` is normalized; any other value is denied.
+17. An application-level capture shows nothing outside the chosen applications' visible windows (checked by pixel), including a non-chosen window placed over a chosen one. Text and element results come only from the chosen applications.
+18. Application-level input is refused when the foreground window isn't a chosen application, when a click or scroll target lies outside one, and for keys that leave the application. When focus moves to another program during `type_text`, the call stops within one batch and reports `indeterminate` with the count sent.
+19. CI covers the platform-independent rules (scope matrix for both levels, coordinate mapping, redaction and confinement geometry, policy validation) on Ubuntu and Windows. Real capture and input run in a Windows CI job with an interactive desktop where available, and are otherwise listed as manual acceptance steps.
+
+## Out of scope for phase 2
+
+- Screen recording, streaming or video, and unattended background capture.
+- Reading or writing the clipboard. If wanted later, that is a separate scope; copied passwords are the reason.
+- Camera, microphone and audio (`media:discover` stays inventory only).
+- Unlocking a session, entering credentials, and interacting with the secure desktop.
+- Remote desktop replacement (continuous control like RDP or VNC).
+- Reconnecting a disconnected RDP session to the console (`tscon`). It needs administrator rights, which the agent does not hold (phase 1 principle 7). It could be proposed later as an owner-run action.
+
+## Open questions
+
+1. **Decided (revision 3):** two levels with separate permissions. `desktop:app_capture` and `desktop:app_act` cover the chosen applications; `desktop:capture` and `desktop:act` cover the whole desktop, in addition to them. `desktop:observe` is not reused for screen content.
+2. **Input needs `computer:execute` at both levels** (recommended, principle 1), or should application-level input (`desktop:app_act`) be allowed without it when the owner's application list contains no program that can run others? Recommended: keep it, because few everyday applications are truly unable to (browsers, office suites, editors all can).
+3. **Windows UI Automation:** `comtypes` as an optional extra (recommended: pure Python, maintained), a bundled .NET helper, or coordinates and OCR only at first?
+4. **Linux engine:** bundle computer-use-linux behind ContextBridge's typed tools (recommended in its review for Wayland and compositor coverage), or native Python and X11 only at first? Milestone 2.2's readiness report on Friday should come first either way.
+5. **Default approval mode for input:** `per_session` (recommended), `per_call`, or `off`?
+6. **Programs that can't be listed at application level:** the built-in refusal list (desktop shell, command lines, terminals, system consoles) is recommended. Should browsers be on it too, since they can download and open files, or left to the owner with a warning (recommended)?
+7. **First target machine:** Thanatos (Windows; the agent already runs in the interactive session at logon), Friday (Linux; session type unknown), or both together?

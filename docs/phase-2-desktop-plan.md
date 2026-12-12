@@ -1,5 +1,7 @@
 # Phase 2 — Desktop interaction
 
+> The detailed design for milestones 2–5, for review, is in [phase-2-desktop-design.md](phase-2-desktop-design.md).
+
 ContextBridge remains a transport and enforcement layer. AI clients may request explicitly authorized desktop capabilities; the host agent executes and audits them.
 
 ## Phase 2a: window inventory foundation (implemented)
