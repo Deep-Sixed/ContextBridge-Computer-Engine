@@ -617,7 +617,7 @@ class DesktopDoctor(Doctor):
             return self.findings
         self.device = config.name
         if config.policy.desktop_observe:
-            self.add(Finding("policy", OK, f"{config_path}: desktop.observe is on (list_windows, get_desktop_session, lock_screen)"))
+            self.add(Finding("policy", OK, f"{config_path}: desktop.observe is on (list_windows, get_desktop_session; lock_screen also needs desktop:lock in scopes)"))
         else:
             self.add(Finding("policy", INFO, f"{config_path}: desktop.observe is off, so no desktop tool is offered",
                              "set desktop: {observe: true} in the agent config to offer them"))

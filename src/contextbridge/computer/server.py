@@ -128,6 +128,7 @@ from .scopes import (
     ALL_SCOPES,
     LEGACY_SCOPES,
     SCOPE_ADMIN_WRITE,
+    SCOPE_DESKTOP_LOCK,
     SCOPE_DESKTOP_OBSERVE,
     SCOPE_EXECUTE,
     SCOPE_LOGS_READ,
@@ -1115,7 +1116,8 @@ def create_computer_server(
     @server.tool(annotations=_ADDITIVE)
     async def lock_screen(device: str = LOCAL_DEVICE) -> dict[str, Any]:
         """Lock the device's desktop session, as Windows+L does (Windows only for now). It can only take access
-        away: no tool unlocks a session or types into the sign-in screen. Needs desktop:observe."""
+        away: no tool unlocks a session or types into the sign-in screen. Needs desktop.observe on the device and
+        the desktop:lock scope."""
         return await run(device, "lock_screen", {})
 
     @server.tool(annotations=_READ_ONLY)

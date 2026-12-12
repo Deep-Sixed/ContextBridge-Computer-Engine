@@ -61,6 +61,7 @@ from ..computer.server import (
     SCOPE_READ,
     SCOPE_REGISTRY_READ,
     SCOPE_DIAGNOSTICS_CRASH,
+    SCOPE_DESKTOP_LOCK,
     SCOPE_DESKTOP_OBSERVE,
     SCOPE_MEDIA_DISCOVER,
     SCOPE_WRITE,
@@ -77,7 +78,8 @@ DEVICES_PARAMETER = "devices"
 MAX_REQUESTED_DEVICES = 32
 SCOPE_DESCRIPTIONS = {
     SCOPE_READ: "Read files and documents, search, see system info, processes, and devices",
-    SCOPE_DESKTOP_OBSERVE: "Observe window titles and IDs and the desktop session on authorized desktops, and lock their screens",
+    SCOPE_DESKTOP_OBSERVE: "Observe window titles and IDs and the desktop session on authorized desktops",
+    SCOPE_DESKTOP_LOCK: "Lock the screen of authorized desktops (nothing can unlock it remotely)",
     SCOPE_MEDIA_DISCOVER: "Inspect media-device availability without recording",
     SCOPE_WRITE: "Create, edit, move, and delete files and documents in writable folders",
     SCOPE_EXECUTE: "Run commands and interactive sessions",
