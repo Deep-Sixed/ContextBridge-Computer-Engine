@@ -1,11 +1,12 @@
-"""Native deletion: ``delete_file``, ``list_deleted``, and ``restore_deleted``.
+"""Native deletion: ``delete_file``, ``list_deleted``, ``restore_deleted``, and ``empty_trash``.
 
 ``filesystem.delete`` chooses what deleting means on a device:
 
 * ``trash`` (default): the item moves to ``.contextbridge-trash/<id>/`` inside the
   writable root that held it, with a ``<id>.json`` manifest beside it, and
   ``restore_deleted`` puts it back. No file tool can reach the trash, so a client
-  cannot make its own deletions permanent; the owner empties it on the host.
+  cannot make its own deletions permanent; the owner empties it on the host, unless
+  the owner sets ``filesystem.empty_trash: true``, which adds ``empty_trash``.
   The layout matches the filesystem route's (``contextbridge.filesystem.fs``), so either route's
   deletions in a shared folder can be listed and restored here.
 * ``permanent``: the item is removed outright.
@@ -211,3 +212,44 @@ def restore_deleted(policy: ComputerPolicy, trash_id: str) -> dict[str, Any]:
     (trash / f"{trash_id}.json").unlink(missing_ok=True)
     shutil.rmtree(trash / trash_id, ignore_errors=True)
     return {"path": str(destination), "trash_id": trash_id, "type": record.get("type"), "restored": True}
+
+
+def empty_trash(policy: ComputerPolicy, *, trash_id: str | None = None, all_items: bool = False) -> dict[str, Any]:
+    """Permanently remove one trash entry (``trash_id``) or every entry (``all_items``).
+
+    Only entries ``list_deleted`` shows are touched: a holder folder and its manifest, both named by a
+    validated trash id inside a writable root's trash. Nothing else in the trash, and nothing outside it.
+    """
+    if not policy.can_empty_trash:
+        raise PolicyViolation("Emptying the trash is not enabled on this computer (filesystem.empty_trash).")
+    if (trash_id is None) == (not all_items):
+        raise FileOperationError("Pass either trash_id (one item) or all_items=true (everything), not both or neither.")
+    if trash_id is not None and (not isinstance(trash_id, str) or not _TRASH_ID.match(trash_id)):
+        raise FileOperationError(f"{trash_id!r} is not a trash id; see list_deleted.")
+    entries = [(trash, r) for trash, r in _manifests(policy) if all_items or r.get("trash_id") == trash_id]
+    if trash_id is not None and not entries:
+        raise FileNotFoundError(f"Nothing in the trash has id {trash_id}; see list_deleted.")
+
+    mark_started(mode="empty", trash_id=trash_id, items=len(entries))
+    emptied: list[str] = []
+    failed: list[dict[str, str]] = []
+    freed = 0
+    for trash, record in entries:
+        tid = str(record["trash_id"])
+        holder = trash / tid
+        try:
+            # The holder is a folder ContextBridge made; a link or junction in its place is never followed.
+            if _kind(holder) != "directory" or holder.parent != trash:
+                raise FileOperationError(f"Trash entry {tid} is damaged; it was left in place.")
+            _remove_tree(holder)
+            (trash / f"{tid}.json").unlink(missing_ok=True)
+        except (OSError, FileOperationError) as exc:
+            if trash_id is not None:
+                raise
+            failed.append({"trash_id": tid, "error": str(exc)})
+            continue
+        emptied.append(tid)
+        size = record.get("bytes")
+        freed += size if isinstance(size, int) and size > 0 else 0
+    remaining = len(_manifests(policy))
+    return {"emptied": emptied, "failed": failed, "bytes_freed": freed, "remaining": remaining}

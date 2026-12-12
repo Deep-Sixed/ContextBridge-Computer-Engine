@@ -48,6 +48,7 @@ from .dispatch import (
     SERVICE_START_TOOLS,
     SERVICE_STOP_TOOL,
     TRASH_READ_TOOL,
+    TRASH_EMPTY_TOOL,
     TRASH_RESTORE_TOOL,
     WRITE_TOOLS,
 )
@@ -94,6 +95,8 @@ _BASE_SCOPE: dict[str, str] = {
     **{name: SCOPE_WRITE for name in WRITE_TOOLS | DOCUMENT_WRITE_TOOLS},
     DELETE_TOOL: SCOPE_WRITE,
     TRASH_RESTORE_TOOL: SCOPE_WRITE,
+    # Permanent, but only where the device's owner set filesystem.empty_trash: true.
+    TRASH_EMPTY_TOOL: SCOPE_WRITE,
     **{name: SCOPE_EXECUTE for name in COMMAND_TOOLS},
     PROCESS_KILL_TOOL: SCOPE_PROCESS,
     **{name: SCOPE_READ for name in SERVICE_READ_TOOLS},
