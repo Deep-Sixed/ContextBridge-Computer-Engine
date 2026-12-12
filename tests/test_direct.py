@@ -648,13 +648,15 @@ def test_a_lapsed_lease_stops_the_transfer_on_the_device_itself(pair, monkeypatc
 def test_renewals_keep_a_long_transfer_going(pair, monkeypatch):
     monkeypatch.setattr(direct, "WATCH_SECONDS", 0.05)
     a, b = pair
-    data = os.urandom(CHUNK * 20)
+    data = os.urandom(CHUNK * 50)
     (a[0] / "work" / "k.bin").write_bytes(data)
     tid = begin(b, len(data), sha(data))
-    slow_writes(b[1], 0.05)  # about 1 s in all: several leases long
+    slow_writes(b[1], 0.05)  # at least 2.5 s in all: several leases long
     ticket = ticket_for(a, b, "work/k.bin", a[0] / "work" / "k.bin", tid)
     run_direct(a, b, ticket)  # set up and started under the normal lease, however slow the machine
-    monkeypatch.setattr(direct, "LEASE_SECONDS", 0.4)  # from the first renewal on, every lease is short
+    # From the first renewal on, every lease is 1 s. Renewing every 0.1 s leaves room for a stall of about
+    # 0.9 s between renewals (a slow runner) before a lease lapses.
+    monkeypatch.setattr(direct, "LEASE_SECONDS", 1.0)
     end = time.monotonic() + 15
     while time.monotonic() < end and not finished(a[1], ticket["ticket_id"]):
         renew_both(a, b, ticket)
