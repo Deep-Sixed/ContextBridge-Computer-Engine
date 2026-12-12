@@ -73,6 +73,7 @@ THANATOS = "thanatos"
 NOT_EXERCISED = {
     "list_windows": "needs a graphical session; the device policies leave desktop observation off",
     "media_inventory": "the device policies leave media discovery off",
+    "empty_trash": "permanent; the device policies leave filesystem.empty_trash off",
     "list_disks": "needs lsblk and real block devices, which the jail does not provide",
     "enable_device": "Windows only; the device policies leave hardware control off",
     "disable_device": "Windows only; the device policies leave hardware control off",

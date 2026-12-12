@@ -133,7 +133,7 @@ def test_full_policy_surface(make_policy, audit):
     assert (
         set(TOOL_SCOPES) - DIRECT_TOOLS  # direct-transfer tools are device tools, never MCP tools
         == expected | {"list_devices", "list_windows", "media_inventory"} | HARDWARE_CONTROL_TOOLS | COPY_TOOLS
-        | SERVICE_TOOLS | {"read_logs", "read_registry", "write_registry"}
+        | SERVICE_TOOLS | {"read_logs", "read_registry", "write_registry", "empty_trash"}
         | {"list_scheduled_tasks", "create_scheduled_task", "delete_scheduled_task"}
         | {"get_reboot_history", "list_system_crashes", "get_crash_details", "get_system_reliability",
            "analyze_crash_dump"}
@@ -150,7 +150,7 @@ def test_full_policy_surface(make_policy, audit):
 
 
 def test_every_tool_has_a_plain_description(make_policy, audit):
-    policy = make_policy(processes={"allow_kill": True})
+    policy = make_policy(processes={"allow_kill": True}, filesystem={"empty_trash": True})
 
     async def described(client):
         return {t.name: t.description or "" for t in await client.list_tools()}
@@ -176,8 +176,9 @@ _PLAIN_FIELDS = {
 
 def test_descriptions_name_only_real_parameters_tools_and_result_fields(make_policy, audit, workspace):
     """Every parameter, tool or result field a description names exists, the fields in real results."""
-    policy = make_policy(processes={"allow_kill": True})
+    policy = make_policy(processes={"allow_kill": True}, filesystem={"empty_trash": True})
     (workspace / "work" / "old.txt").write_text("x\n", encoding="utf-8")
+    (workspace / "work" / "gone.txt").write_text("x\n", encoding="utf-8")
 
     async def explore(client):
         tools = {t.name: t for t in await client.list_tools()}
@@ -222,6 +223,8 @@ def test_descriptions_name_only_real_parameters_tools_and_result_fields(make_pol
         results["sync_folders"] = synced
         hardware = await call("list_hardware", {})  # its description names a device field too
         results["list_hardware"] = {**hardware, **hardware["categories"][0]["devices"][0]}
+        gone = await call("delete_file", {"path": "work/gone.txt"})
+        results["empty_trash"] = await call("empty_trash", {"trash_id": gone["trash_id"]})
         results["list_deleted"] = (await call("list_deleted", {}))["items"][0]
         await call("force_terminate", {"session_id": session["session_id"]})
         return tools, results

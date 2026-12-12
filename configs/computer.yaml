@@ -72,6 +72,7 @@ filesystem:
   max_read_bytes: 1048576
   max_write_bytes: 1048576
   delete: trash            # trash (undo with restore_deleted) | permanent | disabled; writable roots only
+  empty_trash: false       # true offers empty_trash: clients may permanently empty the trash
   max_document_bytes: 20971520   # PDF, Word, and Excel files larger than this are not opened
   max_results: 500
   max_search_seconds: 10
