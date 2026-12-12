@@ -731,6 +731,210 @@ def list_gpus(policy: ComputerPolicy) -> dict[str, Any]:
     return {"gpus": gpus, "count": len(gpus)}
 
 
+# ------------------------------------------------------------------------------------- get_disk_health
+
+
+# Fixed places smartctl (smartmontools) is run from; PATH is never searched.
+SMARTCTL_CANDIDATES: tuple[str, ...] = ("/usr/sbin/smartctl", "/usr/bin/smartctl", "/sbin/smartctl")
+_DISK_NAME = re.compile(r"^(sd[a-z]{1,3}|nvme\d{1,3}n\d{1,3}|vd[a-z]{1,3}|hd[a-z]{1,3}|mmcblk\d{1,3})$")
+# ATA attributes that matter for health, by id: a non-zero raw value of the first group is a warning.
+_ATA_BAD = {5: "reallocated_sectors", 187: "reported_uncorrectable", 196: "reallocation_events",
+            197: "pending_sectors", 198: "offline_uncorrectable"}
+_ATA_INFO = {9: "power_on_hours", 12: "power_cycles", 194: "temperature_c", 199: "interface_crc_errors"}
+WEAR_WARNING_PERCENT = 90
+
+_WIN_DISK_HEALTH = r"""
+$out = foreach ($d in (Get-PhysicalDisk | Sort-Object DeviceId)) {
+  $c = $null; $denied = $false
+  try { $c = $d | Get-StorageReliabilityCounter -ErrorAction Stop } catch { $denied = $true }
+  [pscustomobject]@{
+    number = [string]$d.DeviceId; model = [string]$d.FriendlyName; media_type = [string]$d.MediaType;
+    bus = [string]$d.BusType; health = [string]$d.HealthStatus; status = @($d.OperationalStatus | ForEach-Object { [string]$_ });
+    counters_unavailable = $denied;
+    temperature_c = if ($c) { $c.Temperature } else { $null }; temperature_max_c = if ($c) { $c.TemperatureMax } else { $null };
+    wear_percent = if ($c) { $c.Wear } else { $null }; power_on_hours = if ($c) { $c.PowerOnHours } else { $null };
+    read_errors_uncorrected = if ($c) { $c.ReadErrorsUncorrected } else { $null };
+    write_errors_uncorrected = if ($c) { $c.WriteErrorsUncorrected } else { $null };
+    start_stop_cycles = if ($c) { $c.StartStopCycleCount } else { $null }
+  }
+}
+ConvertTo-Json -InputObject @($out) -Depth 3 -Compress
+"""
+
+
+def _int(value: Any) -> int | None:
+    try:
+        return None if value is None or value == "" else int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _assess(failing: list[str], warnings: list[str], known: bool) -> str:
+    if failing:
+        return "failing"
+    if warnings:
+        return "warning"
+    return "ok" if known else "unknown"
+
+
+def windows_disk_health(row: dict[str, Any]) -> dict[str, Any]:
+    failing, warnings = [], []
+    health = (row.get("health") or "").strip()
+    if health == "Unhealthy":
+        failing.append("os_reports_unhealthy")
+    elif health == "Warning":
+        warnings.append("os_reports_warning")
+    status = [s for s in _as_list(row.get("status")) if s]
+    if any(s in ("Predictive Failure", "Failed Media", "Stopping", "Lost Communication") for s in status):
+        failing.append("predictive_failure")
+    wear = _int(row.get("wear_percent"))
+    if wear is not None and wear >= WEAR_WARNING_PERCENT:
+        warnings.append("worn_out")
+    for key in ("read_errors_uncorrected", "write_errors_uncorrected"):
+        if (_int(row.get(key)) or 0) > 0:
+            warnings.append("uncorrected_errors")
+            break
+    result: dict[str, Any] = {
+        "disk": f"Disk {row.get('number')}", "model": row.get("model") or None, "media_type": row.get("media_type") or None,
+        "bus": row.get("bus") or None, "os_health": health or None,
+        "temperature_c": _int(row.get("temperature_c")), "wear_percent": wear,
+        "power_on_hours": _int(row.get("power_on_hours")),
+        "uncorrected_errors": sum(_int(row.get(k)) or 0 for k in ("read_errors_uncorrected", "write_errors_uncorrected")),
+    }
+    if row.get("counters_unavailable"):
+        result["note"] = "Reliability counters need administrator rights; the agent does not elevate."
+    result["assessment"] = _assess(failing, sorted(set(warnings)), bool(health))
+    result["reasons"] = failing + sorted(set(warnings))
+    return result
+
+
+def smart_report(data: dict[str, Any], disk: str) -> dict[str, Any]:
+    """A disk's health from ``smartctl -j -a`` output: fixed fields only, never the serial number."""
+    failing: list[str] = []
+    warnings: list[str] = []
+    status = data.get("smart_status") if isinstance(data.get("smart_status"), dict) else {}
+    passed = status.get("passed")
+    if passed is False:
+        failing.append("smart_overall_failed")
+    exit_status = _int((data.get("smartctl") or {}).get("exit_status")) or 0
+    if exit_status & 0x08:
+        failing.append("smart_overall_failed")
+    if exit_status & 0x10:
+        failing.append("attribute_below_threshold")
+    if exit_status & 0x20:
+        warnings.append("attribute_below_threshold_in_the_past")
+    report: dict[str, Any] = {
+        "disk": disk, "model": data.get("model_name") or data.get("model_family") or None,
+        "firmware": data.get("firmware_version") or None,
+        "temperature_c": _int((data.get("temperature") or {}).get("current")),
+        "power_on_hours": _int((data.get("power_on_time") or {}).get("hours")),
+        "power_cycles": _int(data.get("power_cycle_count")),
+    }
+    nvme = data.get("nvme_smart_health_information_log")
+    if isinstance(nvme, dict):
+        report["bus"] = "NVMe"
+        if (_int(nvme.get("critical_warning")) or 0) != 0:
+            failing.append("nvme_critical_warning")
+        spare, spare_threshold = _int(nvme.get("available_spare")), _int(nvme.get("available_spare_threshold"))
+        if spare is not None and spare_threshold is not None and spare < spare_threshold:
+            failing.append("spare_below_threshold")
+        used = _int(nvme.get("percentage_used"))
+        if used is not None and used >= WEAR_WARNING_PERCENT:
+            warnings.append("worn_out")
+        if (_int(nvme.get("media_errors")) or 0) > 0:
+            warnings.append("media_errors")
+        report.update(wear_percent=used, available_spare_percent=spare, media_errors=_int(nvme.get("media_errors")),
+                      unsafe_shutdowns=_int(nvme.get("unsafe_shutdowns")))
+    table = ((data.get("ata_smart_attributes") or {}).get("table")) if isinstance(data.get("ata_smart_attributes"), dict) else None
+    if isinstance(table, list):
+        report["bus"] = report.get("bus") or "ATA"
+        attributes: dict[str, Any] = {}
+        for attr in table:
+            if not isinstance(attr, dict):
+                continue
+            aid = _int(attr.get("id"))
+            raw = _int((attr.get("raw") or {}).get("value"))
+            if attr.get("when_failed") in ("now", "FAILING_NOW"):
+                failing.append("attribute_failing_now")
+            if aid in _ATA_BAD:
+                attributes[_ATA_BAD[aid]] = raw
+                if raw:
+                    warnings.append(_ATA_BAD[aid])
+            elif aid in _ATA_INFO:
+                attributes[_ATA_INFO[aid]] = raw if aid != 194 else (raw & 0xFF if raw is not None else None)
+        report["attributes"] = attributes
+    report["assessment"] = _assess(sorted(set(failing)), sorted(set(warnings)), passed is not None or isinstance(nvme, dict))
+    report["reasons"] = sorted(set(failing)) + sorted(set(warnings))
+    return report
+
+
+def _linux_disk_names() -> list[str]:
+    block = SYS / "block"
+    return sorted(p.name for p in block.iterdir() if _DISK_NAME.match(p.name)) if block.is_dir() else []
+
+
+def _nvme_temperature(disk: str) -> int | None:
+    """An NVMe drive's temperature from its hwmon sensor, readable without root."""
+    controller = re.sub(r"n\d+$", "", disk)
+    for sensor in sorted((SYS / "class" / "nvme" / controller).glob("hwmon*/temp1_input")):
+        value = _read(sensor)
+        if value and value.lstrip("-").isdigit():
+            return int(value) // 1000
+    return None
+
+
+def _linux_disk_health(disk: str) -> dict[str, Any]:
+    exe = next((c for c in SMARTCTL_CANDIDATES if os.path.isfile(c) and os.access(c, os.X_OK)), None)
+    if exe is None:
+        report: dict[str, Any] = {"disk": disk, "assessment": "unknown", "reasons": [],
+                                  "note": "smartctl (smartmontools) is not installed."}
+    else:
+        try:
+            proc = subprocess.run([exe, "-j", "-a", "--", f"/dev/{disk}"], capture_output=True, text=True,
+                                  timeout=QUERY_TIMEOUT_SECONDS, check=False,
+                                  env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"})
+            data = json.loads(proc.stdout) if proc.stdout.strip() else {}
+        except subprocess.TimeoutExpired:
+            data = {}
+        except (OSError, ValueError):
+            data = {}
+        exit_status = _int((data.get("smartctl") or {}).get("exit_status")) if isinstance(data, dict) else None
+        if not isinstance(data, dict) or (exit_status is not None and exit_status & 0x03):
+            messages = " ".join(m.get("string", "") for m in ((data.get("smartctl") or {}).get("messages") or [])
+                                if isinstance(m, dict)) if isinstance(data, dict) else ""
+            denied = re.search(r"permission denied|operation not permitted|requires root", messages, re.IGNORECASE)
+            report = {"disk": disk, "assessment": "unknown", "reasons": [],
+                      "note": ("Reading SMART data needs root here; the agent does not elevate." if denied
+                               else "smartctl could not read this disk.")}
+        else:
+            report = smart_report(data, disk)
+    if report.get("temperature_c") is None and disk.startswith("nvme"):
+        report["temperature_c"] = _nvme_temperature(disk)
+    return report
+
+
+def get_disk_health(policy: ComputerPolicy, disk: str | None = None) -> dict[str, Any]:
+    """Each physical disk's health: an assessment with reasons, temperature, wear, errors and hours."""
+    if not policy.hardware_discover:
+        raise PolicyViolation("hardware discovery is disabled on this computer (hardware.discover)")
+    if disk is not None and (not isinstance(disk, str) or len(disk) > 32):
+        raise PolicyViolation("disk must be a disk name from list_disks")
+    mark_started()
+    if IS_WINDOWS:
+        disks = [windows_disk_health(r) for r in _as_list(_powershell(policy, _WIN_DISK_HEALTH)) if isinstance(r, dict)]
+    else:
+        names = _linux_disk_names()
+        if disk is not None:
+            if disk not in names:
+                raise PolicyViolation("disk must be a disk name from list_disks (sda, nvme0n1...)")
+            names = [disk]
+        disks = [_linux_disk_health(name) for name in names]
+    if IS_WINDOWS and disk is not None:
+        disks = [d for d in disks if d["disk"].casefold() == disk.casefold()]
+    worst = next((a for a in ("failing", "warning", "unknown", "ok") if any(d["assessment"] == a for d in disks)), None)
+    return {"disks": disks, "count": len(disks), "worst": worst}
+
+
 # --------------------------------------------------------------------------------------- list_volumes
 
 

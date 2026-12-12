@@ -1149,6 +1149,15 @@ def create_computer_server(
         return await run(device, "list_gpus", {})
 
     @server.tool(annotations=_READ_ONLY)
+    async def get_disk_health(disk: str | None = None, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """Each physical disk's health (SMART): an assessment (ok, warning, failing or unknown) with
+        reasons, temperature, wear, power-on hours, and error counts such as reallocated or pending sectors
+        and uncorrected errors. disk limits it to one disk from list_disks. Serial numbers are not
+        reported and no self-test is started. Linux reads SMART with smartctl, which usually needs root;
+        Windows reliability counters usually need administrator rights. Read-only."""
+        return await run(device, "get_disk_health", {"disk": disk})
+
+    @server.tool(annotations=_READ_ONLY)
     async def list_volumes(device: str = LOCAL_DEVICE) -> dict[str, Any]:
         """List mounted volumes (drive letters or mount points) with label, file system, size, free
         space and health. readable says whether the file tools may read anything on the volume;

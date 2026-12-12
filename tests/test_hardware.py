@@ -351,7 +351,7 @@ def smbios_17(*, size_mb=16384, mem_type=0x22, form=0x09, speed=4800, configured
     """A synthetic SMBIOS type 17 structure (length 0x28) with its string table."""
     body = bytearray(0x28)
     body[0], body[1] = 17, 0x28
-    body[0x0C:0x0E] = (size_mb if size_mb < 0x7FFF else 0x7FFF).to_bytes(2, "little")
+    body[0x0C:0x0E] = (min(32767, size_mb)).to_bytes(2, "little")
     body[0x0E] = form
     body[0x10], body[0x11] = 1, 2  # device locator, bank locator
     body[0x12] = mem_type
@@ -477,3 +477,94 @@ def test_new_discovery_follows_hardware_discover(make_policy, policy):
     for fn in (hardware.list_drivers, hardware.list_memory, hardware.list_gpus):
         with pytest.raises(PolicyViolation, match="hardware.discover"):
             fn(off)
+
+
+# ------------------------------------------------------------ disk health (SMART)
+
+DISK_SERIAL = "WD-SERIAL-0099"
+
+
+def ata(**attrs) -> dict:
+    table = [{"id": i, "name": n, "value": 100, "worst": 100, "thresh": 10, "when_failed": attrs.pop(f"fail_{i}", ""),
+              "raw": {"value": attrs.get(n, 0)}}
+             for i, n in ((5, "Reallocated_Sector_Ct"), (9, "Power_On_Hours"), (12, "Power_Cycle_Count"),
+                          (194, "Temperature_Celsius"), (197, "Current_Pending_Sector"), (198, "Offline_Uncorrectable"),
+                          (199, "UDMA_CRC_Error_Count"))]
+    return {"smartctl": {"exit_status": attrs.get("exit", 0)}, "model_name": "WDC WD10EZEX", "serial_number": DISK_SERIAL,
+            "firmware_version": "01.01A01", "smart_status": {"passed": attrs.get("passed", True)},
+            "temperature": {"current": 34}, "power_on_time": {"hours": 12000}, "power_cycle_count": 900,
+            "ata_smart_attributes": {"table": table}}
+
+
+def test_smart_reports_are_assessed_without_serial_numbers():
+    healthy = hardware.smart_report(ata(Power_On_Hours=12000, Temperature_Celsius=0x2A0022), "sda")
+    assert healthy["assessment"] == "ok" and healthy["reasons"] == []
+    assert healthy["attributes"]["temperature_c"] == 0x22 and healthy["attributes"]["reallocated_sectors"] == 0
+    assert DISK_SERIAL not in json.dumps(healthy)
+    aging = hardware.smart_report(ata(Reallocated_Sector_Ct=8, Current_Pending_Sector=2), "sda")
+    assert aging["assessment"] == "warning" and aging["reasons"] == ["pending_sectors", "reallocated_sectors"]
+    failing = hardware.smart_report(ata(passed=False, exit=0x08), "sda")
+    assert failing["assessment"] == "failing" and failing["reasons"] == ["smart_overall_failed"]
+    nvme = hardware.smart_report({"smartctl": {"exit_status": 0}, "model_name": "Samsung SSD 980", "serial_number": DISK_SERIAL,
+                                  "smart_status": {"passed": True}, "nvme_smart_health_information_log": {
+                                      "critical_warning": 0, "available_spare": 4, "available_spare_threshold": 10,
+                                      "percentage_used": 93, "media_errors": 1, "unsafe_shutdowns": 7}}, "nvme0n1")
+    assert nvme["assessment"] == "failing" and nvme["bus"] == "NVMe"
+    assert nvme["reasons"] == ["spare_below_threshold", "media_errors", "worn_out"]
+    assert hardware.smart_report({}, "sdb")["assessment"] == "unknown"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="builds a fake sysfs and a fake smartctl")
+def test_linux_disk_health_runs_smartctl_from_its_fixed_path(policy, on_linux, monkeypatch, tmp_path):
+    import sys as _sys
+
+    sys_root = tmp_path / "sys"
+    for name in ("sda", "nvme0n1", "loop0", "zram0", "dm-0"):
+        (sys_root / "block" / name).mkdir(parents=True)
+    sensor = sys_root / "class" / "nvme" / "nvme0" / "hwmon3"
+    sensor.mkdir(parents=True)
+    (sensor / "temp1_input").write_text("41850\n")
+    monkeypatch.setattr(hardware, "SYS", sys_root)
+    log = tmp_path / "argv.json"
+    fake = tmp_path / "smartctl"
+    fake.write_text(
+        f"#!{_sys.executable}\nimport json, os, sys\n"
+        f"open({str(log)!r}, 'a').write(json.dumps([sys.argv[1:], os.environ.get('PATH')]) + '\\n')\n"
+        f"if sys.argv[-1] == '/dev/sda':\n    print({json.dumps(json.dumps(ata(Reallocated_Sector_Ct=3)))})\n"
+        "else:\n    print(json.dumps({'smartctl': {'exit_status': 2, 'messages': [{'string': "
+        "'Smartctl open device: /dev/nvme0n1 failed: Permission denied'}]}}))\n    sys.exit(2)\n",
+        encoding="utf-8")
+    fake.chmod(0o755)
+    monkeypatch.setattr(hardware, "SMARTCTL_CANDIDATES", (str(fake),))
+    monkeypatch.setenv("PATH", "/tmp/evil:" + os.environ.get("PATH", ""))
+    report = hardware.get_disk_health(policy)
+    by = {d["disk"]: d for d in report["disks"]}
+    assert set(by) == {"sda", "nvme0n1"}  # loop, zram and device-mapper are not disks
+    assert by["sda"]["assessment"] == "warning" and by["sda"]["reasons"] == ["reallocated_sectors"]
+    assert by["nvme0n1"]["assessment"] == "unknown" and "root" in by["nvme0n1"]["note"]
+    assert by["nvme0n1"]["temperature_c"] == 41  # from the hwmon sensor, without root
+    assert report["worst"] == "warning" and DISK_SERIAL not in json.dumps(report)
+    calls = [json.loads(line) for line in log.read_text().splitlines()]
+    assert calls[0][0] == ["-j", "-a", "--", "/dev/nvme0n1"] and calls[0][1] == "/usr/sbin:/usr/bin:/sbin:/bin"
+    assert hardware.get_disk_health(policy, disk="sda")["count"] == 1
+    for bad in ("../sda", "/dev/sda", "sda; reboot", "loop0", "-a"):
+        with pytest.raises(PolicyViolation, match="disk name"):
+            hardware.get_disk_health(policy, disk=bad)
+    monkeypatch.setattr(hardware, "SMARTCTL_CANDIDATES", (str(tmp_path / "missing"),))
+    assert "not installed" in hardware.get_disk_health(policy, disk="sda")["disks"][0]["note"]
+
+
+def test_windows_disk_health(policy, on_windows, monkeypatch):
+    fake_powershell(monkeypatch, [
+        {"number": "0", "model": "Samsung SSD 980 PRO", "media_type": "SSD", "bus": "NVMe", "health": "Healthy",
+         "status": ["OK"], "counters_unavailable": False, "temperature_c": 38, "temperature_max_c": 70,
+         "wear_percent": 3, "power_on_hours": 5000, "read_errors_uncorrected": 0, "write_errors_uncorrected": 0},
+        {"number": "1", "model": "ST2000DM008", "media_type": "HDD", "bus": "SATA", "health": "Warning",
+         "status": ["Predictive Failure"], "counters_unavailable": True},
+    ])
+    report = hardware.get_disk_health(policy)
+    first, second = report["disks"]
+    assert first["assessment"] == "ok" and first["temperature_c"] == 38 and "note" not in first
+    assert second["assessment"] == "failing" and second["reasons"] == ["predictive_failure", "os_reports_warning"]
+    assert "administrator" in second["note"] and report["worst"] == "failing"
+    assert hardware.get_disk_health(policy, disk="disk 1")["count"] == 1
