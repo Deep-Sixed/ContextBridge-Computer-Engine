@@ -42,6 +42,8 @@ UNUSED_CLIENT_SECONDS = 24 * 3600
 MAX_LOCKOUT_ADDRESSES = 1000
 MAX_CLIENTS = 50
 MAX_HISTORY = 50  # change-history entries kept per grant
+MAX_ENDED_GRANTS = 5  # ended-grant records kept per client, for the dashboard only
+ENDED_HISTORY = 10  # history entries kept in each ended-grant record
 _SCRYPT = {"n": 2**14, "r": 8, "p": 1}
 
 
@@ -183,11 +185,12 @@ class OAuthStore:
             grant["access"] = {k: exp for k, exp in grant["access"].items() if exp > now}
             if "access_scopes" in grant:
                 grant["access_scopes"] = {k: v for k, v in grant["access_scopes"].items() if k in grant["access"]}
-        state["grants"] = {
-            gid: g
-            for gid, g in state["grants"].items()
-            if g["revoked_at"] is None and g["refresh_expires_at"] > now
+        ended = {
+            gid: g for gid, g in state["grants"].items() if g["revoked_at"] is not None or g["refresh_expires_at"] <= now
         }
+        for gid, grant in ended.items():
+            OAuthStore._keep_ended(state["clients"].get(grant["client_id"]), gid, grant, now)
+        state["grants"] = {gid: g for gid, g in state["grants"].items() if gid not in ended}
         # Per-address lockouts: forget an address once its lock and its counted failures have lapsed.
         lockouts = {
             address: lock
@@ -203,6 +206,43 @@ class OAuthStore:
             for cid, c in state["clients"].items()
             if cid in authorized or c.get("authorized") or now - c["registered_at"] < UNUSED_CLIENT_SECONDS
         }
+
+    @staticmethod
+    def _keep_ended(client: dict[str, Any] | None, grant_id: str, grant: dict[str, Any], now: float) -> None:
+        """Remember a grant that is being dropped, on its client, so the dashboard can still show it.
+
+        Informational only: nothing on the authorization path reads these records, and they hold no
+        token or token hash -- just when, why, by whom, devices, scopes and recent history.
+        """
+        if client is None:
+            return
+        if grant.get("superseded_by"):
+            reason = "superseded"
+        elif grant["revoked_at"] is not None:
+            reason = "revoked"
+        else:
+            reason = "expired"
+        ended_at = grant["revoked_at"] if grant["revoked_at"] is not None else grant["refresh_expires_at"]
+        history = [dict(h) for h in grant.get("history", [])[:ENDED_HISTORY]]
+        if reason != "expired":
+            text = "Replaced by a re-authorization" if reason == "superseded" else "Revoked"
+            history.insert(0, {"at": ended_at, "by": grant.get("revoked_by") or "", "text": text})
+        record = {
+            "grant_id": grant_id,
+            "created_at": grant.get("created_at"),
+            "ended_at": ended_at,
+            "reason": reason,
+            "by": grant.get("revoked_by"),
+            "superseded_by": grant.get("superseded_by"),
+            "scopes": list(grant.get("scopes", [])),
+            "devices": list(grant.get("devices", [])),
+            "device_scopes": OAuthStore.device_scopes(grant),
+            "history": history[:ENDED_HISTORY],
+        }
+        kept = [r for r in client.get("ended_grants", []) if r.get("grant_id") != grant_id]
+        client["ended_grants"] = sorted(kept + [record], key=lambda r: r.get("ended_at") or 0, reverse=True)[
+            :MAX_ENDED_GRANTS
+        ]
 
     # ---------------------------------------------------------------- owner
 
@@ -354,6 +394,7 @@ class OAuthStore:
             old = state["grants"].get(supersedes) if supersedes else None
             if old is not None and old["client_id"] == client_id and old["revoked_at"] is None:
                 old["revoked_at"] = now
+                old["superseded_by"] = grant_id
                 history = list(old.get("history", []))
                 event = "Re-authorized"
             else:
@@ -498,11 +539,14 @@ class OAuthStore:
                 grant.setdefault("access_scopes", {})[token_hash(access)] = narrowed
         return access, refresh
 
-    def revoke_grant(self, grant_id: str) -> None:
+    def revoke_grant(self, grant_id: str, *, by: str | None = None) -> None:
+        """Revoke one grant. ``by`` (owner, client, ...) is kept for the dashboard's history only."""
         with self.update() as state:
             grant = state["grants"].get(grant_id)
             if grant is not None:
                 grant["revoked_at"] = time.time()
+                if by:
+                    grant["revoked_by"] = by
 
     def revoke_client(self, client_id: str) -> int:
         """Revoke every grant a client holds and forget the client. Returns the number of grants revoked."""

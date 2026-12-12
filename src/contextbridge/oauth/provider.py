@@ -548,7 +548,7 @@ Only approve a request you started yourself.</p>
         grant_id, grant, reused = found
         if reused:
             # A rotated token came back: assume it leaked and cut off the whole grant.
-            self.store.revoke_grant(grant_id)
+            self.store.revoke_grant(grant_id, by="refresh_reuse")
             self._log("oauth_refresh_reuse_detected", client=grant["client_id"], grant=grant_id)
             return None
         if grant["client_id"] != client.client_id:
@@ -605,7 +605,7 @@ Only approve a request you started yourself.</p>
     async def revoke_token(self, token: AccessToken | RefreshToken) -> None:
         found = self.store.find_access(token.token) or self.store.find_refresh(token.token)
         if found is not None:
-            self.store.revoke_grant(found[0])
+            self.store.revoke_grant(found[0], by="client")
             self._log("oauth_grant_revoked", client=found[1]["client_id"], grant=found[0], by="client")
 
 

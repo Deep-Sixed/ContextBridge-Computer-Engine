@@ -1,0 +1,205 @@
+# Milestone 7b: gateway federation visibility
+
+Status: design and implementation, draft. Counterpart of OmniLink ACP milestone 7a
+(Deep-Sixed/OmniLink PR #58, `docs/phase-7.md`), which is the integration contract this note relies on.
+
+## Problem
+
+ContextBridge and OmniLink ACP are independent gateways. Some AI clients reach ContextBridge
+*through* OmniLink: for each OmniLink principal (`chatgpt`, `claude`, `claude-2`, `claude-code`, `owner`)
+OmniLink registers its own OAuth client with ContextBridge (RFC 7591) and the owner approves it on
+ContextBridge's consent page. Until now the dashboard's Endpoints page listed those delegations in the same list as
+direct assistant connections (ChatGPT, Claude, Codex, OpenCode...). On 2026-12-12 that mixture led the owner
+to revoke OmniLink's grants while meaning to clean up direct ones.
+
+7b makes the relationship visible on ContextBridge's side. It adds **no** dependency on OmniLink: nothing is
+pushed to OmniLink, no OmniLink endpoint is required, and ContextBridge works the same without it.
+
+## Non-goals and invariants
+
+- **Gateway identification grants nothing.** Grouping is a presentation of the OAuth state. It never changes a
+  scope, a device, a token, a consent decision or a policy check. No code on the authorization path
+  (`provider.py`, `authz.py`, the scope checks) reads anything this milestone adds. A test proves that grouping
+  leaves the stored state byte-for-byte identical.
+- Registration, consent, token, refresh, revocation (RFC 7009) and device enrollment behave exactly as before.
+  `_check_redirect` and `remote.allowed_redirect_hosts` are unchanged.
+- No new public endpoint. The new routes are dashboard routes: behind the owner's passphrase and authenticator
+  session, POST-only, CSRF-checked, like every other dashboard change.
+- No credentials or tokens are ever shown. The view reads client metadata and grant summaries; token hashes are
+  never copied into anything it renders or into the new ended-grant records.
+
+## What OmniLink sends (7a contract)
+
+| Field | Value |
+| --- | --- |
+| `client_name` | `OmniLink for <principal>` |
+| `software_id` | `omnilink-acp` |
+| `software_version` | OmniLink's version, e.g. `0.1.0a1` |
+| `client_uri` | OmniLink's public origin, e.g. `https://acp.omnilinkacp.com` (hosted links only) |
+| `redirect_uris` | hosted: `<origin>/delegation/callback`; offline CLI: `http://127.0.0.1:<port>/callback`, no `client_uri` |
+
+`register_client` already stores the registration with `model_dump(mode="json", exclude_none=True)`, so these
+fields are on disk unchanged (pydantic may add a trailing `/` to `client_uri`). No protocol change is needed.
+
+## Trust model: claimed versus verified
+
+Anyone can register a client and put anything in `client_name`, `software_id`, `software_version` and
+`client_uri`. Those fields are **claims**. They are displayed as such and never decide anything.
+
+The **redirect origin** is the one thing ContextBridge verifies itself:
+
+1. ContextBridge only accepts redirect URIs on hosts in `remote.allowed_redirect_hosts` (`_check_redirect`).
+2. It only ever sends authorization codes to a registered redirect URI.
+3. Clients are public (PKCE), so a code is only useful to whoever receives it at that redirect URI.
+
+So whatever a client claims, the tokens of a client whose redirect URIs are all on one origin can only end up with
+whoever operates that origin. That is why the **group key is the verified redirect origin**, never a claimed field,
+and why a client's claims are only accepted as a *label* when they agree with that origin.
+
+## Classification
+
+Each stored client is classified by `oauth/gateways.py` (pure functions, no I/O):
+
+**Gateway member (verified grouping)**, when all of:
+- `software_id == "omnilink-acp"`;
+- it has at least one redirect URI, and every redirect URI is `https` on one and the same origin;
+- that origin's host is in `allowed_redirect_hosts` *today* (the list may have shrunk since registration);
+- `client_uri` is present and has that same origin (scheme, host, port; trailing `/` and path ignored).
+
+`client_uri` is required for grouping, not just compared when present: by contract, hosted OmniLink links always
+send it, and the only registrations without it are offline CLI links on loopback, which have no public
+endpoint to group under (see below). Requiring it means a client that only claims `software_id` and redirects to,
+say, `chatgpt.com` cannot appear as a gateway.
+
+**Spoof indicators (never grouped, flagged)**: a client that claims `software_id: omnilink-acp` but fails
+the rule above: `client_uri` disagrees with the redirect origin, redirect URIs span several origins, a redirect
+host is no longer allowed, a redirect is not https, or a non-loopback registration lacks `client_uri`. It is
+listed with direct connections, with a warning tag naming the mismatch.
+
+**Offline CLI link**: `software_id: omnilink-acp`, every redirect on loopback, no `client_uri`. This is what 7a's
+CLI link sends. It has no public endpoint, so it is not grouped; it is listed with direct connections with a neutral
+"claims OmniLink CLI link" tag. (Loopback redirects are only possible if the owner allowed `127.0.0.1`.)
+
+**Possible gateway delegation (legacy, unverified)**, when all of:
+- no `software_id`;
+- `client_name` is `OmniLink for <principal>`;
+- every redirect URI is exactly `https://<host>/delegation/callback` on one origin whose host is allowed.
+
+**Direct**: everything else, exactly as listed before.
+
+### Legacy registrations: decision
+
+Every OmniLink delegation in production today is legacy (made before 7a, so no `software_id`, `software_version`
+or `client_uri`). If they stayed in the direct list, 7b would not help with the very situation that caused the
+incident until every principal is re-linked.
+
+So legacy registrations matching the rule above are shown in the **Connected gateways** section, but in their own
+clearly separate sub-list, labelled *"Possible gateway delegations — unverified, registered before gateway
+metadata"*. Justification:
+
+- The redirect origin is verified (allowed host, code only usable there), so "these tokens go to
+  `acp.omnilinkacp.com`" is a true statement whatever the client is; only the OmniLink attribution is a guess
+  from `client_name`.
+- They are **not** gateway members: they do not count toward the gateway's principal list, are not covered by
+  the gateway-wide revocation, and carry no verification badge.
+- Nothing about authority changes: they keep exactly their grants, managed with the same per-grant controls.
+
+The rule does not pin a host: a legacy-shaped registration on another allowed host (say `chatgpt.com`) becomes a
+possible delegation *of that origin*, in its own card marked unverified. It is never merged with
+`acp.omnilinkacp.com`, because the group key is always the redirect origin.
+
+Once a principal is re-linked under 7a, the new registration is a verified member; the legacy client's grant is
+revoked by OmniLink (RFC 7009) and the legacy entry shows as revoked/superseded.
+
+## What the dashboard shows
+
+Endpoints page, between the remote endpoint and the direct list:
+
+**Connected gateways** — one card per verified redirect origin:
+- **Public endpoint**: the verified origin (verified: it is the redirect origin on an allowed host).
+- **Claims** (marked "self-reported"): product (`software_id`), versions (`software_version`), `client_uri`.
+- **Discovery check** (optional, see below): not checked / issuer matches / failed, with when.
+- **Delegated principals**: the part of `client_name` after `OmniLink for `, shown as a claim. For each principal,
+  each of its clients and grants, newest first:
+  - status: **active**, **revoked**, **superseded** (replaced by a re-authorization of the same client, or by a
+    newer registration for the same principal in the same group that holds an active grant), **expired**;
+  - devices and scopes (per device);
+  - authorization history (the grant's change history: paired, re-authorized, owner changes, revocation).
+  Active grants use the same per-grant panel as direct assistants: per-device permissions, re-authorization and
+  individual revocation, through the existing routes and checks.
+- **Revoke all of this gateway's access**: confirmed, see below.
+- **Possible gateway delegations** for that origin (legacy, unverified), if any; a legacy-only origin gets a card
+  with only this sub-list and no gateway-wide action.
+
+**Direct assistant access** — the existing list, minus gateway members and possible delegations, plus spoof and
+CLI-link tags where they apply.
+
+### Ended grants
+
+The store drops a grant from the state file at the next write once it is revoked or expired, so before 7b a
+revoked OmniLink grant simply vanished. To show status and history, `OAuthStore._prune` now keeps a short
+**ended-grant record** on the client (`ended_grants`, at most 5 per client): grant id, created, ended at, why
+(revoked / superseded / expired), by whom when known, devices, per-device scopes, and the last 10 history entries.
+It contains no token hash. It is informational: nothing reads it on the authorization path. Clients that ended
+before 7b show "no grant history kept" and are still classified.
+
+`revoke_grant` gains an optional `by` (owner dashboard, client RFC 7009, refresh-token reuse) stored with the
+revocation; `create_grant(supersedes=...)` marks the replaced grant `superseded_by`. Both are additive fields.
+
+## Gateway-wide revocation
+
+`POST /devices/gateways/revoke` with the gateway's origin:
+1. First POST shows a confirmation page listing every principal and grant that will be revoked, and states that
+   possible legacy delegations and direct connections are not affected. It carries a fingerprint of that exact
+   set of grant ids.
+2. The confirming POST recomputes the set; if it changed (a grant appeared, ended, or a client changed group)
+   the owner is shown the confirmation again instead of revoking a set they did not see.
+3. Each grant is revoked with `revoke_grant(by="owner")`, the same as an individual revocation. Clients are kept
+   (not forgotten), so the dashboard keeps showing them as revoked and OmniLink sees `invalid_grant` on its next
+   refresh, which it shows as "revoked upstream". Getting access back needs a new consent.
+
+Audit: one `oauth_grant_revoked` per grant (`by=owner_dashboard`, `via=gateway`, `gateway=<origin>`), then one
+`oauth_gateway_revoked` with the origin and the grant and client ids. Individual revocations and permission
+changes keep their existing audit events.
+
+## Optional verification: discovery check
+
+A verified group can be checked against `<origin>/.well-known/oauth-authorization-server`, which OmniLink serves
+publicly. The check passes when the document's `issuer` equals the origin. This shows the origin runs an OAuth
+authorization server that names itself that origin; it is still not proof that it is OmniLink, and it changes
+nothing about authority. It is shown separately from the claims.
+
+It runs **only when the owner presses "Check discovery"** (a CSRF-checked POST), in the background, and the
+page never waits for it: the POST returns immediately and the result appears on the next load. Rationale: the
+gateway makes no outbound request the owner did not ask for.
+
+Protections (`gateways.fetch_discovery`):
+- https only; the host must be in `allowed_redirect_hosts` *and* be the origin of a verified group;
+- the host is resolved once; every address must be globally routable (no private, loopback, link-local,
+  reserved, multicast or unspecified), unless `allow_private` is set (tests only; there is no config knob);
+- the request goes to the checked address with the host name as `Host` and TLS SNI, so certificate validation
+  still applies to the name and DNS cannot be rebound between check and connect;
+- no redirects followed, environment proxies ignored, 3 s total deadline, 64 KiB response limit, JSON only;
+- one check at a time per origin, results cached in memory only.
+
+## Compatibility
+
+- Pre-7a OmniLink registrations: handled as possible delegations or direct, never as members; nothing breaks.
+- Pre-7b state files: no migration; `ended_grants`, `revoked_by`, `superseded_by` are optional.
+- Other clients: unchanged. The direct list shows the same entries as before minus gateway/possible ones.
+- OmniLink releases with and without 7a keep working: the protocol is unchanged.
+
+## Open decisions for the owner
+
+1. Showing legacy registrations as "possible gateway delegations" (this note) versus listing them with direct
+   connections until re-linked.
+2. Whether the gateway-wide revocation should optionally include the possible legacy delegations of the same
+   origin. It does not today, so on production, until re-linking, there is nothing for it to revoke.
+3. Whether the discovery check should also run automatically in the background (with a cache) instead of only
+   on request.
+4. Superseded clients stay registered and count toward the 50-client limit; a "forget ended clients" action is a
+   possible follow-up.
+5. Whether legacy matching should be pinned to a configured gateway origin (for example a new
+   `remote.gateway_origins` setting), so that a legacy-shaped registration on another host stays with direct
+   connections. Not done, to keep 7b free of new configuration.
+6. Whether other gateways than OmniLink (another `software_id`) should be recognised; today only `omnilink-acp`.
