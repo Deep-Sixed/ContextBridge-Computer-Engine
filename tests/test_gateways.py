@@ -351,7 +351,8 @@ def test_endpoints_page_groups_gateways_apart_from_direct_connections(dash):
     page = asyncio.run(scenario())
     gw = section(page, 'id="gateways"', 'id="direct"')
     rest = page[page.index('id="direct"'):]
-    assert "Connected gateways" in gw and "acp.omnilinkacp.com" in gw and "Redirect origin verified" in gw
+    assert "Connected gateways" in gw and "Redirect origin verified" in gw
+    assert '<span class="panel-title">acp.omnilinkacp.com</span>' in gw  # the card is titled by the verified host
     assert "delegated principals: chatgpt, claude (self-reported)" in gw
     assert "omnilink-acp 0.1.0a1 · self-reported" in gw
     assert "Possible gateway delegations · unverified" in gw and "OmniLink for claude-code" in gw
