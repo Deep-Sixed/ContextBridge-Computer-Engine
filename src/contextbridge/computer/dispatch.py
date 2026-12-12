@@ -58,7 +58,8 @@ COMMAND_TOOLS = frozenset(
 )
 DESKTOP_TOOLS = frozenset({"list_windows"})
 MEDIA_TOOLS = frozenset({"media_inventory"})
-HARDWARE_READ_TOOLS = frozenset({"list_hardware", "list_disks", "list_volumes", "list_drivers", "list_memory", "list_gpus"})
+HARDWARE_READ_TOOLS = frozenset({"list_hardware", "list_disks", "list_volumes", "list_drivers", "list_memory", "list_gpus",
+                                 "get_disk_health"})
 HARDWARE_CONTROL_TOOLS = frozenset({"enable_device", "disable_device"})
 PROCESS_LIST_TOOL = "list_processes"
 PROCESS_KILL_TOOL = "kill_process"
@@ -584,6 +585,11 @@ def _list_memory(engine: Any) -> dict[str, Any]:
 @_handler("list_gpus")
 def _list_gpus(engine: Any) -> dict[str, Any]:
     return hardware.list_gpus(engine.policy)
+
+
+@_handler("get_disk_health")
+def _get_disk_health(engine: Any, disk: str | None = None) -> dict[str, Any]:
+    return hardware.get_disk_health(engine.policy, disk)
 
 
 @_handler("list_volumes")

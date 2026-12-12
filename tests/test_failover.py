@@ -444,6 +444,7 @@ async def exercise_tools(client, device: str, used: dict[str, set[str]]) -> None
     assert "drivers" in await call("list_drivers")
     assert "modules" in await call("list_memory")
     assert "gpus" in await call("list_gpus")
+    assert "disks" in await call("get_disk_health")
     # list_devices
     devices = (await client.call_tool("list_devices", {})).structured_content["devices"]
     seen.add("list_devices")

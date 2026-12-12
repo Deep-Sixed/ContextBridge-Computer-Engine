@@ -202,6 +202,8 @@ Seeing what a machine has is separate from reading its files. These tools report
 - **`list_memory`** lists installed memory: total, slots, and each module's slot, bank, size, type (DDR4, DDR5...), form factor, speed, manufacturer and part number, from SMBIOS (`Win32_PhysicalMemory` on Windows; `/sys/firmware/dmi` on Linux, which only root can read on most systems, else EDAC, else the total alone, with a note saying so).
 - **`list_gpus`** lists graphics adapters: name, vendor, driver and its version, memory, current resolution (Windows) or connected displays (Linux), and any problem such as no driver bound. Windows reports adapter memory as a 32-bit value; `memory_at_least: true` marks a 4 GB or larger card read as 4 GB.
 
+- **`get_disk_health`** gives each physical disk's health (SMART): an `assessment` of `ok`, `warning`, `failing` or `unknown` with `reasons` from a fixed list (for example `reallocated_sectors`, `pending_sectors`, `nvme_critical_warning`, `spare_below_threshold`, `worn_out`, `predictive_failure`), plus temperature, wear, power-on hours and error counts, and the `worst` assessment across disks. `disk` limits it to one disk. Linux runs `smartctl -j -a` (smartmontools, from `/usr/sbin`, `/usr/bin` or `/sbin`, never `PATH`) on `sd*`, `nvme*`, `vd*`, `hd*` and `mmcblk*` disks; reading SMART usually needs root, so without it the disk is `unknown` with a note (an NVMe drive still reports its temperature from sysfs). Windows reads `Get-PhysicalDisk` and `Get-StorageReliabilityCounter`; the counters usually need administrator rights, and the OS health status is reported either way. No self-test is ever started.
+
 These need `computer:read` and are on by default; `hardware.discover: false` removes them. Serial numbers are not reported.
 
 **Device control** is off by default. With `hardware.control: true` on a Windows device, **`enable_device`** and **`disable_device`** change one device, named by the exact `instance_id` from `list_hardware` (wildcards are refused), and return its status before and after. They take the `computer:execute` scope because a client that can run commands can already do this with PowerShell; the tools add a structured, audited way to do it, not a new power. Processors, system devices and volumes are refused. Disabling the network adapter the agent connects through takes the device offline. Changing a device needs administrator rights, so the agent must run elevated. The instance ID reaches PowerShell through an environment variable, never as script text.
@@ -764,7 +766,7 @@ Do not forward ports 8791, 8792, or 8794 to the internet. Publish 8793 only thro
 6. ~~Failover acceptance test (drill + jailed CI test)~~
 7. ~~Native delete (trash with restore) and document tools (PDF, Word, Excel)~~
 8. ~~MCP federation, phase 1: MCP servers a device runs, offered through the gateway with a `device` argument~~
-9. Hardware and system discovery: ~~devices, disks, partitions and volumes (`list_hardware`, `list_disks`, `list_volumes`), Windows device enable/disable, drivers, memory modules and GPUs (`list_drivers`, `list_memory`, `list_gpus`), services (phase 1)~~; next: hardware health (SMART), Linux device control
+9. Hardware and system discovery: ~~devices, disks, partitions and volumes (`list_hardware`, `list_disks`, `list_volumes`), Windows device enable/disable, drivers, memory modules and GPUs (`list_drivers`, `list_memory`, `list_gpus`), services (phase 1), disk health (`get_disk_health`)~~; next: Linux device control
 
 ## Documentation
 
