@@ -225,6 +225,17 @@ Two engine questions need the owner's decision (see Open questions 3 and 4):
 - **2.2 is the safe first step.** It changes nothing on screen except a lock the caller asks for, and its readiness report also answers which Linux path Friday can use.
 - **Whole-desktop access comes last** (2.6), after confinement, interruption and approval are proven at application level.
 
+### Milestone 2.2 implementation notes
+
+Implemented for Thanatos (Windows) first; Linux reports its session but cannot lock yet.
+
+- **Tools.** `get_desktop_session` and `lock_screen` need `desktop:observe` and the host's `desktop.observe: true`, like `list_windows`. Both are new tools needing only a legacy scope, so a device runs them only for a gateway that sends the scopes it authorized (`EXPLICIT_LEGACY_SCOPE_TOOLS`). An existing grant holding `desktop:observe` gains them; the consent and dashboard descriptions now say so.
+- **Windows session state** comes from `ProcessIdToSessionId`, the window station's name (`WinSta0` and a session other than 0 means interactive), `WTSQuerySessionInformationW` (connection state, client protocol, and the lock flag from `WTSSessionInfoEx`, which is not trusted before Windows 8 because Windows 7 reports it reversed), and `OpenInputDesktop`: a desktop other than `Default`, or one the agent cannot open, means the lock screen or the secure desktop is showing. Monitors come from `EnumDisplayMonitors` and `GetDpiForMonitor`. The agent does not yet declare per-monitor DPI awareness (milestone 2.3), so `dpi_aware` reports what the process is, and monitor sizes are physical only when it is true.
+- **Linux session state** comes from the environment (`XDG_SESSION_TYPE`, `DISPLAY`, `WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP`) and `loginctl show-session` from a fixed path, with the session id from `XDG_SESSION_ID` only when it looks like one and cannot be read as an option.
+- **Backends** are reported, never enabled: capture (GDI; Xlib on X11), input (`SendInput`; XTest), OCR (`Windows.Media.Ocr` from Windows 10; Tesseract), accessibility (UI Automation through `comtypes`; AT-SPI through PyGObject). Wayland reports capture and input as waiting for open question 4.
+- **`lock_screen`** checks the session first: it refuses outside an interactive session, leaves a locked session alone, and otherwise records the call as started and calls `LockWorkStation`. No tool unlocks.
+- **`contextbridge-doctor desktop`** reports the session the doctor runs in, each backend, whether the agent's startup task or unit puts it in the user's session (a Windows task must use the Interactive logon type), and whether `desktop.observe` is on. It never captures, sends input, lists windows or locks.
+
 ## Acceptance criteria
 
 1. With the host policy absent, no capture or input tool is advertised or callable, for any caller.

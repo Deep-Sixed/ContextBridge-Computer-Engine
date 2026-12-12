@@ -73,7 +73,7 @@ SCOPE_LABELS = {
     "computer:write": ("Write", "Create, edit and delete files"),
     "computer:execute": ("Execute", "Run permitted commands"),
     "computer:process": ("Process", "End processes"),
-    "desktop:observe": ("Desktop", "See window titles on the desktop"),
+    "desktop:observe": ("Desktop", "See window titles and the desktop session, and lock the screen"),
     "media:discover": ("Media", "See which cameras and microphones exist"),
 }
 

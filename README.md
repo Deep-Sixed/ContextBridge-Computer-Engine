@@ -113,7 +113,8 @@ The computer route serves files, search, commands, processes, and documents on t
 | `run_command`, `start_process`, `read_process_output`, `interact_with_process`, `force_terminate`, `list_sessions` | `commands.mode` is not `disabled` |
 | `list_processes` | `processes.list: true`. It shows each process's program, not its arguments, unless `processes.command_lines: true`: arguments often carry tokens or passwords, and this tool needs only read access |
 | `kill_process` | `processes.allow_kill: true` |
-| `list_windows` | `desktop.observe: true` (see [Desktop and media inventory](#desktop-and-media-inventory)) |
+| `list_windows`, `get_desktop_session` | `desktop.observe: true` (see [Desktop and media inventory](#desktop-and-media-inventory)) |
+| `lock_screen` | `desktop.observe: true`, on Windows |
 | `media_inventory` | `media.discover: true` |
 | `list_hardware`, `list_disks`, `list_volumes` | `hardware.discover` is not `false` (on by default; read-only) |
 | `enable_device`, `disable_device` | `hardware.control: true`, on Windows or Linux (see [Hardware and storage discovery](#hardware-and-storage-discovery)) |
@@ -143,7 +144,7 @@ There is no unauthenticated mode. Every MCP request is checked against the token
 
 These checks run on **every tool call**, at the moment it executes:
 
-1. **Token scope.** The bearer token must carry the tool's scope: `computer:read` (file reading, search, system info, hardware and storage discovery, process listing, `list_devices`), `computer:write` (file changes), `computer:execute` (commands and sessions, and `enable_device`/`disable_device`), `computer:process` (`kill_process`), `desktop:observe` (`list_windows`), `media:discover` (`media_inventory`), `admin:write` (`stop_service`; starting, restarting and reconfiguring services also need `computer:execute`; see [Services](#services)), `logs:read` (`read_logs`), `logs:security` (with `logs:read`, the security log; see [Logs](#logs)), or `registry:read` (`read_registry`; `write_registry` needs `admin:write` and `computer:execute`; see [Registry](#registry)). `auth.scopes` in the config sets what the token carries; without it the token carries the first six (the fixed `LEGACY_SCOPES` set: a scope added in a later release is never granted by default and must be listed), but the shipped `configs/computer.yaml` grants only the four `computer:*` scopes. When a tool needs more than one scope, the token must carry all of them. Tools outside those scopes are hidden from the tool list and refused if called anyway.
+1. **Token scope.** The bearer token must carry the tool's scope: `computer:read` (file reading, search, system info, hardware and storage discovery, process listing, `list_devices`), `computer:write` (file changes), `computer:execute` (commands and sessions, and `enable_device`/`disable_device`), `computer:process` (`kill_process`), `desktop:observe` (`list_windows`, `get_desktop_session`, `lock_screen`), `media:discover` (`media_inventory`), `admin:write` (`stop_service`; starting, restarting and reconfiguring services also need `computer:execute`; see [Services](#services)), `logs:read` (`read_logs`), `logs:security` (with `logs:read`, the security log; see [Logs](#logs)), or `registry:read` (`read_registry`; `write_registry` needs `admin:write` and `computer:execute`; see [Registry](#registry)). `auth.scopes` in the config sets what the token carries; without it the token carries the first six (the fixed `LEGACY_SCOPES` set: a scope added in a later release is never granted by default and must be listed), but the shipped `configs/computer.yaml` grants only the four `computer:*` scopes. When a tool needs more than one scope, the token must carry all of them. Tools outside those scopes are hidden from the tool list and refused if called anyway.
 2. **Device.** A remote (OAuth) client may only use the devices its grant names. The local token reaches every device. The device must exist and be online. Its policy must enable the tool. A remote device must also have been granted the tool's scope when it was paired.
 3. **Device's own scope check.** A remote device's agent checks every call's scopes again itself, independently of the gateway. It works out what the call needs from the tool and its arguments, and refuses it unless every scope is within the device's own `scopes` list in `agent.yaml` and was authorized by the gateway for that call. `scopes` is set only by the device's owner, never by the gateway; without it the device allows the six scopes above, and a scope added in a later release must be listed there. Tools needing a scope outside it are not offered. A gateway that skips a check, disagrees about what a call needs, or is compromised therefore cannot get more on a device than that device's owner allows. What the device does *not* do is authenticate the AI client or check its OAuth grant: it trusts the gateway's statement of which scopes it authorized, so a compromised gateway could claim any scope within the device's list. Keep each device's `scopes` as narrow as its use allows, and treat `computer:execute` as administrative access: commands can do much of what narrower tools do. Details: [trust boundary](docs/phase-1-system-admin-design.md#trust-boundary).
 4. **Policy checks.** The device's engine re-validates every path, command, working directory, and limit before acting. For a remote device, that's the agent on that machine, under its own policy.
@@ -182,12 +183,19 @@ Documents go through the same path policy as every file tool. Files over `max_do
 
 ### Desktop and media inventory
 
-Both tools are off by default and only report; neither captures the screen, sends input, records, or plays anything. Each needs the device policy switch and the token scope.
+These tools are off by default. None of them captures the screen, sends input, records, or plays anything; `lock_screen` is the only one that changes anything, and it can only take access away. Each needs the device policy switch and the token scope.
 
 - **`list_windows`** (`desktop.observe: true`, scope `desktop:observe`) returns up to 200 visible windows, each with an `id` and a `title` cut to 256 characters. Window titles can reveal what you are working on. On Windows it lists visible top-level windows of the interactive desktop. On Linux it needs a graphical session (`DISPLAY` or `WAYLAND_DISPLAY`) and `wmctrl`; without them the call fails.
+- **`get_desktop_session`** (`desktop.observe: true`, scope `desktop:observe`) describes the session the device's agent runs in, without reading the screen:
+  - on Windows: the session number, whether it is interactive (not session 0), console or remote desktop, connected or disconnected, locked, and whether the secure desktop (sign-in, Ctrl+Alt+Del or a UAC prompt) is showing, plus the monitors' sizes, positions and DPI;
+  - on Linux: X11 or Wayland, the desktop environment, and from `loginctl` whether the session is active, remote or locked;
+  - `usable`, with a `reason` when it is false, and `backends`: whether screen capture, input, text recognition (OCR) and accessibility could work there. None of them is enabled yet (`enabled: false`); they come with the later phase 2 milestones.
+- **`lock_screen`** (`desktop.observe: true`, scope `desktop:observe`, Windows only for now) locks the agent's session, as Windows+L does. Nothing in ContextBridge unlocks a session or types into the sign-in screen. A session that is already locked is left alone (`already_locked: true`). Locking is asynchronous: the lock screen appears a moment after the call returns. A device runs these two tools only for a gateway that sends the scopes it authorized for each call.
 - **`media_inventory`** (`media.discover: true`, scope `media:discover`) returns device-count hints, never opening a device: on Linux the number of `/dev/video*` nodes, on Windows the number of audio input and output devices. Counts it cannot get are `null`, and a count is not proof that a device works.
 
-`docs/phase-2-desktop-plan.md` describes the planned next steps (session discovery, screen capture, input), none of which exist yet.
+**Desktop readiness.** `contextbridge-doctor desktop` reports, changing nothing, whether desktop tools could work on a machine: the session (as `get_desktop_session` sees it), each backend, whether the agent's scheduled task or systemd unit puts it in the signed-in user's session (a Windows task must run with the Interactive logon type, as `install-agent.ps1 -AtLogOn` registers it), and whether `desktop.observe` is on. It describes the session it runs in, so run it in the desktop session the agent uses, as that user. `--config` and `--json` work as for the agent checks.
+
+`docs/phase-2-desktop-design.md` describes the next steps (screen capture, input, approval prompts), none of which exist yet.
 
 ### Hardware and storage discovery
 
@@ -722,7 +730,7 @@ No process is killed, and the only file deleted is the drill's own. The exit sta
 
 Then the test checks each of these:
 - **Drill:** passes on both devices, including `--write`.
-- **Every tool:** every computer tool works on both devices, apart from `list_windows` and `media_inventory`, which the test's device policies leave off.
+- **Every tool:** every computer tool works on both devices, apart from `list_windows`, `get_desktop_session`, `lock_screen` and `media_inventory`, which the test's device policies leave off.
 - **Remote client:** a Claude/ChatGPT-style OAuth client reads from both devices and is refused anything it wasn't granted.
 - **Restart:** after a gateway restart, the agent reconnects on its own and the OAuth token still works.
 - **Audit:** both machines' audit logs show the same requests.
@@ -774,7 +782,7 @@ Do not forward ports 8791, 8792, or 8794 to the internet. Publish 8793 only thro
 
 The files in `docs/` are planning documents. The filesystem and computer routes implement the roadmap's filesystem operations; the filesystem route now also offers asynchronous file and content search. The computer route covers search, commands, processes, remote devices, documents (PDF, Word, Excel) and native recoverable delete. Synchronization remains unimplemented. The documents refer to Friday (Linux) and Thanatos (Windows).
 
-- `docs/phase-2-desktop-plan.md` plans desktop interaction. Its first step, `list_windows`, is implemented (see [Desktop and media inventory](#desktop-and-media-inventory)); the rest is not. Its phase numbers are its own and don't match the [Roadmap](#roadmap) above.
+- `docs/phase-2-desktop-plan.md` plans desktop interaction. Its first step, `list_windows`, is implemented, and so is milestone 2.2 of `docs/phase-2-desktop-design.md` (`get_desktop_session`, `lock_screen` and `contextbridge-doctor desktop`; see [Desktop and media inventory](#desktop-and-media-inventory)); the rest is not. Its phase numbers are its own and don't match the [Roadmap](#roadmap) above.
 - `docs/capability-roadmap.pdf` lists the capabilities ContextBridge targets, with an implementation checklist. The checklist is a blank tracker, not a status report. It is generated by `scripts/build-roadmap-pdf.py`.
 - `docs/vps-gateway.md` runs the gateway on a Linux VPS behind Cloudflare Tunnel, with agents connecting from any network without Tailscale, and migrates an existing gateway's devices and client approvals to it.
 - `docs/local-health-check.md` is the on-host checklist for Friday and Thanatos: deployed revision, service and enrollment state, exposure, and crash, restart, reboot and half-open recovery tests. Its scripts are in `scripts/healthcheck/`.

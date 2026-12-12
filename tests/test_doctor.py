@@ -243,3 +243,120 @@ def test_cli_json(tmp_path, capsys, monkeypatch):
     assert report["device"] == "box" and report["status"] == "fail"
     assert {f["check"] for f in report["findings"]} >= {"install", "config", "identity", "process", "network"}
     assert "private_key" not in json.dumps(report)
+
+
+# ------------------------------------------------------------------------------------------ desktop readiness
+
+def _win_session(**changes):
+    from contextbridge.computer.desktop import describe_windows_session
+
+    values = dict(session_id=1, console_session_id=1, window_station="WinSta0", interactive=True,
+                  connect_state="active", protocol="console", locked=False, input_desktop="Default",
+                  monitors=[{"left": 0, "top": 0, "width": 2560, "height": 1440, "primary": True, "dpi": 144}],
+                  dpi_aware=False, build=22631, ui_automation=False)
+    values.update(changes)
+    return describe_windows_session(**values)
+
+
+def _task(logon="Interactive", kinds=("MSFT_TaskLogonTrigger",)):
+    return Startup("windows-task", "ContextBridge Agent", ["python.exe", "-m", "contextbridge.remote.agent"],
+                   {"logon": logon, "triggers": [{"kind": k, "enabled": True} for k in kinds]})
+
+
+def _desktop_doctor(session, startups, config=None):
+    doctor = D.DesktopDoctor(str(config) if config else None, startups=startups, describe=lambda: session)
+    doctor.examine()
+    return doctor
+
+
+def _by(doctor, check):
+    return [f for f in doctor.findings if f.check == check]
+
+
+def test_desktop_doctor_ready_windows_console(tmp_path):
+    config = make_agent(tmp_path)
+    data = yaml.safe_load(config.read_text(encoding="utf-8"))
+    data["desktop"] = {"observe": True}
+    config.write_text(yaml.safe_dump(data), encoding="utf-8")
+    doctor = _desktop_doctor(_win_session(), [_task()], config)
+    assert doctor.status == D.OK
+    assert _by(doctor, "session")[0].status == D.OK
+    assert "1 monitor(s): 2560x1440 @144dpi" in _by(doctor, "monitors")[0].summary
+    assert _by(doctor, "startup")[0].status == D.OK
+    assert "desktop.observe is on" in _by(doctor, "policy")[0].summary
+    capture = next(f for f in _by(doctor, "backend") if f.summary.startswith("capture"))
+    assert capture.status == D.OK and "not enabled in this release" in capture.summary
+
+
+def test_desktop_doctor_session_zero_and_service_task_fail():
+    session = _win_session(session_id=0, console_session_id=1, window_station="Service-0x0-3e7$", interactive=False,
+                           protocol=None, input_desktop=None, monitors=[])
+    doctor = _desktop_doctor(session, [_task(logon="ServiceAccount", kinds=("MSFT_TaskBootTrigger",))])
+    assert doctor.status == D.FAIL
+    assert _by(doctor, "session")[0].status == D.FAIL and "session 0" in _by(doctor, "session")[0].summary
+    startup = _by(doctor, "startup")[0]
+    assert startup.status == D.FAIL and "-AtLogOn" in startup.fix
+    assert not _by(doctor, "monitors")
+
+
+def test_desktop_doctor_locked_and_remote():
+    doctor = _desktop_doctor(_win_session(locked=True, input_desktop=None, protocol="rdp"), [_task(kinds=("MSFT_TaskBootTrigger",))])
+    session = _by(doctor, "session")
+    assert session[0].status == D.INFO and "locked" in session[0].summary
+    assert session[1].status == D.WARN and "remote desktop" in session[1].summary
+    assert _by(doctor, "startup")[0].status == D.WARN
+    assert "desktop policy was not checked" in _by(doctor, "policy")[0].summary
+
+
+def test_desktop_doctor_linux_units_and_wayland():
+    from contextbridge.computer.desktop import describe_linux_session
+
+    wayland = describe_linux_session({"WAYLAND_DISPLAY": "wayland-0", "XDG_SESSION_TYPE": "wayland",
+                                      "XDG_CURRENT_DESKTOP": "GNOME"}, {}, modules=set(), tools=set())
+    system = Startup("systemd-system", "contextbridge-agent.service", ["contextbridge-agent"], {})
+    user = Startup("systemd-user", "contextbridge-agent.service", ["contextbridge-agent"], {})
+    doctor = _desktop_doctor(wayland, [system, user])
+    session = _by(doctor, "session")[0]
+    assert session.status == D.WARN and "GNOME" in session.summary and "open question 4" in session.fix
+    statuses = [f.status for f in _by(doctor, "startup")]
+    assert statuses == [D.FAIL, D.INFO]
+
+
+def test_desktop_doctor_reports_unavailable_desktop():
+    from contextbridge.computer.desktop import DesktopUnavailable
+
+    def fail():
+        raise DesktopUnavailable("cannot tell which session this agent runs in")
+
+    doctor = D.DesktopDoctor(None, startups=[], describe=fail)
+    doctor.examine()
+    assert _by(doctor, "session")[0].status == D.FAIL
+
+
+def test_desktop_doctor_bad_config_is_a_finding(tmp_path):
+    bad = tmp_path / "agent.yaml"
+    bad.write_text("name: [", encoding="utf-8")
+    doctor = _desktop_doctor(_win_session(), [_task()], bad)
+    assert _by(doctor, "policy")[0].status == D.FAIL
+
+
+def test_desktop_doctor_main_json(monkeypatch, capsys):
+    from contextbridge.computer import desktop
+
+    monkeypatch.setattr(desktop, "get_desktop_session", lambda **_: _win_session())
+    monkeypatch.setattr(D, "discover", lambda run=None: [_task()])
+    with pytest.raises(SystemExit) as stop:
+        D.main(["desktop", "--json"])
+    assert stop.value.code == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "ok"
+    assert {f["check"] for f in report["findings"]} >= {"desktop", "session", "backend", "startup", "policy"}
+
+
+def test_desktop_doctor_never_locks_or_captures(monkeypatch):
+    from contextbridge.computer import desktop
+
+    for name in ("lock_screen", "_lock_workstation", "_windows_lock", "list_windows"):
+        monkeypatch.setattr(desktop, name, lambda *a, **k: pytest.fail(f"doctor called {name}"))
+    monkeypatch.setattr(desktop, "get_desktop_session", lambda **_: _win_session())
+    D.DesktopDoctor(None, startups=[]).examine()
