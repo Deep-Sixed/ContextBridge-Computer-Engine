@@ -1,6 +1,6 @@
 # Phase 2 — Desktop interaction (design)
 
-Status: **design for review, revision 1**. This document sets the design and acceptance criteria only. Implementation, permission changes, agent upgrades and deployment each need separate approval. It expands [`phase-2-desktop-plan.md`](phase-2-desktop-plan.md), whose milestone 1 (`list_windows` under `desktop:observe`) is implemented.
+Status: **design for review, revision 2** (Windows capture decided: GDI `BitBlt`). This document sets the design and acceptance criteria only. Implementation, permission changes, agent upgrades and deployment each need separate approval. It expands [`phase-2-desktop-plan.md`](phase-2-desktop-plan.md), whose milestone 1 (`list_windows` under `desktop:observe`) is implemented.
 
 ## Goal
 
@@ -100,12 +100,29 @@ desktop:
 | Capability | Windows | Linux |
 |---|---|---|
 | Session | `WTSQuerySessionInformation`, `OpenInputDesktop` (secure desktop detection), lock state | `XDG_SESSION_TYPE`, `loginctl show-session`, compositor detection |
-| Capture | `BitBlt`/`PrintWindow` via ctypes (Desktop Duplication later if needed) | X11: XGetImage via xlib; Wayland: screenshot portal / compositor API (engine choice below) |
+| Capture | GDI `BitBlt` via ctypes (decided; see below) | X11: XGetImage via xlib; Wayland: screenshot portal / compositor API (engine choice below) |
 | OCR | `Windows.Media.Ocr` (built in, no download) | Tesseract if installed, otherwise not offered |
 | Accessibility | UI Automation (dependency choice below) | AT-SPI over D-Bus |
 | Input | `SendInput` via ctypes | X11: XTest; Wayland: RemoteDesktop portal or `ydotool` (engine choice below) |
 | Lock | `LockWorkStation` | `loginctl lock-session` |
 | Indicator | Topmost click-through window | Tray/notification or overlay, compositor-dependent |
+
+**Windows capture: GDI `BitBlt` (decided).** It needs no new dependency and runs in-process through `ctypes`, like phase 1's native calls.
+
+- **How a capture is taken:**
+  - Copy from the screen device context (`GetDC(NULL)`) into a compatible bitmap, with `SRCCOPY | CAPTUREBLT` so layered windows are included.
+  - Read the pixels with `GetDIBits` as 32-bit top-down rows.
+  - Encode as PNG with the standard library (`zlib`); Pillow, already installed through `reportlab`, may be used for JPEG and scaling.
+  - Every GDI handle is released in a `finally` block.
+- **Monitors.** Monitor bounds come from `EnumDisplayMonitors` and `GetMonitorInfoW`, in virtual-screen coordinates, which can be negative left of or above the primary monitor. The process is per-monitor DPI aware, so the bitmap holds physical pixels. Scale and origin are returned per capture (see "Coordinates and screenshots").
+- **One window.** A window is captured as the window's on-screen rectangle cropped from a screen capture, not by rendering the window itself. The image therefore shows exactly what the person sees, including anything covering the window. Redaction is applied to that image, so a sensitive window overlapping the target is blanked too.
+- **Known limits, reported rather than worked around:**
+  - Capture works only in the interactive desktop session the agent runs in (Thanatos's agent starts at logon); a service session cannot capture.
+  - The lock screen and the secure desktop come back black, and input is refused there anyway.
+  - Copy-protected video, and some full-screen exclusive-mode games, come back black.
+
+  A capture that is entirely black, or a call made while the session is locked, returns `capture_unavailable` with the reason instead of an image.
+- **Not used:** `PrintWindow`, which renders hidden or covered windows the person cannot see. Also not used: Desktop Duplication and Windows.Graphics.Capture. Adopting any of them is a design change, not an implementation detail.
 
 Two engine questions need the owner's decision (see Open questions 3 and 4):
 
@@ -174,7 +191,8 @@ Each milestone is a separate PR with its own approval, as in phase 1. Milestone 
 12. Non-ASCII text typed by `type_text` arrives intact (tested with a non-Latin script).
 13. `lock_screen` works with `desktop:observe` alone; no tool unlocks a session or types into a sign-in prompt.
 14. Capture and text sizes are bounded and marked when truncated.
-15. CI covers the platform-independent rules (scope matrix, coordinate mapping, redaction geometry, policy validation) on Ubuntu and Windows. Real capture and input run in a Windows CI job with an interactive desktop where available, and are otherwise listed as manual acceptance steps.
+15. On Windows, a capture of a window covered by another window shows the covering window, not the hidden content; a capture while the session is locked returns `capture_unavailable`.
+16. CI covers the platform-independent rules (scope matrix, coordinate mapping, redaction geometry, policy validation) on Ubuntu and Windows. Real capture and input run in a Windows CI job with an interactive desktop where available, and are otherwise listed as manual acceptance steps.
 
 ## Out of scope for phase 2
 
