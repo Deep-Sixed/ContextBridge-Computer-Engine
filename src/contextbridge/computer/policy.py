@@ -387,6 +387,9 @@ class ComputerPolicy:
     process_command_lines: bool = False
     allow_kill: bool = False
     delete_mode: str = "trash"
+    # filesystem.empty_trash: lets a client empty the trash (empty_trash), making deletions permanent.
+    # Off by default, so a client cannot make its own deletions permanent unless the owner allows it.
+    empty_trash: bool = False
     max_delete_entries: int = 10_000
     max_document_bytes: int = 20 * 1024 * 1024
     desktop_observe: bool = False
@@ -423,6 +426,10 @@ class ComputerPolicy:
     @property
     def can_delete(self) -> bool:
         return self.can_write and self.delete_mode != "disabled"
+
+    @property
+    def can_empty_trash(self) -> bool:
+        return self.can_delete and self.delete_mode == "trash" and self.empty_trash
 
     def writable_root_for(self, path: Path) -> Path | None:
         """The innermost writable root containing ``path`` (already resolved)."""
@@ -615,6 +622,7 @@ class ComputerPolicy:
             "process_command_lines": self.process_command_lines,
             "allow_kill": self.allow_kill,
             "delete": self.delete_mode if self.can_write else "disabled",
+            "empty_trash": self.can_empty_trash,
             "max_document_bytes": self.max_document_bytes,
             "desktop_observe": self.desktop_observe,
             "desktop_capture": self.desktop.capture,
@@ -945,6 +953,9 @@ def load_policy(
     delete_mode = fs.get("delete", "trash")
     if delete_mode not in DELETE_MODES:
         raise PolicyError(f"filesystem.delete must be one of {', '.join(DELETE_MODES)}")
+    empty_trash = fs.get("empty_trash", False)
+    if not isinstance(empty_trash, bool):
+        raise PolicyError("filesystem.empty_trash must be true or false")
 
     mode = cmds.get("mode", "disabled")
     if mode not in COMMAND_MODES:
@@ -1008,6 +1019,7 @@ def load_policy(
         process_command_lines=procs.get("command_lines", False) is True,
         allow_kill=bool(procs.get("allow_kill", False)),
         delete_mode=delete_mode,
+        empty_trash=empty_trash,
         max_delete_entries=_positive(fs, "max_delete_entries", 10_000),
         max_document_bytes=_positive(fs, "max_document_bytes", 20 * 1024 * 1024),
         desktop_observe=desktop_cfg.get("observe", False) is True,

@@ -16,10 +16,13 @@ SCOPE_REGISTRY_READ = "registry:read"
 SCOPE_DIAGNOSTICS_CRASH = "diagnostics:crash"
 # Phase 2 (docs/phase-2-desktop-design.md): screen content at application level (milestone 2.3).
 SCOPE_DESKTOP_APP_CAPTURE = "desktop:app_capture"
+# Locking the screen changes the person's session, so it has a scope of its own rather than riding on
+# desktop:observe.
+SCOPE_DESKTOP_LOCK = "desktop:lock"
 ALL_SCOPES = (
     SCOPE_READ, SCOPE_WRITE, SCOPE_EXECUTE, SCOPE_PROCESS, SCOPE_DESKTOP_OBSERVE, SCOPE_MEDIA_DISCOVER,
     SCOPE_ADMIN_WRITE, SCOPE_LOGS_READ, SCOPE_LOGS_SECURITY, SCOPE_REGISTRY_READ, SCOPE_DIAGNOSTICS_CRASH,
-    SCOPE_DESKTOP_APP_CAPTURE,
+    SCOPE_DESKTOP_LOCK, SCOPE_DESKTOP_APP_CAPTURE,
 )
 
 # The scopes that existed before phase 1 (docs/phase-1-system-admin-design.md). Every default that once

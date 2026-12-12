@@ -27,6 +27,7 @@ from .dispatch import (
     DIRECT_WRITE_TOOLS,
     DELETE_TOOL,
     CAPTURE_TOOL,
+    DESKTOP_LOCK_TOOL,
     DESKTOP_TOOLS,
     DOCUMENT_READ_TOOLS,
     DOCUMENT_WRITE_TOOLS,
@@ -49,6 +50,7 @@ from .dispatch import (
     SERVICE_START_TOOLS,
     SERVICE_STOP_TOOL,
     TRASH_READ_TOOL,
+    TRASH_EMPTY_TOOL,
     TRASH_RESTORE_TOOL,
     WRITE_TOOLS,
 )
@@ -59,6 +61,7 @@ from .scopes import (
     LEGACY_SCOPES,
     SCOPE_ADMIN_WRITE,
     SCOPE_DESKTOP_APP_CAPTURE,
+    SCOPE_DESKTOP_LOCK,
     SCOPE_DESKTOP_OBSERVE,
     SCOPE_LOGS_READ,
     SCOPE_LOGS_SECURITY,
@@ -89,6 +92,8 @@ _BASE_SCOPE: dict[str, str] = {
     **{name: SCOPE_DESKTOP_OBSERVE for name in DESKTOP_TOOLS},
     # Screen content needs its own scope, which no existing grant has (phase 2, milestone 2.3).
     CAPTURE_TOOL: SCOPE_DESKTOP_APP_CAPTURE,
+    # Locking changes the person's session, so it needs its own scope, which no existing grant has.
+    DESKTOP_LOCK_TOOL: SCOPE_DESKTOP_LOCK,
     **{name: SCOPE_MEDIA_DISCOVER for name in MEDIA_TOOLS},
     **{name: SCOPE_READ for name in HARDWARE_READ_TOOLS},
     # Enabling or disabling a device is what a command could already do, so it takes the same scope.
@@ -98,6 +103,8 @@ _BASE_SCOPE: dict[str, str] = {
     **{name: SCOPE_WRITE for name in WRITE_TOOLS | DOCUMENT_WRITE_TOOLS},
     DELETE_TOOL: SCOPE_WRITE,
     TRASH_RESTORE_TOOL: SCOPE_WRITE,
+    # Permanent, but only where the device's owner set filesystem.empty_trash: true.
+    TRASH_EMPTY_TOOL: SCOPE_WRITE,
     **{name: SCOPE_EXECUTE for name in COMMAND_TOOLS},
     PROCESS_KILL_TOOL: SCOPE_PROCESS,
     **{name: SCOPE_READ for name in SERVICE_READ_TOOLS},
@@ -251,7 +258,7 @@ def host_allows(scopes: Iterable[str], ceiling: Collection[str]) -> bool:
 
 # Tools added after devices began checking scopes themselves that need only a legacy scope: no gateway that
 # sends no authorized scopes ever offered them, so a device never runs them for one.
-EXPLICIT_LEGACY_SCOPE_TOOLS = frozenset({"get_desktop_session", "lock_screen"})
+EXPLICIT_LEGACY_SCOPE_TOOLS = frozenset({"get_desktop_session"})
 
 
 def needs_explicit_authorization(tool: str, needs: tuple[str, ...] | None = None) -> bool:

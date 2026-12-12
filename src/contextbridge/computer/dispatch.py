@@ -72,6 +72,7 @@ DOCUMENT_WRITE_TOOLS = frozenset({"write_document", "edit_document", "write_spre
 DELETE_TOOL = "delete_file"
 TRASH_READ_TOOL = "list_deleted"
 TRASH_RESTORE_TOOL = "restore_deleted"
+TRASH_EMPTY_TOOL = "empty_trash"
 SERVICE_READ_TOOLS = frozenset({"list_services", "get_service"})
 SERVICE_STOP_TOOL = "stop_service"
 SERVICE_START_TOOLS = frozenset({"start_service", "restart_service"})
@@ -93,7 +94,8 @@ ENGINE_TOOLS = (
     READ_TOOLS | WRITE_TOOLS | COMMAND_TOOLS | DESKTOP_TOOLS | {CAPTURE_TOOL} | MEDIA_TOOLS
     | HARDWARE_READ_TOOLS | HARDWARE_CONTROL_TOOLS | DOCUMENT_READ_TOOLS | DOCUMENT_WRITE_TOOLS
     | SERVICE_TOOLS | {LOG_TOOL} | REGISTRY_TOOLS | TASK_TOOLS | CRASH_TOOLS
-    | {PROCESS_LIST_TOOL, PROCESS_KILL_TOOL, DELETE_TOOL, TRASH_READ_TOOL, TRASH_RESTORE_TOOL} | DIRECT_TOOLS
+    | {PROCESS_LIST_TOOL, PROCESS_KILL_TOOL, DELETE_TOOL, TRASH_READ_TOOL, TRASH_RESTORE_TOOL, TRASH_EMPTY_TOOL}
+    | DIRECT_TOOLS
 )
 # Names a federated tool may never take: every built-in tool, including the gateway's own.
 RESERVED_TOOL_NAMES = ENGINE_TOOLS | {"list_devices"}
@@ -143,6 +145,8 @@ def available_tools(policy: ComputerPolicy) -> frozenset[str]:
         names.add(DELETE_TOOL)
         if policy.delete_mode == "trash":
             names |= {TRASH_READ_TOOL, TRASH_RESTORE_TOOL}
+        if policy.can_empty_trash:
+            names.add(TRASH_EMPTY_TOOL)
     if policy.commands_enabled:
         names |= COMMAND_TOOLS
     if policy.media_discover:
@@ -443,6 +447,11 @@ def _list_deleted(engine: Any, limit: int = 50) -> dict[str, Any]:
 @_handler("restore_deleted")
 def _restore_deleted(engine: Any, trash_id: str) -> dict[str, Any]:
     return trash.restore_deleted(engine.policy, trash_id)
+
+
+@_handler("empty_trash")
+def _empty_trash(engine: Any, trash_id: str | None = None, all_items: bool = False) -> dict[str, Any]:
+    return trash.empty_trash(engine.policy, trash_id=trash_id, all_items=all_items)
 
 
 @_handler("read_document")

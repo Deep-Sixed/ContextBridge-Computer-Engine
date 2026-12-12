@@ -151,6 +151,19 @@ def _object_name(user32: Any, handle: Any) -> str | None:
     return buffer.value[:64]
 
 
+def session_flags(raw: bytes | None, session_id: int) -> int | None:
+    """SessionFlags from a WTSSessionInfoEx answer, or None when it is not the expected session's.
+
+    WTSINFOEXW is a DWORD Level followed by a union whose WTSINFOEX_LEVEL1_W holds LARGE_INTEGERs, so the union
+    is 8-byte aligned: Level at 0, 4 bytes of padding, SessionId at 8, SessionState at 12, SessionFlags at 16.
+    The session id is checked so a misread layout gives None, never a guess."""
+    if not raw or len(raw) < 20 or int.from_bytes(raw[:4], "little") != 1:
+        return None
+    if int.from_bytes(raw[8:12], "little") != session_id:
+        return None
+    return int.from_bytes(raw[16:20], "little", signed=True)
+
+
 def windows_lock_state(flags: int, version: tuple[int, int]) -> bool | None:
     """Whether a session is locked, from WTSINFOEX_LEVEL1's SessionFlags.
 
@@ -264,11 +277,8 @@ def _windows_session() -> dict[str, Any]:
     if raw and len(raw) >= 2:
         protocol = WTS_PROTOCOLS.get(int.from_bytes(raw[:2], "little"))
     locked = None
-    raw = _wts_query(wtsapi32, session_id, _WTS_SESSION_INFO_EX)
-    # WTSINFOEXW: DWORD Level, then WTSINFOEX_LEVEL1_W: DWORD SessionId, WTS_CONNECTSTATE_CLASS SessionState,
-    # LONG SessionFlags, ...
-    if raw and len(raw) >= 16 and int.from_bytes(raw[:4], "little") == 1:
-        flags = int.from_bytes(raw[12:16], "little", signed=True)
+    flags = session_flags(_wts_query(wtsapi32, session_id, _WTS_SESSION_INFO_EX), session_id)
+    if flags is not None:
         version = sys.getwindowsversion()
         locked = windows_lock_state(flags, (version.major, version.minor))
 

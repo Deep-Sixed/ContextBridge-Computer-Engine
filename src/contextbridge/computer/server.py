@@ -131,6 +131,7 @@ from .scopes import (
     LEGACY_SCOPES,
     SCOPE_ADMIN_WRITE,
     SCOPE_DESKTOP_APP_CAPTURE,
+    SCOPE_DESKTOP_LOCK,
     SCOPE_DESKTOP_OBSERVE,
     SCOPE_EXECUTE,
     SCOPE_LOGS_READ,
@@ -1149,7 +1150,8 @@ def create_computer_server(
     @server.tool(annotations=_ADDITIVE)
     async def lock_screen(device: str = LOCAL_DEVICE) -> dict[str, Any]:
         """Lock the device's desktop session, as Windows+L does (Windows only for now). It can only take access
-        away: no tool unlocks a session or types into the sign-in screen. Needs desktop:observe."""
+        away: no tool unlocks a session or types into the sign-in screen. Needs desktop.observe on the device and
+        the desktop:lock scope."""
         return await run(device, "lock_screen", {})
 
     @server.tool(annotations=_READ_ONLY)
@@ -1523,6 +1525,16 @@ def create_computer_server(
     async def restore_deleted(trash_id: str, device: str = LOCAL_DEVICE) -> dict[str, Any]:
         """Put a deleted item back at its original path. Fails if something now exists there."""
         return await run(device, "restore_deleted", {"trash_id": trash_id})
+
+    @server.tool(annotations=_WRITE)
+    async def empty_trash(
+        trash_id: str | None = None, all_items: bool = False, device: str = LOCAL_DEVICE
+    ) -> dict[str, Any]:
+        """Permanently remove items from a device's trash: one item by trash_id (from list_deleted), or
+        everything with all_items=true. This cannot be undone with restore_deleted. Offered only where
+        the device's owner allows it. Returns the emptied trash ids, any that failed, bytes_freed, and
+        how many items are remaining."""
+        return await run(device, "empty_trash", {"trash_id": trash_id, "all_items": all_items})
 
     # -------------------------------------------------------- document tools
 
