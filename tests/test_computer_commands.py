@@ -334,6 +334,26 @@ def test_a_finished_program_is_never_waiting(policy):
     assert final["running"] is False and final["waiting_for_input"] is False
 
 
+def test_a_finished_session_stops_counting_its_runtime(policy):
+    # runtime_seconds was measured up to the moment of each read, so a session that ran for
+    # seconds was listed long afterwards with a runtime of hours.
+    sessions = SessionManager(policy)
+    sid = sessions.start(python_cmd("pass"), wait_seconds=0)["session_id"]
+    try:
+        deadline = time.monotonic() + 10
+        while sessions.read(sid)["running"] and time.monotonic() < deadline:
+            time.sleep(0.05)
+        first = sessions.read(sid)
+        assert first["running"] is False
+        time.sleep(0.5)
+        later = sessions.read(sid)
+        [listed] = sessions.list()
+        assert later["runtime_seconds"] == first["runtime_seconds"]
+        assert listed["runtime_seconds"] == first["runtime_seconds"]
+    finally:
+        sessions.shutdown()
+
+
 def test_session_lifetime_kills_grandchildren(policy):
     sessions = SessionManager(policy)
     started = sessions.start(python_cmd(_SPAWN_GRANDCHILD), timeout_seconds=2, wait_seconds=5)

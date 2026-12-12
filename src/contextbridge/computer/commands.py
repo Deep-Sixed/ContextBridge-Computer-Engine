@@ -191,6 +191,9 @@ class _Session:
         self.tree = tree
         self.proc = proc = tree.proc
         self.started = time.time()
+        # When the process was first seen to have exited; runtime stops counting there.
+        self.ended: float | None = None
+        self._end_lock = threading.Lock()
         self.cap = cap
         self.buffer = bytearray()
         self.base = 0  # absolute offset of buffer[0]
@@ -212,6 +215,7 @@ class _Session:
 
     def _wait_for_exit(self) -> None:
         self.proc.wait()
+        self._mark_ended()
         if self.proc.stdin is not None:  # the program is gone; keep no pipe open for a finished session
             with contextlib.suppress(OSError, ValueError):
                 self.proc.stdin.close()
@@ -226,6 +230,17 @@ class _Session:
             self._on_exit(self.status())
         except Exception as exc:  # an exit report must never crash the waiter thread
             print(f"[computer] could not report exit of session {self.id}: {exc}", file=sys.stderr, flush=True)
+
+    def _mark_ended(self) -> float:
+        """Record the end time the first time the exit is seen, and keep it from then on.
+
+        The exit waiter normally records it, but ``proc.poll()`` in a status read can see the
+        exit first; recording it there keeps the reported runtime from moving afterwards.
+        """
+        with self._end_lock:
+            if self.ended is None:
+                self.ended = time.time()
+            return self.ended
 
     def _append(self, chunk: bytes) -> None:
         with self.changed:
@@ -295,6 +310,7 @@ class _Session:
 
     def status(self) -> dict[str, Any]:
         code = self.proc.poll()
+        until = time.time() if code is None else self._mark_ended()
         with self.changed:
             prompt = self.prompt()
         return {
@@ -305,7 +321,7 @@ class _Session:
             "running": code is None,
             "exit_code": code,
             "timed_out": self.timed_out,
-            "runtime_seconds": round(time.time() - self.started, 1),
+            "runtime_seconds": round(max(0.0, until - self.started), 1),
             "unread_bytes": max(0, self.end - max(self.cursor, self.base)),
             "waiting_for_input": prompt is not None,
             "prompt": prompt.text if prompt else None,
