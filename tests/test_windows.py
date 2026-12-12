@@ -15,7 +15,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from helpers import REPO, python_cmd
 
-from contextbridge.computer import commands, files
+from contextbridge.computer import commands, files, proctree
 from contextbridge.computer.policy import PolicyViolation, load_policy
 from contextbridge.computer.proctree import ProcessTree
 from contextbridge.remote.agent import Identity
@@ -58,6 +58,43 @@ def test_processes_are_contained_in_a_job(tmp_path):
         assert out.strip() == b"x"
     finally:
         tree.release()
+
+
+_SPAWN_AND_WAIT = (
+    "import subprocess, sys; "
+    "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)']); "
+    "print(p.pid, flush=True); p.wait()"
+)
+
+
+def test_a_released_job_waits_for_every_process_it_listed(tmp_path):
+    """The job's ActiveProcesses count drops before a terminated process has finished exiting
+    (seen on Windows 11: count 0, process still present for another ~35 ms). release() opens
+    the job's processes before terminating it and waits on each, so none is left running."""
+    kernel32 = proctree._kernel32
+    tree = ProcessTree(
+        [sys.executable, "-c", _SPAWN_AND_WAIT],
+        cwd=tmp_path,
+        env=dict(os.environ),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    handles: list[int] = []
+    try:
+        child = int(tree.proc.stdout.readline())
+        handles = proctree._job_process_handles(tree._job)
+        pids = [kernel32.GetProcessId(handle) for handle in handles]
+        # A venv's python.exe is a launcher that starts the real interpreter as its child,
+        # so the job can hold more than these two.
+        assert {tree.pid, child} <= set(pids)
+        tree.release()
+        still_running = [pid for pid, handle in zip(pids, handles) if kernel32.WaitForSingleObject(handle, 0) != 0]
+        assert not still_running, f"release() returned before {still_running} had exited"
+    finally:
+        tree.release()
+        for handle in handles:
+            kernel32.CloseHandle(handle)
 
 
 def test_commands_leave_nothing_running(policy):

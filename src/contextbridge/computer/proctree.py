@@ -92,10 +92,19 @@ if IS_WINDOWS:  # pragma: no cover - exercised on Windows CI
     _kernel32.TerminateJobObject.restype = wintypes.BOOL
     _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     _kernel32.CloseHandle.restype = wintypes.BOOL
+    _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _kernel32.OpenProcess.restype = wintypes.HANDLE
+    _kernel32.IsProcessInJob.argtypes = [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
+    _kernel32.IsProcessInJob.restype = wintypes.BOOL
+    _kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    _kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    _kernel32.GetProcessId.argtypes = [wintypes.HANDLE]
+    _kernel32.GetProcessId.restype = wintypes.DWORD
     _ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
     _ntdll.NtResumeProcess.restype = ctypes.c_long
 
     _JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION = 1
+    _JOB_OBJECT_BASIC_PROCESS_ID_LIST = 3
     _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
     _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
     _JOB_OBJECT_LIMIT_JOB_TIME = 0x00000004
@@ -103,6 +112,10 @@ if IS_WINDOWS:  # pragma: no cover - exercised on Windows CI
     _CREATE_SUSPENDED = 0x00000004
     _CREATE_NEW_PROCESS_GROUP = 0x00000200
     _CREATE_NO_WINDOW = 0x08000000
+    _SYNCHRONIZE = 0x00100000
+    _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    _ERROR_MORE_DATA = 234
+    _MAX_JOB_PROCESS_IDS = 65536
 
     def _win_error(what: str) -> OSError:
         code = ctypes.get_last_error()
@@ -133,6 +146,46 @@ if IS_WINDOWS:  # pragma: no cover - exercised on Windows CI
         ):
             return None
         return int(info.ActiveProcesses)
+
+    def _process_id_list(capacity: int) -> ctypes.Structure:
+        class _ProcessIdList(ctypes.Structure):
+            _fields_ = [
+                ("NumberOfAssignedProcesses", wintypes.DWORD),
+                ("NumberOfProcessIdsInList", wintypes.DWORD),
+                ("ProcessIdList", ctypes.c_size_t * capacity),
+            ]
+
+        return _ProcessIdList()
+
+    def _job_process_handles(job: int) -> list[int]:
+        """Handles, good for waiting on, to every process in the job now.
+
+        Each one is checked to be in the job after it is opened, so a process ID given out
+        again between the listing and the open cannot stand in for one of the job's.
+        """
+        capacity = 64
+        while True:
+            info = _process_id_list(capacity)
+            listed = _kernel32.QueryInformationJobObject(
+                job, _JOB_OBJECT_BASIC_PROCESS_ID_LIST, ctypes.byref(info), ctypes.sizeof(info), None
+            )
+            complete = info.NumberOfProcessIdsInList >= info.NumberOfAssignedProcesses
+            if capacity >= _MAX_JOB_PROCESS_IDS or (listed and complete):
+                break
+            if not listed and ctypes.get_last_error() != _ERROR_MORE_DATA:
+                return []
+            capacity = min(max(capacity * 4, int(info.NumberOfAssignedProcesses) + 16), _MAX_JOB_PROCESS_IDS)
+        handles = []
+        for pid in info.ProcessIdList[: info.NumberOfProcessIdsInList]:
+            handle = _kernel32.OpenProcess(_SYNCHRONIZE | _PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not handle:
+                continue  # already gone
+            member = wintypes.BOOL()
+            if _kernel32.IsProcessInJob(handle, job, ctypes.byref(member)) and member:
+                handles.append(handle)
+            else:
+                _kernel32.CloseHandle(handle)
+        return handles
 
 
 class Limits:
@@ -169,6 +222,7 @@ class ProcessTree:
         limits: Limits | None = None,
     ) -> None:
         self._job: int | None = None
+        self._exiting: list[int] = []  # Windows: handles to processes kill() terminated
         self._group_ended = False
         self.contained = True
         common = {"cwd": cwd, "env": env, "stdin": stdin, "stdout": stdout, "stderr": stderr}
@@ -213,6 +267,9 @@ class ProcessTree:
     def kill(self) -> None:
         """Kill the process and every descendant."""
         if self._job is not None:  # pragma: no cover - Windows
+            # Kept for release() to wait on: once terminated, a process can leave the job
+            # before it has finished exiting, and could no longer be found through the job.
+            self._exiting += _job_process_handles(self._job)
             _kernel32.TerminateJobObject(self._job, 1)
         try:
             children = psutil.Process(self.proc.pid).children(recursive=True)
@@ -261,20 +318,36 @@ class ProcessTree:
         Closing a kill-on-close job, like TerminateJobObject, only starts the termination: a
         process can still be running for a moment after the call returns. Callers release a
         tree to promise that nothing the command started is left, so wait for that to be true.
+
+        The job's ActiveProcesses count is not enough on its own: a process leaves the count
+        before it has finished exiting, and has been seen still present after the count read
+        0. So the processes in the job are opened before it is terminated (here, or in kill()),
+        and each is waited on until it has exited; the count covers anything started later.
         """
         job = self._job
         if job is not None:  # pragma: no cover - Windows
-            _kernel32.TerminateJobObject(job, 1)
-            deadline = time.monotonic() + _JOB_EXIT_SECONDS
-            while time.monotonic() < deadline:
-                active = _active_processes(job)
-                if not active:  # 0, or None if the job cannot be queried
-                    break
-                time.sleep(0.01)
+            handles, self._exiting = self._exiting + _job_process_handles(job), []
+            try:
+                _kernel32.TerminateJobObject(job, 1)
+                deadline = time.monotonic() + _JOB_EXIT_SECONDS
+                while time.monotonic() < deadline:
+                    active = _active_processes(job)
+                    if not active:  # 0, or None if the job cannot be queried
+                        break
+                    time.sleep(0.01)
+                for handle in handles:
+                    remaining = max(0.0, deadline - time.monotonic())
+                    _kernel32.WaitForSingleObject(handle, int(remaining * 1000))
+            finally:
+                for handle in handles:
+                    _kernel32.CloseHandle(handle)
         self._close_job()
 
     def _close_job(self) -> None:
         job, self._job = self._job, None
+        handles, self._exiting = self._exiting, []
+        for handle in handles:  # pragma: no cover - Windows
+            _kernel32.CloseHandle(handle)
         if job is not None:  # pragma: no cover - Windows
             _kernel32.CloseHandle(job)
 
