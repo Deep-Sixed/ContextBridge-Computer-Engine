@@ -818,7 +818,8 @@ def _load_desktop(section: dict[str, Any], windows: bool) -> DesktopPolicy:
         if not isinstance(entry, dict) or set(entry) != {"path"} or not isinstance(entry["path"], str):
             raise PolicyError("desktop.applications: each entry must be {path: <full path of the program>}")
         given = entry["path"].strip()
-        if not given or not (os.path.isabs(given) if not windows else re.match(r"^[A-Za-z]:[\\/]", given)):
+        absolute = re.match(r"^[A-Za-z]:[\\/]", given) if windows else PurePosixPath(given).is_absolute()
+        if not given or not absolute:
             raise PolicyError(f"desktop.applications: {given!r} is not a full path")
         native = windows == (os.name == "nt")  # a config for another OS (tests) is checked by name only
         resolved = os.path.realpath(given) if native else given

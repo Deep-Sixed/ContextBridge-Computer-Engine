@@ -51,7 +51,15 @@ from contextbridge.computer.server import (
     tool_scopes,
 )
 
+REAL_WRITABLE_LOCATION = capture.writable_location
 EXCEL = r"C:\Program Files\Office\EXCEL.EXE"
+
+
+@pytest.fixture(autouse=True)
+def installed_where_the_agent_cannot_write(monkeypatch):
+    # These configs name programs that may not exist here, and CI runners are often administrators, who can
+    # write to Program Files. Tests of the writability check itself put the real check back.
+    monkeypatch.setattr(capture, "writable_location", lambda path: None)
 NOTEPAD = r"C:\Windows\System32\notepad.exe"
 SCREEN = Rect(0, 0, 200, 100)
 
@@ -391,7 +399,8 @@ def test_act_off_is_accepted():
     assert desktop_policy(act="off").desktop.capture == "off"
 
 
-def test_a_program_the_agent_can_replace_is_refused(tmp_path):
+def test_a_program_the_agent_can_replace_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setattr(capture, "writable_location", REAL_WRITABLE_LOCATION)
     program = tmp_path / "app"
     program.write_bytes(b"")
     native = os.name == "nt"
@@ -423,7 +432,8 @@ def test_links_are_resolved_before_checking(tmp_path, monkeypatch):
                     windows=False)
 
 
-def test_writable_location(tmp_path):
+def test_writable_location(tmp_path, monkeypatch):
+    monkeypatch.setattr(capture, "writable_location", REAL_WRITABLE_LOCATION)
     program = tmp_path / "sub" / "app"
     program.parent.mkdir()
     program.write_bytes(b"")
