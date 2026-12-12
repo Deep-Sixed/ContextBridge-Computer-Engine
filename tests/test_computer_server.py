@@ -132,7 +132,8 @@ def test_full_policy_surface(make_policy, audit):
 
     assert (
         set(TOOL_SCOPES) - DIRECT_TOOLS  # direct-transfer tools are device tools, never MCP tools
-        == expected | {"list_devices", "list_windows", "get_desktop_session", "lock_screen", "media_inventory"}
+        == expected | {"list_devices", "list_windows", "get_desktop_session", "lock_screen", "capture_screen",
+                        "media_inventory"}
         | HARDWARE_CONTROL_TOOLS | COPY_TOOLS
         | SERVICE_TOOLS | {"read_logs", "read_registry", "write_registry"}
         | {"list_scheduled_tasks", "create_scheduled_task", "delete_scheduled_task"}

@@ -230,11 +230,33 @@ Two engine questions need the owner's decision (see Open questions 3 and 4):
 Implemented for Thanatos (Windows) first; Linux reports its session but cannot lock yet.
 
 - **Tools.** `get_desktop_session` and `lock_screen` need `desktop:observe` and the host's `desktop.observe: true`, like `list_windows`. Both are new tools needing only a legacy scope, so a device runs them only for a gateway that sends the scopes it authorized (`EXPLICIT_LEGACY_SCOPE_TOOLS`). An existing grant holding `desktop:observe` gains them; the consent and dashboard descriptions now say so.
-- **Windows session state** comes from `ProcessIdToSessionId`, the window station's name (`WinSta0` and a session other than 0 means interactive), `WTSQuerySessionInformationW` (connection state, client protocol, and the lock flag from `WTSSessionInfoEx`, which is not trusted before Windows 8 because Windows 7 reports it reversed), and `OpenInputDesktop`: a desktop other than `Default`, or one the agent cannot open, means the lock screen or the secure desktop is showing. Monitors come from `EnumDisplayMonitors` and `GetDpiForMonitor`. The agent does not yet declare per-monitor DPI awareness (milestone 2.3), so `dpi_aware` reports what the process is, and monitor sizes are physical only when it is true.
+- **Windows session state** comes from `ProcessIdToSessionId`, the window station's name (`WinSta0` and a session other than 0 means interactive), `WTSQuerySessionInformationW` (connection state, client protocol, and the lock flag from `WTSSessionInfoEx`, which is not trusted before Windows 8 because Windows 7 reports it reversed), and `OpenInputDesktop`: a desktop other than `Default`, or one the agent cannot open, means the lock screen or the secure desktop is showing. Monitors come from `EnumDisplayMonitors` and `GetDpiForMonitor`, read with the thread made per-monitor DPI aware (V2) for the call (milestone 2.3), so sizes are physical pixels when `dpi_aware` is true. The awareness is set per thread and restored afterwards, never for the whole agent process.
 - **Linux session state** comes from the environment (`XDG_SESSION_TYPE`, `DISPLAY`, `WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP`) and `loginctl show-session` from a fixed path, with the session id from `XDG_SESSION_ID` only when it looks like one and cannot be read as an option.
 - **Backends** are reported, never enabled: capture (GDI; Xlib on X11), input (`SendInput`; XTest), OCR (`Windows.Media.Ocr` from Windows 10; Tesseract), accessibility (UI Automation through `comtypes`; AT-SPI through PyGObject). Wayland reports capture and input as waiting for open question 4.
 - **`lock_screen`** checks the session first: it refuses outside an interactive session, leaves a locked session alone, and otherwise records the call as started and calls `LockWorkStation`. No tool unlocks.
 - **`contextbridge-doctor desktop`** reports the session the doctor runs in, each backend, whether the agent's startup task or unit puts it in the user's session (a Windows task must use the Interactive logon type), and whether `desktop.observe` is on. It never captures, sends input, lists windows or locks.
+
+### Milestone 2.3a implementation notes (capture)
+
+Milestone 2.3 is split like 1.7. **2.3a** is `capture_screen` at application level, which the design fully decides. **2.3b** is `read_screen_text` and `get_ui_elements`, which wait on open question 3 (the UI Automation engine) and on a dependency for `Windows.Media.Ocr`.
+
+- **Scope and policy.** Adds `desktop:app_capture` to `ALL_SCOPES` (never to `LEGACY_SCOPES`) and `desktop.capture: off | application`, `applications`, `sensitive_windows` and `max_capture_pixels`.
+  - `capture: desktop` fails to load until 2.6. So do `act`, `approval`, `indicator`, `stop_hotkey` and `max_text_chars` set to anything but off, naming the milestone that brings each.
+  - `level` is not an argument yet: every capture is application level, and 2.6 adds `level` with `application` as its default.
+- **Load-time checks on `applications`.**
+  - Paths must be absolute and are resolved through links.
+  - The built-in refusal list is checked against both the given and the resolved name.
+  - The program, its folder and every folder above it must not be changeable by the agent's account. On Windows this is checked by opening each one with `CreateFileW` for one kind of change at a time and closing it again: write, append, delete, `WRITE_DAC` and `WRITE_OWNER` on the file; adding a file, deleting a child, delete, `WRITE_DAC` and `WRITE_OWNER` on its folder; and deleting a child, delete, `WRITE_DAC` and `WRITE_OWNER` above it. A sharing violation counts as writable. Elsewhere the check uses `os.access`.
+- **Confinement.**
+  - `EnumWindows` gives the z-order. Each window's program comes from `GetWindowThreadProcessId` and `QueryFullProcessImageNameW`; a window whose program can't be read counts as another program's.
+  - Painting bottom to top, a chosen window adds its DWM extended frame bounds, and any other window removes its whole window rectangle. An error therefore hides more, never less.
+  - Cloaked and minimized windows are not drawn, so they are skipped.
+  - The result is a list of disjoint rectangles, and Pillow copies only those from the GDI capture into an image filled with dark grey.
+- **Race.** The window list is read before and after the pixels. If any window, rectangle, program or sensitive match changed in between, the capture is retried, up to three tries, and then refused. Confinement uses the list taken after the copy.
+- **DPI.** The capture thread is made per-monitor DPI aware (V2) for the call, so window rectangles and pixels are both physical. Before Windows 10 1703 capture is refused.
+- **Capture ids** (`cap_` and 16 random characters) are kept on the device for 30 seconds, at most 64 of them, with the area, scale and target window. 2.4 binds input to them.
+- **Encoding.** Images are scaled to `max_capture_pixels` with Lanczos. They are encoded as PNG, or JPEG (quality 85) when PNG exceeds 2 MB, and scaled down further if JPEG is still too big.
+- **Gateway.** The gateway returns the image as MCP image content, with the details as text and structured content. The audit records the target, `capture_id`, the chosen programs shown and the number of sensitive windows hidden. The gateway's audit never sees image data.
 
 ## Acceptance criteria
 

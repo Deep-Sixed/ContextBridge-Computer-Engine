@@ -619,8 +619,16 @@ class DesktopDoctor(Doctor):
         if config.policy.desktop_observe:
             self.add(Finding("policy", OK, f"{config_path}: desktop.observe is on (list_windows, get_desktop_session, lock_screen)"))
         else:
-            self.add(Finding("policy", INFO, f"{config_path}: desktop.observe is off, so no desktop tool is offered",
-                             "set desktop: {observe: true} in the agent config to offer them"))
+            self.add(Finding("policy", INFO, f"{config_path}: desktop.observe is off, so list_windows, get_desktop_session "
+                             "and lock_screen are not offered", "set desktop: {observe: true} in the agent config to offer them"))
+        chosen = config.policy.desktop.applications
+        if config.policy.desktop.capture == "application":
+            self.add(Finding("policy", OK if chosen else WARN,
+                             f"desktop.capture is application, for {len(chosen)} chosen program(s)" + (
+                                 f": {', '.join(chosen)}" if chosen else ""),
+                             None if chosen else "list the programs under desktop.applications; with none, every capture is refused"))
+        else:
+            self.add(Finding("policy", INFO, "desktop.capture is off, so capture_screen is not offered"))
         return self.findings
 
 

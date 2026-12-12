@@ -26,6 +26,7 @@ from .dispatch import (
     DIRECT_READ_TOOLS,
     DIRECT_WRITE_TOOLS,
     DELETE_TOOL,
+    CAPTURE_TOOL,
     DESKTOP_TOOLS,
     DOCUMENT_READ_TOOLS,
     DOCUMENT_WRITE_TOOLS,
@@ -57,6 +58,7 @@ from .scopes import (
     ALL_SCOPES,
     LEGACY_SCOPES,
     SCOPE_ADMIN_WRITE,
+    SCOPE_DESKTOP_APP_CAPTURE,
     SCOPE_DESKTOP_OBSERVE,
     SCOPE_LOGS_READ,
     SCOPE_LOGS_SECURITY,
@@ -85,6 +87,8 @@ _BASE_SCOPE: dict[str, str] = {
     **{name: SCOPE_READ for name in READ_TOOLS | DOCUMENT_READ_TOOLS},
     PROCESS_LIST_TOOL: SCOPE_READ,
     **{name: SCOPE_DESKTOP_OBSERVE for name in DESKTOP_TOOLS},
+    # Screen content needs its own scope, which no existing grant has (phase 2, milestone 2.3).
+    CAPTURE_TOOL: SCOPE_DESKTOP_APP_CAPTURE,
     **{name: SCOPE_MEDIA_DISCOVER for name in MEDIA_TOOLS},
     **{name: SCOPE_READ for name in HARDWARE_READ_TOOLS},
     # Enabling or disabling a device is what a command could already do, so it takes the same scope.

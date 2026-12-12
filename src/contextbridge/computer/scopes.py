@@ -14,9 +14,12 @@ SCOPE_LOGS_READ = "logs:read"
 SCOPE_LOGS_SECURITY = "logs:security"
 SCOPE_REGISTRY_READ = "registry:read"
 SCOPE_DIAGNOSTICS_CRASH = "diagnostics:crash"
+# Phase 2 (docs/phase-2-desktop-design.md): screen content at application level (milestone 2.3).
+SCOPE_DESKTOP_APP_CAPTURE = "desktop:app_capture"
 ALL_SCOPES = (
     SCOPE_READ, SCOPE_WRITE, SCOPE_EXECUTE, SCOPE_PROCESS, SCOPE_DESKTOP_OBSERVE, SCOPE_MEDIA_DISCOVER,
     SCOPE_ADMIN_WRITE, SCOPE_LOGS_READ, SCOPE_LOGS_SECURITY, SCOPE_REGISTRY_READ, SCOPE_DIAGNOSTICS_CRASH,
+    SCOPE_DESKTOP_APP_CAPTURE,
 )
 
 # The scopes that existed before phase 1 (docs/phase-1-system-admin-design.md). Every default that once

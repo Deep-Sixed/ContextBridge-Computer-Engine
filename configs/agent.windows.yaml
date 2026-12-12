@@ -49,6 +49,14 @@ processes:
 # get_desktop_session (session state, never the screen) and, on Windows, lock_screen.
 desktop:
   observe: false
+  # Screenshots of chosen programs only (capture_screen, Windows, scope desktop:app_capture). Everything
+  # else on the screen, and sensitive windows, is blanked on the device. See "Screen capture" in the README.
+  # capture: application
+  # applications:
+  #   - path: C:\Program Files\Microsoft Office\root\Office16\EXCEL.EXE
+  # sensitive_windows:
+  #   - process: KeePassXC
+  #   - title_contains: Online Banking
 
 # Phase 3: inventory only; recording and playback are not supported.
 media:

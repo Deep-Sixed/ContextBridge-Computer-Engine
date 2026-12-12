@@ -27,6 +27,7 @@ import asyncio
 import contextlib
 import copy
 import functools
+import json
 import os
 import platform
 import socket
@@ -47,7 +48,7 @@ from fastmcp.exceptions import ToolError
 from fastmcp.server.auth import StaticTokenVerifier
 from fastmcp.server.middleware import Middleware, MiddlewareContext
 from fastmcp.tools.tool import Tool, ToolResult
-from mcp.types import ContentBlock, ToolAnnotations
+from mcp.types import ContentBlock, ImageContent, TextContent, ToolAnnotations
 from pydantic import TypeAdapter, ValidationError
 from starlette.middleware import Middleware as ASGIMiddleware
 
@@ -121,6 +122,7 @@ from .logs import LogError
 from .registry import RegistryError
 from .tasks import TaskError
 from .crash import CrashError
+from .capture import CaptureError
 from .desktop import DesktopUnavailable
 from .services import ServiceError
 from .policy import ComputerPolicy, PolicyError, PolicyViolation, load_policy
@@ -128,6 +130,7 @@ from .scopes import (
     ALL_SCOPES,
     LEGACY_SCOPES,
     SCOPE_ADMIN_WRITE,
+    SCOPE_DESKTOP_APP_CAPTURE,
     SCOPE_DESKTOP_OBSERVE,
     SCOPE_EXECUTE,
     SCOPE_LOGS_READ,
@@ -469,6 +472,20 @@ async def _invoke(router: DeviceRouter, device: str, tool: str, args: dict[str, 
         raise ToolError(str(exc)) from exc
     except OSError as exc:
         raise ToolError(f"{type(exc).__name__}: {exc.strerror or exc}") from exc
+
+
+def capture_result(result: dict[str, Any]) -> ToolResult:
+    """capture_screen's device result as MCP content: the image, then its details as text and structured data."""
+    details = {k: v for k, v in result.items() if k != "image"}
+    image = result.get("image") or {}
+    data, mime = image.get("data"), image.get("mime_type")
+    if not isinstance(data, str) or mime not in ("image/png", "image/jpeg"):
+        raise ToolError("capture_screen returned no image")
+    return ToolResult(
+        content=[ImageContent(type="image", data=data, mimeType=mime),
+                 TextContent(type="text", text=json.dumps(details))],
+        structured_content=details,
+    )
 
 
 def _elapsed_ms(started: float) -> int:
@@ -1111,6 +1128,23 @@ def create_computer_server(
         and which screen capture, input, text recognition and accessibility backends could work there (none of
         them is enabled yet). Reads session state only, never the screen. Needs desktop:observe."""
         return await run(device, "get_desktop_session", {})
+
+    @server.tool(annotations=_READ_ONLY)
+    async def capture_screen(
+        monitor: int | None = None, window: str | None = None, device: str = LOCAL_DEVICE
+    ) -> ToolResult:
+        """Take a screenshot that shows only the applications the device's owner chose (desktop.applications);
+        everything else, and any sensitive window (a password manager, a sign-in prompt), is blanked on the
+        device before the image leaves it. monitor is an index from get_desktop_session (default: the primary
+        monitor); window is an id from list_windows and must belong to a chosen application. Returns the image
+        plus capture_id, origin and scale: a screen point is origin + image point / scale. Windows only. Needs
+        desktop.capture: application and the desktop:app_capture scope."""
+        args: dict[str, Any] = {}
+        if monitor is not None:
+            args["monitor"] = monitor
+        if window is not None:
+            args["window"] = window
+        return capture_result(await run(device, "capture_screen", args))
 
     @server.tool(annotations=_ADDITIVE)
     async def lock_screen(device: str = LOCAL_DEVICE) -> dict[str, Any]:
