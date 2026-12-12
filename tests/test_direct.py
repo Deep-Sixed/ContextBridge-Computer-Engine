@@ -571,6 +571,12 @@ def test_the_dashboard_shows_the_transport():
 # ------------------------------------------------------------------ hardening (independent review of #116)
 
 
+def renew_both(a, b, ticket):
+    """What the gateway does after re-authorizing the caller: both sides' leases run LEASE_SECONDS from now."""
+    a[1].execute("direct_renew_source", {"ticket_id": ticket["ticket_id"]})
+    b[1].execute("direct_renew_receiver", {"ticket_id": ticket["ticket_id"]})
+
+
 def short_leases(monkeypatch, a, b, ticket, seconds=0.4):
     """A ``before_send`` step for run_direct: shorten both sides' leases to ``seconds`` once both are set up.
 
@@ -579,8 +585,7 @@ def short_leases(monkeypatch, a, b, ticket, seconds=0.4):
     """
     def shorten():
         monkeypatch.setattr(direct, "LEASE_SECONDS", seconds)
-        a[1].execute("direct_renew_source", {"ticket_id": ticket["ticket_id"]})
-        b[1].execute("direct_renew_receiver", {"ticket_id": ticket["ticket_id"]})
+        renew_both(a, b, ticket)
 
     return shorten
 
@@ -633,9 +638,14 @@ def test_a_lapsed_lease_stops_the_transfer_on_the_device_itself(pair, monkeypatc
     data = os.urandom(CHUNK * 40)
     (a[0] / "work" / "l.bin").write_bytes(data)
     tid = begin(b, len(data), sha(data))
-    slow_writes(b[1], 0.05)
+    slow_writes(b[1], 0.05)  # at least 2 s in all
     ticket = ticket_for(a, b, "work/l.bin", a[0] / "work" / "l.bin", tid)
-    run_direct(a, b, ticket, before_send=short_leases(monkeypatch, a, b, ticket))
+    # Set up and start under the normal lease: a slow machine must not let it lapse before any data moves.
+    run_direct(a, b, ticket)
+    wait_for(lambda: b[1].execute("upload_status", {"transfer_id": tid})["received"] >= 2 * CHUNK)
+    # The gateway's last renewal, with a short lease, and then no more: it lapses partway through.
+    monkeypatch.setattr(direct, "LEASE_SECONDS", 0.4)
+    renew_both(a, b, ticket)
     assert wait_for(lambda: finished(b[1], ticket["ticket_id"])) == "failed"
     assert wait_for(lambda: finished(a[1], ticket["ticket_id"])) in ("failed", "aborted")
     # Whichever lease lapses first (the source's is renewed a moment earlier) stops it; the other side may only
@@ -646,22 +656,24 @@ def test_a_lapsed_lease_stops_the_transfer_on_the_device_itself(pair, monkeypatc
     assert wait_for(lambda: not b[1].direct.holds(tid))
     after = b[1].execute("upload_status", {"transfer_id": tid})["received"]
     time.sleep(0.3)
-    assert b[1].execute("upload_status", {"transfer_id": tid})["received"] == after < len(data)
+    assert b[1].execute("upload_status", {"transfer_id": tid})["received"] == after
+    assert 2 * CHUNK <= after < len(data)  # it stopped partway through
 
 
 def test_renewals_keep_a_long_transfer_going(pair, monkeypatch):
     monkeypatch.setattr(direct, "WATCH_SECONDS", 0.05)
     a, b = pair
-    data = os.urandom(CHUNK * 20)
+    data = os.urandom(CHUNK * 50)
     (a[0] / "work" / "k.bin").write_bytes(data)
     tid = begin(b, len(data), sha(data))
-    slow_writes(b[1], 0.05)  # about 1 s in all: several leases long
+    slow_writes(b[1], 0.05)  # at least 2.5 s in all: several leases long
     ticket = ticket_for(a, b, "work/k.bin", a[0] / "work" / "k.bin", tid)
-    run_direct(a, b, ticket, before_send=short_leases(monkeypatch, a, b, ticket))
+    # Each lease is 1 s once set up. Renewing every 0.1 s leaves room for a stall of about 0.9 s between
+    # renewals (a slow runner) before a lease lapses.
+    run_direct(a, b, ticket, before_send=short_leases(monkeypatch, a, b, ticket, seconds=1.0))
     end = time.monotonic() + 15
     while time.monotonic() < end and not finished(a[1], ticket["ticket_id"]):
-        a[1].execute("direct_renew_source", {"ticket_id": ticket["ticket_id"]})
-        b[1].execute("direct_renew_receiver", {"ticket_id": ticket["ticket_id"]})
+        renew_both(a, b, ticket)
         time.sleep(0.1)
     assert finished(a[1], ticket["ticket_id"]) == "done"
     b[1].execute("upload_commit", {"transfer_id": tid})
