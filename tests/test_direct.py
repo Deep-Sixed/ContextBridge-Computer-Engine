@@ -100,9 +100,11 @@ def wait_for(fn, *, seconds=10.0):
     raise AssertionError("timed out")
 
 
-def run_direct(a, b, ticket):
+def run_direct(a, b, ticket, *, before_send=None):
     prepared = a[1].execute("direct_prepare", {"ticket": ticket})
     listening = b[1].execute("direct_listen", {"ticket": ticket, "source_certificate": prepared["certificate"]})
+    if before_send is not None:
+        before_send()
     a[1].execute("direct_send", {"ticket_id": ticket["ticket_id"], "endpoints": listening["endpoints"],
                                  "receiver_certificate": listening["certificate"]})
     return listening
@@ -569,6 +571,25 @@ def test_the_dashboard_shows_the_transport():
 # ------------------------------------------------------------------ hardening (independent review of #116)
 
 
+def renew_both(a, b, ticket):
+    """What the gateway does after re-authorizing the caller: both sides' leases run LEASE_SECONDS from now."""
+    a[1].execute("direct_renew_source", {"ticket_id": ticket["ticket_id"]})
+    b[1].execute("direct_renew_receiver", {"ticket_id": ticket["ticket_id"]})
+
+
+def short_leases(monkeypatch, a, b, ticket, seconds=0.4):
+    """A ``before_send`` step for run_direct: shorten both sides' leases to ``seconds`` once both are set up.
+
+    Shortened from the start, a lease also has to cover setup (certificates, listening), and on a slow machine
+    it can run out there: the watcher then fails the sessions before anything is sent.
+    """
+    def shorten():
+        monkeypatch.setattr(direct, "LEASE_SECONDS", seconds)
+        renew_both(a, b, ticket)
+
+    return shorten
+
+
 def slow_writes(engine, seconds=0.02):
     original = engine.uploads.chunk
 
@@ -577,12 +598,6 @@ def slow_writes(engine, seconds=0.02):
         return original(*args, **kwargs)
 
     engine.uploads.chunk = slow
-
-
-def renew_both(a, b, ticket):
-    """What the gateway does after re-authorizing the caller: both sides' leases run LEASE_SECONDS from now."""
-    a[1].execute("direct_renew_source", {"ticket_id": ticket["ticket_id"]})
-    b[1].execute("direct_renew_receiver", {"ticket_id": ticket["ticket_id"]})
 
 
 def test_both_devices_sign_the_whole_ticket(pair):
@@ -633,7 +648,7 @@ def test_a_lapsed_lease_stops_the_transfer_on_the_device_itself(pair, monkeypatc
     renew_both(a, b, ticket)
     assert wait_for(lambda: finished(b[1], ticket["ticket_id"])) == "failed"
     assert wait_for(lambda: finished(a[1], ticket["ticket_id"])) in ("failed", "aborted")
-    # Whichever lease lapses first (the source's, renewed a moment earlier) stops it; the other side may only
+    # Whichever lease lapses first (the source's is renewed a moment earlier) stops it; the other side may only
     # see the connection drop. The gateway treats the authorization failure as the cause either way.
     sides = [e.execute("direct_status", {"ticket_id": ticket["ticket_id"]}) for e in (a[1], b[1])]
     assert any(s.get("failure") == "authorization" and "lease" in s.get("error", "") for s in sides), sides
@@ -653,10 +668,9 @@ def test_renewals_keep_a_long_transfer_going(pair, monkeypatch):
     tid = begin(b, len(data), sha(data))
     slow_writes(b[1], 0.05)  # at least 2.5 s in all: several leases long
     ticket = ticket_for(a, b, "work/k.bin", a[0] / "work" / "k.bin", tid)
-    run_direct(a, b, ticket)  # set up and started under the normal lease, however slow the machine
-    # From the first renewal on, every lease is 1 s. Renewing every 0.1 s leaves room for a stall of about
-    # 0.9 s between renewals (a slow runner) before a lease lapses.
-    monkeypatch.setattr(direct, "LEASE_SECONDS", 1.0)
+    # Each lease is 1 s once set up. Renewing every 0.1 s leaves room for a stall of about 0.9 s between
+    # renewals (a slow runner) before a lease lapses.
+    run_direct(a, b, ticket, before_send=short_leases(monkeypatch, a, b, ticket, seconds=1.0))
     end = time.monotonic() + 15
     while time.monotonic() < end and not finished(a[1], ticket["ticket_id"]):
         renew_both(a, b, ticket)

@@ -107,6 +107,9 @@ PROGRAM_RUNNERS: frozenset[str] = frozenset({
     *"python python3 py node deno bun perl ruby php lua osascript".split(),
     # programs that start a program named in their arguments or settings
     "env", "xargs", "nohup", "timeout", "nice", "watch", "find", "awk", "gawk", "git", "make", "ssh",
+    # coding agents: whoever writes their command line picks the tools and permission mode
+    # (claude --dangerously-skip-permissions, codex --dangerously-bypass-approvals-and-sandbox)
+    "claude", "codex",
 })
 OTHER_USER_RUNNERS: frozenset[str] = frozenset({"sudo", "su", "doas", "pkexec", "runas", "gsudo"})
 MACHINE_CHANGERS: frozenset[str] = frozenset({
