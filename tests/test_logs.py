@@ -371,12 +371,19 @@ def test_a_read_past_its_deadline_is_ended_with_its_children(workspace, fake, mo
         logs.read_logs(linux(workspace), "system")
     assert time.monotonic() - started < 15  # ended at the deadline, not when journalctl gave up on its own
     parent, child = (int(p) for p in fake.pidfile.read_text().split())
+
+    def running(pid):
+        # A process can exit between any two psutil calls, so "gone" is any NoSuchProcess.
+        try:
+            return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+        except psutil.NoSuchProcess:
+            return False
+
     deadline = time.monotonic() + 5
-    while time.monotonic() < deadline and any(psutil.pid_exists(p) and psutil.Process(p).status() != "zombie"
-                                              for p in (parent, child)):
+    while time.monotonic() < deadline and any(running(p) for p in (parent, child)):
         time.sleep(0.05)
     for pid in (parent, child):
-        assert not psutil.pid_exists(pid) or psutil.Process(pid).status() == "zombie"
+        assert not running(pid)
 
 
 @posix_only
