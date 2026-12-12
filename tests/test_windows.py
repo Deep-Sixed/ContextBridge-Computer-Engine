@@ -80,24 +80,21 @@ def test_a_released_job_waits_for_every_process_it_listed(tmp_path):
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
-    watch = None
+    handles: list[int] = []
     try:
         child = int(tree.proc.stdout.readline())
         handles = proctree._job_process_handles(tree._job)
-        try:
-            pids = {kernel32.GetProcessId(handle) for handle in handles}
-        finally:
-            for handle in handles:
-                kernel32.CloseHandle(handle)
-        assert pids == {tree.pid, child}
-        watch = kernel32.OpenProcess(proctree._SYNCHRONIZE, False, child)
-        assert watch
+        pids = [kernel32.GetProcessId(handle) for handle in handles]
+        # A venv's python.exe is a launcher that starts the real interpreter as its child,
+        # so the job can hold more than these two.
+        assert {tree.pid, child} <= set(pids)
         tree.release()
-        assert kernel32.WaitForSingleObject(watch, 0) == 0, "release() returned before the child had exited"
+        still_running = [pid for pid, handle in zip(pids, handles) if kernel32.WaitForSingleObject(handle, 0) != 0]
+        assert not still_running, f"release() returned before {still_running} had exited"
     finally:
         tree.release()
-        if watch:
-            kernel32.CloseHandle(watch)
+        for handle in handles:
+            kernel32.CloseHandle(handle)
 
 
 def test_commands_leave_nothing_running(policy):
