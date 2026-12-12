@@ -238,6 +238,19 @@ Implemented for Thanatos (Windows) first; Linux reports its session but cannot l
 
 ### Milestone 2.3a implementation notes (capture)
 
+**Checked on Thanatos** (Windows 10 19044, 1920×1080 at 96 DPI, console session 1, agent started at sign-in). The capture code ran as the agent's own user in its session. Notepad was the chosen program, and a red window from another program was placed over part of it. Seven pixel checks passed:
+- Notepad's visible area is shown.
+- The covering window is filled, and no red pixel survives anywhere.
+- The desktop and the taskbar are filled.
+- Everything outside Notepad is filled.
+- Notepad is listed in the result.
+
+200,298 of 2,073,600 pixels were shown: Notepad's frame minus the covering window. A Notepad window lying under maximized windows was correctly not shown.
+
+Two findings from that run:
+- **The lock flag was read from the wrong offset** in 2.2. Every active session was reported as locked, which would have refused every capture. This is fixed separately.
+- **An elevated agent can't choose programs.** Thanatos's agent runs as an elevated administrator, and administrators can add files to `C:\Windows\System32` and Program Files, so the writability check refuses every program there. This works as designed: an agent that can replace a program can't promise to show only that program. Running application-level capture on such a machine needs either a non-elevated agent for the desktop, or an explicit owner opt-out. The opt-out is not built.
+
 Milestone 2.3 is split like 1.7. **2.3a** is `capture_screen` at application level, which the design fully decides. **2.3b** is `read_screen_text` and `get_ui_elements`, which wait on open question 3 (the UI Automation engine) and on a dependency for `Windows.Media.Ocr`.
 
 - **Scope and policy.** Adds `desktop:app_capture` to `ALL_SCOPES` (never to `LEGACY_SCOPES`) and `desktop.capture: off | application`, `applications`, `sensitive_windows` and `max_capture_pixels`.
@@ -293,7 +306,7 @@ Milestone 2.3 is split like 1.7. **2.3a** is `capture_screen` at application lev
 
 1. **Decided (revision 3):** two levels with separate permissions. `desktop:app_capture` and `desktop:app_act` cover the chosen applications; `desktop:capture` and `desktop:act` cover the whole desktop, in addition to them. `desktop:observe` is not reused for screen content.
 2. **Input needs `computer:execute` at both levels** (recommended, principle 1), or should application-level input (`desktop:app_act`) be allowed without it when the owner's application list contains no program that can run others? Recommended: keep it, because few everyday applications are truly unable to (browsers, office suites, editors all can).
-3. **Windows UI Automation:** `comtypes` as an optional extra (recommended: pure Python, maintained), a bundled .NET helper, or coordinates and OCR only at first?
+3. **Decided (after 2.3a):** Windows UI Automation through `comtypes`, as an optional extra (`pip install contextbridge[desktop]`). It is pure Python and maintained. Without it, `get_ui_elements` is not offered and `get_desktop_session` says why. On-screen text uses the built-in `Windows.Media.Ocr` through the `winrt-Windows.Media.Ocr` package family, in the same optional extra, so the base install gains no dependency. Both are for milestone 2.3b.
 4. **Linux engine:** bundle computer-use-linux behind ContextBridge's typed tools (recommended in its review for Wayland and compositor coverage), or native Python and X11 only at first? Milestone 2.2's readiness report on Friday should come first either way.
 5. **Default approval mode for input:** `per_session` (recommended), `per_call`, or `off`?
 6. **Programs that can't be listed at application level:** the built-in refusal list (desktop shell, command lines, terminals, system consoles) is recommended. Should browsers be on it too, since they can download and open files, or left to the owner with a warning (recommended)?
