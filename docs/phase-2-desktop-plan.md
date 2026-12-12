@@ -15,7 +15,7 @@ ContextBridge remains a transport and enforcement layer. AI clients may request 
 ## Delivery milestones
 
 1. Host-policy permission `desktop:observe`; include window inventory in the audited engine and MCP surface. **Implemented.**
-2. OS-aware session discovery: Windows interactive desktop vs service session; Linux Wayland/X11 with explicit user-session authorization.
+2. OS-aware session discovery: Windows interactive desktop vs service session; Linux Wayland/X11 with explicit user-session authorization. **Implemented as milestone 2.2 of [`phase-2-desktop-design.md`](phase-2-desktop-design.md)** (`get_desktop_session`, `lock_screen`, `contextbridge-doctor desktop`).
 3. Screen capture with permission controls, bounded data size and no unattended capture by default.
 4. Input interaction (`desktop:act`) separately authorized for cursor/keyboard and window controls, requiring an interactive session.
 5. Per-request approval, sensitive-window redaction, human interruption, auditable operations, and cross-host acceptance tests.
