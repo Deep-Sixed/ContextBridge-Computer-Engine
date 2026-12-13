@@ -22,7 +22,7 @@ import json
 import os
 import secrets
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +44,9 @@ MAX_CLIENTS = 50
 MAX_HISTORY = 50  # change-history entries kept per grant
 MAX_ENDED_GRANTS = 5  # ended-grant records kept per client, for the dashboard only
 ENDED_HISTORY = 10  # history entries kept in each ended-grant record
+MAX_EVICTED = 20  # records kept of approved clients evicted to make room
+# What an eviction record keeps of a client's registration: descriptive metadata, never client_secret.
+EVICTED_METADATA = ("redirect_uris", "software_id", "software_version", "client_uri")
 _SCRYPT = {"n": 2**14, "r": 8, "p": 1}
 
 
@@ -321,19 +324,80 @@ class OAuthStore:
     def get_client(self, client_id: str) -> dict[str, Any] | None:
         return self.state["clients"].get(client_id)
 
-    def save_client(self, client: dict[str, Any]) -> None:
-        """Store a newly registered client. When full, the oldest never-approved client makes room."""
+    def save_client(self, client: dict[str, Any], *, protect: Iterable[str] = ()) -> list[dict[str, Any]]:
+        """Store a newly registered client, making room when the table is full (see :meth:`_make_room`).
+
+        ``protect`` names clients that must not make room, such as ones with a consent page open.
+        Returns the clients evicted to make room (``evicted_at``, ``reason`` added), for the audit log.
+        """
         with self.update() as state:
-            self._make_room(state["clients"], client["client_id"])
+            evicted = self._make_room(state, client["client_id"], protect=protect)
             state["clients"][client["client_id"]] = {**client, "registered_at": time.time(), "authorized": False}
+        return evicted
 
     @staticmethod
-    def _make_room(clients: dict[str, Any], client_id: str) -> None:
-        if client_id not in clients and len(clients) >= MAX_CLIENTS:
-            unapproved = sorted((c["registered_at"], cid) for cid, c in clients.items() if not c.get("authorized"))
-            if not unapproved:
-                raise OAuthStateError(f"too many registered clients (limit {MAX_CLIENTS}); revoke some first")
-            del clients[unapproved[0][1]]
+    def _eviction_reason(state: dict[str, Any], client: dict[str, Any], now: float) -> str | None:
+        """Why ``client`` may give up its slot, or None if it may not. Decided from stored facts only.
+
+        Never a client that holds a usable grant (not revoked, refresh not expired) or an unexpired
+        authorization code. Names, claimed metadata and gateway grouping play no part.
+        """
+        cid = client.get("client_id")
+        if not client.get("authorized"):
+            return "never_approved"
+        for grant in state["grants"].values():
+            if grant["client_id"] == cid and grant["revoked_at"] is None and grant["refresh_expires_at"] > now:
+                return None
+        if any(code.get("client_id") == cid and code.get("expires_at", 0) > now for code in state["codes"].values()):
+            return None
+        ended = client.get("ended_grants") or []
+        if ended and ended[0].get("reason") == "superseded":
+            return "superseded"
+        return "all_grants_ended"
+
+    @classmethod
+    def _make_room(cls, state: dict[str, Any], client_id: str, *, protect: Iterable[str] = ()) -> list[dict[str, Any]]:
+        """Free one slot for ``client_id`` if the table is full, else raise. Returns what was evicted.
+
+        Candidates go in this order, oldest registration first within each: (1) clients the owner never
+        approved; (2) approved clients whose newest ended grant was superseded (re-authorized or replaced)
+        and that hold no usable grant; (3) any other approved client with no usable grant and no pending
+        code. A client with a usable grant or an unexpired code, or an approved client in ``protect``, is
+        never evicted. Runs
+        under the store lock, so a concurrent approval, refresh or revocation is seen as it is now.
+        """
+        clients = state["clients"]
+        if client_id in clients or len(clients) < MAX_CLIENTS:
+            return []
+        now = time.time()
+        protected = set(protect)
+        order = {"never_approved": 0, "superseded": 1, "all_grants_ended": 2}
+        candidates = []
+        for cid, client in clients.items():
+            # ``protect`` guards approved clients. Never-approved ones keep their old handling: evictable even
+            # with a consent page open (an approval puts the client back), so a flood of open consent pages
+            # cannot block every registration.
+            reason = cls._eviction_reason(state, client, now)
+            if reason is not None and reason != "never_approved" and cid in protected:
+                reason = None
+            if reason is not None:
+                candidates.append((order[reason], client.get("registered_at", 0), cid, reason))
+        if not candidates:
+            raise OAuthStateError(f"too many registered clients (limit {MAX_CLIENTS}); revoke some first")
+        _, _, cid, reason = min(candidates)
+        client = clients.pop(cid)
+        evicted = {
+            "client_id": cid, "client_name": client.get("client_name"), "reason": reason, "evicted_at": now,
+            "registered_at": client.get("registered_at"), "authorized": bool(client.get("authorized")),
+            # Registration metadata for the dashboard's record, never a secret.
+            **{k: client[k] for k in EVICTED_METADATA if k in client},
+            "ended_grants": list(client.get("ended_grants") or []),
+        }
+        if reason != "never_approved":  # never-approved clients never held access: nothing to remember
+            kept = state.setdefault("evicted_clients", [])
+            kept.insert(0, evicted)
+            del kept[MAX_EVICTED:]
+        return [evicted]
 
     def clients(self) -> list[dict[str, Any]]:
         grants = self.state["grants"]
@@ -345,21 +409,30 @@ class OAuthStore:
 
     # ---------------------------------------------------------------- codes
 
-    def save_code(self, code: str, record: dict[str, Any], *, client: dict[str, Any] | None = None) -> None:
+    def save_code(
+        self, code: str, record: dict[str, Any], *, client: dict[str, Any] | None = None
+    ) -> list[dict[str, Any]]:
         """Store an authorization code the owner just approved, and mark its client approved.
 
         ``client`` is the client as it was registered. Anyone can register clients, and a full
         table drops its oldest never-approved one, so the client being approved may be gone by
-        now; the owner's approval puts it back, at the expense of another never-approved client.
+        now; the owner's approval puts it back, at the expense of another client :meth:`_make_room`
+        may evict. Returns the clients evicted for it.
         """
+        evicted: list[dict[str, Any]] = []
         with self.update() as state:
             stored = state["clients"].get(record["client_id"])
             if stored is None and client and client.get("client_id") == record["client_id"]:
-                self._make_room(state["clients"], record["client_id"])
+                evicted = self._make_room(state, record["client_id"])
                 stored = state["clients"][record["client_id"]] = {**client, "registered_at": time.time()}
             state["codes"][token_hash(code)] = record
             if stored is not None:
                 stored["authorized"] = True
+        return evicted
+
+    def evicted_clients(self) -> list[dict[str, Any]]:
+        """Approved clients evicted to make room, newest first: what they were and how their grants ended."""
+        return list(self.state.get("evicted_clients", []))
 
     def get_code(self, code: str) -> dict[str, Any] | None:
         record = self.state["codes"].get(token_hash(code))

@@ -21,8 +21,10 @@ pushed to OmniLink, no OmniLink endpoint is required, and ContextBridge works th
   scope, a device, a token, a consent decision or a policy check. No code on the authorization path
   (`provider.py`, `authz.py`, the scope checks) reads anything this milestone adds. A test proves that grouping
   leaves the stored state byte-for-byte identical.
-- Registration, consent, token, refresh, revocation (RFC 7009) and device enrollment behave exactly as before.
-  `_check_redirect` and `remote.allowed_redirect_hosts` are unchanged.
+- Consent, token, refresh, revocation (RFC 7009) and device enrollment behave exactly as before.
+  `_check_redirect` and `remote.allowed_redirect_hosts` are unchanged. Registration also behaves as before, with one
+  owner-approved exception: when the client table is full, a registration with no remaining access can now make
+  room (see "Client capacity" below). That decision reads only stored grants and codes, never the gateway grouping.
 - No new public endpoint. The new routes are dashboard routes: behind the owner's passphrase and authenticator
   session, POST-only, CSRF-checked, like every other dashboard change.
 - No credentials or tokens are ever shown. The view reads client metadata and grant summaries; token hashes are
@@ -197,8 +199,9 @@ Protections (`gateways.fetch_discovery`):
    origin. It does not today, so on production, until re-linking, there is nothing for it to revoke.
 3. Whether the discovery check should also run automatically in the background (with a cache) instead of only
    on request.
-4. Superseded clients stay registered and count toward the 50-client limit; a "forget ended clients" action is a
-   possible follow-up.
+4. *Decided 2026-12-12:* registrations with no remaining access are evicted when the table is full (see
+   "Client capacity" above). Still open within it: whether grants that merely expired should count as ended
+   (they do now).
 5. Whether legacy matching should be pinned to a configured gateway origin (for example a new
    `remote.gateway_origins` setting), so that a legacy-shaped registration on another host stays with direct
    connections. Not done, to keep 7b free of new configuration.
@@ -206,6 +209,55 @@ Protections (`gateways.fetch_discovery`):
    connection panels and "Revoke idle connections" only within direct access, and the principal as the
    connection name for gateway delegations).
 7. Whether other gateways than OmniLink (another `software_id`) should be recognised; today only `omnilink-acp`.
+
+## Client capacity: evicting registrations with no remaining access (owner decision)
+
+**Decided by the owner on 2026-12-12** (formerly open decision 4). Every OmniLink re-link registers a new client
+and ends the old one's grant; ChatGPT and Claude do the same when a connector is added again. Ended clients stayed
+`authorized` forever, and `_make_room` could only evict never-approved clients, so after enough re-links the
+table (`MAX_CLIENTS`, 50) filled and every registration was refused ("the upstream refused the registration").
+
+`OAuthStore._make_room` now frees **one** slot, only when the table is full, choosing in this order and oldest
+registration first within each step:
+
+1. clients the owner never approved (unchanged);
+2. approved clients whose newest ended grant was **superseded** (`superseded_by`, or #91's `replaced`) and
+   that hold no usable grant;
+3. any other approved client with no usable grant: all its grants revoked or expired, or none recorded
+   (clients that ended before 7b).
+
+Never evicted: a client with a usable grant (not revoked, refresh token not expired), a client with an
+unexpired authorization code (mid code exchange), and an approved client that has a consent page open in the
+gateway (the provider passes those as `protect`). If nothing qualifies, registration is refused as before. The cap
+is unchanged.
+
+- **Facts only.** Eligibility comes from the stored grants and codes alone. Names, claimed metadata
+  (`software_id`, `client_uri`, ...) and 7b's gateway grouping play no part, so direct, gateway, legacy and
+  spoofed clients are treated the same way. 7b's display-only "superseded by a newer registration" label is *not*
+  used.
+- **Under the lock.** Eligibility is decided inside the same exclusive state-file lock as the write, so a
+  concurrent approval, code exchange, refresh or revocation is seen as it is at that moment. Approval (`save_code`)
+  marks the client approved and stores its code in one locked step, after which the code protects it. An approval
+  whose client was evicted meanwhile puts it back (`client=` snapshot), as it already did for never-approved clients.
+- **Never-approved clients keep their old handling**: evictable even with a consent page open, because the
+  approval puts them back. That way a flood of open consent pages cannot block every registration.
+- **Expired grants count as ended.** A grant whose refresh token has expired carries no authority, and
+  without this, a client whose last grant simply lapsed would hold its slot forever. This goes slightly beyond
+  "revoked or superseded"; the owner may narrow it.
+- **Old tokens never regain authority.** An evicted client holds only revoked or expired grants, which are
+  dropped from the grants table. A client that returns with its old client id gets `invalid_client` and has to
+  register again (and be approved again). OmniLink already treats `invalid_client` as "revoked upstream", so
+  OmniLink is unaffected.
+- **Audit.** Each eviction is logged as `oauth_client_evicted` (client id, name, reason
+  `never_approved` / `superseded` / `all_grants_ended`, the client it made room for, and its ended grant ids).
+  Revocations keep their own `oauth_grant_revoked` events.
+- **History is kept, not silently lost.** For an approved client, the eviction keeps a record in the state file
+  (`evicted_clients`, newest 20): id, name, registration metadata (redirect URIs, `software_id`,
+  `software_version`, `client_uri`; never `client_secret`), when it was registered and evicted, why, and its
+  ended-grant records, which hold no tokens or hashes. The Endpoints page lists them under **Removed
+  registrations**. Never-approved clients never held access, so no record is kept for them (as before).
+- **#91.** #91's `replaced` grants count as superseded (step 2). #91 revokes at token issue, which only makes
+  more clients eligible; it never makes a client with a usable grant eligible.
 
 ## Relationship to draft PR #91
 

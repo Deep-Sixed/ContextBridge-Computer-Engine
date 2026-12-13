@@ -223,6 +223,14 @@ class ContextBridgeOAuthProvider(OAuthProvider):
         except AuditError:
             pass  # the tool-call path is fail-closed; OAuth bookkeeping events are best effort
 
+    def _log_evicted(self, evicted: list[dict[str, Any]], *, for_client: str | None) -> None:
+        for record in evicted:
+            self._log(
+                "oauth_client_evicted", client=record["client_id"], client_name=record.get("client_name"),
+                reason=record["reason"], for_client=for_client,
+                ended_grants=[g.get("grant_id") for g in record.get("ended_grants", [])],
+            )
+
     def offered_devices(self) -> list[str]:
         return [d for d in self._offered_devices() if self.settings.device_allowed(d)]
 
@@ -262,10 +270,14 @@ class ContextBridgeOAuthProvider(OAuthProvider):
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
         for uri in client_info.redirect_uris or []:
             self._check_redirect(str(uri))
+        now = time.time()
+        # A client the owner is being asked about right now keeps its slot (see OAuthStore._make_room).
+        awaiting = {p.client_id for p in self._pending.values() if p.expires_at > now}
         try:
-            self.store.save_client(client_info.model_dump(mode="json", exclude_none=True))
+            evicted = self.store.save_client(client_info.model_dump(mode="json", exclude_none=True), protect=awaiting)
         except OAuthStateError as exc:
             raise RegistrationError("invalid_client_metadata", str(exc)) from None
+        self._log_evicted(evicted, for_client=client_info.client_id)
         self._log(
             "oauth_client_registered",
             client=client_info.client_id,
@@ -404,7 +416,7 @@ class ContextBridgeOAuthProvider(OAuthProvider):
         self, code: str, pending: _Pending, scopes: list[str], devices: list[str], *,
         device_scopes: dict[str, list[str]] | None = None, supersedes: str | None = None,
     ) -> None:
-        self.store.save_code(
+        evicted = self.store.save_code(
             code,
             {
                 "client_id": pending.client_id,
@@ -420,6 +432,7 @@ class ContextBridgeOAuthProvider(OAuthProvider):
             },
             client=pending.client,
         )
+        self._log_evicted(evicted, for_client=pending.client_id)
 
     def _consent_devices(self, pending: _Pending) -> list[str]:
         """Devices the owner may approve: offered to remote clients and, when the client named

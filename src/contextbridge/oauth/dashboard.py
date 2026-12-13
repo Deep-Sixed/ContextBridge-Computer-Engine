@@ -56,6 +56,7 @@ from ..computer.copyjobs import CopyError
 from ..computer.scopes import ALL_SCOPES, SCOPE_READ
 from ..remote.registry import DeviceRegistry, RegistryError
 from . import explorer, gateways
+from . import store as store_limits
 from .dashboard_view import STYLE, centered, esc, hidden, icon, shell
 from .store import MIN_PASSPHRASE_LENGTH, OAuthStateError, OAuthStore
 from .usage import UsageCounter
@@ -755,6 +756,7 @@ policies and audit log.</p></div></header>
  Reductions apply on the next request, including for existing tokens.</div></div>
  {panels}
 </section>
+{self._evicted_section()}
 <section class="panel">
  <div style="padding:var(--space-6) var(--space-6) var(--space-4)"><div class="panel-title" style="margin-bottom:2px">Connect a client</div>
  <div class="sm muted">Add the remote endpoint as a custom connector. The client opens a consent page where you approve it.</div></div>
@@ -884,6 +886,37 @@ policies and audit log.</p></div></header>
             return self._endpoints_page(request, session, error=str(exc), status=409)
         self._log("oauth_grant_revoked", client=found["client_id"], grant=grant_id, by="owner_dashboard")
         return self._endpoints_page(request, session, notice=f"Revoked {found['client_name']} ({found['since']}).")
+
+    _EVICTION_REASONS = {
+        "superseded": "its access had been replaced", "all_grants_ended": "all its access had ended",
+    }
+
+    def _evicted_section(self) -> str:
+        """Approved registrations removed to make room: kept as a record, since their grants already ended."""
+        records = self.store.evicted_clients()
+        if not records:
+            return ""
+        rows = []
+        for r in records:
+            c = gateways.classify(r, self.allowed_redirect_hosts)
+            where = (
+                f"{gateways.PRODUCT} delegation via {c.origin}" if c.kind == gateways.GATEWAY else
+                f"possible delegation via {c.origin}" if c.kind == gateways.POSSIBLE else
+                ", ".join(sorted({urlsplit(u).netloc for u in r.get("redirect_uris", []) if "://" in str(u)})) or "unknown origin"
+            )
+            last = (r.get("ended_grants") or [{}])[0]
+            ended = f"last grant {last.get('reason')} {_stamp(last.get('ended_at'))}" if last.get("reason") else "no grant history kept"
+            rows.append(
+                f'<span class="at">{esc(_stamp(r.get("evicted_at")))}</span><span class="what">'
+                f'{esc(r.get("client_name") or "Unnamed client")} · {esc(where)} · removed because '
+                f'{esc(self._EVICTION_REASONS.get(r.get("reason", ""), "it had no access"))} · {esc(ended)}</span>'
+            )
+        return f"""<details class="panel disclosure" id="evicted"><summary><div class="grow stack" style="gap:2px">
+<span class="panel-title">Removed registrations ({len(records)})</span>
+<span class="small faint">Registrations with no remaining access, removed to make room for new ones (at most
+{store_limits.MAX_CLIENTS} are kept). They held no usable token; a client that returns with an old registration
+has to register again.</span></div><span class="chev">{icon("caret")}</span></summary>
+<div class="log" style="padding:0 var(--space-6) var(--space-4)">{"".join(rows)}</div></details>"""
 
     # ----------------------------------------------------------- gateways
 
