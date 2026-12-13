@@ -410,7 +410,10 @@ async def _fetch(
                 return result(False, f"redirected (HTTP {response.status_code}); redirects are not followed")
             if response.status_code != 200:
                 return result(False, f"HTTP {response.status_code}")
-            if int(response.headers.get("content-length") or 0) > max_bytes:
+            declared = response.headers.get("content-length", "")
+            # Only a well-formed length can refuse early; a malformed one is ignored (CB-05) and the
+            # streaming cap below still bounds what is read.
+            if declared.isdigit() and int(declared) > max_bytes:
                 return result(False, "the metadata document is too large")
             body = bytearray()
             async for chunk in response.aiter_bytes():
