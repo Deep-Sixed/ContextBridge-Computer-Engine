@@ -541,6 +541,15 @@ def test_discovery_fetch_only_contacts_allowed_https_origins(origin):
     assert not result.ok and seen == [] and resolved == []
 
 
+@pytest.mark.parametrize("length", ["not-a-number", "-1", "1e9", "12, 12"])
+def test_discovery_fetch_survives_a_malformed_content_length(length):
+    """CB-05: a bad Content-Length is ignored; the streaming size cap still bounds what is read."""
+    ok, _, _ = run_fetch(lambda r: httpx.Response(200, headers={"content-length": length}, content=b'{"issuer": "%s"}' % OMNI.encode()))
+    assert ok.ok, ok.detail
+    big, _, _ = run_fetch(lambda r: httpx.Response(200, headers={"content-length": length}, content=b"{" + b" " * 70_000 + b"}"))
+    assert not big.ok and "too large" in big.detail
+
+
 def test_discovery_fetch_bounds_size_and_time():
     big, _, _ = run_fetch(lambda r: httpx.Response(200, content=b"{" + b" " * 70_000 + b"}"))
     assert not big.ok and "too large" in big.detail

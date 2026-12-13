@@ -196,7 +196,9 @@ Protections (`gateways.fetch_discovery`):
   reserved, multicast or unspecified), unless `allow_private` is set (tests only; there is no config knob);
 - the request goes to the checked address with the host name as `Host` and TLS SNI, so certificate validation
   still applies to the name and DNS cannot be rebound between check and connect;
-- no redirects followed, environment proxies ignored, 3 s total deadline, 64 KiB response limit, JSON only;
+- no redirects followed, environment proxies ignored, 3 s total deadline, 64 KiB response limit, JSON only.
+  A well-formed `Content-Length` over the limit is refused before reading; a malformed one is ignored and the
+  streaming cap still applies (CB-05: it used to raise instead of returning a failed check);
 - one check at a time per origin, results cached in memory only.
 
 ## Compatibility
