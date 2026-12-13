@@ -477,15 +477,18 @@ class SessionManager:
 
 
 def list_processes(*, name_filter: str | None = None, limit: int = 200, command_lines: bool = False) -> dict[str, Any]:
-    """List processes. Without ``command_lines`` only each program is shown, never its arguments.
+    """List processes, newest first. Without ``command_lines`` only each program is shown, never its arguments.
 
     The filter then matches the name and program only, so arguments cannot be probed by filtering on guesses.
+    Newest first means that when more processes match than ``limit``, the oldest are left out: on a busy
+    machine a process a client just started is still listed, whatever its pid (psutil goes in pid order,
+    and pids wrap). Processes whose start time cannot be read come last.
     """
     needle = (name_filter or "").casefold()
     mark_started(name_filter=name_filter)
-    rows: list[dict[str, Any]] = []
     attrs = ["pid", "ppid", "name", "username", "status", "create_time", "memory_info", "cmdline"]
     total = 0
+    found: list[tuple[float, dict[str, Any]]] = []  # (exact start time: "started" is rounded, row)
     for proc in psutil.process_iter(attrs):
         info = proc.info
         argv = info.get("cmdline") or []
@@ -494,21 +497,20 @@ def list_processes(*, name_filter: str | None = None, limit: int = 200, command_
         if needle and needle not in name.casefold() and needle not in cmdline.casefold():
             continue
         total += 1
-        if len(rows) >= limit:
-            continue
         memory = info.get("memory_info")
-        rows.append(
-            {
-                "pid": info["pid"],
-                "ppid": info.get("ppid"),
-                "name": name,
-                "user": info.get("username"),
-                "status": info.get("status"),
-                "rss_bytes": memory.rss if memory else None,
-                "started": round(info["create_time"]) if info.get("create_time") else None,
-                "cmdline": cmdline[:300],
-            }
-        )
+        row = {
+            "pid": info["pid"],
+            "ppid": info.get("ppid"),
+            "name": name,
+            "user": info.get("username"),
+            "status": info.get("status"),
+            "rss_bytes": memory.rss if memory else None,
+            "started": round(info["create_time"]) if info.get("create_time") else None,
+            "cmdline": cmdline[:300],
+        }
+        found.append((info.get("create_time") or 0.0, row))
+    found.sort(key=lambda item: (-item[0], item[1]["pid"]))
+    rows = [row for _, row in found[:limit]]
     result: dict[str, Any] = {"processes": rows, "matched": total, "truncated": total > len(rows)}
     if not command_lines:
         result["note"] = "Arguments are hidden; cmdline shows each program only (processes.command_lines enables them)."

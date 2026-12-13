@@ -1744,9 +1744,10 @@ def create_computer_server(
     async def list_processes(
         name_filter: str | None = None, limit: int = 200, device: str = LOCAL_DEVICE
     ) -> dict[str, Any]:
-        """List running processes with PID, parent, name, user, memory, and program, optionally
-        filtered by a substring of the name or program. Arguments appear only where the device's
-        policy allows them. Use it to find a PID for kill_process."""
+        """List running processes, newest first, with PID, parent, name, user, memory, and program,
+        optionally filtered by a substring of the name or program. Past the limit the oldest are left
+        out. Arguments appear only where the device's policy allows them. Use it to find a PID for
+        kill_process."""
         return await run(device, "list_processes", {"name_filter": name_filter, "limit": limit})
 
     @server.tool(annotations=_WRITE)

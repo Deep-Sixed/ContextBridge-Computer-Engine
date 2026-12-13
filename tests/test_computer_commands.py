@@ -148,6 +148,35 @@ def test_list_processes_includes_self():
     assert any(row["pid"] == os.getpid() for row in result["processes"])
 
 
+class _FakeProc:
+    def __init__(self, pid: int, created: float | None, name: str = "worker"):
+        self.info = {
+            "pid": pid, "ppid": 1, "name": name, "username": "u", "status": "sleeping",
+            "create_time": created, "memory_info": None, "cmdline": [f"/usr/bin/{name}"],
+        }
+
+
+def test_list_processes_keeps_the_newest_processes_when_it_truncates(monkeypatch):
+    """On a busy machine (about 3,700 processes) the cap must drop the oldest, not a child just started.
+
+    psutil yields processes in pid order, so before this fix a new high-pid child fell outside the first
+    ``limit`` rows (test_computer_commands.py:420 and test_failover.py:406 failed that way).
+    """
+    now = time.time()
+    old = [_FakeProc(pid, now - 86_400 + pid) for pid in range(100, 3_800)]  # long-running services
+    fresh = _FakeProc(3_900, now)  # just started: the highest pid
+    wrapped = _FakeProc(50, now - 1)  # pids wrapped: new, but a low pid
+    unknown = _FakeProc(60, None)  # start time unreadable
+    monkeypatch.setattr(commands.psutil, "process_iter", lambda attrs: iter([wrapped, unknown, *old, fresh]))
+    result = commands.list_processes(limit=1000)
+    pids = [row["pid"] for row in result["processes"]]
+    assert pids[:2] == [3_900, 50]  # newest first
+    assert len(pids) == 1000 and result["matched"] == 3_703 and result["truncated"]
+    assert 60 not in pids  # unknown start times sort last
+    every = commands.list_processes(limit=5000)["processes"]
+    assert every[-1]["pid"] == 60 and len(every) == 3_703
+
+
 def test_kill_process_refuses_protected_pids():
     for pid in (1, os.getpid(), os.getppid()):
         with pytest.raises(PolicyViolation, match="protected"):
