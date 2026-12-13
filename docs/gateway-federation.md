@@ -43,26 +43,30 @@ pushed to OmniLink, no OmniLink endpoint is required, and ContextBridge works th
 `register_client` already stores the registration with `model_dump(mode="json", exclude_none=True)`, so these
 fields are on disk unchanged (pydantic may add a trailing `/` to `client_uri`). No protocol change is needed.
 
-## Trust model: claimed versus verified
+## Trust model: what is claimed and what ContextBridge establishes
 
 Anyone can register a client and put anything in `client_name`, `software_id`, `software_version` and
 `client_uri`. Those fields are **claims**. They are displayed as such and never decide anything.
 
-The **redirect origin** is the one thing ContextBridge verifies itself:
+The **redirect origin** is the one thing ContextBridge's own policy establishes:
 
 1. ContextBridge only accepts redirect URIs on hosts in `remote.allowed_redirect_hosts` (`_check_redirect`).
 2. It only ever sends authorization codes to a registered redirect URI.
 3. Clients are public (PKCE), so a code is only useful to whoever receives it at that redirect URI.
 
 So whatever a client claims, the tokens of a client whose redirect URIs are all on one origin can only end up with
-whoever operates that origin. That is why the **group key is the verified redirect origin**, never a claimed field,
+whoever operates that origin. That is why the **group key is the redirect origin**, never a claimed field,
 and why a client's claims are only accepted as a *label* when they agree with that origin.
+
+None of this proves a client *is* OmniLink: an allowed origin plus matching self-reported metadata is
+consistent with OmniLink, not proof of it (review finding CB-04). The dashboard therefore states four separate
+facts and never one "verified" label (see "What the dashboard shows").
 
 ## Classification
 
 Each stored client is classified by `oauth/gateways.py` (pure functions, no I/O):
 
-**Gateway member (verified grouping)**, when all of:
+**Gateway member (gateway metadata matched)**, when all of:
 - `software_id == "omnilink-acp"`;
 - it has at least one redirect URI, and every redirect URI is `https` on one and the same origin;
 - that origin's host is in `allowed_redirect_hosts` *today* (the list may have shrunk since registration);
@@ -82,7 +86,7 @@ listed with direct connections, with a warning tag naming the mismatch.
 CLI link sends. It has no public endpoint, so it is not grouped; it is listed with direct connections with a neutral
 "claims OmniLink CLI link" tag. (Loopback redirects are only possible if the owner allowed `127.0.0.1`.)
 
-**Possible gateway delegation (legacy, unverified)**, when all of:
+**Possible gateway delegation (legacy, no gateway metadata)**, when all of:
 - no `software_id`;
 - `client_name` is `OmniLink for <principal>`;
 - every redirect URI is exactly `https://<host>/delegation/callback` on one origin whose host is allowed.
@@ -96,31 +100,37 @@ or `client_uri`). If they stayed in the direct list, 7b would not help with the 
 incident until every principal is re-linked.
 
 So legacy registrations matching the rule above are shown in the **Connected gateways** section, but in their own
-clearly separate sub-list, labelled *"Possible gateway delegations — unverified, registered before gateway
-metadata"*. Justification:
+clearly separate sub-list, labelled *"Possible gateway delegations · no gateway metadata"*. Justification:
 
-- The redirect origin is verified (allowed host, code only usable there), so "these tokens go to
+- The redirect origin is allowed by ContextBridge's policy (and a code is only usable there), so "these tokens go to
   `acp.omnilinkacp.com`" is a true statement whatever the client is; only the OmniLink attribution is a guess
   from `client_name`.
 - They are **not** gateway members: they do not count toward the gateway's principal list, are not covered by
-  the gateway-wide revocation, and carry no verification badge.
+  the gateway-wide revocation, and their card says "No gateway metadata".
 - Nothing about authority changes: they keep exactly their grants, managed with the same per-grant controls.
 
 The rule does not pin a host: a legacy-shaped registration on another allowed host (say `chatgpt.com`) becomes a
-possible delegation *of that origin*, in its own card marked unverified. It is never merged with
+possible delegation *of that origin*, in its own card marked "No gateway metadata". It is never merged with
 `acp.omnilinkacp.com`, because the group key is always the redirect origin.
 
-Once a principal is re-linked under 7a, the new registration is a verified member; the legacy client's grant is
+Once a principal is re-linked under 7a, the new registration is a member (metadata matched); the legacy client's grant is
 revoked by OmniLink (RFC 7009) and the legacy entry shows as revoked/superseded.
 
 ## What the dashboard shows
 
 Endpoints page, between the remote endpoint and the direct list:
 
-**Connected gateways** — one card per verified redirect origin:
-- **Public endpoint**: the verified origin (verified: it is the redirect origin on an allowed host).
-- **Claims** (marked "self-reported"): product (`software_id`), versions (`software_version`), `client_uri`.
-- **Discovery check** (optional, see below): not checked / issuer matches / failed, with when.
+**Connected gateways** — one card per redirect origin. Each card states four facts **separately**, each with
+its own label, and never merges them into one "verified" label (review finding CB-04):
+
+| Fact | Shown when | What it rests on |
+| --- | --- | --- |
+| **Gateway metadata matched** (else "No gateway metadata") | the registrations satisfy the classification rules | the clients' own claims (`software_id`, `software_version`, `client_uri`), shown as self-reported |
+| **Origin allowed** | the redirect origin passes ContextBridge's policy | `allowed_redirect_hosts`; codes go only to that origin |
+| **Issuer verified** (else "Issuer not checked" / "Issuer not verified") | the HTTPS discovery check found `issuer` equal to the origin; shown with when it ran | the optional discovery check below |
+| **Authorization active** (else "No active authorization") | an owner-approved grant of the card's registrations is active | the grants approved on the consent page |
+
+Then:
 - **Delegated principals**: the part of `client_name` after `OmniLink for `, shown as a claim. For each principal,
   each of its clients and grants, newest first:
   - status: **active**, **revoked**, **superseded** (replaced by a re-authorization of the same client, or by a
@@ -130,8 +140,9 @@ Endpoints page, between the remote endpoint and the direct list:
   Active grants use the same per-grant panel as direct assistants: per-device permissions, re-authorization and
   individual revocation, through the existing routes and checks.
 - **Revoke all of this gateway's access**: confirmed, see below.
-- **Possible gateway delegations** for that origin (legacy, unverified), if any; a legacy-only origin gets a card
-  with only this sub-list and no gateway-wide action.
+- **Possible gateway delegations** for that origin (legacy, no gateway metadata), if any; a legacy-only origin gets a
+  card with only this sub-list and no gateway-wide action. Its "Authorization active" fact counts its own grants; on a
+  card with members, the possible delegations' active grants are mentioned apart.
 
 **Direct assistant access** — the existing list, minus gateway members and possible delegations, plus spoof and
 CLI-link tags where they apply.
@@ -154,9 +165,12 @@ revocation; `create_grant(supersedes=...)` marks the replaced grant `superseded_
 1. First POST shows a confirmation page listing every principal and grant that will be revoked, and states that
    possible legacy delegations and direct connections are not affected. It carries a fingerprint of that exact
    set of grant ids.
-2. The confirming POST recomputes the set; if it changed (a grant appeared, ended, or a client changed group)
-   the owner is shown the confirmation again instead of revoking a set they did not see.
-3. Each grant is revoked with `revoke_grant(by="owner")`, the same as an individual revocation. Clients are kept
+2. The confirming POST checks the fingerprint and revokes **in one store transaction**
+   (`OAuthStore.revoke_selected`, under the state lock): the set is recomputed from the locked state, and either
+   exactly the confirmed grants are revoked or nothing is, and the owner is shown the confirmation again ("changed
+   since you opened the page"). A grant that appears, ends or changes group between the confirmation and the
+   revocation cannot slip in or out (review finding CB-03).
+3. Each grant is revoked as an individual revocation would be (`revoked_by: owner`). Clients are kept
    (not forgotten), so the dashboard keeps showing them as revoked and OmniLink sees `invalid_grant` on its next
    refresh, which it shows as "revoked upstream". Getting access back needs a new consent.
 
@@ -166,17 +180,18 @@ changes keep their existing audit events.
 
 ## Optional verification: discovery check
 
-A verified group can be checked against `<origin>/.well-known/oauth-authorization-server`, which OmniLink serves
+A gateway whose metadata matched can be checked against `<origin>/.well-known/oauth-authorization-server`, which OmniLink serves
 publicly. The check passes when the document's `issuer` equals the origin. This shows the origin runs an OAuth
 authorization server that names itself that origin; it is still not proof that it is OmniLink, and it changes
-nothing about authority. It is shown separately from the claims.
+nothing about authority. It is shown as its own fact, "Issuer verified", with when it ran; a failed or
+mismatched check reads "Issuer not verified".
 
 It runs **only when the owner presses "Check discovery"** (a CSRF-checked POST), in the background, and the
 page never waits for it: the POST returns immediately and the result appears on the next load. Rationale: the
 gateway makes no outbound request the owner did not ask for.
 
 Protections (`gateways.fetch_discovery`):
-- https only; the host must be in `allowed_redirect_hosts` *and* be the origin of a verified group;
+- https only; the host must be in `allowed_redirect_hosts` *and* be the origin of a group whose metadata matched;
 - the host is resolved once; every address must be globally routable (no private, loopback, link-local,
   reserved, multicast or unspecified), unless `allow_private` is set (tests only; there is no config knob);
 - the request goes to the checked address with the host name as `Host` and TLS SNI, so certificate validation
@@ -199,10 +214,11 @@ Protections (`gateways.fetch_discovery`):
    origin. It does not today, so on production, until re-linking, there is nothing for it to revoke.
 3. Whether the discovery check should also run automatically in the background (with a cache) instead of only
    on request.
-4. *Decided 2026-12-12:* registrations with no remaining access are evicted when the table is full (see
-   "Client capacity" above). Still open within it: whether grants that merely expired should count as ended
-   (they do now), and the trade-off of protecting never-approved clients with a consent request in progress
-   (open consent requests can hold slots; see above).
+4. *Decided 2026-12-12, refined 2026-12-13:* registrations with no remaining access are evicted when the table is
+   full (see "Client capacity" below). Pending authorizations are protected when the owner authenticated them
+   (issued codes; approved clients' consent requests), not when they are unauthenticated (a never-approved
+   client's open consent request), after review finding CB-01. Still open: whether grants that merely expired
+   should count as ended (they do now).
 5. Whether legacy matching should be pinned to a configured gateway origin (for example a new
    `remote.gateway_origins` setting), so that a legacy-shaped registration on another host stays with direct
    connections. Not done, to keep 7b free of new configuration.
@@ -229,9 +245,17 @@ registration first within each step:
 
 Never evicted:
 - a client with a usable grant (not revoked, refresh token not expired);
-- a client with an authorization code issued but not yet exchanged;
-- a client with a consent request in progress (an unexpired request awaiting the owner), **approved or not**.
-  The provider passes these as `protect`.
+- a client with an authorization code issued but not yet exchanged, approved or not. Codes exist only after the
+  owner approved with passphrase and authenticator code;
+- an **approved** client with a consent request in progress. The provider passes the clients with an unexpired
+  consent request as `protect`.
+
+A never-approved client whose only claim is an open consent request **is** evictable (owner decision after review
+finding CB-01): see below.
+
+**One policy for every path** (review finding CB-02). `OAuthStore.eviction_reason` is the single eligibility rule.
+Registration (`save_client`) and the approval that puts a pushed-out client back (`save_code`) both call
+`_make_room` with the same `protect` set, which the provider computes in one place (`_consent_in_progress`).
 
 If nothing qualifies, registration is refused as before. The cap is unchanged.
 
@@ -247,13 +271,14 @@ obsolete. The order is kept because it is deterministic and does not depend on w
   concurrent approval, code exchange, refresh or revocation is seen as it is at that moment. Approval (`save_code`)
   marks the client approved and stores its code in one locked step, after which the code protects it. An approval
   whose client was evicted meanwhile puts it back (`client=` snapshot), as it already did for never-approved clients.
-- **A consent request in progress protects even a never-approved client** (owner requirement). Before, such a
-  client could be evicted and the owner's approval put it back; that reinstatement remains as a fallback.
-  *Trade-off for the owner:* `/authorize` needs no credentials, so someone could register up to 50 clients and keep
-  a consent request open on each (requests last 10 minutes; at most 3 per client and 100 in all). While they keep
-  that up, new registrations are refused until a request expires or the owner revokes something. Before, the
-  oldest never-approved client simply made room. A possible mitigation is to protect never-approved clients only
-  while a consent page has actually been opened, or only the most recent few.
+- **Requirement 3 ("protect pending authorizations") is met for owner-authenticated authorizations, and
+  deliberately not for unauthenticated ones** (owner decision, 2026-12-13, after review finding CB-01).
+  Owner-authenticated means: an issued, unexchanged code (it exists only after the owner approved with passphrase
+  and authenticator code), or a consent request of a client the owner approved before. Those are protected.
+  An open consent request of a never-approved client is not: starting `/authorize` needs no credentials, and the
+  pending limits (100 in all, 3 per client, 600 s each) exceed the 50-client table, so protecting them let anyone
+  hold every slot and block all registrations. Such a client can be pushed out; if the owner then approves it, the
+  approval puts it back (the `client=` snapshot), so a legitimate approval still completes.
 - **Expired grants count as ended.** A grant whose refresh token has expired carries no authority, and
   without this, a client whose last grant simply lapsed would hold its slot forever. This goes slightly beyond
   "revoked or superseded"; the owner may narrow it.
@@ -317,3 +342,15 @@ Where they conflict:
 4. **The consent question.** #91 asks the owner to pick a connection for every approval of an assistant that
    already has one. For a gateway delegation (classified `GATEWAY` by 7b's rule) the principal is the natural
    connection name, so the page could preselect it. Either way the owner still approves.
+
+## Security review of 8b3f8eb (2026-12-13)
+
+An independent static review requested changes on four findings. Each was confirmed with a regression test that
+failed on 8b3f8eb (`tests/test_security_review.py`) and is fixed:
+
+| Finding | Result | Regression test | Fix |
+| --- | --- | --- | --- |
+| CB-01 (High): an unauthenticated `/register` + `/authorize` flood could hold every slot | confirmed (registration refused, 400) | `test_cb01_unauthenticated_register_and_authorize_flood_cannot_block_registration`; kept: `test_cb01_an_approved_clients_consent_request_and_issued_codes_still_protect` | an open consent request protects only approved clients; issued codes protect any client |
+| CB-02 (Medium): approval-time restoration ignored the protection set | confirmed (restoration evicted an approved client with a consent request open) | `test_cb02_restoring_a_client_at_approval_respects_other_protected_authorizations` | one policy (`eviction_reason`); `save_code` takes the same `protect` as `save_client` |
+| CB-03 (Medium): gateway-wide revocation checked, then revoked one by one | confirmed (a concurrent change after confirmation was revoked around, not refused) | `test_cb03_gateway_revocation_refuses_when_the_grants_change_between_confirmation_and_execution` | `revoke_selected`: check and revocations in one locked transaction, all or nothing |
+| CB-04 (Low): "Redirect origin verified" merged origin and metadata into one trust label | confirmed (the merged label was shown; no separate issuer or authorization facts) | `test_cb04_the_dashboard_shows_four_separate_facts_never_one_verified_label`, `test_cb04_a_failed_or_mismatched_issuer_check_is_not_shown_as_verified` | four separate facts: metadata matched, origin allowed, issuer verified (with when), authorization active |

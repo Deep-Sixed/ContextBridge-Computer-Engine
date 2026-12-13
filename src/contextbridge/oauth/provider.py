@@ -223,6 +223,11 @@ class ContextBridgeOAuthProvider(OAuthProvider):
         except AuditError:
             pass  # the tool-call path is fail-closed; OAuth bookkeeping events are best effort
 
+    def _consent_in_progress(self) -> set[str]:
+        """Clients with an unexpired consent request: the ``protect`` set for every eviction (OAuthStore.eviction_reason)."""
+        now = time.time()
+        return {p.client_id for p in self._pending.values() if p.expires_at > now}
+
     def _log_evicted(self, evicted: list[dict[str, Any]], *, for_client: str | None) -> None:
         for record in evicted:
             self._log(
@@ -270,11 +275,10 @@ class ContextBridgeOAuthProvider(OAuthProvider):
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
         for uri in client_info.redirect_uris or []:
             self._check_redirect(str(uri))
-        now = time.time()
-        # A client the owner is being asked about right now keeps its slot (see OAuthStore._make_room).
-        awaiting = {p.client_id for p in self._pending.values() if p.expires_at > now}
         try:
-            evicted = self.store.save_client(client_info.model_dump(mode="json", exclude_none=True), protect=awaiting)
+            evicted = self.store.save_client(
+                client_info.model_dump(mode="json", exclude_none=True), protect=self._consent_in_progress()
+            )
         except OAuthStateError as exc:
             raise RegistrationError("invalid_client_metadata", str(exc)) from None
         self._log_evicted(evicted, for_client=client_info.client_id)
@@ -431,6 +435,7 @@ class ContextBridgeOAuthProvider(OAuthProvider):
                 "expires_at": time.time() + CODE_SECONDS,
             },
             client=pending.client,
+            protect=self._consent_in_progress(),
         )
         self._log_evicted(evicted, for_client=pending.client_id)
 

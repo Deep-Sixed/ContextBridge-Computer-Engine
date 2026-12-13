@@ -351,11 +351,11 @@ def test_endpoints_page_groups_gateways_apart_from_direct_connections(dash):
     page = asyncio.run(scenario())
     gw = section(page, 'id="gateways"', 'id="direct"')
     rest = page[page.index('id="direct"'):]
-    assert "Connected gateways" in gw and "Redirect origin verified" in gw
+    assert "Connected gateways" in gw and "Origin allowed" in gw and "Gateway metadata matched" in gw
     assert '<span class="panel-title">acp.omnilinkacp.com</span>' in gw  # the card is titled by the verified host
     assert "delegated principals: chatgpt, claude (self-reported)" in gw
-    assert "omnilink-acp 0.1.0a1 · self-reported" in gw
-    assert "Possible gateway delegations · unverified" in gw and "OmniLink for claude-code" in gw
+    assert "software_id omnilink-acp 0.1.0a1" in gw and "Self-reported by each client" in gw
+    assert "Possible gateway delegations · no gateway metadata" in gw and "OmniLink for claude-code" in gw
     for key in ("chatgpt", "claude", "legacy"):
         assert f'id="{ids[key]}"' in gw and ids[key] not in rest
     for key in ("direct", "spoof"):
@@ -423,7 +423,7 @@ def test_gateway_wide_revocation_asks_first_then_revokes_only_verified_members(d
     assert ask.status_code == 200 and "Revoke all access of acp.omnilinkacp.com?" in ask.text
     assert "OmniLink for chatgpt · approved" in ask.text and "OmniLink for claude · approved" in ask.text
     assert "claude-code" not in ask.text and "ChatGPT" not in ask.text  # only verified members are listed
-    assert "Not affected: direct assistant connections, and 1 possible (unverified) delegation" in ask.text
+    assert "Not affected: direct assistant connections, and 1 possible delegation of this origin without gateway metadata" in ask.text
     assert "Revoked 2 grants of acp.omnilinkacp.com" in done.text
     touch(dash.store)
     active = {gid for gid, g in dash.store.state["grants"].items() if g["revoked_at"] is None}
@@ -482,9 +482,9 @@ def test_discovery_check_runs_in_the_background_only_for_a_connected_gateway(das
 
     refused, refused_private, started, after = asyncio.run(scenario())
     assert refused.status_code == 404 and refused_private.status_code == 404
-    assert "in the background" in started.text and "Checking…" in started.text
+    assert "in the background" in started.text and "Checking issuer…" in started.text
     assert dash.fetch_calls == [OMNI]
-    assert "Issuer matches" in after.text
+    assert "Issuer verified" in after.text
     assert any(e["event"] == "oauth_gateway_checked" for e in dash.events())
 
 

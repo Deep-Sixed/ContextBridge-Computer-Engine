@@ -37,8 +37,8 @@ PRODUCT = "OmniLink ACP"
 NAME_PREFIX = "OmniLink for "
 CALLBACK_PATH = "/delegation/callback"
 
-GATEWAY = "gateway"  # verified grouping: claims agree with the verified redirect origin
-POSSIBLE = "possible"  # legacy registration that looks like a delegation; unverified, never a member
+GATEWAY = "gateway"  # gateway metadata matched: the claims agree with the redirect origin, on an allowed host
+POSSIBLE = "possible"  # legacy registration that looks like a delegation; no gateway metadata, never a member
 DIRECT = "direct"
 
 ACTIVE, REVOKED, SUPERSEDED, EXPIRED = "active", "revoked", "superseded", "expired"
@@ -183,9 +183,9 @@ class Member:
 
 @dataclass
 class Gateway:
-    origin: str  # verified: the redirect origin every member shares, on an allowed host
-    members: list[Member] = field(default_factory=list)  # verified grouping
-    possible: list[Member] = field(default_factory=list)  # legacy, unverified; not members
+    origin: str  # the redirect origin every member shares, on an allowed host (ContextBridge policy)
+    members: list[Member] = field(default_factory=list)  # gateway metadata matched
+    possible: list[Member] = field(default_factory=list)  # legacy, no gateway metadata; not members
 
     @property
     def host(self) -> str:
@@ -204,7 +204,7 @@ class Gateway:
         return sorted({m.client_uri for m in self.members if m.client_uri})
 
     def active_grants(self) -> list[tuple[Member, GrantView]]:
-        """Every active grant of the verified members: what a gateway-wide revocation revokes."""
+        """Every active grant of the members (metadata matched): what a gateway-wide revocation revokes."""
         return [(m, g) for m in self.members for g in m.active]
 
     def fingerprint(self) -> str:
@@ -268,7 +268,7 @@ def _member(client: dict[str, Any], c: Classification, now: float) -> Member:
 
 
 def _mark_superseded(gateway: Gateway) -> None:
-    """A delegation whose principal has a newer verified registration holding an active grant was replaced.
+    """A delegation whose principal has a newer member registration holding an active grant was replaced.
 
     That is how a gateway re-links (it registers a new client, then revokes the old grant), so the old
     client's ended grants read "superseded" instead of "revoked". A label only; their access already ended.

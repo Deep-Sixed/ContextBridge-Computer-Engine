@@ -179,18 +179,18 @@ def test_an_approved_client_with_a_consent_page_open_is_not_evicted(store, tmp_p
     assert "reconnecting" not in ids(store)
 
 
-def test_a_never_approved_client_with_a_consent_request_in_progress_is_not_evicted(store, tmp_path):
+def test_an_open_consent_request_does_not_protect_a_never_approved_client(store, tmp_path):
+    """Opening a consent request needs no credentials (CB-01): only approved clients are protected by one."""
     register(store, "first-time")
-    register(store, "drive-by")
-    fill(store, MAX_CLIENTS - 2, active)
+    fill(store, MAX_CLIENTS - 1, active)
     provider, _ = provider_for(store, tmp_path)
     provider._pending["req"] = types.SimpleNamespace(client_id="first-time", expires_at=time.time() + 600)
     asyncio.run(provider.register_client(client_info("newcomer")))
-    assert "first-time" in ids(store) and "drive-by" not in ids(store)  # only the one with nothing pending goes
-    approve(store, direct(client_id="newcomer"))
-    with pytest.raises(Exception, match="too many registered clients"):
-        asyncio.run(provider.register_client(client_info("another")))  # nothing else is evictable
-    assert "first-time" in ids(store)
+    assert "first-time" not in ids(store)  # evictable despite its open consent request ...
+    store.revoke_grant(next(g for g, v in store.state["grants"].items() if v["client_id"] == "fill-00"))  # frees a slot
+    store.save_code("c", {"client_id": "first-time", "expires_at": time.time() + 60},
+                    client={"client_id": "first-time", "redirect_uris": ["https://chatgpt.com/cb"]})
+    assert store.get_client("first-time")["authorized"]  # ... and the owner's approval puts it back
 
 
 # ------------------------------------------------------------------ audit and history

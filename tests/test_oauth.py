@@ -536,9 +536,9 @@ def test_consent_flow_issues_tokens_limited_to_approved_scopes_and_devices(remot
 
 
 def test_registration_flood_during_consent_does_not_undo_the_owners_approval(remote):
-    # While the owner is on the consent page, strangers register enough clients to fill the table.
-    # The waiting client keeps its slot (a consent request in progress protects it; the strangers
-    # make room among themselves), and the owner's approval produces a working client.
+    # While the owner is on the consent page, strangers can register enough clients to push the
+    # waiting one out of the full table: an open consent request needs no credentials, so it does not
+    # protect a never-approved client (review finding CB-01). The owner's approval puts it back.
     async def scenario():
         async with await remote.client() as http:
             client_id = (await register(http)).json()["client_id"]
@@ -552,7 +552,7 @@ def test_registration_flood_during_consent_does_not_undo_the_owners_approval(rem
             return evicted, approved, tokens
 
     evicted, approved, tokens = anyio.run(scenario)
-    assert not evicted  # the consent request in progress kept the waiting client's slot
+    assert evicted  # the flood did push the waiting client out
     assert approved.status_code == 302
     assert tokens.status_code == 200, tokens.text
     assert tokens.json()["access_token"]

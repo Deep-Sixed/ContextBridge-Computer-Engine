@@ -164,7 +164,7 @@ class OwnerDashboard:
         self._tool_scopes = tool_scopes or {}
         self.usage = usage or UsageCounter(getattr(audit, "path", None))
         self.files = files
-        # Only used to tell verified gateway origins apart: authorization never reads it from here.
+        # Only used to tell gateway origins apart for display: authorization never reads it from here.
         self.allowed_redirect_hosts = tuple(h.lower() for h in allowed_redirect_hosts)
         self.gateway_checks = gateway_checker or gateways.DiscoveryChecker()
         self.gateway_name = socket.gethostname().split(".")[0].lower()
@@ -979,20 +979,78 @@ has to register again.</span></div><span class="chev">{icon("caret")}</span></su
 <div class="stack" style="gap:2px"><span class="strong sm">{esc(member.client_name)}</span>
 <span class="small faint">{esc(" · ".join(facts))}</span></div>{"".join(parts)}</div>"""
 
-    def _discovery_line(self, session: dict[str, Any], origin: str) -> str:
-        result = self.gateway_checks.result(origin)
-        if self.gateway_checks.running(origin):
-            status = '<span class="tag tag-neutral">Checking…</span> reload in a moment'
-        elif result is None:
-            status = '<span class="tag tag-neutral">Not checked</span>'
-        else:
-            status = (
-                f'<span class="tag {"tag-accent" if result.ok else "tag-outline"}">'
-                f'{"Issuer matches" if result.ok else "Check failed"}</span> {esc(result.detail)} · {esc(_stamp(result.checked_at))}'
+    @staticmethod
+    def _fact(key: str, ok: bool, label: str, detail: str, extra: str = "") -> str:
+        """One separately stated fact about a gateway (CB-04): never merged into a single "verified" label."""
+        return (
+            f'<span class="at" data-fact="{key}"><span class="tag {"tag-accent" if ok else "tag-outline"}">{esc(label)}</span></span>'
+            f'<span class="what">{detail}{extra}</span>'
+        )
+
+    def _issuer_fact(self, session: dict[str, Any], gw: gateways.Gateway) -> str:
+        """Issuer verified: only an HTTPS discovery check whose issuer equals the origin, with when it ran."""
+        if not gw.members:
+            return self._fact(
+                "issuer", False, "Issuer not checked",
+                "Checked only for registrations whose gateway metadata matched.",
             )
-        return f"""{status}
-<form method="post" action="/devices/gateways/check" style="display:inline">{self._csrf(session)}{hidden("origin", origin)}
+        result = self.gateway_checks.result(gw.origin)
+        button = f"""<form method="post" action="/devices/gateways/check" style="display:inline">{self._csrf(session)}{hidden("origin", gw.origin)}
 <button class="btn btn-secondary btn-sm">Check discovery</button></form>"""
+        if self.gateway_checks.running(gw.origin):
+            return self._fact("issuer", False, "Checking issuer…", "Reload in a moment. ", button)
+        if result is None:
+            return self._fact(
+                "issuer", False, "Issuer not checked",
+                f"Not yet fetched from {esc(gw.origin + gateways.DISCOVERY_PATH)}. ", button,
+            )
+        if result.ok:
+            return self._fact(
+                "issuer", True, "Issuer verified",
+                f"{esc(gw.origin + gateways.DISCOVERY_PATH)} named this origin as its issuer, over HTTPS, at "
+                f"{esc(_stamp(result.checked_at))} UTC. It shows the origin runs that authorization server, not "
+                "who wrote it. ", button,
+            )
+        return self._fact(
+            "issuer", False, "Issuer not verified",
+            f"{esc(result.detail)} · {esc(_stamp(result.checked_at))} UTC. ", button,
+        )
+
+    def _gateway_facts(self, session: dict[str, Any], gw: gateways.Gateway) -> str:
+        if gw.members:
+            metadata = self._fact(
+                "metadata", True, "Gateway metadata matched",
+                f"software_id {esc(gateways.SOFTWARE_ID)} {esc(', '.join(gw.versions) or '(no version)')}, client_uri "
+                f"{esc(', '.join(gw.client_uris))} agrees with the redirect origin. Self-reported by each client: it "
+                "matches the classification rules, and proves nothing about who runs the client.",
+            )
+        else:
+            metadata = self._fact(
+                "metadata", False, "No gateway metadata",
+                f"Registered before gateways sent identifying metadata; only the name looks like {esc(gateways.PRODUCT)}.",
+            )
+        origin = self._fact(
+            "origin", True, "Origin allowed",
+            f"<code>{esc(gw.origin)}</code> is in allowed_redirect_hosts, and it is the only place ContextBridge sends "
+            "these registrations' authorization codes. ContextBridge's own policy, not a claim.",
+        )
+        # Counted for the registrations this card is about: those with matching metadata, or, on a card that
+        # has none, the possible delegations. Possible delegations beside members are counted apart.
+        count = sum(len(m.active) for m in (gw.members or gw.possible))
+        aside = sum(len(m.active) for m in gw.possible) if gw.members else 0
+        note = (
+            f" {aside} more {'are' if aside != 1 else 'is'} held by possible delegations without gateway metadata, below."
+            if aside else ""
+        )
+        authorization = self._fact(
+            "authorization", bool(count), "Authorization active" if count else "No active authorization",
+            (f"{count} grant{'s' if count != 1 else ''} you approved on the consent page "
+             f"{'are' if count != 1 else 'is'} active." if count else "No grant you approved is active.") + note,
+        )
+        return (
+            '<div class="log" style="grid-template-columns:max-content minmax(0,1fr);align-items:start;overflow-wrap:anywhere">'
+            f"{metadata}{origin}{self._issuer_fact(session, gw)}{authorization}</div>"
+        )
 
     def _gateways_section(
         self, session: dict[str, Any], federation: gateways.Federation, rows: dict[str, dict[str, Any]],
@@ -1004,7 +1062,7 @@ has to register again.</span></div><span class="chev">{icon("caret")}</span></su
             possible = "".join(self._gateway_member(session, m, rows, caps, open_grant) for m in gw.possible)
             if possible:
                 possible = f"""<div class="stack gap3" style="border-top:1px solid var(--color-neutral-900);padding-top:var(--space-4)">
-<div class="stack" style="gap:2px"><span class="sm strong">Possible gateway delegations · unverified</span>
+<div class="stack" style="gap:2px"><span class="sm strong">Possible gateway delegations · no gateway metadata</span>
 <span class="small muted">Registered before gateways sent identifying metadata. They are named like {esc(gateways.PRODUCT)}
 delegations and their redirects go to {esc(gw.origin)}, but they are not counted as this gateway's members and the
 gateway-wide revocation leaves them alone. Manage each one on its own.</span></div>{possible}</div>"""
@@ -1013,29 +1071,17 @@ gateway-wide revocation leaves them alone. Manage each one on its own.</span></d
                 revoke_all = f"""<form method="post" action="/devices/gateways/revoke" class="row" style="justify-content:flex-end">
 {self._csrf(session)}{hidden("origin", gw.origin)}
 <button class="btn btn-secondary btn-sm muted">Revoke all of this gateway's access ({len(active)})</button></form>""" if active else ""
-                claims = "".join([
-                    f'<span class="at">Software</span><span class="what">{esc(gateways.SOFTWARE_ID)} '
-                    f'{esc(", ".join(gw.versions) or "(no version)")} · self-reported</span>',
-                    f'<span class="at">client_uri</span><span class="what">{esc(", ".join(gw.client_uris))} · '
-                    "self-reported, agrees with the endpoint</span>",
-                    f'<span class="at">Discovery</span><span class="what">{self._discovery_line(session, gw.origin)}</span>',
-                ])
-                principals = ", ".join(gw.principals)
-                head = f"""<div class="row wrap" style="align-items:flex-start"><div class="grow stack" style="gap:2px">
-<span class="panel-title">{esc(gw.host)}</span>
-<span class="sm muted">{esc(gateways.PRODUCT)} (self-reported) · delegated principals: {esc(principals)} (self-reported)</span></div>
-<span class="tag tag-accent" title="Every redirect URI of its registrations is on this origin, whose host is in allowed_redirect_hosts">Redirect origin verified</span></div>"""
+                subtitle = (
+                    f"{esc(gateways.PRODUCT)} (self-reported) · delegated principals: {esc(', '.join(gw.principals))} "
+                    "(self-reported)"
+                )
                 body = f'<span class="small faint">Delegated principals</span>{members}{revoke_all}'
             else:
-                claims = ""
-                head = f"""<div class="row wrap" style="align-items:flex-start"><div class="grow stack" style="gap:2px">
-<span class="panel-title">{esc(gw.host)}</span>
-<span class="sm muted">No registration here identifies itself as a gateway.</span></div>
-<span class="tag tag-outline">Unverified</span></div>"""
+                subtitle = "No registration here sent gateway metadata."
                 body = ""
-            cards.append(f"""<section class="panel pad stack gap4" id="{self._gateway_anchor(gw.origin)}">{head}
-<div class="log"><span class="at">Public endpoint</span><span class="what"><code>{esc(gw.origin)}</code> · verified: this host is in
-allowed_redirect_hosts and is the only place ContextBridge sends these registrations' authorization codes</span>{claims}</div>
+            cards.append(f"""<section class="panel pad stack gap4" id="{self._gateway_anchor(gw.origin)}">
+<div class="stack" style="gap:2px"><span class="panel-title">{esc(gw.host)}</span><span class="sm muted">{subtitle}</span></div>
+{self._gateway_facts(session, gw)}
 {body}{possible}</section>""")
         listing = "".join(cards) or (
             '<div class="panel pad sm muted">No gateway is connected. A gateway such as '
@@ -1061,11 +1107,11 @@ allowed_redirect_hosts and is the only place ContextBridge sends these registrat
             "Review the list again.</div>" if changed else ""
         )
         body = centered(f"""{warning}<h5>Revoke all access of {esc(gw.host)}?</h5>
-<p class="sm muted">Every active grant of its {len(gw.members)} verified registration{"s" if len(gw.members) != 1 else ""}
+<p class="sm muted">Every active grant of its {len(gw.members)} registration{"s" if len(gw.members) != 1 else ""} with matching gateway metadata
 is revoked. Their tokens stop working on the next request; the gateway sees the revocation at its next refresh, and
 reconnecting needs your approval on the consent page again.</p>
 <ul class="stack gap2">{items}</ul>
-<p class="small faint">Not affected: direct assistant connections{f", and {left} possible (unverified) delegation{'s' if left != 1 else ''} of this origin" if left else ""}.</p>
+<p class="small faint">Not affected: direct assistant connections{f", and {left} possible delegation{'s' if left != 1 else ''} of this origin without gateway metadata" if left else ""}.</p>
 <form method="post" action="/devices/gateways/revoke" class="actions">{self._csrf(session)}
 {hidden("origin", gw.origin)}{hidden("fingerprint", gw.fingerprint())}{hidden("confirm", "yes")}
 <a class="btn btn-secondary" href="/devices/endpoints#{self._gateway_anchor(gw.origin)}">Cancel</a>
@@ -1079,28 +1125,40 @@ reconnecting needs your approval on the consent page again.</p>
         origin = str(form.get("origin", ""))
         gw = self._federation().gateway(origin)
         if gw is None or not gw.members:
-            return self._endpoints_page(request, session, error="That gateway has no verified registrations.", status=404)
+            return self._endpoints_page(request, session, error="No registration at that origin has matching gateway metadata.", status=404)
         active = gw.active_grants()
         if not active:
             return self._endpoints_page(request, session, notice=f"{gw.host} has no active access to revoke.")
         if form.get("confirm") != "yes":
             return self._gateway_confirm(request, session, gw, changed=False)
-        if not secrets.compare_digest(str(form.get("fingerprint", "")), gw.fingerprint()):
-            return self._gateway_confirm(request, session, gw, changed=True)
-        revoked = []
-        for member, grant in active:
-            try:
-                self.store.revoke_grant(grant.grant_id, by="owner")
-            except OAuthStateError:
-                continue
-            revoked.append(grant.grant_id)
+        confirmed = str(form.get("fingerprint", ""))
+        hosts = self.allowed_redirect_hosts
+
+        def exactly_what_was_confirmed(clients: list[dict[str, Any]]) -> list[str] | None:
+            # Runs inside the store's lock: the set is checked and revoked in one transaction.
+            now = gateways.federate(clients, hosts).gateway(origin)
+            if now is None or not secrets.compare_digest(confirmed, now.fingerprint()):
+                return None
+            return [g.grant_id for _, g in now.active_grants()]
+
+        try:
+            revoked = self.store.revoke_selected(exactly_what_was_confirmed, by="owner")
+        except OAuthStateError:
+            current = self._federation().gateway(origin)
+            if current is None or not current.active_grants():
+                return self._endpoints_page(
+                    request, session, error=f"{gw.host}'s access changed since you opened the page. Nothing was revoked.",
+                    status=409,
+                )
+            return self._gateway_confirm(request, session, current, changed=True)
+        for grant_id, client_id in revoked:
             self._log(
-                "oauth_grant_revoked", client=member.client_id, grant=grant.grant_id, by="owner_dashboard",
+                "oauth_grant_revoked", client=client_id, grant=grant_id, by="owner_dashboard",
                 via="gateway", gateway=gw.origin,
             )
         self._log(
-            "oauth_gateway_revoked", gateway=gw.origin, by="owner_dashboard", grants=revoked,
-            clients=sorted({m.client_id for m, g in active if g.grant_id in revoked}),
+            "oauth_gateway_revoked", gateway=gw.origin, by="owner_dashboard", grants=[g for g, _ in revoked],
+            clients=sorted({c for _, c in revoked}),
         )
         return self._endpoints_page(
             request, session,
@@ -1113,7 +1171,7 @@ reconnecting needs your approval on the consent page again.</p>
             return self._signed_out()
         origin = str(form.get("origin", ""))
         gw = self._federation().gateway(origin)
-        # Only an origin that is a verified group right now, whose host is allowed: never an address from the form.
+        # Only the origin of a group with matching metadata right now, on an allowed host: never an address from the form.
         if gw is None or not gw.members:
             return self._endpoints_page(request, session, error="Only a connected gateway's origin can be checked.", status=404)
         started = self.gateway_checks.start(gw.origin, self.allowed_redirect_hosts)
