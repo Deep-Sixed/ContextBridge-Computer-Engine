@@ -362,8 +362,8 @@ class OAuthStore:
         Candidates go in this order, oldest registration first within each: (1) clients the owner never
         approved; (2) approved clients whose newest ended grant was superseded (re-authorized or replaced)
         and that hold no usable grant; (3) any other approved client with no usable grant and no pending
-        code. A client with a usable grant or an unexpired code, or an approved client in ``protect``, is
-        never evicted. Runs
+        code. A client with a usable grant, an unexpired code, or in ``protect`` (a consent request in
+        progress) is never evicted. Runs
         under the store lock, so a concurrent approval, refresh or revocation is seen as it is now.
         """
         clients = state["clients"]
@@ -374,12 +374,8 @@ class OAuthStore:
         order = {"never_approved": 0, "superseded": 1, "all_grants_ended": 2}
         candidates = []
         for cid, client in clients.items():
-            # ``protect`` guards approved clients. Never-approved ones keep their old handling: evictable even
-            # with a consent page open (an approval puts the client back), so a flood of open consent pages
-            # cannot block every registration.
-            reason = cls._eviction_reason(state, client, now)
-            if reason is not None and reason != "never_approved" and cid in protected:
-                reason = None
+            # A client with an authorization in progress keeps its slot, approved or not (owner decision).
+            reason = None if cid in protected else cls._eviction_reason(state, client, now)
             if reason is not None:
                 candidates.append((order[reason], client.get("registered_at", 0), cid, reason))
         if not candidates:

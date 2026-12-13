@@ -10,6 +10,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
 import threading
 import time
 import types
@@ -174,17 +179,18 @@ def test_an_approved_client_with_a_consent_page_open_is_not_evicted(store, tmp_p
     assert "reconnecting" not in ids(store)
 
 
-def test_a_never_approved_client_keeps_its_old_handling_and_comes_back_on_approval(store, tmp_path):
+def test_a_never_approved_client_with_a_consent_request_in_progress_is_not_evicted(store, tmp_path):
     register(store, "first-time")
-    fill(store, MAX_CLIENTS - 1, active)
+    register(store, "drive-by")
+    fill(store, MAX_CLIENTS - 2, active)
     provider, _ = provider_for(store, tmp_path)
     provider._pending["req"] = types.SimpleNamespace(client_id="first-time", expires_at=time.time() + 600)
     asyncio.run(provider.register_client(client_info("newcomer")))
-    assert "first-time" not in ids(store)  # as before 7b: evictable even with a consent page open ...
-    store.revoke_grant(next(g for g, v in store.state["grants"].items() if v["client_id"] == "fill-00"))  # frees a slot
-    store.save_code("c", {"client_id": "first-time", "expires_at": time.time() + 60},
-                    client={"client_id": "first-time", "redirect_uris": ["https://chatgpt.com/cb"]})
-    assert store.get_client("first-time")["authorized"]  # ... and the owner's approval puts it back
+    assert "first-time" in ids(store) and "drive-by" not in ids(store)  # only the one with nothing pending goes
+    approve(store, direct(client_id="newcomer"))
+    with pytest.raises(Exception, match="too many registered clients"):
+        asyncio.run(provider.register_client(client_info("another")))  # nothing else is evictable
+    assert "first-time" in ids(store)
 
 
 # ------------------------------------------------------------------ audit and history
@@ -229,7 +235,7 @@ def test_evictions_are_audited_and_recorded_without_secrets(policy, tmp_path, st
     for secret in ("s3cret", old_access, old_refresh, token_hash(old_access), token_hash(old_refresh)):
         assert secret not in raw
     assert "Removed registrations (1)" in page.text and "OmniLink ACP delegation via https://acp.omnilinkacp.com" in page.text
-    assert token.status_code in (400, 401) and token.json()["error"] in ("invalid_client", "invalid_grant")
+    assert token.status_code == 401 and token.json()["error"] == "invalid_client"  # fails closed
     assert store.find_access(old_access) is None and store.find_refresh(old_refresh) is None
 
 
@@ -238,6 +244,33 @@ def test_never_approved_evictions_are_not_kept_as_records(store):
     fill(store, MAX_CLIENTS - 1, active)
     assert register(store, "newcomer")[0]["reason"] == "never_approved"
     assert store.evicted_clients() == []
+
+
+def test_re_registering_an_evicted_client_id_revives_nothing(store):
+    """Client ids are issued by the server, but even a store-level re-registration under the old id gets no access."""
+    gid, access, refresh = approve(store, hosted("chatgpt", client_id="gone"))
+    store.revoke_grant(gid, by="client")
+    fill(store, MAX_CLIENTS - 1, active)
+    assert register(store, "newcomer")[0]["client_id"] == "gone"
+    approve(store, direct(client_id="newcomer"))
+    store.revoke_grant(next(g for g, v in store.state["grants"].items() if v["client_id"] == "fill-00"))
+    register(store, "gone")
+    again = store.get_client("gone")
+    assert again["authorized"] is False and "ended_grants" not in again  # a new, unapproved registration
+    assert store.find_access(access) is None and store.find_refresh(refresh) is None
+    assert gid not in store.state["grants"]
+    with pytest.raises(OAuthStateError):
+        store.rotate(gid, refresh, scopes=[SCOPE_READ], access_seconds=60, refresh_seconds=600)
+
+
+def test_an_eviction_and_a_refresh_of_the_same_client_cannot_both_succeed(store):
+    """Under the lock: either the refresh runs first (the client has a usable grant and is kept) or it fails."""
+    gid, _, refresh = approve(store, direct(client_id="racer"))
+    fill(store, MAX_CLIENTS - 1, active)
+    store.revoke_grant(gid)  # its last grant ends ...
+    assert register(store, "newcomer")[0]["client_id"] == "racer"  # ... so it may be evicted
+    with pytest.raises(OAuthStateError, match="revoked"):
+        store.rotate(gid, refresh, scopes=[SCOPE_READ], access_seconds=60, refresh_seconds=600)  # fails closed
 
 
 # ------------------------------------------------------------------ re-links
@@ -276,6 +309,7 @@ def test_legacy_and_direct_clients_follow_the_same_rule(store):
 # ------------------------------------------------------------------ concurrency
 
 
+@pytest.mark.skipif(fcntl is None, reason="the state file lock is fcntl; the gateway runs on Linux")
 def test_concurrent_registrations_never_evict_a_client_with_access(store):
     fill(store, MAX_CLIENTS - 10, ended)
     keep = [active(store, f"keep-{i}") for i in range(10)]

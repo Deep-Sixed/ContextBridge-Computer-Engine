@@ -201,7 +201,8 @@ Protections (`gateways.fetch_discovery`):
    on request.
 4. *Decided 2026-12-12:* registrations with no remaining access are evicted when the table is full (see
    "Client capacity" above). Still open within it: whether grants that merely expired should count as ended
-   (they do now).
+   (they do now), and the trade-off of protecting never-approved clients with a consent request in progress
+   (open consent requests can hold slots; see above).
 5. Whether legacy matching should be pinned to a configured gateway origin (for example a new
    `remote.gateway_origins` setting), so that a legacy-shaped registration on another host stays with direct
    connections. Not done, to keep 7b free of new configuration.
@@ -226,10 +227,17 @@ registration first within each step:
 3. any other approved client with no usable grant: all its grants revoked or expired, or none recorded
    (clients that ended before 7b).
 
-Never evicted: a client with a usable grant (not revoked, refresh token not expired), a client with an
-unexpired authorization code (mid code exchange), and an approved client that has a consent page open in the
-gateway (the provider passes those as `protect`). If nothing qualifies, registration is refused as before. The cap
-is unchanged.
+Never evicted:
+- a client with a usable grant (not revoked, refresh token not expired);
+- a client with an authorization code issued but not yet exchanged;
+- a client with a consent request in progress (an unexpired request awaiting the owner), **approved or not**.
+  The provider passes these as `protect`.
+
+If nothing qualifies, registration is refused as before. The cap is unchanged.
+
+**Ordering, not privilege.** Steps 2 and 3 apply the same eligibility rule; preferring superseded clients only
+decides which of several eligible clients goes first. A client whose access was replaced is the most clearly
+obsolete. The order is kept because it is deterministic and does not depend on what a client claims to be.
 
 - **Facts only.** Eligibility comes from the stored grants and codes alone. Names, claimed metadata
   (`software_id`, `client_uri`, ...) and 7b's gateway grouping play no part, so direct, gateway, legacy and
@@ -239,14 +247,23 @@ is unchanged.
   concurrent approval, code exchange, refresh or revocation is seen as it is at that moment. Approval (`save_code`)
   marks the client approved and stores its code in one locked step, after which the code protects it. An approval
   whose client was evicted meanwhile puts it back (`client=` snapshot), as it already did for never-approved clients.
-- **Never-approved clients keep their old handling**: evictable even with a consent page open, because the
-  approval puts them back. That way a flood of open consent pages cannot block every registration.
+- **A consent request in progress protects even a never-approved client** (owner requirement). Before, such a
+  client could be evicted and the owner's approval put it back; that reinstatement remains as a fallback.
+  *Trade-off for the owner:* `/authorize` needs no credentials, so someone could register up to 50 clients and keep
+  a consent request open on each (requests last 10 minutes; at most 3 per client and 100 in all). While they keep
+  that up, new registrations are refused until a request expires or the owner revokes something. Before, the
+  oldest never-approved client simply made room. A possible mitigation is to protect never-approved clients only
+  while a consent page has actually been opened, or only the most recent few.
 - **Expired grants count as ended.** A grant whose refresh token has expired carries no authority, and
   without this, a client whose last grant simply lapsed would hold its slot forever. This goes slightly beyond
   "revoked or superseded"; the owner may narrow it.
-- **Old tokens never regain authority.** An evicted client holds only revoked or expired grants, which are
-  dropped from the grants table. A client that returns with its old client id gets `invalid_client` and has to
-  register again (and be approved again). OmniLink already treats `invalid_client` as "revoked upstream", so
+- **Old tokens never regain authority.** An evicted client holds only revoked or expired grants, and the
+  store drops those from the grants table before it evicts anything (the prune runs first under the same lock).
+  A refresh or token exchange that names an evicted client fails closed with `invalid_client`. A refresh that
+  raced with the eviction finds its grant already revoked and fails (`invalid_grant`). Client ids are issued by
+  the server, so a client cannot choose to re-register under an old one. Even a store-level re-registration under
+  the same id is a new, unapproved client with no grants, ended-grant records or tokens. A client that returns with
+  its old client id has to register again and be approved again. OmniLink already treats `invalid_client` as "revoked upstream", so
   OmniLink is unaffected.
 - **Audit.** Each eviction is logged as `oauth_client_evicted` (client id, name, reason
   `never_approved` / `superseded` / `all_grants_ended`, the client it made room for, and its ended grant ids).
