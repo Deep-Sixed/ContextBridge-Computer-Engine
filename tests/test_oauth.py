@@ -537,7 +537,8 @@ def test_consent_flow_issues_tokens_limited_to_approved_scopes_and_devices(remot
 
 def test_registration_flood_during_consent_does_not_undo_the_owners_approval(remote):
     # While the owner is on the consent page, strangers can register enough clients to push the
-    # waiting one out of the full table. The owner's approval must still produce a working client.
+    # waiting one out of the full table: an open consent request needs no credentials, so it does not
+    # protect a never-approved client (review finding CB-01). The owner's approval puts it back.
     async def scenario():
         async with await remote.client() as http:
             client_id = (await register(http)).json()["client_id"]

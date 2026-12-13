@@ -31,6 +31,7 @@ from ..computer.server import (
 from ..remote.registry import DeviceRegistry
 from .activation import ActivationBroker
 from .dashboard import OwnerDashboard
+from .gateways import DiscoveryChecker
 from .explorer import DeviceFiles
 from .provider import (
     SCOPE_DESCRIPTIONS,
@@ -154,6 +155,7 @@ def create_remote_server(
     name: str = "ContextBridge Computer",
     registry: DeviceRegistry | None = None,
     agents_url: str | None = None,
+    gateway_checker: DiscoveryChecker | None = None,
 ) -> FastMCP:
     provider = ContextBridgeOAuthProvider(
         settings,
@@ -199,6 +201,8 @@ def create_remote_server(
             files=DeviceFiles(
                 router, audit, allow_scopes=settings.allow_scopes, device_allowed=settings.device_allowed,
             ),
+            allowed_redirect_hosts=settings.allowed_redirect_hosts,
+            gateway_checker=gateway_checker,
         )
         provider.extra_routes.extend(dashboard.routes())
     server.auth = provider

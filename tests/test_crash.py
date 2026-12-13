@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import types
 from pathlib import Path
 from typing import Any
 
@@ -306,6 +307,16 @@ def test_linux_reliability(journal, tmp_path, monkeypatch):
     (edac / "mc0" / "ce_count").write_text("3\n")
     (edac / "mc0" / "ue_count").write_text("0\n")
     monkeypatch.setattr(crash, "LINUX_EDAC", edac)
+    # The journal fixture's boots are dated December 2025: look back from just after them, not from today,
+    # or the year-long window stops reaching them as the calendar moves on.
+    real = crash.dt
+
+    class Frozen(real.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return real.datetime(2025, 12, 14, tzinfo=tz or real.UTC)
+
+    monkeypatch.setattr(crash, "dt", types.SimpleNamespace(**{**vars(real), "datetime": Frozen}))
     result = crash.get_system_reliability(policy(), days=365)
     assert result["failed_units_previous_boot"] == ["backup.service"]
     assert result["edac"] == [{"controller": "mc0", "corrected": 3, "uncorrected": 0}]
