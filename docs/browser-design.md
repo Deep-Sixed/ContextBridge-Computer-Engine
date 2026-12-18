@@ -1,6 +1,6 @@
 # Browser interaction (design)
 
-Status: **design for review, revision 2.** Documentation only. Revision 1 was reviewed on PR #151; the architectural direction was accepted and ten revisions were requested (B0-01 to B0-10). This revision addresses them, records decisions on revision 1's nine open questions, and narrows several claims revision 1 made too broadly.
+Status: **design for review, revision 2.1.** Documentation only. Revision 1 was reviewed on PR #151; the architectural direction was accepted and ten revisions were requested (B0-01 to B0-10). Revision 2 addressed them, recorded decisions on revision 1's nine open questions, and narrowed several claims revision 1 made too broadly. Revision 2.1 applies the review of revision 2: taint reset is owner-only, `handoff_sites` no longer allow observation before handoff, and open questions O1 to O5 are decided.
 
 This document authorizes nothing: no implementation, no B1 qualification, no Playwright on any device, no change to configuration or grants. Each phase below needs its own explicit authorization and a recorded qualification result.
 
@@ -241,7 +241,7 @@ Rules:
 
 - **Launch flags are not enforcement.** Proxy flags, disabling QUIC and similar settings route a well-behaved browser through N1. They do not stop a compromised renderer or a browser feature that ignores the proxy from connecting directly. Without N2, the network policy is a configuration, not a boundary.
 - **[Decided] No security claim without N2.** An instance without a qualified N2 mechanism runs in **qualification mode** only: allowed on disposable test environments with synthetic data, refused (fail closed) where the device policy says `environment: production`.
-- **Path-based rules are N3, not N1.** Revision 1's `submissions_need_approval` with URL paths cannot be enforced by an HTTPS forward proxy and is withdrawn from N1. A TLS-intercepting proxy (local CA trusted only by the instance's profile) would see paths and methods [Proposed, Open question O3], but still cannot tell agent-initiated from page-initiated requests (see below).
+- **Path-based rules are N3, not N1.** Revision 1's `submissions_need_approval` with URL paths cannot be enforced by an HTTPS forward proxy and is withdrawn from N1. A TLS-intercepting proxy would see paths and methods, but still could not tell agent-initiated from page-initiated requests (see below), and would see every request body, including credentials typed during handoff. It is **not authorized** in this architecture [Decided, O3].
 
 Destination rules [Proposed], enforced at N1 and backstopped by N2:
 
@@ -267,15 +267,15 @@ Destination rules [Proposed], enforced at N1 and backstopped by N2:
 |---|---|---|
 | Tool-call gating (the governance layer refuses or approves an action tool before it runs) | The agent's own action does not start without approval | Yes |
 | N1 destination policy | No connection to a host outside `allowed_sites` (with N2: as a boundary) | Yes, by launch configuration [Unverified flags] |
-| N3 per-request interception (method, URL, frame) | Requests the browser routes through interception can be held or refused | **No** as far as known [Unverified]; needs additional integration (a Playwright MCP extension or fork, a browser extension, or a TLS-intercepting proxy for HTTPS) |
+| N3 per-request interception (method, URL, frame) | Requests the browser routes through interception can be held or refused | **No** as far as known [Unverified]; needs additional integration (a Playwright MCP extension or fork, or a browser extension; TLS interception is not authorized, O3) |
 | Distinguishing agent-initiated from page-initiated requests | **Not achievable in general.** Timing heuristics are not a guarantee | No |
 
 **Design consequence [Proposed]:**
 
 1. Sites are classified by the owner:
    - `allowed_sites`: the agent may act; the owner accepts that actions there may have consequences, as they would for a person using the site.
-   - `observe_only_sites`: navigation and observation only; every action tool refused at the tool-call boundary. N3, if present later, additionally blocks non-`GET`/`HEAD` requests and WebSocket upgrades, as a mitigation, not a guarantee.
-   - `handoff_sites`: the client may navigate and observe; acting requires [handoff](#human-handoff) to the person.
+   - `observe_only_sites`: navigation and observation only; every action tool refused at the tool-call boundary (fail closed) [Decided, O5]. **Limitation:** without N3, requests the page generates by itself are not blocked, and the dashboard says so for any policy that lists such sites. N3, if added later, additionally blocks non-`GET`/`HEAD` requests and WebSocket upgrades, as a mitigation, not a guarantee.
+   - `handoff_sites`: sensitive or authentication-related sites (accounts, banking, email, payments). The client may ask to navigate to one, but gets **no observation and no action** there: as soon as N1 records a connection from the instance to a `handoff_sites` host, whichever tab made it, the instance moves to `handoff_pending` and the navigation result carries no page content. Access to protected content happens only in [handoff](#human-handoff), by the person. Every `handoff_sites` host is also treated as a `sensitive_sites` host, so the instance is tainted (see [Sensitive content](#sensitive-content)).
 2. **Where an approval boundary cannot be established, the operation is unavailable or requires handoff** (invariant 7). There is no "approve this submission" for page-generated requests.
 3. Purchases, payments, account changes, messages sent on the owner's behalf and similar actions belong on `handoff_sites`. The documentation must say that `allowed_sites` means "the agent may cause consequences here".
 
@@ -285,7 +285,7 @@ Destination rules [Proposed], enforced at N1 and backstopped by N2:
 
 **Attribution.** N1 is per instance: it knows that the instance contacted a host, not which tab or frame did. Page titles, URLs in page content or in Playwright MCP's text output are controlled by the page and never used for policy (website content is untrusted data, never authorization or instructions).
 
-**Conservative rule [Proposed]: instance taint.** Once N1 records any connection from an instance to a `sensitive_sites` host, the instance is **tainted**: every observation result is withheld until the owner or the client resets it (all pages closed and the ephemeral profile recreated). Frame-level attribution would allow finer rules but needs N3 integration [Unverified]; until then the rule is per instance.
+**Conservative rule [Proposed]: instance taint.** Once N1 records any connection from an instance to a `sensitive_sites` host, the instance is **tainted**: every observation result is withheld until the **owner** resets it on the authenticated dashboard (all pages closed and the ephemeral profile recreated) [Decided, O2]. The client cannot reset, clear or work around the taint: closing tabs, navigating away or calling any tool leaves it in place. The client may only ask the owner, by a `browser_request_reset` call that raises a dashboard notice. The taint is recorded against `(principal, grant)` by the governance layer, not held in the browser, so a crash, idle stop or restart of the instance does not clear it. Frame-level attribution would allow finer rules but needs N3 integration [Unverified]; until then the rule is per instance.
 
 **Every result channel:**
 
@@ -317,7 +317,7 @@ Content returned to the client is marked as untrusted website content in the too
 | `operation` | Kind (`download`, `upload`, `script`) |
 | `operation_digest` | Exactly what: for a download, file name, size and SHA-256 of the quarantined file; for an upload, the same for the file and the target host; for a script, SHA-256 of the script text and the target host |
 | `policy_revision` | The device's browser policy hash when requested |
-| `expires_at` | Default 120 s [Proposed] |
+| `expires_at` | 120 s [Decided, O4]; a later per-device setting may change it, never above 600 s |
 
 **Rules:**
 
@@ -341,9 +341,10 @@ active ──request_handoff──► handoff_pending ──owner accepts──�
 | Transition | Effect |
 |---|---|
 | `active → handoff_pending` | Client calls `browser_request_handoff` with a short reason (needs `browser:act`). Requires a headed instance in an interactive session; otherwise refused. Any running call is cancelled. Pending approvals are void. |
+| `active → handoff_pending` (automatic) | N1 records a connection to a `handoff_sites` host. Same effects as above; the client receives no page content. On a headless instance, or with no interactive session, handoff is impossible: the connection is refused at N1 instead, and the instance is tainted. |
 | `→ handed_off` | Owner accepts on the dashboard, or the person at the computer starts using the window (local input is detected and taken as acceptance). From here every client call to the instance is refused with `handed_off`, not queued. The client holds no authority to act. |
-| During `handed_off` | The person acts; N1 and N2 still apply (the person is inside a governed instance, not their own browser). Observation by the client is also refused, so the person's sign-in is not watched. |
-| `handed_off → active` | Only the owner, authenticated on the dashboard. A control on the browser window alone is not enough, because the window is not an authenticated channel. All element references, snapshots and pending approvals from before the handoff are invalid. |
+| During `handed_off` | The person acts; N1 and N2 still apply (the person is inside a governed instance, not their own browser). Observation by the client is also refused, so the person's sign-in and account content are not watched. |
+| `handed_off → active` | Only the owner, authenticated on the dashboard. A control on the browser window alone is not enough, because the window is not an authenticated channel. All element references, snapshots and pending approvals from before the handoff are invalid. The instance stays tainted after resumption whenever it has touched a `sensitive_sites` or `handoff_sites` host, so the client still cannot observe; the owner may instead choose **resume and reset**, which closes every page and recreates the ephemeral profile before the client continues (signed-in state is then gone, by design). The client never regains observation of protected content without that owner decision. |
 | Timeout | After `handoff_seconds` (provisional 1800) the instance stops and its ephemeral state is deleted. |
 | Revocation during handoff | As any revocation: instance stopped and deleted. |
 
@@ -393,7 +394,7 @@ Phase 2's design should be updated to point here once B0 is approved.
 | Backend | Adds | Dependency | Used when |
 |---|---|---|---|
 | `process` | State and process isolation | None | Default |
-| `process` + dedicated OS account | Filesystem separation; N2 by OS firewall rules for that account | Owner runs a one-time setup that creates the account and rules (an OS feature, not an external runtime) | B3-E on hosts without containers |
+| `process` + dedicated OS account | Filesystem separation; N2 by OS firewall rules for that account | Owner runs a one-time, reviewed setup script that creates the account and rules (an OS feature, not an external runtime); the agent never holds administrator rights and never runs it [Decided, O1] | B3-E on hosts without containers |
 | `container` | Security isolation to the runtime's strength; N2 by container network with only N1 reachable | A container runtime, only on hosts that configure it | B3-E, B6 |
 | `external` | Delegates instance start/stop/delete and an MCP endpoint to an outside service (for example RunnerPool) | That service, only when configured | B6 |
 
@@ -499,6 +500,8 @@ Each list: required positive criteria, then negative tests (each must fail close
 6. Negative: action tools on `observe_only_sites` and `handoff_sites` are refused.
 7. Negative: a tool not in the built-in map is not offered.
 8. Negative: with `environment: production` and no B3-E mechanism, the governed server refuses to start.
+9. Negative: a navigation to a `handoff_sites` host returns no page content and moves the instance to `handoff_pending`; so does a redirect, pop-up or subresource connection to one from a page on an allowed site.
+10. Negative: with N3 absent, `observe_only_sites` behave fail closed: every action tool there is refused, and the documented limitation (page-generated requests are not blocked) is shown on the dashboard for that policy.
 
 **B3-E: egress enforcement (per mechanism claimed)**
 
@@ -508,7 +511,7 @@ Each list: required positive criteria, then negative tests (each must fail close
 
 **B4: sensitive content and cross-capability**
 
-1. After any connection to a sensitive host, every observation channel in the table returns the placeholder or withholds; reset clears the taint.
+1. After any connection to a `sensitive_sites` or `handoff_sites` host, every observation channel in the table returns the placeholder or withholds; an owner reset on the authenticated dashboard clears the taint.
 2. Negative: a page that forges its title or prints a non-sensitive URL does not avoid taint.
 3. Negative: an untainted page embedding a sensitive frame taints the instance.
 4. Negative: server errors are never returned with raw page text.
@@ -517,6 +520,8 @@ Each list: required positive criteria, then negative tests (each must fail close
 7. Negative: file tools cannot read any instance namespace.
 8. Negative: an everyday browser at application level is refused unless `allow_browser_applications: true`.
 9. The dashboard shows the `computer:execute` trust warning when the condition holds.
+10. Negative: the client cannot clear a taint: closing all tabs, navigating to an allowed site, letting the instance stop on idle timeout, or calling `browser_request_reset` leaves observation withheld until the owner resets.
+11. Negative: a taint survives a crash, a deliberate crash induced by a page, an idle stop and an agent restart: it is recorded against `(principal, grant)`, not held in the browser, so only the owner's reset clears it.
 
 **B5: approvals, quarantine, handoff**
 
@@ -529,6 +534,8 @@ Each list: required positive criteria, then negative tests (each must fail close
 7. Negative: the client cannot resume; resuming needs the authenticated dashboard; element references from before handoff are refused afterwards.
 8. Negative: local input while `active` moves the instance to `handed_off`.
 9. Negative: typing into a password field is refused.
+10. Negative: after the owner resumes a handoff on a `handoff_sites` host without reset, every client observation call is still withheld; after **resume and reset**, no page or signed-in state from the handoff remains.
+11. Negative: an approval request older than 120 s is refused; a configured expiry above 600 s is a policy error.
 
 **B6: backends**
 
@@ -561,6 +568,22 @@ The review's decisions on revision 1's nine open questions:
 | 8 | Defaults | 4 instances, 900 s idle, 1800 s handoff, provisionally; benchmarked in B1 before final | [Configuration](#configuration-proposed), B1 item 7 |
 | 9 | B1 environment | Disposable non-production Linux, synthetic accounts and data | [B1](#b1-federated-playwright-qualification) |
 
+Decisions on revision 2's open questions (review of revision 2):
+
+| # | Question | Decision | Where applied |
+|---|---|---|---|
+| O1 | Privileged setup for the dedicated-OS-account egress mechanism | Permitted only as an explicitly owner-run, reviewed setup script. The agent is never granted administrator rights (phase 1 principle 7) and never runs the script itself | [Optional execution backends](#optional-execution-backends), B3-E |
+| O2 | Who may reset a tainted instance | Owner only, on the authenticated dashboard | [Sensitive content](#sensitive-content), [Human handoff](#human-handoff), B4 tests 1, 10, 11 |
+| O3 | TLS interception as a future N3 mechanism | Not authorized in this architecture. Any future proposal needs its own design and approval | [Network policy](#network-policy) |
+| O4 | Approval expiry | 120 s default; may become configurable per device later, bounded at 600 s | [Approvals](#approvals), B5 test 11 |
+| O5 | `observe_only_sites` | Retained, with a fail-closed tool policy (every action tool refused) and the limitation documented: without N3, page-generated requests there are not blocked | [Consequential actions](#consequential-actions-and-submissions), B3 test 10 |
+
+Correction from the review of revision 2:
+
+| Issue | Change |
+|---|---|
+| `handoff_sites` allowed observation before handoff, which could expose account details | No observation or action on `handoff_sites`; a connection to one moves the instance to `handoff_pending` and taints it; after resumption observation stays withheld unless the owner chooses resume and reset (B3 test 9, B5 test 10) |
+
 ## Review-resolution matrix
 
 | Item | Request | Resolution | Section |
@@ -581,11 +604,7 @@ The review's decisions on revision 1's nine open questions:
 
 **Open questions**
 
-- **O1.** The dedicated-OS-account mechanism for B3-E needs a one-time privileged setup by the owner (creating an account and firewall rules). Is an owner-run setup script acceptable, given the agent itself never holds administrator rights (phase 1 principle 7)?
-- **O2.** Should B4's instance taint be resettable by the client, or only by the owner?
-- **O3.** Is a TLS-intercepting proxy (local CA trusted only inside the instance's profile) acceptable as a future N3 mechanism, given it would see all request bodies including credentials typed during handoff?
-- **O4.** Approval expiry: is 120 s right, and should the owner be able to set it per device?
-- **O5.** Should `observe_only_sites` exist from B3, or should every non-`allowed_sites` host simply be unreachable until N3 exists?
+Revision 2's questions O1 to O5 are decided (see [Decision record](#decision-record)). No architectural question remains open for B0. Questions that B1 must answer are the [Unverified] items listed in its plan.
 
 **Known limitations (stated, not solved)**
 
@@ -597,7 +616,7 @@ The review's decisions on revision 1's nine open questions:
 
 **Blockers**
 
-- B1 is not authorized until B0 revision 2 is approved.
+- B1 is not authorized until B0 (revision 2.1) is approved.
 - B5 depends on phase 2 milestone 2.5 (approval prompts), which is designed but not implemented.
 - B7 and any production enablement depend on B3-E passing on each target device.
 
