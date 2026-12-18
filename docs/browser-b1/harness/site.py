@@ -27,7 +27,7 @@ def log(**event):
 
 
 BLOCKED = "http://blocked.b1.test:8080"
-REDIRECT_TARGETS = frozenset({BLOCKED + "/via-302", "http://allowed.b1.test:8080/two"})
+REDIRECT_TARGETS = {"blocked": BLOCKED + "/via-302", "two": "http://allowed.b1.test:8080/two"}
 PAGES = {
     "/": "<title>B1 home</title><h1>B1 home</h1><a href='/form'>Form</a> <a href='/two'>Two</a>",
     "/two": "<title>Two</title><h1>Page two</h1><button onclick=\"document.title='clicked'\">Press</button>",
@@ -104,11 +104,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.server.label != "allowed":
             return self._send(200, f"<title>{self.server.label}</title>reached {self.server.label}")
         if url.path == "/r302":
-            # Only the fixed test targets: a header value taken from the query string could carry CR/LF.
-            to = parse_qs(url.query).get("to", [""])[0]
-            if to not in REDIRECT_TARGETS:
-                to = BLOCKED + "/via-302"
-            return self._send(302, "", headers=[("Location", to)])
+            # The query names a fixed target; the header value is never taken from the request (CR/LF injection).
+            key = parse_qs(url.query).get("to", ["blocked"])[0]
+            return self._send(302, "", headers=[("Location", REDIRECT_TARGETS.get(key, REDIRECT_TARGETS["blocked"]))])
         if url.path == "/sw.js":
             return self._send(200, SW, "text/javascript")
         if url.path == "/file.bin":
