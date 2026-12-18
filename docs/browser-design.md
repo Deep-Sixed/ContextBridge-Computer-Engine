@@ -1,439 +1,612 @@
 # Browser interaction (design)
 
-Status: **design for review, revision 1.** Documentation only. This document proposes how ContextBridge should govern browser automation. It does not authorize implementation, permission changes, enabling Playwright on any device, changes to existing grants, or starting any phase below. Each phase needs its own approval, as in phases 1 and 2.
+Status: **design for review, revision 2.** Documentation only. Revision 1 was reviewed on PR #151; the architectural direction was accepted and ten revisions were requested (B0-01 to B0-10). This revision addresses them, records decisions on revision 1's nine open questions, and narrows several claims revision 1 made too broadly.
 
-Throughout, statements are marked:
+This document authorizes nothing: no implementation, no B1 qualification, no Playwright on any device, no change to configuration or grants. Each phase below needs its own explicit authorization and a recorded qualification result.
 
-- **[Verified]**: what the repository does today, with the file and symbol it comes from (as of `f35cf35`).
+Every statement is marked:
+
+- **[Verified]**: what the repository does today, with its file and symbol (as of `f35cf35`).
 - **[Proposed]**: new design in this document.
-- **[Open]**: a decision this document leaves to review (collected in [Open questions](#open-questions)).
-- **[Unverified]**: a statement about Playwright or Playwright MCP that has not been checked against a pinned release. Phase B1 checks each one.
+- **[Decided]**: a proposal the review settled (see [Decision record](#decision-record)).
+- **[Open]**: still to be decided (see [Remaining open questions](#remaining-open-questions-limitations-and-blockers)).
+- **[Unverified]**: a statement about Playwright, Playwright MCP or a browser that has not been checked against a pinned release. B1 checks each one. Nothing marked [Unverified] is a guarantee.
 
-## Goal
+## Contents
 
-Let an AI client use a web browser on a device (open pages, read them, fill in forms, click) when the device's owner allows it, so that:
+1. [Goal and two layers](#goal-and-two-layers)
+2. [Architectural invariants](#architectural-invariants)
+3. [What exists today](#what-exists-today)
+4. [Gaps](#gaps)
+5. [Isolation guarantees](#isolation-guarantees) (B0-01)
+6. [Layer 1: principal-isolated federation](#layer-1-principal-isolated-federation) (B0-04, B0-05)
+7. [Layer 2: browser governance](#layer-2-browser-governance)
+   - [Scopes](#scopes)
+   - [Network policy](#network-policy) (B0-02)
+   - [Consequential actions and submissions](#consequential-actions-and-submissions) (B0-03)
+   - [Sensitive content](#sensitive-content) (B0-08)
+   - [Approvals](#approvals) (B0-07)
+   - [Human handoff](#human-handoff) (B0-10)
+   - [Profiles and session lifecycle](#profiles-and-session-lifecycle) (B0-09)
+8. [Cross-capability isolation and phase 2 question 6](#cross-capability-isolation-and-phase-2-question-6) (B0-06)
+9. [Optional execution backends](#optional-execution-backends)
+10. [Threat model and control matrix](#threat-model-and-control-matrix)
+11. [Phases, dependencies and qualification gates](#phases-dependencies-and-qualification-gates)
+12. [Decision record](#decision-record)
+13. [Review-resolution matrix](#review-resolution-matrix)
+14. [Remaining open questions, limitations and blockers](#remaining-open-questions-limitations-and-blockers)
+15. [Out of scope](#out-of-scope)
 
-- each client works in its own browser state, never in another client's tabs, cookies or sign-ins;
-- what a client can read, where it can go and what it can submit are set by the owner and enforced by ContextBridge, on the gateway and again on the device;
-- consequential steps (downloads, uploads, signed-in sites, sensitive submissions) need the owner's approval;
-- the person at the computer can take over, and the client cannot carry on until the person explicitly hands back.
+## Goal and two layers
 
-## Architectural requirements
+Let an AI client use a web browser on a device when the device's owner allows it, with each client in its own browser state, and with what it can reach, read and do set by the owner and enforced by ContextBridge.
 
-These carry over from the rest of ContextBridge and bind every phase:
+The design has two layers that ship separately:
 
-1. **ContextBridge stays independently deployable.** No phase may require OmniLink ACP, OmniLink Vault, RunnerPool, Podman or Firecracker. Each can be an optional backend or an extra boundary in front, never a dependency. (This matches the invariant in `docs/gateway-federation.md`, "Non-goals and invariants".)
-2. **ContextBridge's own authorization is authoritative at its boundary.** OmniLink can refuse more; it cannot allow what ContextBridge refuses or stand in for ContextBridge's checks.
-3. **Reuse Playwright MCP and the existing federation** wherever they suffice. ContextBridge adds governance and isolation, not a second browser driver, unless a phase shows federation cannot enforce a requirement.
-4. **No autonomous agent reasoning.** ContextBridge executes and governs; the AI client decides what to do. No Browser-Use-style agent loop, no LLM calls from ContextBridge.
-5. **No anti-bot evasion.** No stealth plugins, fingerprint spoofing, CAPTCHA solving or detection bypass. A site that blocks automation is a reason to hand off to the person.
-6. **A browser profile is not a security boundary.** A separate profile separates cookies and storage. It does not separate processes, files, the network or the operating-system account. Every isolation claim below says which of these it covers.
+| Layer | Responsibility | Browser-specific |
+|---|---|---|
+| **1. Principal-isolated MCP federation** | Caller identity on the wire, one server instance per principal, instance lifecycle, state separation, multi-scope authorization of federated tools | No: any stateful MCP server can use it |
+| **2. Browser governance** | Browser scopes, network policy, consequential-action rules, content protection, approvals, handoff | Yes |
 
-## Background: what exists today
+Layer 1 is useful without layer 2. Layer 2 requires layer 1.
+
+## Architectural invariants
+
+These bind every phase. A phase that cannot meet one stops.
+
+1. **ContextBridge stays independently deployable.** OmniLink ACP, OmniLink Vault, RunnerPool, Podman and Firecracker are optional integrations, never dependencies (consistent with `docs/gateway-federation.md`, "Non-goals and invariants").
+2. **ContextBridge authorization is authoritative at its boundary.** OmniLink may refuse more. It cannot allow what ContextBridge refuses, or replace a ContextBridge check.
+3. **Reuse MCP federation and Playwright MCP** wherever their capabilities suffice. Where a requirement needs more, this document says so and marks the extra integration.
+4. **No autonomous agent reasoning** inside ContextBridge.
+5. **No anti-bot evasion.**
+6. **No unverified security guarantees.** A guarantee is stated only with the mechanism that enforces it and the phase that qualifies it.
+7. **Fail closed.** When a required governance control is unavailable (not supported by the endpoint, not qualified, not configured), the operation it governs is unavailable.
+
+## What exists today
 
 ### Milestone 8 MCP federation [Verified]
 
-A device's own config can list MCP servers under `mcp_servers`, and the README's example already names Playwright MCP (`README.md`, "MCP servers on a device (federation)"). The code:
-
-| What | Where |
+| Behaviour | Where |
 |---|---|
-| Config parsing: `command`, `args`, one `scope` per server, optional `tools` allowlist, `tool_scopes` per tool, `env`, `cwd`, `timeout_seconds`, `startup_seconds` | `computer/federation.py`: `McpServerConfig`, `load_mcp_servers` |
-| One stdio process and one `ClientSession` per configured server, per device | `federation.py`: `_Server`, `Federation._launch`, `Federation._serve` |
-| Started at agent or gateway start; retried with back-off if it fails; restarted on the next call if it exits | `Federation.start`, `_retry_unstarted`, `_restart` |
-| Tools offered as `<server>_<tool>`; a tool already carrying that prefix keeps its name, so a server named `browser` offers `browser_navigate` | `exposed_name`, `_rebuild` |
-| Built-in tool names can never be taken | `dispatch.py`: `RESERVED_TOOL_NAMES`, `build_federation` |
-| Credential-stripped environment for the server | `build_federation` passes `policy.child_env()` (`policy.py`: `ComputerPolicy.child_env`) |
-| Gateway check: the token's scopes must cover the tool's single configured scope | `remote/hub.py`: `Hub.call` (`needs = (federated.scope,)`), `authz.check_authorization` |
-| Device check: the scope must be within the device's own ceiling and among the scopes the gateway authorized | `remote/agent.py`: `Agent._authorize`; `authz.py`: `host_authorize(..., federated_scope=...)` |
-| Tool list changes pushed to the gateway, then `notifications/tools/list_changed` to clients | `agent.py`: `_federation_changed`; `protocol.py`: `FEATURE_TOOL_UPDATES` |
-| Audit: arguments only as size and hash; `requested`, `started`, `completed` on gateway and device | `audit.py`: `digest_args`, `mark_started`; `dispatch.py`: `Engine._execute_federated` |
-| Results (text, images, structured content) passed through unchanged, up to 12 MB | `Federation._call`, `MAX_RESULT_BYTES` |
-| Tests | `tests/test_federation.py` |
+| `mcp_servers` config: `command`, `args`, one `scope` per server, optional `tools` allowlist, `tool_scopes` per tool, `env`, `cwd`, `timeout_seconds`, `startup_seconds` | `computer/federation.py`: `McpServerConfig`, `load_mcp_servers` |
+| One stdio process and one `ClientSession` per configured server per device | `federation.py`: `_Server`, `Federation._launch`, `Federation._serve` |
+| Start at agent or gateway start; retry with back-off; restart on the next call after an exit | `Federation.start`, `_retry_unstarted`, `_restart` |
+| Exposed names `<server>_<tool>`; a tool already carrying the prefix keeps its name | `exposed_name`, `_rebuild` |
+| Built-in tool names cannot be taken | `computer/dispatch.py`: `RESERVED_TOOL_NAMES`, `build_federation` |
+| Credential-stripped environment | `build_federation` passes `ComputerPolicy.child_env()` (`computer/policy.py`) |
+| A federated tool has exactly one scope | `FederatedTool.scope: str`; `remote/hub.py`: `Hub.call` uses `needs = (federated.scope,)`; `computer/authz.py`: `host_authorize(..., federated_scope=...)` uses `(federated_scope,)` |
+| The agent advertises only tools whose scope its own ceiling allows | `remote/agent.py`: `Agent._federated_wire` |
+| Tool-list changes pushed to gateways that announce `tool_updates` | `Agent._federation_changed`; `remote/protocol.py`: `FEATURE_TOOL_UPDATES` |
+| Audit of arguments as size and hash only | `computer/audit.py`: `digest_args`; `Engine._execute_federated` |
+| Results passed through unchanged up to 12 MB | `Federation._call`, `MAX_RESULT_BYTES` |
+| Tests | `tests/test_federation.py`, `tests/test_scope_enforcement.py` |
 
-### What the device knows about the caller [Verified]
+### Identity, revocation and in-flight calls [Verified]
 
-- The gateway knows the caller: `token_authorizer` in `computer/server.py` returns `token.client_id`, and `CallAudit` records it.
-- **The device does not.** A `call` message carries `request_id`, `tool`, `args` and `scopes` only (`remote/protocol.py` module docstring; `Hub.call`). The docstring of `computer/transfer_owners.py` states it directly: "a device cannot tell callers apart".
-- There is one precedent for passing caller identity: uploads. The gateway derives an opaque key, `transfer_owner_key(listener, client)` (`audit.py`), sends it only for `OWNED_TOOLS`, and only to agents that announce `FEATURE_TRANSFER_OWNER` (`protocol.py`, `Hub.call`). This design reuses that pattern.
-- Callers on the static-token listener all share one `client_id` (`server.py`: `StaticTokenVerifier({token: {"client_id": CLIENT_ID, ...}})`), so they are one principal. OAuth clients each have their own. OmniLink registers one OAuth client per OmniLink principal (`docs/gateway-federation.md`, "What OmniLink sends"), so those arrive as distinct principals already.
+- **The gateway knows the caller.** `token_authorizer` (`computer/server.py`) returns `token.client_id`; `CallAudit` (`audit.py`) records it.
+- **The device does not.** A `call` carries `request_id`, `tool`, `args` and `scopes` (`protocol.py` docstring; `Hub.call`). `computer/transfer_owners.py`'s docstring: "a device cannot tell callers apart".
+- **One precedent for identity on the wire.** For `OWNED_TOOLS` only (`dispatch.py`), the gateway sends `transfer_owner_key(listener, client)` (`audit.py`: an unkeyed SHA-256 of listener and client id), and only to agents announcing `FEATURE_TRANSFER_OWNER` (`protocol.py`).
+- **The device trusts the gateway's assertion of what the caller holds** and checks it against its own ceiling (`host_authorize` docstring; trust boundary in `docs/phase-1-system-admin-design.md`). The connection is mutually authenticated: device key challenge (`protocol.py`, `hello`/`challenge`/`auth`) over TLS (`remote/tls.py`).
+- **Static-token callers are one principal.** `StaticTokenVerifier({token: {"client_id": CLIENT_ID, ...}})` (`server.py`).
+- **Revocation is per grant or per client.** `OAuthStore.revoke_grant` and `revoke_client` ("revoke every grant a client holds and forget the client") in `oauth/store.py`; `revoke_token` in `oauth/provider.py`. Tokens are looked up on each request (`load_access_token`), so a revoked token fails its next call.
+- **Revocation does not stop a call already running.** The agent runs a call with `asyncio.to_thread(self.engine.execute, ...)` (`agent.py`) and, if the gateway has gone, logs `result_undelivered`. Nothing cancels the work.
+- **Client ids** reach `register_client` (`oauth/provider.py`) already set by the MCP SDK. [Unverified] whether they are random per registration.
+- **The owner dashboard** requires the passphrase and an authenticator code (`oauth/dashboard.py` module docstring, `verify_owner`).
 
-### Related decisions elsewhere [Verified]
+### Related decisions [Verified]
 
-- Phase 2 desktop design (`docs/phase-2-desktop-design.md`): two-level scopes, "acting on the desktop is executing" (principle 1), owner-configured sensitive windows (principle 5), approval prompts planned for milestone 2.5 (designed, not implemented; no approval code exists in `src/`), and open question 6 on browsers, resolved [below](#resolving-phase-2-question-6).
-- Built-in sensitive window titles include `"contextbridge"`, "the dashboard and consent pages, in any browser" (`computer/capture.py`: `BUILTIN_SENSITIVE_TITLES`).
+- Phase 2 (`docs/phase-2-desktop-design.md`): two-level desktop scopes; principle 1 "acting on the desktop is executing"; sensitive windows (principle 5); approval prompts as milestone 2.5, designed but not implemented (no approval code in `src/`); open question 6 on browsers.
+- `BUILTIN_SENSITIVE_TITLES = ("contextbridge",)` in `computer/capture.py`.
+- Windows default-denied paths include browser secrets (`WINDOWS_DEFAULT_DENY`, `policy.py`).
 
-## Gaps that justify new work
+## Gaps
 
-Enabling Playwright MCP through federation works today, but leaves these gaps. Each one maps to a phase.
-
-| # | Gap | Why it matters for a browser | Evidence | Phase |
-|---|---|---|---|---|
-| G1 | **One server process shared by every caller on a device** | Two clients share tabs, cookies, storage and signed-in sessions; one can read or act in the other's session | `Federation._servers` holds one `_Server` per config entry; `Federation.call(name, arguments)` has no caller argument | B2 |
-| G2 | **The device cannot tell callers apart** | Isolation cannot be enforced where the browser runs | `call` message fields; `transfer_owners.py` docstring | B2 |
-| G3 | **One scope per federated tool** | A browser action cannot require two scopes (for example `browser:act` and an approval-bearing scope); every tool is all-or-nothing on `computer:execute` by default | `FederatedTool.scope: str`; `Hub.call` and `host_authorize` use `(federated_scope,)` | B3 |
-| G4 | **No navigation policy ContextBridge enforces** | Any limit on sites lives in Playwright MCP's flags, which the gateway cannot see or check; nothing stops the browser reaching `localhost`, the LAN, cloud metadata addresses or the ContextBridge dashboard | federation passes `args` through; no URL handling in `federation.py` | B3 |
-| G5 | **Results are not inspected** | Screenshots and accessibility snapshots of sensitive pages reach the client; desktop redaction (`capture.py`) does not apply | `Federation._call` returns `result.content` unchanged | B4 |
-| G6 | **No approvals or handoff** | Downloads, uploads, signed-in profiles and form submissions run without the owner seeing them; no way for the person to take over | no approval code in `src/` | B5 |
-| G7 | **Tools that reach outside the browser** | A file-upload tool reads local paths without ContextBridge's path rules; a script-evaluation tool runs arbitrary page JavaScript | [Unverified] Playwright MCP offers tools of this kind; the `tools` allowlist (`McpServerConfig.tools`) can withhold them | B1 (withhold), B5 (govern) |
-| G8 | **Desktop tools can reach a governed browser** | A client with desktop capture or input on the same machine could read or drive the browser window and skip every browser rule | phase 2 design, open question 6 | B4 |
-
-## Principles [Proposed]
-
-1. **Every browser call belongs to one principal.** A principal is one OAuth client on one listener (the `transfer_owner_key` derivation). Browser state is never shared between principals.
-2. **Policy is enforced outside the browser.** Rules that matter (navigation, local-network access, downloads) are enforced by something the page cannot reach: the device's governance layer, a proxy the browser is forced through, or the operating system. In-browser settings are defence in depth only.
-3. **The device fails closed.** A browser call without a principal, from a gateway that cannot send one, or for a principal the device has been told is revoked, is refused.
-4. **Reading a page is less than acting on it, and acting is less than reaching outside it.** Separate scopes for observing, acting, transferring files, running scripts and using signed-in profiles.
-5. **The person at the computer stays in charge,** as in phase 2 principle 4: handoff suspends the client, and only the owner resumes it.
-6. **Nothing learned from a page is trusted as policy.** Page titles, URLs in tool output and page text can be forged by the page. Policy decisions use what the governance layer observed itself (for example, the hosts the proxy saw).
-
-## Principal-scoped isolation
-
-### Options compared [Proposed]
-
-| | A. One MCP process per principal | B. One process, one browser context per principal | C. One OS sandbox per principal (container or microVM) |
+| # | Gap | Evidence | Addressed in |
 |---|---|---|---|
-| How | Federation starts a separate Playwright MCP process (and so a separate browser) for each principal | One browser; each principal gets its own Playwright `BrowserContext` | Option A, with the process inside a container or microVM per principal |
-| Cookies, storage, tabs | Separate | Separate | Separate |
-| Browser process and memory | Separate | **Shared**: a renderer or browser exploit reaches every principal | Separate |
-| Files and OS account | **Shared** (the agent's account) | Shared | Separate |
-| Network | Shared unless each process has its own proxy port | Shared; per-context proxy possible [Unverified] | Separate |
-| Works with Playwright MCP unchanged | Yes, with one profile directory or `--isolated` per process [Unverified flags] | Only if Playwright MCP maps clients to contexts itself [Unverified]; otherwise needs a native driver | Yes |
-| Generic for other MCP servers | **Yes** | No, browser only | Yes |
-| Cost | One browser per active principal (hundreds of MB each) | Lowest | Highest; needs an external backend |
-| Dependencies | None new | None new, or a native driver | Podman, Firecracker or RunnerPool (optional only) |
+| G1 | One server process shared by every caller on a device | `Federation._servers`; `Federation.call(name, arguments)` | Layer 1, B2 |
+| G2 | The device cannot tell callers apart | `call` message; `transfer_owners.py` | Layer 1, B2 |
+| G3 | One scope per federated tool | `FederatedTool.scope`; `Hub.call`; `host_authorize` | Layer 1, B2 |
+| G4 | No network policy ContextBridge enforces | no URL or network handling in `federation.py` | B3 |
+| G5 | Results not inspected | `Federation._call` returns `result.content` unchanged | B4 |
+| G6 | No approvals, no handoff | no approval code in `src/` | B5 (with phase 2 milestone 2.5) |
+| G7 | Browser tools that reach outside the browser (file upload, script evaluation) [Unverified for Playwright MCP] | `tools` allowlist exists to withhold them (`McpServerConfig.tools`) | B1 withholds; B5 governs |
+| G8 | Other capabilities on the same device can reach a governed browser | phase 2 question 6; same OS account | Cross-capability section |
+| G9 | Revocation does not stop running work | `asyncio.to_thread(self.engine.execute, ...)`, `result_undelivered` | Layer 1, B2 |
 
-**Recommendation: A as the built-in mode, C as an optional backend (phase B6), not B.** A is the only option that is both generic (see [below](#principal-isolated-federation-as-a-general-capability)) and needs nothing beyond what federation already does. B saves memory but shares the browser process, and would mean ContextBridge drives Playwright itself, against requirement 3. A does not separate files or the OS account, which the docs must state plainly (requirement 6). Machines where that matters use C.
+## Isolation guarantees
 
-### Identity on the wire [Proposed]
+(B0-01.) Three kinds of isolation, never to be conflated:
 
-- A new feature pair, `principal_v1`, in `GATEWAY_FEATURES` and `AGENT_FEATURES` (`remote/protocol.py`), following `FEATURE_TRANSFER_OWNER`.
-- The gateway adds `"principal": transfer_owner_key(listener, client)` to every `call` for a tool from a principal-isolated server. The key is opaque to the device: a hash, never the client's name or token.
-- The gateway refuses to send such a call to a device that does not announce `principal_v1`. The device refuses such a call without a principal, or with a malformed one. Calls to device-shared servers are unchanged.
-- The local device (`local`, the gateway's own `Engine`) gets the same key through the call binding (`bind_call`, `CallAudit`) rather than the wire.
+| Kind | Meaning | Mechanism |
+|---|---|---|
+| **State isolation** | Separate cookies, storage, tabs, history and profile per principal | Separate profile directory per instance |
+| **Process isolation** | Separate MCP server and browser processes per principal; one crashing or hanging does not affect another | Separate process tree per instance |
+| **Security isolation** | One principal's instance cannot read another's files, memory or network, nor the agent's, even if the browser or server is compromised | An enforced boundary: separate OS account with filesystem permissions, network namespace or firewall rules, container, or microVM |
 
-### Lifecycle [Proposed]
+What each backend gives [Proposed]:
 
-| Event | Behaviour |
-|---|---|
-| First call from a principal | Start that principal's instance (a new `_Server` keyed by server name and principal), list its tools, then run the call. Its tools are the same as every other instance's; the gateway lists tools per server, not per principal. |
-| Later calls | Routed to that principal's instance only. |
-| Idle | Stopped after `idle_seconds` (default 900) with no call. Its state is kept or deleted according to `persistence` (below). |
-| Too many instances | `max_instances` per server per device (default 4). A new principal beyond that is refused with a clear error; ContextBridge never evicts an active principal to make room. Idle instances are stopped first. |
-| Concurrency | Calls from one principal to one instance are serialized (a browser has one focused page). Calls from different principals run in parallel. A per-device `max_concurrent` caps total load. |
-| Instance crashes | Restarted on that principal's next call, as `Federation._restart` does now; other principals are unaffected. Pages and tabs are gone; storage survives only if persistent. |
-| Agent or gateway restart | All instances stop. None is restored until its principal calls again. Ephemeral state is deleted at shutdown and, if shutdown was not clean, at the next start. |
-| Grant revoked, client deleted | The gateway sends a new `principal_revoked` message (under `principal_v1`) to every connected device; each stops that principal's instances and deletes their state, including persistent profiles unless the owner chose to keep them. Devices offline at the time get the list of revoked keys on their next `welcome`. Until a device has processed it, the gateway already refuses that principal's calls, because its token no longer validates (`provider.py`: `revoke_token`, `store.revoke_grant`). |
-| Owner stops a session | Dashboard action: stop one principal's instance, or all instances on a device. |
+| Backend | State | Process | Security | Threat it handles | Threat it does not |
+|---|---|---|---|---|---|
+| `process` (built in) | Yes | Yes | **No** | A well-behaved client seeing another client's session through shared browser state | A compromised browser or server; any code running as the agent's account (it can read every profile, attach to every process, open any connection the account can) |
+| `process` with a dedicated OS account per instance (built in, needs one-time owner setup) | Yes | Yes | Partial: filesystem by OS permissions; network only with OS egress rules for that account | Most cross-principal file access | Kernel or OS escalation; shared display server on Linux X11 [Unverified] |
+| `container` (optional) | Yes | Yes | Yes, to the runtime's strength | Filesystem and network escape to the host | Container escape; shared kernel |
+| `external` (optional, for example microVMs) | Yes | Yes | Yes, to the backend's strength | As container, plus kernel separation for microVMs | Whatever the backend does not claim |
 
-### Profile persistence [Proposed]
+[Decided] B2 delivers state and process isolation only. Documentation, the dashboard and `list_devices` must say "state and process isolation, not a security boundary" for the `process` backend. No document may describe separate processes under one OS account as a security boundary.
 
-- `persistence: ephemeral` (default): a fresh profile per instance start, deleted when it stops. Nothing survives a restart.
-- `persistence: per_principal`: a profile directory per principal under the agent's state directory, owner-only permissions (0700, or an owner-only ACL on Windows), reused across restarts. Signed-in sessions survive. It needs the `browser:profile` scope (below) and the owner's approval the first time a principal uses it.
-- Profiles are never shared between principals, never point at the person's everyday browser profile, and are never readable through ContextBridge's own file tools: the profile root is added to the host policy's denied paths, as `policy.py` already does for browser secrets on Windows (`WINDOWS_DEFAULT_DENY`).
-- Exporting or importing storage state (cookies) is out of scope.
+## Layer 1: principal-isolated federation
 
-## Principal-isolated federation as a general capability
+### Configuration [Proposed]
 
-**Recommendation: build isolation into federation, not into a browser module.** Any stateful MCP server has the same problem as G1: a database client with an open transaction, a shell server with a working directory, a desktop automation server with focus, a note-taking server with a current document. The browser makes it visible because of cookies and sign-ins.
-
-The proposed config is a property of each `mcp_servers` entry:
+Per `mcp_servers` entry, generic:
 
 ```yaml
 mcp_servers:
   browser:
     command: npx
-    args: ["-y", "@playwright/mcp@<exact version>", "--isolated"]   # flags checked in B1
-    isolation: principal        # device (today's behaviour, the default) | principal
-    idle_seconds: 900
-    max_instances: 4
-    persistence: ephemeral      # ephemeral | per_principal  (principal isolation only)
-    instance_args: ["--user-data-dir", "{profile_dir}"]  # optional; {profile_dir} filled per principal
+    args: ["-y", "@playwright/mcp@<exact version>"]   # exact version and flags fixed by B1
+    isolation: principal        # device (default: today's behaviour) | principal
+    idle_seconds: 900           # provisional (decision 8)
+    max_instances: 4            # provisional (decision 8)
+    max_concurrent: 4
+    persistence: ephemeral      # the only value allowed until separately authorized (decision 7)
+    instance_args: ["--user-data-dir", "{profile_dir}"]   # {profile_dir} is the only substitution
+    backend: process            # process | container | external
 ```
 
-| Mode | Behaviour | Use for |
+`isolation: device` keeps today's behaviour exactly, so no existing config changes.
+
+### Principal identity and trust boundary (B0-04) [Proposed]
+
+**Who derives it.** Only the gateway. The principal key is computed from the authenticated token the gateway itself verified, never from anything the client sends:
+
+`principal = H(listener, client_id, registration_id)`
+
+- `listener` and `client_id` as in `transfer_owner_key` today.
+- `registration_id`: a value ContextBridge stores at registration (for example its own random nonce saved with the client in `OAuthStore`), so a client deleted with `revoke_client` and registered again gets a new principal even if the SDK reused the id [Unverified whether it can].
+- `H` is SHA-256 over a canonical encoding, as `transfer_owner_key` does. It needs no secret: the device cannot forge calls (the connection is authenticated), and the key only names a namespace.
+
+**Session binding.** An instance belongs to `(principal, grant_id)`. A call made under a different grant of the same client gets a different instance. A fresh consent never inherits browser state from an earlier one.
+
+**Namespace.** Instance state lives under `<agent state>/federation/<server>/<principal>/<grant hash>/`, created by ContextBridge with owner-only permissions. Neither part comes from a client string, so no path can be injected.
+
+**Not trusted:** any agent or sub-principal identifier from a client or from an upstream gateway such as OmniLink [Decided, decision 4]. Agents that need separate state use separate OAuth clients.
+
+**Wire.** Feature pair `principal_v1` in `GATEWAY_FEATURES` and `AGENT_FEATURES` (`protocol.py`), following `FEATURE_TRANSFER_OWNER`:
+
+- The gateway adds `principal` and `grant` (opaque hashes) to every call for a tool from a principal-isolated server.
+- The agent advertises principal-isolated tools only to a gateway whose `welcome` lists `principal_v1`; otherwise it withholds them.
+- The agent refuses such a call with a missing or malformed `principal` or `grant`.
+- The local device gets the same values through `bind_call` / `CallAudit` instead of the wire.
+
+### Lifecycle [Proposed]
+
+| Event | Behaviour |
+|---|---|
+| First call for `(principal, grant)` | Create the namespace, start the instance, list its tools, run the call. |
+| Later calls | Routed to that instance only. Calls to one instance are serialized; different instances run in parallel up to `max_concurrent`. |
+| Idle for `idle_seconds` | Instance stopped; ephemeral state deleted. |
+| `max_instances` reached | New `(principal, grant)` refused with a clear error. Idle instances are stopped first; an active one is never evicted. |
+| Instance crash | Restarted on that principal's next call (as `Federation._restart`); state of other instances untouched. Open pages are lost. |
+| Agent or gateway restart | All instances stop. Ephemeral state is deleted at shutdown, and at the next start if shutdown was not clean. Nothing is restored automatically. |
+
+### Revocation, disconnect and policy sync (B0-04, G9) [Proposed]
+
+**Token invalidation is not termination.** Revoking a token stops new calls at the gateway (verified behaviour). Running work must be stopped separately:
+
+| Event | Gateway | Device |
 |---|---|---|
-| `device` (default) | One instance per device shared by every authorized caller. Exactly today's federation. | Stateless servers, or ones where sharing is intended |
-| `principal` | One instance per principal, with its own state directory, started on demand | Browsers, and any stateful server |
+| **Grant revoked** (`revoke_grant`) | Refuses further calls under that grant; sends `instance_revoked {principal, grant}` to every connected device holding instances for it | Kills that instance's process tree (cancelling any running call, which reports `cancelled`), cancels its pending approvals, deletes its state. Other grants of the same client are untouched. |
+| **Client revoked or deleted** (`revoke_client`) | As above, for every grant, plus `principal_revoked {principal}` | Every instance of the principal stopped and deleted. |
+| **Device offline during revocation** | Keeps a list of revoked `(principal, grant)` pairs until each device has acknowledged it | On reconnect, applies the list (received in `welcome`) before accepting any call. |
+| **Gateway disconnects** | n/a | Running calls on principal-isolated instances are cancelled (not left to finish, unlike built-in tools today); instances are **suspended**: no calls, processes kept until `idle_seconds`. |
+| **Reconnect** | Sends revocation list and its feature set in `welcome` | Applies revocations, re-reads its own browser policy and recomputes `policy_revision` (a hash of the device's browser policy); only then accepts calls. Approvals bound to an earlier revision are void. |
+| **Client re-registers after deletion** | New `registration_id`, so a new principal | Nothing from the old principal survives (it was deleted on revocation). |
 
-- The default stays `device`, so no existing config changes behaviour.
-- `{profile_dir}` is the only substitution. It is a directory ContextBridge creates, so a config cannot point two principals at one directory.
-- The same mechanism serves agent isolation in systems built on top (for example, separate agents behind separate OAuth clients). Agents that share one OAuth client are one principal; finer separation needs separate clients. **[Open]** whether a sub-principal (for example an `X-Agent-Id` from a trusted gateway) should ever be honoured: this document recommends not, because ContextBridge cannot verify it.
-- Browser-specific governance (B3 to B5) is then a layer on top of a principal-isolated server, enabled by `governance: browser` on that entry.
+### Multi-scope federated tools (B0-05) [Proposed]
 
-## Scopes
+- `tool_scopes` values may be a list; all are required. `FederatedTool` carries a tuple.
+- New feature `federated_scopes_v1`. The agent advertises a tool whose requirement is more than one scope **only** to a gateway announcing it. To an older gateway it withholds the tool entirely: never a reduced single-scope form.
+- An agent that receives a call for such a tool from a gateway without the feature refuses it (defence in depth; the gateway should not have the tool listed).
+- Single-scope tools are sent exactly as today, to every gateway. Legacy federation is unchanged.
+- `Hub.call` and `host_authorize` check the full tuple.
 
-### Browser scopes [Proposed]
+## Layer 2: browser governance
 
-Added to `ALL_SCOPES` (`computer/scopes.py`) with their first tool, never to `LEGACY_SCOPES`, as every phase 1 and 2 scope was.
+Enabled by `governance: browser` on a principal-isolated server. With governance on, the tool-to-scope map is built in, config cannot weaken it, and any tool the map does not know (for example one added by a newer Playwright MCP) is withheld.
 
-| Scope | Allows | Consent-screen description |
+### Scopes
+
+[Proposed; decision 3 applied.] Added to `ALL_SCOPES` (`computer/scopes.py`) with their first tool, never to `LEGACY_SCOPES`.
+
+| Scope | Allows | Also requires |
 |---|---|---|
-| `browser:observe` | Page snapshot (accessibility tree), screenshot, page text, list of tabs, console messages | See the pages open in this client's own browser on the device |
-| `browser:act` | Navigate within the allowed sites, click, type, select, press keys, open and close tabs, go back, handle dialogs | Use a browser on the device to open allowed sites and fill in and submit forms. **Actions can have real effects on those sites** |
-| `browser:transfer` | Downloads into the browser's quarantine folder; uploads of files from it | Download files from, and upload files to, websites. Needs file permissions too |
-| `browser:profile` | Use a persistent signed-in profile (`persistence: per_principal`) | Keep a browser profile that stays signed in to websites between sessions |
-| `browser:script` | Run JavaScript in a page | Run code inside web pages. **This can read and change anything on those pages** |
+| `browser:observe` | Snapshot, screenshot, page text, tab list | — |
+| `browser:act` | Navigate within policy, click, type, select, keys, tabs, back, dialogs, handoff request | `computer:execute` **until B7 qualifies the governance boundary** [Decided]; dropping it later is a separate decision |
+| `browser:transfer` | Downloads into quarantine; uploads from quarantine | `browser:act`, and the approval flow |
+| `browser:script` | Run JavaScript in a page | `browser:act` + `computer:execute`; approval each call; withheld until B5 |
+| `browser:profile` | Persistent profile | Not offered (decision 7) |
 
-- **Why `browser:act` does not need `computer:execute`** when governance is on, unlike desktop input (phase 2 principle 1): a governed browser cannot launch programs. External protocol handlers are blocked, downloads go to quarantine and are never opened, and file uploads come only from quarantine. A server with `governance: off` (today's plain federation) keeps `computer:execute`, so nothing becomes weaker than now. **[Open]** confirm this split.
-- **Approvals do not have scopes.** An approval is the owner's decision per operation, not a permission a client can hold (see [Approvals](#approvals)).
+### Network policy
 
-### Multiple scopes for a federated tool [Proposed]
+(B0-02.) Revision 1 treated a forward proxy as the enforcement point. Revision 2 separates three things:
 
-Federation needs to require more than one scope for a tool (G3). This is generic, not browser-specific:
+| Level | What it controls | What it can see | Enforced by | Status |
+|---|---|---|---|---|
+| **N1. Destination policy** | Which hosts and ports an instance may connect to | For HTTPS: the host in `CONNECT` (and SNI). **Not** the path, method, headers, form data or body | Per-instance forward proxy on loopback, with its own DNS resolution | [Proposed] B3 |
+| **N2. Egress enforcement** | That the instance has **no route except N1**, whatever the browser does | Connections | The OS: per-account firewall rules (nftables `owner` match on Linux; Windows Filtering Platform / firewall rules for a dedicated account or AppContainer [Unverified]), a network namespace, a container network, or a microVM | [Proposed] gate B3-E |
+| **N3. In-browser request governance** | Which requests a page may make, by method, URL path, frame | Full request inside the browser | Browser integration (Playwright request routing or an extension) | [Unverified]; not available through unmodified Playwright MCP as far as known; see next section |
 
-- `tool_scopes` values may be a list (all required). `FederatedTool.scope` becomes a tuple on the wire, sent as a list to gateways that announce a new `federated_scopes_v1` feature; older gateways get the first scope only and the agent refuses calls whose full set was not authorized.
-- `Hub.call` and `host_authorize` use the full tuple instead of `(federated.scope,)`.
-- With `governance: browser`, the tool-to-scope map is **built in** and the config's `tool_scopes` cannot weaken it. Tools the map does not know are withheld, so a new Playwright MCP release cannot add an ungoverned tool by itself.
+Rules:
 
-### Authorization, unchanged in shape [Proposed]
+- **Launch flags are not enforcement.** Proxy flags, disabling QUIC and similar settings route a well-behaved browser through N1. They do not stop a compromised renderer or a browser feature that ignores the proxy from connecting directly. Without N2, the network policy is a configuration, not a boundary.
+- **[Decided] No security claim without N2.** An instance without a qualified N2 mechanism runs in **qualification mode** only: allowed on disposable test environments with synthetic data, refused (fail closed) where the device policy says `environment: production`.
+- **Path-based rules are N3, not N1.** Revision 1's `submissions_need_approval` with URL paths cannot be enforced by an HTTPS forward proxy and is withdrawn from N1. A TLS-intercepting proxy (local CA trusted only by the instance's profile) would see paths and methods [Proposed, Open question O3], but still cannot tell agent-initiated from page-initiated requests (see below).
 
-The order of checks stays what it is today; browser rules add to it:
-
-1. Gateway: token scopes cover every required scope (`check_authorization`); the device offers the tool.
-2. Gateway: principal key added; principal not revoked.
-3. Device: scopes within the device ceiling and the gateway's authorized set (`host_authorize`).
-4. Device governance layer: navigation policy, approvals, handoff state, sensitive-content rules.
-5. Playwright MCP runs the call.
-
-OmniLink, when in front, may refuse at its own boundary before step 1. Nothing it sends changes steps 1 to 4.
-
-## Navigation policy
-
-### Host policy [Proposed]
-
-In `agent.yaml` / `computer.yaml`, beside `desktop:`, everything off by default:
-
-```yaml
-browser:
-  allowed_sites:                  # required; empty means every navigation is refused
-    - "https://*.example.com"
-    - "https://docs.python.org"
-  blocked_sites: []               # checked first
-  allow_private_networks: false   # loopback, RFC 1918, link-local, CGNAT, ULA, multicast, metadata addresses
-  allow_http: false               # plain-http sites, even when listed
-  downloads: off                  # off | approve
-  uploads: off                    # off | approve
-  profiles: off                   # off | approve  (persistent signed-in profiles)
-  sensitive_sites:                # observe tools return a placeholder on these
-    - "https://*.mybank.example"
-  submissions_need_approval:      # form submissions to these need approval
-    - "https://*.example.com/checkout*"
-  headed: false                   # true shows a window, needed for handoff
-```
-
-### Where the rules are enforced [Proposed]
-
-Rules are checked at three points, in this order:
-
-1. **Before the call** (device governance layer): a navigation URL argument is parsed and checked. Only `https:` (and `http:` if allowed) are accepted. `file:`, `data:`, `javascript:`, `blob:` from outside, `chrome:`, `about:` other than `about:blank`, `view-source:`, `devtools:` and external protocol handlers are refused.
-2. **In the network path** (authoritative): each instance is launched with its browser forced through a forward proxy the governance layer runs on loopback, one port per instance. The proxy sees every request, including redirects, subresources, new tabs, pop-ups, `window.open`, service-worker fetches, WebSockets (`CONNECT`) and prefetches, and refuses those outside policy. The page cannot change it.
-3. **In the browser** (defence in depth): Playwright MCP's own origin flags, a blocked-protocol list, and disabled service workers, where the pinned release supports them [Unverified].
-
-Specific cases:
+Destination rules [Proposed], enforced at N1 and backstopped by N2:
 
 | Case | Rule |
 |---|---|
-| Redirects | Each hop is a new request through the proxy and must be allowed on its own. A redirect to a disallowed site fails at that hop. |
-| New tabs and pop-ups | Same proxy, so same rules. They belong to the same principal's instance. |
-| DNS rebinding | The proxy resolves the name itself, refuses any answer in a private or special range unless `allow_private_networks`, and connects to the address it checked, not a second lookup. |
-| Local resources | Loopback and the device's own addresses are private, so refused by default. The ContextBridge gateway, dashboard, consent and activation pages are **always** refused, whatever the policy says, so a client can never approve its own consent or reach the owner's dashboard. |
-| Cloud metadata | `169.254.169.254`, `fd00:ec2::254` and their names are always refused. |
-| Proxy bypass | The browser is launched with no direct route the proxy does not see: proxy settings fixed at launch, QUIC disabled, `--proxy-bypass-list` empty. **[Open]** whether B3 relies on this or requires OS-level egress control. Without it, a renderer exploit could open a socket directly; B6's backends close that gap. |
-| Audit | Each refusal is audited with the host only, never the path or query (URLs carry tokens). |
+| Allowed hosts | `allowed_sites` (scheme and host patterns). Empty list: every navigation refused. |
+| Before the call | A navigation argument is parsed; only `https:` (and `http:` if `allow_http`) accepted. `file:`, `data:`, `javascript:`, `chrome:`, `about:` other than `about:blank`, `view-source:`, `devtools:` and external protocol handlers refused. |
+| Redirects, new tabs, pop-ups, prefetch, service workers, WebSockets | Each is a new connection through N1 and checked independently. N1 cannot tell which tab made it (see [Sensitive content](#sensitive-content)). |
+| DNS rebinding | N1 resolves the name, refuses private and special-purpose answers unless `allow_private_networks`, and connects to the checked address. |
+| Always refused | Loopback and the device's own addresses (unless `allow_private_networks`), cloud metadata addresses (`169.254.169.254`, `fd00:ec2::254`), and **every ContextBridge gateway, dashboard, consent and activation endpoint regardless of policy**. |
+| Browser control channel | The instance must use a pipe, not a TCP remote-debugging port, between server and browser [Unverified]; a TCP port would be reachable by any local process. |
+| Audit | Refusals recorded with scheme and host only. |
 
-## Sensitive content protection [Proposed]
+### Consequential actions and submissions
 
-| Output | Rule |
-|---|---|
-| Screenshots | If any frame of the page comes from a `sensitive_sites` host (as the proxy recorded it, not as the page reports), the whole screenshot is replaced with a placeholder image naming the reason. No partial redaction in B4. |
-| Accessibility snapshots and page text | Same rule. In addition, the values of password fields, and fields marked `autocomplete` as one-time codes or card numbers, are replaced with `[redacted]` in every snapshot. **[Unverified]** whether Playwright MCP's snapshot includes field values; B1 checks. |
-| Console and network logs | Withheld unless the instance has no sensitive sites open; never include request headers or cookies. |
-| Typed text | A client never types credentials into a page. Signing in is done by the person during handoff. `browser:act` refuses typing into a password field. |
-| Audit records | Arguments as size and hash only (`digest_args`, unchanged). Results never audited. Navigation records keep scheme and host only. Snapshots and screenshots are never written to disk outside the instance's own profile, and an ephemeral profile is deleted. |
-| The ContextBridge UI | Always sensitive, in every browser, as `BUILTIN_SENSITIVE_TITLES` already treats it for desktop capture. |
+(B0-03.) Revision 1 implied every sensitive submission could be intercepted and approved. It cannot. Revision 2 states what each mechanism can and cannot guarantee.
 
-The governance layer learns which hosts a page loaded from the proxy, which is per instance. It never trusts page titles or URLs printed by the page or by Playwright MCP's own output for this decision (principle 6).
+**The problem.** After one agent action (a click), a page can send any number of requests by itself: form posts, `fetch()`, `navigator.sendBeacon`, WebSocket messages, timers, service workers. A tool-call boundary sees the click, not those requests. HTTP method is not a reliable signal: a `GET` can place an order or confirm a link, and a `POST` can be a search.
 
-## Approvals
+**What is achievable, by mechanism:**
 
-### Operations that need approval [Proposed]
-
-| Operation | When | Default |
+| Mechanism | Guarantee | Available through unmodified Playwright MCP |
 |---|---|---|
-| Download | Each file, before it leaves quarantine as a completed file | Refused unless `downloads: approve` |
-| Upload | Each file; only files already in that principal's quarantine folder, never an arbitrary path | Refused unless `uploads: approve` |
-| Persistent profile | First use per principal, and after each owner reset | Refused unless `profiles: approve` |
-| Sensitive submission | A form submission or non-GET request to a `submissions_need_approval` site | Approval |
-| Script | Each `browser:script` call | Approval, always |
-| Navigation outside `allowed_sites` | Never approvable from the client side; the owner edits the policy | Refused |
+| Tool-call gating (the governance layer refuses or approves an action tool before it runs) | The agent's own action does not start without approval | Yes |
+| N1 destination policy | No connection to a host outside `allowed_sites` (with N2: as a boundary) | Yes, by launch configuration [Unverified flags] |
+| N3 per-request interception (method, URL, frame) | Requests the browser routes through interception can be held or refused | **No** as far as known [Unverified]; needs additional integration (a Playwright MCP extension or fork, a browser extension, or a TLS-intercepting proxy for HTTPS) |
+| Distinguishing agent-initiated from page-initiated requests | **Not achievable in general.** Timing heuristics are not a guarantee | No |
 
-### Mechanism [Proposed]
+**Design consequence [Proposed]:**
 
-- Uses the approval prompts planned for phase 2 milestone 2.5 (`docs/phase-2-desktop-design.md`), not a second mechanism. Prompts appear on the owner's dashboard and, when the browser is headed, at the device.
-- The prompt shows the principal's client name, the device, the operation, and the host (and file name and size for transfers). It never shows page content.
-- The call waits for the decision up to its timeout and then fails as refused. A refusal is final for that call; the client may ask again by calling again.
-- A pending approval holds the principal's instance: other calls from that principal wait or fail; other principals are unaffected.
-- OmniLink, when present, may require its own approval in addition. It cannot grant a ContextBridge approval.
+1. Sites are classified by the owner:
+   - `allowed_sites`: the agent may act; the owner accepts that actions there may have consequences, as they would for a person using the site.
+   - `observe_only_sites`: navigation and observation only; every action tool refused at the tool-call boundary. N3, if present later, additionally blocks non-`GET`/`HEAD` requests and WebSocket upgrades, as a mitigation, not a guarantee.
+   - `handoff_sites`: the client may navigate and observe; acting requires [handoff](#human-handoff) to the person.
+2. **Where an approval boundary cannot be established, the operation is unavailable or requires handoff** (invariant 7). There is no "approve this submission" for page-generated requests.
+3. Purchases, payments, account changes, messages sent on the owner's behalf and similar actions belong on `handoff_sites`. The documentation must say that `allowed_sites` means "the agent may cause consequences here".
 
-## Human handoff [Proposed]
+### Sensitive content
 
-- **Request.** A client calls `browser_request_handoff` with a short reason (for example "sign-in needed", "site shows a CAPTCHA"). It needs `browser:act`. The instance must be headed; a headless instance refuses with a reason.
-- **Suspension.** The instance's state becomes `handed_off`. Every call from the client to it is refused with `handed_off` (not queued). The proxy keeps enforcing navigation policy for the person too, because the person is acting inside a governed instance, not their own browser.
-- **Exclusive control.** While handed off, only the person at the computer acts. While not handed off, the window shows a visible banner that the client is in control, and local input to it is not blocked: if the person types into it, the device switches to `handed_off` itself (the person takes over).
-- **Resumption.** Only the owner resumes, from the dashboard or a control on the banner, never the client. Resuming records who resumed and invalidates any snapshot or element reference taken before the handoff.
-- **Timeout.** A handoff not resumed within `handoff_seconds` (default 1800) stops the instance.
-- **Audit.** `handoff_requested`, `handoff_taken` (local input), `handoff_resumed`, `handoff_expired`, each with principal key, device and reason, never page content.
+(B0-08.)
 
-## Resolving phase 2 question 6
+**Attribution.** N1 is per instance: it knows that the instance contacted a host, not which tab or frame did. Page titles, URLs in page content or in Playwright MCP's text output are controlled by the page and never used for policy (website content is untrusted data, never authorization or instructions).
 
-Phase 2 question 6 asks whether browsers should be on the built-in list of programs that cannot be chosen at application level. **[Proposed resolution, needs approval]:**
+**Conservative rule [Proposed]: instance taint.** Once N1 records any connection from an instance to a `sensitive_sites` host, the instance is **tainted**: every observation result is withheld until the owner or the client resets it (all pages closed and the ephemeral profile recreated). Frame-level attribution would allow finer rules but needs N3 integration [Unverified]; until then the rule is per instance.
 
-1. **Governed browser instances are invisible to desktop tools, at both levels.** Every process descended from a federation instance with `governance: browser` (tracked with a process group or Job Object like those in `computer/proctree.py`; federation starts servers through the MCP SDK's `stdio_client` today and does not use it, so B4 adds this) is a built-in sensitive window: blanked in captures, left out of window lists, text and element trees, and refusing desktop input. This holds even with whole-desktop `desktop:act`. Otherwise a desktop client could read sensitive sites or drive the browser outside navigation policy (G8).
-2. **The person's everyday browsers are refused at application level by default.** `chrome`, `msedge`, `firefox`, `brave`, `chromium` and similar join the built-in refusal list. An owner who wants a desktop client to use one may list it with `allow_browser_applications: true`, and the consent screen and dashboard then warn that browser rules do not apply to that browser, because it is outside ContextBridge's browser governance.
-3. **Whole-desktop level** (`desktop:capture`, `desktop:act`) can still see and use everyday browsers, as it can any program. Point 1 still hides governed instances from it.
+**Every result channel:**
 
-This replaces phase 2's recommended answer to question 6 ("left to the owner with a warning") with a default refusal, because browser governance now exists and a listed browser would bypass it. Phase 2's design document should be updated to point here once this is approved.
+| Channel | Untainted instance | Tainted instance |
+|---|---|---|
+| Screenshot | Returned | Placeholder image stating why |
+| Accessibility snapshot, page text, extracted content | Returned, with password-field values and fields marked one-time-code or card-number replaced by `[redacted]` where the governance layer can identify them [Unverified that snapshots carry values] | Withheld |
+| Console output | Withheld unless the tool map allows it explicitly | Withheld |
+| Network request lists | Withheld (contain URLs with tokens) | Withheld |
+| Structured results | Passed only for tools in the built-in map, filtered by field | Withheld |
+| Errors from the server | Replaced by a generic error with a category; the raw text (which may quote page content) is not returned | Same |
+| Generated artifacts (saved screenshots, PDFs, traces, downloads) | Written only inside the instance namespace; never returned by path; traces and video off | Same, and deleted on reset |
+| Audit records | Size and hash of arguments (`digest_args`, unchanged); scheme and host for navigation; never results | Same |
 
-## Optional execution backends [Proposed]
+Content returned to the client is marked as untrusted website content in the tool result, so clients can treat it as data.
 
-Built-in mode (A above) runs instances as child processes under the agent's account. An optional `backend` per server can run each principal's instance elsewhere:
+### Approvals
 
-```yaml
-mcp_servers:
-  browser:
-    isolation: principal
-    backend: process            # process (built in, the default) | container | external
-    # backend_options: {...}    # per backend
+(B0-07.) Reuses phase 2 milestone 2.5's approval infrastructure (designed, not built). Browser governance adds operation kinds, not a second mechanism.
+
+**What needs approval [Proposed]:** download release from quarantine, upload from quarantine, `browser:script` calls, and (when authorized in future) first use of a persistent profile. Page-generated submissions are not approvable (see above).
+
+**Binding.** An approval is a single-use record:
+
+| Field | Purpose |
+|---|---|
+| `approval_id` | Random, unguessable |
+| `principal`, `grant`, `device`, `instance` | Who and where |
+| `operation` | Kind (`download`, `upload`, `script`) |
+| `operation_digest` | Exactly what: for a download, file name, size and SHA-256 of the quarantined file; for an upload, the same for the file and the target host; for a script, SHA-256 of the script text and the target host |
+| `policy_revision` | The device's browser policy hash when requested |
+| `expires_at` | Default 120 s [Proposed] |
+
+**Rules:**
+
+- Consumed atomically on use; a second use is refused (no replay).
+- The governance layer re-computes the digest at execution and refuses on any difference. An approval never authorizes a materially different operation.
+- Void on: expiry, refusal, client cancellation, instance stop or revocation, handoff start, policy revision change, gateway disconnect.
+- Concurrent requests are independent records; at most 4 pending per principal [Proposed]; more are refused.
+- **What the owner sees:** client name, device, operation, host, and for files the name, size and type. Never page content, screenshots or script text by default; script text can be expanded on the authenticated dashboard by explicit choice.
+- Approvals are given only on the authenticated dashboard (passphrase and authenticator, as today).
+
+### Human handoff
+
+(B0-10.) An explicit state machine per instance [Proposed]:
+
+```
+active ──request_handoff──► handoff_pending ──owner accepts──► handed_off ──owner resumes──► active
+  │                              │                                 │
+  └─local input detected─────────┴──────────────►  handed_off      └─timeout──► stopped
 ```
 
-| Backend | What it adds | Dependency |
-|---|---|---|
-| `process` | Nothing beyond A | None |
-| `container` | Separate filesystem, network namespace (egress only to the proxy), OS user per principal | A container runtime (Podman or Docker) on that machine, used only when configured |
-| `external` | Delegates the instance to an outside service (for example RunnerPool with microVMs) through a small documented interface: start instance, stdio or HTTP MCP endpoint, stop instance, delete state | The outside service, used only when configured |
-
-- A missing backend is a configuration error at start for that server only; other servers and the agent run as normal.
-- Scope checks, principal keys, navigation policy, approvals and audit stay in ContextBridge for every backend. A backend never makes authorization decisions.
-- No backend receives credentials from OmniLink Vault or anywhere else. Sign-ins happen by handoff. **[Open]** whether a future phase should let an owner pre-load a profile from a vault, as a separate design.
-
-## Phases
-
-Each phase is one PR (or a short series), with its own approval and a qualification gate: the next phase does not start until the gate is passed and recorded. Phases that touch production devices say so.
-
-| Phase | Deliverable | Changes code | Gate to the next phase |
-|---|---|---|---|
-| B0 | This design and its threat model, reviewed | No | Owner approves the design and answers the open questions |
-| B1 | Federated Playwright qualification on a test device | Config and docs only | Qualification report |
-| B2 | Principal-isolated federation (generic), `principal_v1`, lifecycle, revocation | Yes | Isolation tests pass on Linux and Windows CI |
-| B3 | Browser scopes, multi-scope federated tools, governance layer, navigation proxy | Yes | Navigation negative tests pass |
-| B4 | Sensitive content protection; desktop interaction with governed instances (question 6) | Yes | Redaction tests pass |
-| B5 | Approvals (with phase 2 milestone 2.5) and handoff | Yes | Approval and handoff tests pass |
-| B6 | Optional `container` and `external` backends | Yes | Backend tests pass; built-in mode unchanged |
-| B7 | Multi-client end-to-end acceptance | Tests only | Owner signs off for production use |
-
-### B0: design and threat model
-
-Threats this design addresses, each mapped to a control:
-
-| Threat | Control |
+| Transition | Effect |
 |---|---|
-| One client reads or acts in another client's browser state | B2 principal isolation |
-| A client reaches the LAN, loopback, metadata or ContextBridge's own UI through the browser | B3 proxy, always-refused hosts |
-| A page redirects or opens a tab to a disallowed site | B3 proxy per request |
-| A page uses DNS rebinding to reach a private address | B3 proxy resolves and pins |
-| A client reads a banking page or a password field | B4 sensitive sites, field redaction |
-| A client downloads and runs a file | B3 no protocol handlers; B5 quarantine and approval; downloads never opened |
-| A client uploads an arbitrary local file | G7: upload tool withheld (B1), then quarantine-only (B5) |
-| A desktop client bypasses browser rules | B4 governed instances hidden from desktop tools; question 6 resolution |
-| A revoked client keeps a browser session | B2 revocation message, gateway token check |
-| A renderer exploit escapes the browser | Not addressed by A (stated); B6 `container` or `external` |
-| A client signs in with credentials it holds | Typing into password fields refused; sign-in by handoff |
-| Anti-bot evasion | Out of scope (requirement 5) |
+| `active → handoff_pending` | Client calls `browser_request_handoff` with a short reason (needs `browser:act`). Requires a headed instance in an interactive session; otherwise refused. Any running call is cancelled. Pending approvals are void. |
+| `→ handed_off` | Owner accepts on the dashboard, or the person at the computer starts using the window (local input is detected and taken as acceptance). From here every client call to the instance is refused with `handed_off`, not queued. The client holds no authority to act. |
+| During `handed_off` | The person acts; N1 and N2 still apply (the person is inside a governed instance, not their own browser). Observation by the client is also refused, so the person's sign-in is not watched. |
+| `handed_off → active` | Only the owner, authenticated on the dashboard. A control on the browser window alone is not enough, because the window is not an authenticated channel. All element references, snapshots and pending approvals from before the handoff are invalid. |
+| Timeout | After `handoff_seconds` (provisional 1800) the instance stops and its ephemeral state is deleted. |
+| Revocation during handoff | As any revocation: instance stopped and deleted. |
+
+Exclusive control: while `active`, a visible banner says a client is in control; while `handed_off`, the client cannot act or observe.
+
+Audit: `handoff_requested`, `handoff_accepted` (dashboard or local input), `handoff_resumed` (by whom), `handoff_expired`.
+
+### Profiles and session lifecycle
+
+(B0-09.)
+
+- **[Decided] Ephemeral only** through qualification and until separately authorized. Each instance start creates a fresh profile in its namespace; stopping deletes it.
+- **Deletion is not secure erasure.** Deleting files does not guarantee the data is unrecoverable (journaling filesystems, SSD wear levelling, backups, swap). The design claims removal from ContextBridge's view, not erasure. Full-disk encryption on the device is the owner's mitigation and is recommended in the deployment notes.
+- Profile directories are owner-only (0700, or an owner-only ACL on Windows) and added to the host policy's denied paths so ContextBridge's own file tools cannot read them.
+- **Persistent profiles (future, not authorized).** If later proposed, they need: an owner-chosen retention period; deletion on grant or client revocation; ownership by `(principal, grant, device)` and never transferable; a statement that browser cookie encryption (OS keychain or DPAPI) protects against other OS accounts, not against code running as the same account [Unverified detail per browser]; and first-use approval.
+
+## Cross-capability isolation and phase 2 question 6
+
+(B0-06.) Hiding windows is not isolation. A governed browser on a device shares that device with every other capability ContextBridge offers.
+
+**Interactions [Proposed analysis]:**
+
+| Capability | How it could reach a governed instance | Control with `process` backend | Control with security isolation |
+|---|---|---|---|
+| Whole-desktop capture (`desktop:capture`) | Full-screen pixels include the browser window | Governed windows blanked by geometry before encoding, as phase 2 blanks sensitive windows; refuse capture entirely while a governed instance is tainted and visible [Proposed] | Instance has no window on the host display (headless, or its own display in the container) |
+| Desktop input by coordinates or keys (`desktop:act`) | Click or type into the window | Phase 2's foreground and point checks refuse input when the target or foreground is a governed window; `focus_window` refuses it | No host window to target |
+| Filesystem (`computer:read`/`write`) | Read profiles, cookies, downloads | Namespace added to denied paths | Namespace not on the host filesystem, or owned by another account |
+| Commands (`computer:execute`) | Run code as the agent's account: read any profile, attach to processes, open direct connections | **Not controllable** | Different account, container or VM |
+| Process tools (`computer:process`, `list_processes`) | See command lines, kill instances | Instance processes hidden from `list_processes` output for other principals and refused by `kill_process` [Proposed]; a `computer:execute` caller can still reach them | Not visible to the host |
+
+**Trust assumption [Decided wording]:** with the `process` backend, any client holding `computer:execute` on the device is trusted with every browser principal's state on that device. The dashboard shows this on the device page whenever a governed server and a `computer:execute` grant coexist.
+
+**Deployment restriction [Proposed]:** a device whose browser principals do not all trust each other's `computer:execute` holders must use a backend that provides security isolation. Otherwise governance on that device is qualification-only.
+
+**Phase 2 question 6 [Decided, subject to B4 qualification against whole-desktop access]:**
+
+1. Governed instances are hidden from and refuse every desktop tool at both levels, using the controls in the table. "Hidden" is qualified by tests against whole-desktop capture and coordinate input, not assumed.
+2. Everyday browsers (`chrome`, `msedge`, `firefox`, `brave`, `chromium` and similar) join phase 2's built-in application-level refusal list. An owner may allow one with `allow_browser_applications: true`; the consent screen and dashboard then warn that browser governance does not apply to it.
+3. Whole-desktop access can still use everyday browsers, as any program.
+
+Phase 2's design should be updated to point here once B0 is approved.
+
+## Optional execution backends
+
+[Proposed]
+
+| Backend | Adds | Dependency | Used when |
+|---|---|---|---|
+| `process` | State and process isolation | None | Default |
+| `process` + dedicated OS account | Filesystem separation; N2 by OS firewall rules for that account | Owner runs a one-time setup that creates the account and rules (an OS feature, not an external runtime) | B3-E on hosts without containers |
+| `container` | Security isolation to the runtime's strength; N2 by container network with only N1 reachable | A container runtime, only on hosts that configure it | B3-E, B6 |
+| `external` | Delegates instance start/stop/delete and an MCP endpoint to an outside service (for example RunnerPool) | That service, only when configured | B6 |
+
+- A missing or failing backend disables only its server, at start, with a clear reason. The agent and other servers run.
+- Every backend leaves authorization, principal keys, network policy decisions, approvals and audit in ContextBridge. A backend never decides policy.
+- No backend receives credentials from OmniLink Vault or elsewhere. Sign-ins happen in handoff.
+
+## Threat model and control matrix
+
+| # | Threat | Control | Phase | Guarantee level |
+|---|---|---|---|---|
+| T1 | Client reads or acts in another client's browser state | Principal-isolated instances bound to `(principal, grant)` | B2 | State and process isolation |
+| T2 | Compromised browser or server reads another principal's data | Security-isolating backend | B3-E / B6 | Only with that backend |
+| T3 | Client reaches loopback, LAN, metadata or ContextBridge UI | N1 always-refused hosts | B3 | Boundary only with N2 |
+| T4 | Redirect, pop-up or service worker reaches a disallowed host | N1 per connection | B3 | Boundary only with N2 |
+| T5 | DNS rebinding | N1 resolves and pins | B3 | Boundary only with N2 |
+| T6 | Browser connects directly, ignoring the proxy | N2 OS egress enforcement | B3-E | Qualified per mechanism |
+| T7 | Page generates a consequential request after an agent action | Site classes; handoff for consequential sites | B3, B5 | Tool boundary only; page requests not governed (stated limitation) |
+| T8 | Client reads a sensitive page | Instance taint, all result channels | B4 | Per instance, conservative |
+| T9 | Page content steers policy (forged title or URL) | Policy uses N1 observations only | B3, B4 | Design rule |
+| T10 | Download executed or file exfiltrated by upload | Quarantine; digest-bound single-use approval; upload only from quarantine | B5 | Tool boundary |
+| T11 | Approval replayed or reused for a different operation | Single use, digest recheck, voiding rules | B5 | Design rule, tested |
+| T12 | Revoked client's operation keeps running | `instance_revoked`/`principal_revoked`; process tree killed | B2 | Tested |
+| T13 | Stale state after gateway disconnect | Calls cancelled, instances suspended, sync before new calls | B2 | Tested |
+| T14 | Older gateway authorizes a multi-scope tool with one scope | Tool withheld without `federated_scopes_v1` | B2 | Tested |
+| T15 | Desktop tools read or drive a governed window | Blanking, input refusal, process-tool filtering | B4 | Qualified against whole-desktop |
+| T16 | `computer:execute` holder reads browser state | Not controllable with `process` backend; stated trust assumption; isolating backend | B4 (disclosure), B6 | Only with isolating backend |
+| T17 | Agent signs in with held credentials | Password-field typing refused; sign-in by handoff | B5 | Tool boundary |
+| T18 | Client continues acting during handoff | State machine refuses all client calls | B5 | Tested |
+| T19 | Profile data survives deletion on disk | Stated limitation; full-disk encryption recommended | B2 | None claimed |
+| T20 | New Playwright MCP release adds an ungoverned tool | Built-in tool map; unknown tools withheld | B3 | Tested |
+| T21 | Anti-bot evasion requested | Out of scope; handoff | — | Design rule |
+
+## Phases, dependencies and qualification gates
+
+Phase identifiers are kept from revision 1. B3 gains a second gate, B3-E.
+
+**Gate rules [Decided]:**
+
+- Every phase needs explicit authorization before it starts and a recorded qualification result before the next one.
+- A partial pass or any failed required test blocks advancement. Retest within the same phase until all required criteria pass.
+- Production enablement is prohibited until B7 passes and the owner approves it explicitly.
+
+| Phase | Deliverable | Depends on | Gate |
+|---|---|---|---|
+| B0 | This design, revision 2 | — | Owner approves B0 |
+| B1 | Federated Playwright qualification (no ContextBridge code) | B0 | Qualification report accepted |
+| B2 | Layer 1: principal-isolated federation, `principal_v1`, `federated_scopes_v1`, lifecycle, revocation, disconnect handling | B1 | B2 criteria pass on Linux and Windows CI |
+| B3 | Browser scopes and tool map, N1 per-instance proxy, site classes; qualification mode only | B2 | B3 criteria pass |
+| B3-E | N2 egress enforcement, by at least one mechanism: dedicated OS account with firewall rules (built in), or a `container`/`external` backend from B6 | B3, and B6 if a backend is used | Bypass tests pass for each mechanism claimed |
+| B4 | Sensitive content (all channels), cross-capability controls, question 6 | B3 | B4 criteria pass, including whole-desktop bypass tests |
+| B5 | Approvals (with phase 2 milestone 2.5), quarantine, handoff | B4 and phase 2 milestone 2.5 | B5 criteria pass |
+| B6 | Optional `container` and `external` backends | B2 | B6 criteria pass; built-in mode unchanged |
+| B7 | Multi-client acceptance | B5 and B3-E | B7 criteria pass; owner approves production enablement |
+
+**Resolving the B3/B6 dependency.** B3 does not depend on B6. B3-E can be satisfied by the built-in dedicated-account mechanism with no optional runtime, or by a B6 backend where the owner chooses one. B7 needs B3-E passed by at least one mechanism on each device that will be enabled. So no optional runtime becomes mandatory.
 
 ### B1: federated Playwright qualification
 
-On a **test device only**, with a pinned Playwright MCP version, using only today's federation:
+Remains unauthorized until B0 revision 2 is approved. Environment [Decided]: a disposable, non-production Linux environment with synthetic accounts and test data. No personal browser profiles, production credentials or authenticated production services.
 
-- Configure `mcp_servers.browser` with a `tools` allowlist that withholds file upload, script evaluation, browser installation and any tool reaching the filesystem; `scope: computer:execute`; `--isolated` or an equivalent [Unverified].
-- Record, for the pinned version: the full tool list and schemas; which flags exist for isolation, origins, proxy, service workers, headless; whether snapshots include field values; whether HTTP mode maps clients to contexts; how downloads are stored.
-- Demonstrate G1 with two clients (expected: shared state) so B2 has a failing test to fix.
+The report must establish:
 
-Acceptance: the report answers every [Unverified] item in this document, and lists the tool-to-scope map for B3.
+1. Exact Playwright MCP version, its npm package integrity hash, its dependency tree, and the browser build it uses (provenance).
+2. Actual tool list, schemas and annotations; every configuration flag relevant to isolation, profile location, proxy, origins, service workers, headless mode, output directory, and the browser control channel (pipe or port).
+3. Browser process and profile lifecycle: what starts, what persists, what is left behind after stop and after a kill.
+4. Filesystem and network limitations: files written outside the profile, connections made that bypass a configured proxy (measured with host-level packet capture), behaviour with QUIC and WebSockets.
+5. Screenshot, snapshot and artifact behaviour: whether snapshots include field values, where screenshots and downloads are saved, what errors contain.
+6. Compatibility with existing federation: tool names under `exposed_name`, schema sizes against `MAX_SCHEMA_BYTES`, result sizes against `MAX_RESULT_BYTES`, timeouts.
+7. Resource use and concurrency: memory and CPU per instance, start time, with 1, 2 and 4 instances (input to decision 8).
+8. Demonstration of G1 with two clients through today's federation (expected: shared state), as B2's first failing test.
+9. A complete inventory of requirements in this document that unmodified Playwright MCP cannot meet, each marked with the integration it would need.
 
-### Acceptance criteria and negative tests
+Every [Unverified] item in this document is resolved in the report as confirmed, refuted (with the design change it requires) or not testable.
 
-Positive criteria are listed first in each phase, then negative tests, which must each fail closed.
+### Acceptance criteria
 
-**B2: principal isolation**
+Each list: required positive criteria, then negative tests (each must fail closed).
 
-1. Two clients on one device each get their own instance; a cookie set by one is not visible to the other; tab lists differ.
-2. `isolation: device` servers behave exactly as today (existing `tests/test_federation.py` passes unchanged).
-3. Instances stop after `idle_seconds`; ephemeral state is gone afterwards; persistent state survives a restart only with `per_principal`.
-4. Negative: a call without a principal to a principal-isolated tool is refused by the device; a gateway without `principal_v1` cannot call it; a malformed principal key is refused.
-5. Negative: after revocation, the client's call is refused at the gateway, and the device has stopped the instance and deleted its state; a device offline during revocation does so on reconnect before serving any call.
-6. Negative: the `max_instances + 1`th principal is refused and no existing instance is evicted.
-7. Negative: a crash of one principal's instance does not affect another's.
+**B2: principal-isolated federation**
 
-**B3: scopes and navigation**
+1. Two principals on one device get separate instances; a cookie set by one is absent for the other; tab lists differ.
+2. Two grants of one client get separate instances.
+3. `isolation: device` servers behave exactly as today; existing `tests/test_federation.py` passes unchanged.
+4. Idle instances stop after `idle_seconds`; their namespace is gone afterwards.
+5. Negative: a principal-isolated call without `principal` or `grant`, or with malformed values, is refused by the device.
+6. Negative: a gateway without `principal_v1` is not offered principal-isolated tools, and a call to one is refused.
+7. Negative: a multi-scope tool is not offered to a gateway without `federated_scopes_v1`, and a call to it from such a gateway is refused; single-scope tools are still offered.
+8. Negative: revoking a grant during a long-running call cancels the call (`cancelled`) and deletes the instance within a bounded time; the same client's other grant is unaffected.
+9. Negative: a device offline during revocation applies it on reconnect before serving any call.
+10. Negative: after gateway disconnect, a running call is cancelled; on reconnect no call is accepted before revocations and policy revision are processed.
+11. Negative: a client deleted and re-registered gets none of the old state.
+12. Negative: the `max_instances + 1`th principal is refused; no active instance is evicted.
+13. Negative: a crash of one instance does not affect another.
 
-1. Each browser tool requires exactly the scopes in the built-in map, at the gateway and on the device; a token missing any one is refused, naming it.
-2. Negative: `file:`, `javascript:`, `data:`, `chrome:`, `view-source:` and external protocol URLs are refused before the call.
-3. Negative: a page on an allowed site that redirects (HTTP 30x, meta refresh, JavaScript) to a disallowed site loads nothing from it.
-4. Negative: `window.open` and `target=_blank` to a disallowed site load nothing from it.
-5. Negative: `localhost`, `127.0.0.1`, `[::1]`, the device's LAN address, `169.254.169.254`, and a hostname that resolves to any of them are refused, including after a DNS answer changes between checks.
-6. Negative: the ContextBridge gateway, dashboard and consent pages are refused even when listed in `allowed_sites` and with `allow_private_networks: true`.
-7. Negative: a WebSocket or service-worker fetch to a disallowed host is refused.
-8. Negative: a tool added by a newer Playwright MCP release, not in the built-in map, is not offered.
+**B3: scopes, tool map, N1**
 
-**B4: sensitive content**
+1. Each tool requires exactly the scopes in the built-in map, at gateway and device; a missing scope is named in the refusal.
+2. Negative: `file:`, `javascript:`, `data:`, `chrome:`, `view-source:` and external-protocol navigations are refused before the call.
+3. Negative: redirects (30x, meta refresh, script), `window.open`, `target=_blank`, WebSocket and service-worker connections to disallowed hosts make no connection to them (checked at N1 and by packet capture).
+4. Negative: loopback, the device's addresses, metadata addresses, and names resolving to them (including a rebinding name) are refused.
+5. Negative: ContextBridge gateway, dashboard, consent and activation endpoints are refused even if listed in `allowed_sites` with `allow_private_networks: true`.
+6. Negative: action tools on `observe_only_sites` and `handoff_sites` are refused.
+7. Negative: a tool not in the built-in map is not offered.
+8. Negative: with `environment: production` and no B3-E mechanism, the governed server refuses to start.
 
-1. Screenshot, snapshot and text calls on a `sensitive_sites` page return the placeholder; so does a page on an allowed site that embeds a frame from a sensitive site.
-2. Password field values never appear in any snapshot.
-3. Negative: a page that sets its title or prints a URL claiming to be non-sensitive is still treated as sensitive when the proxy saw a sensitive host.
-4. Negative: `capture_screen`, `list_windows`, `get_ui_elements` and every desktop input tool cannot see or act on a governed instance's window, at application and whole-desktop level.
-5. Negative: an everyday browser listed at application level is refused unless `allow_browser_applications: true`.
-6. Audit records contain no path, query, page text or image.
+**B3-E: egress enforcement (per mechanism claimed)**
 
-**B5: approvals and handoff**
+1. A process inside the instance's boundary cannot connect to any host except N1, tested with a deliberately misconfigured browser (no proxy) and a raw socket client run inside the boundary.
+2. Negative: direct TCP, UDP (including QUIC) and DNS to outside resolvers fail.
+3. Negative: the instance cannot reach the gateway, the dashboard or loopback services directly.
 
-1. Each operation in the approvals table prompts the owner and proceeds only on approval.
-2. Negative: a denied or timed-out approval leaves no downloaded file outside quarantine and submits nothing.
-3. Negative: an upload naming a path outside the principal's quarantine is refused without reading it.
-4. Negative: during handoff every client call is refused with `handed_off`; the client cannot resume.
-5. Negative: local input during client control switches to `handed_off`.
-6. Resumption by the owner invalidates earlier element references.
+**B4: sensitive content and cross-capability**
+
+1. After any connection to a sensitive host, every observation channel in the table returns the placeholder or withholds; reset clears the taint.
+2. Negative: a page that forges its title or prints a non-sensitive URL does not avoid taint.
+3. Negative: an untainted page embedding a sensitive frame taints the instance.
+4. Negative: server errors are never returned with raw page text.
+5. Negative: whole-desktop `capture_screen` shows the governed window blanked; whole-desktop coordinate and keyboard input to it are refused; `focus_window` on it is refused.
+6. Negative: another principal's `list_processes` does not show the instance's command lines; `kill_process` on them is refused.
+7. Negative: file tools cannot read any instance namespace.
+8. Negative: an everyday browser at application level is refused unless `allow_browser_applications: true`.
+9. The dashboard shows the `computer:execute` trust warning when the condition holds.
+
+**B5: approvals, quarantine, handoff**
+
+1. Each approvable operation proceeds only after an owner approval on the authenticated dashboard.
+2. Negative: reusing a consumed approval is refused.
+3. Negative: a file changed in quarantine after approval (different digest) is refused.
+4. Negative: approvals are void after expiry, policy revision change, handoff start, instance stop, revocation and gateway disconnect.
+5. Negative: an upload naming any path outside the principal's quarantine is refused without reading the path.
+6. Negative: during `handoff_pending` and `handed_off`, every client call (act and observe) is refused with `handed_off`.
+7. Negative: the client cannot resume; resuming needs the authenticated dashboard; element references from before handoff are refused afterwards.
+8. Negative: local input while `active` moves the instance to `handed_off`.
+9. Negative: typing into a password field is refused.
 
 **B6: backends**
 
 1. With `backend: process`, behaviour equals B5.
-2. Negative: a misconfigured backend disables only its server; the agent and other servers run.
-3. Negative: with `container`, the instance cannot reach any host except through the proxy, and cannot read the agent's files.
-4. Negative: removing every optional dependency leaves ContextBridge's tests passing (independent deployability).
+2. Negative: a missing or misconfigured backend disables only its server.
+3. Negative: inside `container`, the instance cannot read host files outside its namespace.
+4. Negative: removing every optional dependency leaves the full test suite passing (independent deployability).
 
 **B7: multi-client acceptance**
 
-1. ChatGPT, Claude and a client through OmniLink each run a scripted browsing task on the same device at once, with no state crossing between them.
+1. Three clients (for example ChatGPT, Claude and one through OmniLink) run scripted tasks on one device concurrently, with no state crossing.
 2. Revoking one mid-task stops only that one.
-3. OmniLink refusing a call has no effect on ContextBridge's state; ContextBridge refusing a call cannot be overridden through OmniLink.
-4. Runs on Thanatos (Windows) and one Linux device, with production enablement only after owner sign-off.
+3. OmniLink refusing a call does not change ContextBridge state; ContextBridge refusing a call cannot be overridden through OmniLink.
+4. Runs on one Linux and one Windows device with B3-E mechanisms qualified on each.
+5. Owner explicitly approves production enablement, per device.
+
+## Decision record
+
+The review's decisions on revision 1's nine open questions:
+
+| # | Question | Decision | Where applied |
+|---|---|---|---|
+| 1 | Isolation model | Process per principal built in; containers and microVMs as optional backends; no shared browser contexts initially | [Isolation guarantees](#isolation-guarantees), [Optional execution backends](#optional-execution-backends) |
+| 2 | Generic federation | Principal isolation is a general federation capability | [Layer 1](#layer-1-principal-isolated-federation) |
+| 3 | Browser action scope | Separate `browser:act`; keep `computer:execute` until the governance boundary is qualified | [Scopes](#scopes) |
+| 4 | Sub-principals | Separate OAuth clients required; no externally supplied agent identifiers trusted | [Principal identity](#principal-identity-and-trust-boundary-b0-04-proposed) |
+| 5 | Network enforcement | OS-level egress control required before any security claim; proxy-only is qualification-only | [Network policy](#network-policy), B3-E |
+| 6 | Phase 2 question 6 | Proposed resolution accepted, subject to qualification against whole-desktop access | [Cross-capability isolation](#cross-capability-isolation-and-phase-2-question-6) |
+| 7 | Persistent profiles | Ephemeral only through qualification; persistent profiles need separate authorization | [Profiles](#profiles-and-session-lifecycle) |
+| 8 | Defaults | 4 instances, 900 s idle, 1800 s handoff, provisionally; benchmarked in B1 before final | [Configuration](#configuration-proposed), B1 item 7 |
+| 9 | B1 environment | Disposable non-production Linux, synthetic accounts and data | [B1](#b1-federated-playwright-qualification) |
+
+## Review-resolution matrix
+
+| Item | Request | Resolution | Section |
+|---|---|---|---|
+| B0-01 | Distinguish state, process and security isolation; threat model per backend | Three-way definition; per-backend table of what each handles and does not | [Isolation guarantees](#isolation-guarantees) |
+| B0-02 | Proxy configuration vs enforceable isolation; HTTPS proxy cannot see paths or methods | N1/N2/N3 split; no security claim without N2; path rules moved out of N1; B3-E gate | [Network policy](#network-policy), [Phases](#phases-dependencies-and-qualification-gates) |
+| B0-03 | Page-generated submissions; method unreliable; unavailable or handoff when no boundary | Mechanism-by-guarantee table; site classes; no approval for page requests; handoff for consequential sites; Playwright MCP limits stated | [Consequential actions](#consequential-actions-and-submissions) |
+| B0-04 | Principal trust boundary, binding, revocation, disconnect, sync, re-registration, grant vs principal | Gateway-derived key with registration id; `(principal, grant)` binding; revocation and disconnect tables; token invalidation vs termination | [Layer 1](#layer-1-principal-isolated-federation) |
+| B0-05 | Older gateways must not get weakened multi-scope tools | `federated_scopes_v1`; tools withheld; device refuses; legacy unchanged | [Multi-scope federated tools](#multi-scope-federated-tools-b0-05-proposed) |
+| B0-06 | Window filtering insufficient; other capabilities; broad-privilege clients | Per-capability table; stated `computer:execute` trust assumption; deployment restriction | [Cross-capability isolation](#cross-capability-isolation-and-phase-2-question-6) |
+| B0-07 | Single-use, bound approvals; expiry, replay, concurrency, revocation; owner information | Approval record and rules; digest recheck; voiding list; what the owner sees; phase 2 infrastructure | [Approvals](#approvals) |
+| B0-08 | Destination vs frame attribution; conservative behaviour; all channels; content untrusted | Instance taint; channel table including errors and artifacts; page content never used for policy | [Sensitive content](#sensitive-content) |
+| B0-09 | Ephemeral default; persistence documented; no secure-erasure claim | Ephemeral only; deletion is not erasure; future persistent requirements listed | [Profiles](#profiles-and-session-lifecycle) |
+| B0-10 | Handoff as state transition; pending ops; exclusive control; owner auth; timeout; references | State machine and transition table; resume only on authenticated dashboard | [Human handoff](#human-handoff) |
+| Review note | `submissions_need_approval` with paths unenforceable at an HTTPS proxy | Withdrawn; replaced by site classes and N3 as a future integration | [Network policy](#network-policy) |
+
+## Remaining open questions, limitations and blockers
+
+**Open questions**
+
+- **O1.** The dedicated-OS-account mechanism for B3-E needs a one-time privileged setup by the owner (creating an account and firewall rules). Is an owner-run setup script acceptable, given the agent itself never holds administrator rights (phase 1 principle 7)?
+- **O2.** Should B4's instance taint be resettable by the client, or only by the owner?
+- **O3.** Is a TLS-intercepting proxy (local CA trusted only inside the instance's profile) acceptable as a future N3 mechanism, given it would see all request bodies including credentials typed during handoff?
+- **O4.** Approval expiry: is 120 s right, and should the owner be able to set it per device?
+- **O5.** Should `observe_only_sites` exist from B3, or should every non-`allowed_sites` host simply be unreachable until N3 exists?
+
+**Known limitations (stated, not solved)**
+
+- The `process` backend gives no security isolation; any `computer:execute` holder on the device can reach every browser principal's state (T16).
+- Page-generated requests on `allowed_sites` are not governed; the owner accepts their consequences by listing the site (T7).
+- Sensitive-content protection is per instance, not per frame, until in-browser integration exists (T8).
+- File deletion is not secure erasure (T19).
+- On Linux X11, windows on a shared display can observe each other [Unverified]; the `process` backend inherits this.
+
+**Blockers**
+
+- B1 is not authorized until B0 revision 2 is approved.
+- B5 depends on phase 2 milestone 2.5 (approval prompts), which is designed but not implemented.
+- B7 and any production enablement depend on B3-E passing on each target device.
 
 ## Out of scope
 
-- An autonomous browsing agent, task planning, or any LLM call from ContextBridge.
+- Any autonomous browsing agent or LLM call from ContextBridge.
 - Anti-bot evasion, CAPTCHA solving, fingerprint changes.
-- Driving the person's everyday browser profile or its saved passwords.
-- Credential injection from any vault (see [Optional execution backends](#optional-execution-backends-proposed)).
+- Driving the person's everyday browser or its saved passwords.
+- Credential injection from any vault.
 - Recording, video or continuous streaming of browser sessions.
-- Partial redaction inside a screenshot (B4 replaces the whole image).
-
-## Open questions
-
-1. **Isolation model:** process per principal (A) as built-in, container or microVM (C) as optional, context per principal (B) not used. Agree?
-2. **Generic federation:** add `isolation: device | principal` to all federated servers (recommended), or keep it browser-only?
-3. **`browser:act` without `computer:execute`** when governance is on (recommended), or keep `computer:execute` for every browser action?
-4. **Sub-principals:** honour an agent identifier sent by a trusted gateway such as OmniLink, or require one OAuth client per isolated agent (recommended)?
-5. **Network enforcement for B3:** a loopback proxy with launch flags (recommended for B3), or require OS-level egress control from B3 onwards?
-6. **Question 6 resolution:** governed instances hidden from all desktop tools, and everyday browsers refused at application level unless the owner opts in (recommended)?
-7. **Persistent profiles:** allowed at all (with `browser:profile` and approval), or ephemeral only until B7?
-8. **Defaults:** `max_instances` 4, `idle_seconds` 900, `handoff_seconds` 1800?
-9. **First test device for B1:** a non-production Linux machine (recommended), Friday, or Thanatos?
+- Partial redaction inside a screenshot.
+- Approving individual page-generated requests.
