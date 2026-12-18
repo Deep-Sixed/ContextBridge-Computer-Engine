@@ -1,0 +1,95 @@
+{
+ "item6_tools": {
+  "offered": [
+   "browser_click",
+   "browser_close",
+   "browser_console_messages",
+   "browser_drag",
+   "browser_drop",
+   "browser_emulate_media",
+   "browser_evaluate",
+   "browser_file_upload",
+   "browser_fill_form",
+   "browser_find",
+   "browser_handle_dialog",
+   "browser_hover",
+   "browser_navigate",
+   "browser_navigate_back",
+   "browser_network_request",
+   "browser_network_requests",
+   "browser_press_key",
+   "browser_resize",
+   "browser_run_code_unsafe",
+   "browser_select_option",
+   "browser_snapshot",
+   "browser_tabs",
+   "browser_take_screenshot",
+   "browser_type",
+   "browser_wait_for"
+  ],
+  "count": 25,
+  "max_schema_bytes": 1658,
+  "limit_schema_bytes": 65536,
+  "device_arg_added": true,
+  "sample_description": "Navigate to a URL\n\n(MCP server 'browser' on thanatos.)",
+  "annotations_navigate": {
+   "title": "Navigate to a URL",
+   "readOnlyHint": false,
+   "destructiveHint": true,
+   "openWorldHint": true
+  }
+ },
+ "item8_g1": {
+  "bob_sees_alice_cookie_and_storage": true,
+  "bob_snapshot": "### Page\n- Page URL: http://allowed.b1.test:8080/state\n- Page Title: State\n### Snapshot r2\n```yaml\n- paragraph [ref=f1e2]: cookie=b1=alice-private local=alice-private\n```",
+  "bob_tab_list_includes_alice_tab": true,
+  "bob_tabs": "### Result\n- 0: [State](http://allowed.b1.test:8080/state)\n- 1: (current) [Two](http://allowed.b1.test:8080/two)",
+  "alice_page_changed_by_bob": true,
+  "bob_navigate_head": "### Ran Playwright code\n```js\nawait page.goto('http://allowed.b1.test:8080/state');\n```\n### Page\n- Page URL: http://allowed.b1.test:8080/state\n- Page Title: State\n### Snapshot r2\n- [Snapshot](.playwright-mcp/page-2026-12-18T18-06-33-411Z.yml)"
+ },
+ "item6_big_snapshot": {
+  "reply_bytes": 4818107,
+  "limit": 12582912,
+  "seconds": 0.75
+ },
+ "item6_screenshot": {
+  "types": [
+   "text",
+   "image"
+  ]
+ },
+ "item6_timeout": {
+  "error": "Device 'thanatos': MCP server 'browser': Timed out while waiting for response to ClientRequest. Waited 20.0 seconds.",
+  "after_seconds": 20.0
+ },
+ "item6_call_after_timeout": {
+  "ok": true,
+  "seconds": 0.0,
+  "text": "### Result\n- 0: [State](http://allowed.b1.test:8080/state)\n- 1: (current) [big](http://allowed.b1.test:8080/big)"
+ },
+ "audit": {
+  "gateway_clients_for_navigate": [
+   null
+  ],
+  "gateway_event_keys": [
+   "args_bytes",
+   "args_sha256",
+   "device",
+   "event",
+   "listener",
+   "request_id",
+   "route",
+   "tool",
+   "ts"
+  ],
+  "agent_event_keys": [
+   "client",
+   "event",
+   "request_id",
+   "route",
+   "tool",
+   "ts"
+  ],
+  "agent_has_client_field": true
+ }
+}

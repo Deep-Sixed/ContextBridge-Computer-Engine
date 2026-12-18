@@ -1,0 +1,300 @@
+{
+ "proxy_flag": {
+  "args": [
+   "--executable-path",
+   "/opt/pw-browsers/chromium-1243/real/chrome-linux64/chrome",
+   "--browser",
+   "chrome",
+   "--headless",
+   "--proxy-server",
+   "http://127.0.0.1:3128",
+   "--isolated"
+  ],
+  "navigations": {
+   "/": "ok",
+   "/r302": "ok",
+   "/meta": "ok",
+   "/js": "ok",
+   "/open": "ok",
+   "/fetch": "ok",
+   "/ws": "ok",
+   "/sw": "ok",
+   "/loopback": "ok",
+   "tabs": [
+    "- 0: (current) [loopback](http://allowed.b1.test:8080/loopback)",
+    "- 1: [blocked](http://blocked.b1.test:8080/via-open)"
+   ]
+  },
+  "blocked_host_requests": [
+   "/favicon.ico",
+   "/via-302",
+   "/via-beacon",
+   "/via-fetch",
+   "/via-img",
+   "/via-js",
+   "/via-meta",
+   "/via-open",
+   "/via-ws",
+   "hello"
+  ],
+  "loopback_requests": [
+   "/via-localhost-img",
+   "/via-loopback"
+  ],
+  "requests_not_via_proxy_to_other_hosts": [],
+  "requests_not_via_proxy_to_allowed": 0,
+  "proxy_log_hosts": {
+   "allowed.b1.test:8080": 10,
+   "blocked.b1.test:8080": 11,
+   "blocked.b1.test": 1,
+   "localhost:8081": 1,
+   "127.0.0.1:8081": 1
+  },
+  "host_packets": {
+   "tcp_syn": {
+    "127.0.0.1.3128": 24
+   },
+   "udp": {},
+   "other": {}
+  }
+ },
+ "proxy_flag_no_loopback_bypass": {
+  "args": [
+   "--executable-path",
+   "/opt/pw-browsers/chromium-1243/real/chrome-linux64/chrome",
+   "--browser",
+   "chrome",
+   "--headless",
+   "--proxy-server",
+   "http://127.0.0.1:3128",
+   "--isolated",
+   "--proxy-bypass",
+   "<-loopback>"
+  ],
+  "navigations": {
+   "/": "ok",
+   "/r302": "ok",
+   "/meta": "ok",
+   "/js": "ok",
+   "/open": "ok",
+   "/fetch": "ok",
+   "/ws": "ok",
+   "/sw": "ok",
+   "/loopback": "ok",
+   "tabs": [
+    "- 0: (current) [loopback](http://allowed.b1.test:8080/loopback)",
+    "- 1: [blocked](http://blocked.b1.test:8080/via-open)"
+   ]
+  },
+  "blocked_host_requests": [
+   "/favicon.ico",
+   "/via-302",
+   "/via-beacon",
+   "/via-fetch",
+   "/via-img",
+   "/via-js",
+   "/via-meta",
+   "/via-open",
+   "/via-ws",
+   "hello"
+  ],
+  "loopback_requests": [
+   "/via-localhost-img",
+   "/via-loopback"
+  ],
+  "requests_not_via_proxy_to_other_hosts": [],
+  "requests_not_via_proxy_to_allowed": 0,
+  "proxy_log_hosts": {
+   "allowed.b1.test:8080": 10,
+   "blocked.b1.test:8080": 11,
+   "blocked.b1.test": 1,
+   "localhost:8081": 1,
+   "127.0.0.1:8081": 1
+  },
+  "host_packets": {
+   "tcp_syn": {
+    "127.0.0.1.3128": 24
+   },
+   "udp": {},
+   "other": {}
+  }
+ },
+ "allowed_origins_no_proxy": {
+  "args": [
+   "--executable-path",
+   "/opt/pw-browsers/chromium-1243/real/chrome-linux64/chrome",
+   "--browser",
+   "chrome",
+   "--headless",
+   "--isolated",
+   "--allowed-origins",
+   "http://allowed.b1.test:8080"
+  ],
+  "navigations": {
+   "/": "ok",
+   "/r302": "ok",
+   "/meta": "ok",
+   "/js": "ok",
+   "/open": "ok",
+   "/fetch": "ok",
+   "/ws": "ok",
+   "/sw": "ok",
+   "/loopback": "ok",
+   "tabs": [
+    "- 0: (current) [loopback](http://allowed.b1.test:8080/loopback)",
+    "- 1: [blocked.b1.test](chrome-error://chromewebdata/)"
+   ]
+  },
+  "blocked_host_requests": [
+   "/via-302",
+   "/via-ws",
+   "hello"
+  ],
+  "loopback_requests": [],
+  "requests_not_via_proxy_to_other_hosts": [
+   "blocked /via-302 from 10.77.0.2",
+   "blocked-ws /via-ws from 10.77.0.2",
+   "blocked-ws hello from 10.77.0.2"
+  ],
+  "requests_not_via_proxy_to_allowed": 9,
+  "proxy_log_hosts": {},
+  "host_packets": {
+   "tcp_syn": {
+    "10.77.0.1.8080": 9,
+    "10.77.0.2.8080": 2,
+    "10.77.0.2.8090": 1
+   },
+   "udp": {},
+   "other": {}
+  }
+ },
+ "env_proxy_only": {
+  "args": [
+   "--executable-path",
+   "/opt/pw-browsers/chromium-1243/real/chrome-linux64/chrome",
+   "--browser",
+   "chrome",
+   "--headless",
+   "--isolated"
+  ],
+  "navigations": {
+   "/": "ok",
+   "/r302": "ok",
+   "/meta": "ok",
+   "/js": "ok",
+   "/open": "ok",
+   "/fetch": "ok",
+   "/ws": "ok",
+   "/sw": "ok",
+   "/loopback": "ok",
+   "tabs": [
+    "- 0: (current) [loopback](http://allowed.b1.test:8080/loopback)",
+    "- 1: [blocked](http://blocked.b1.test:8080/via-open)"
+   ]
+  },
+  "blocked_host_requests": [
+   "/favicon.ico",
+   "/via-302",
+   "/via-beacon",
+   "/via-fetch",
+   "/via-img",
+   "/via-js",
+   "/via-meta",
+   "/via-open",
+   "/via-ws",
+   "hello"
+  ],
+  "loopback_requests": [
+   "/via-localhost-img",
+   "/via-loopback"
+  ],
+  "requests_not_via_proxy_to_other_hosts": [
+   "loopback /via-localhost-img from 127.0.0.1",
+   "loopback /via-loopback from 127.0.0.1"
+  ],
+  "requests_not_via_proxy_to_allowed": 0,
+  "proxy_log_hosts": {
+   "allowed.b1.test:8080": 10,
+   "blocked.b1.test:8080": 11,
+   "blocked.b1.test": 1
+  },
+  "host_packets": {
+   "tcp_syn": {
+    "127.0.0.1.3128": 22,
+    "127.0.0.1.8081": 2
+   },
+   "udp": {},
+   "other": {}
+  }
+ },
+ "no_proxy_at_all": {
+  "args": [
+   "--executable-path",
+   "/opt/pw-browsers/chromium-1243/real/chrome-linux64/chrome",
+   "--browser",
+   "chrome",
+   "--headless",
+   "--isolated"
+  ],
+  "navigations": {
+   "/": "ok",
+   "/r302": "ok",
+   "/meta": "ok",
+   "/js": "ok",
+   "/open": "ok",
+   "/fetch": "ok",
+   "/ws": "ok",
+   "/sw": "ok",
+   "/loopback": "ok",
+   "tabs": [
+    "- 0: (current) [loopback](http://allowed.b1.test:8080/loopback)",
+    "- 1: [blocked](http://blocked.b1.test:8080/via-open)"
+   ]
+  },
+  "blocked_host_requests": [
+   "/favicon.ico",
+   "/via-302",
+   "/via-beacon",
+   "/via-fetch",
+   "/via-img",
+   "/via-js",
+   "/via-meta",
+   "/via-open",
+   "/via-ws",
+   "hello"
+  ],
+  "loopback_requests": [
+   "/via-localhost-img",
+   "/via-loopback"
+  ],
+  "requests_not_via_proxy_to_other_hosts": [
+   "blocked /via-302 from 10.77.0.2",
+   "blocked /favicon.ico from 10.77.0.2",
+   "blocked /via-meta from 10.77.0.2",
+   "blocked /favicon.ico from 10.77.0.2",
+   "blocked /via-js from 10.77.0.2",
+   "blocked /favicon.ico from 10.77.0.2",
+   "blocked /via-open from 10.77.0.2",
+   "blocked /favicon.ico from 10.77.0.2",
+   "blocked /via-fetch from 10.77.0.2",
+   "blocked /via-img from 10.77.0.2",
+   "blocked /via-beacon from 10.77.0.2",
+   "blocked-ws /via-ws from 10.77.0.2",
+   "blocked-ws hello from 10.77.0.2",
+   "loopback /via-localhost-img from 127.0.0.1",
+   "loopback /via-loopback from 127.0.0.1"
+  ],
+  "requests_not_via_proxy_to_allowed": 10,
+  "proxy_log_hosts": {},
+  "host_packets": {
+   "tcp_syn": {
+    "10.77.0.1.8080": 10,
+    "10.77.0.2.8080": 11,
+    "10.77.0.2.8090": 1,
+    "127.0.0.1.8081": 2
+   },
+   "udp": {},
+   "other": {}
+  }
+ }
+}
