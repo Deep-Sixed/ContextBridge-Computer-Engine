@@ -1,8 +1,16 @@
 # B1 qualification report: Playwright MCP through today's federation
 
-Status: **B1 qualification report, revision 3, for owner review. Not accepted.** Documentation and throwaway test harness only. Nothing under `src/` changed; no configuration, grants, OAuth registrations or browser deployments were touched.
+Status: **B1 qualification report, revision 3.1, for owner review. Not accepted.** Documentation and throwaway test harness only. Nothing under `src/` changed; no configuration, grants, OAuth registrations or browser deployments were touched.
 
-Revision 3 (2026-12-19) applies the owner-authorized review of revision 2:
+Revision 3.1 (2026-12-19) applies the owner-authorized review of revision 3, with wording changes only:
+- Screenshots: withholding them entirely until B4 becomes the default. The per-page check becomes a proposal for B4 to qualify, with its race and coverage limits stated.
+- R17's reason is corrected: a `javascript:` URL runs in the current document's origin.
+- The child environment gets a per-platform allowlist, including Windows.
+- The screenshot policy is recorded as pending decision D16.
+- The probe-page exemption from taint gets a mechanism.
+- The Summary lists the two untested gaps.
+
+Revision 3 (2026-12-19) applied the owner-authorized review of revision 2:
 - Items 2 and 5 are regraded PARTIAL PASS, and item 9 is marked provisional.
 - Change 2 states that N1 binding under a shared OS account is attribution only, not a security boundary.
 - Fail-closed suppression (change 5) now covers screenshots.
@@ -13,7 +21,7 @@ Revision 3 (2026-12-19) applies the owner-authorized review of revision 2:
 - The snapshot `depth` parameter is checked against the recorded schema.
 - The open gate question is listed as a pending owner decision (D15).
 
-No new measurements were made. The harness and results are unchanged from revision 1. Statements added in this revision that come from reading code or recorded schemas, not from a test, say so.
+No new measurements were made. The harness and results are unchanged from revision 1. Statements added in this revision that come from reading code or recorded schemas, not from a test, say so. Revision 3.1 adds no measurements either.
 
 Revision 2 (2026-12-18) applied the owner's review of revision 1. It recorded the owner decisions, added the qualification matrix, added the snapshot field-type gap, and added the requirements for downloads, result sizes and page-opened tabs.
 
@@ -74,6 +82,8 @@ All nine report items were run. Six are graded PARTIAL PASS, mainly because the 
 11. **Playwright MCP's own file-root check works.** File arguments (screenshot names, uploads) outside the working directory and `--output-dir` are refused, `..` included; `file:` navigation is refused. (Item 5.)
 12. **Federation fits**: 25 tools keep their names (`browser_*` under server `browser`), largest schema 1.6 KB of 64 KB, a 4.8 MB snapshot passes the 12 MB limit. A federation timeout does not stop the browser work it timed out on. (Item 6.)
 13. **About 270 MiB PSS and 12 processes per instance** with four instances on 4 CPUs, 0.5 to 0.6 s from server start to the first finished navigation, on small synthetic pages. (Item 7.)
+14. **[Untested assumption] Screenshots show field values.** Chrome masks password inputs on screen, but not card numbers, one-time codes or other values. Suppressing values in snapshots therefore does not protect screenshots (required change 5). (Item 5.)
+15. **[Not tested] Navigation schemes other than `file:`.** Whether `browser_navigate` and `browser_tabs` accept `javascript:` or `data:` URLs was not probed. A `javascript:` URL would run client-written script in the current page's origin (R17). This is a B1 blocker. (Item 5.)
 
 ## Qualification matrix
 
@@ -250,7 +260,7 @@ File and URL restrictions built into Playwright MCP:
 
 - File arguments are limited to "allowed roots": the working directory and `--output-dir`. The server can also take workspace roots from the MCP client; the MCP Python `ClientSession`, which both this harness and ContextBridge's federation use, advertises no roots unless given a callback, and federation gives none (from the code; not exercised through federation). `/tmp/b1-outside.png`, `../escape.png` and `browser_file_upload` of `/etc/passwd` were refused.
 - `file:` navigation is refused ("Access to "file:" protocol is blocked").
-- **[Not tested]** Other URL schemes: no probe sent `javascript:`, `data:`, `blob:`, `chrome:`, `about:` or `view-source:` URLs to `browser_navigate` or `browser_tabs`. If `javascript:` or `data:` URLs are accepted, they run page script under a navigation tool, outside the withheld script tools. This is a B1 blocker (R17).
+- **[Not tested]** Other URL schemes: no probe sent `javascript:`, `data:`, `blob:`, `chrome:`, `about:` or `view-source:` URLs to `browser_navigate` or `browser_tabs`. If `javascript:` URLs are accepted, they run client-written script in the current document's origin, with access to that page's DOM and storage, which is what the withheld script tools would give. If `data:` URLs are accepted, they run client-written script in an opaque origin. This is a B1 blocker (R17).
 - **[Untested assumption]** Screenshots show field values visually. Chrome masks `type=password` inputs on screen, but not card numbers, one-time codes or other values. No screenshot of the form page was analysed for this, so required change 5 treats screenshots as carrying field values.
 - `browser_run_code_unsafe` runs without `require`, `process` or dynamic `import` (each refused), but **with the full Playwright API**: `page.context().newPage()` opened and loaded `http://blocked.b1.test:8080/via-run-code`.
 
@@ -310,7 +320,7 @@ Each requirement of the design that 0.0.88, used unmodified, cannot meet by itse
 | R5 | No anti-bot evasion (*Invariants*) | Hides `navigator.webdriver` by default | Configuration: a `--disable-blink-features=…` launch argument through `--config`; a B3 test asserts `navigator.webdriver === true` |
 | R6 | Built-in tool map, one scope per tool, argument checks (*Scopes*) | Annotations are uniform; `browser_tabs` mixes observe and act and takes a URL | Governance: tool allowlist, per-tool scope map, `browser_tabs` `action` and `url` checks |
 | R7 | Script tools withheld until B5 (*Scopes*) | `browser_evaluate` and `browser_run_code_unsafe` are default tools | Configuration: `tools` allowlist (`McpServerConfig.tools`) excludes them |
-| R8 | Password, one-time-code and card values redacted in observation (*Sensitive content*) | Snapshots include field values and carry no input type, so sensitive fields cannot be identified from them. Typed text is echoed in results. Screenshots render the page, field values included [Untested assumption] | Governance: suppress **all** form-field values in snapshots; withhold screenshots while any form field holds a value (required change 5); remove the "Ran Playwright code" section from every result. Selective disclosure needs an integration that exposes field types (B4 question) |
+| R8 | Password, one-time-code and card values redacted in observation (*Sensitive content*) | Snapshots include field values and carry no input type, so sensitive fields cannot be identified from them. Typed text is echoed in results. Screenshots render the page, field values included [Untested assumption] | Governance: suppress **all** form-field values in snapshots; withhold screenshots until B4 by default (required change 5, D16); remove the "Ran Playwright code" section from every result. Selective disclosure needs an integration that exposes field types (B4 question) |
 | R9 | Console and network lists withheld (*Sensitive content*) | Offered as tools | Configuration: `tools` allowlist |
 | R10 | Errors replaced by a category (*Sensitive content*) | Raw Playwright errors with URLs and call logs | Governance |
 | R11 | Downloads into quarantine, released by approval (*Approvals*) | Saved automatically into the output directory on any click; no tool involved | Governance: the instance's output directory is the quarantine, nothing is returned by path, everything is deleted with the instance. Release flow is B5 (see [Additional requirements](#additional-requirements)) |
@@ -319,7 +329,7 @@ Each requirement of the design that 0.0.88, used unmodified, cannot meet by itse
 | R14 | Cancellation when a grant is revoked or the gateway disconnects (B2 tests 8, 10) | A federation timeout does not stop the work in the browser | B2: terminate the instance's process tree on revocation and on confirmed disconnect; do not rely on MCP cancellation (required change 6) |
 | R15 | Pipe, never a TCP control port | Met by default | Configuration: never set `--cdp-endpoint`, `--extension`, `--bind`, `--endpoint`, `--port`, `--host`, `--shared-browser-context` |
 | R16 | Chromium sandbox on | Met by default; needs a non-root account | Deployment: the agent must not run the browser as root; never `--no-sandbox` |
-| R17 | Script runs only under `browser:script` (*Scopes*) | **[Not tested]** Whether `browser_navigate` and `browser_tabs` accept `javascript:` or `data:` URLs (only `file:` was probed) | Governance: navigation URLs limited to `http` and `https` (required change 4), whatever the probe shows. The B1 rerun records what unmodified Playwright MCP does |
+| R17 | Client-written script runs only under `browser:script` (*Scopes*) | **[Not tested]** Whether `browser_navigate` and `browser_tabs` accept `javascript:` or `data:` URLs (only `file:` was probed) | Governance: navigation URLs limited to `http` and `https` (required change 4), whatever the probe shows. The B1 rerun records what unmodified Playwright MCP does |
 
 ## Resolution of every Unverified item
 
@@ -358,8 +368,9 @@ Recorded from the owner's review of revision 1 (2026-12-18). They settle the arc
 | D13 | Snapshot size limits | Required |
 | D14 | Page-opened tab governance | Required |
 | D15 | Whether the intended-build rerun is due before B1 acceptance or before B3 authorization | **Pending**. This report treats it as a B1 blocker until the owner rules (see [Remaining B1 blockers](#remaining-b1-blockers)) |
+| D16 | Screenshot policy until B4 | **Pending**, to be decided before B3. Default: screenshots withheld entirely until B4. Alternative, [Proposed]: withhold per page, by a check that B4 must qualify (required change 5) |
 
-The revision 2 review authorized amendments to required changes 1 to 5, and to the result-size requirement, which revision 3 applies. They make the decisions above enforceable; they add no new decision.
+The revision 2 and revision 3 reviews authorized amendments to required changes 1 to 5, and to the result-size requirement, which revisions 3 and 3.1 apply. They make decisions D1 to D14 enforceable. The only new decision points they raise are D15 and D16, both pending.
 
 ## Required design changes
 
@@ -377,12 +388,20 @@ The revision 2 review authorized amendments to required changes 1 to 5, and to t
 
 - N1 is configured only by `--proxy-server`. `--proxy-bypass` is never set (Playwright's own `<-loopback>` stays, so loopback reaches N1) [Measured: item 4].
 - The browser server runs with a **minimal, allowlisted environment** built by ContextBridge, not `policy.child_env()`: no `*_PROXY` variable in any case (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` and lower-case forms), and no other inherited variable. Today federation passes `policy.child_env()`: the device's whole environment except ContextBridge's own tokens and any configured `env_strip` patterns (from the code: `dispatch.build_federation`, `ComputerPolicy.child_env`), so an API key in the agent's environment would reach the browser server unless stripped.
-- **Environment contents.** The allowlist is:
-  - a fixed `PATH`;
-  - `HOME`, `TMPDIR` and `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME` and `XDG_RUNTIME_DIR`, all inside the instance's namespace (required change 1);
-  - a fixed locale (`LANG`).
+- **Environment contents.** The allowlist depends on the platform. Every directory variable points inside the instance's namespace (required change 1).
+  - **Linux and other POSIX systems:**
+    - a fixed `PATH`;
+    - `HOME` and `TMPDIR`;
+    - `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME` and `XDG_RUNTIME_DIR`;
+    - a fixed locale (`LANG`).
+  - **Windows:**
+    - a fixed `PATH`;
+    - `SystemRoot`, `windir`, `PATHEXT` and `ComSpec`, with the system's values;
+    - `TEMP`, `TMP`, `USERPROFILE`, `LOCALAPPDATA` and `APPDATA`, inside the namespace.
 
-  Nothing else is passed. `DISPLAY`, `WAYLAND_DISPLAY` and `XAUTHORITY` are absent until B5 qualifies headed mode, because a shared X11 display is an open isolation question. A B2 test asserts the browser server's environment is exactly this set.
+    [Untested assumption] Node and Chrome start on Windows with only these variables. B2's Windows CI establishes the minimal working set and records any variable it has to add.
+
+  Nothing else is passed on any platform. `DISPLAY`, `WAYLAND_DISPLAY` and `XAUTHORITY` are absent until B5 qualifies headed mode, because a shared X11 display is an open isolation question. A B2 test asserts the browser server's environment is exactly this set.
 - **N1 binding to its instance.** N1 must not accept connections from other local processes. Otherwise they could use the instance's network policy, or have their connections attributed to the instance, which would set or pollute its taint and handoff state. How strong the binding is depends on the isolation model:
   - **Dedicated OS account or network namespace per instance** (the design's *Isolation guarantees*): N2 rules or the namespace bind N1 to the instance. This is a security boundary.
   - **Shared OS account** (all instances under the agent's account, as in change 1): binding is **for attribution only, not a security boundary**. Account-based N2 rules cannot tell instances of one account apart. A per-instance proxy credential would sit in the instance's configuration, which any process of the same account can read (change 1). It separates instances that behave correctly; it does not stop a hostile process running under that account.
@@ -403,7 +422,11 @@ The revision 2 review authorized amendments to required changes 1 to 5, and to t
   3. The governance layer reads it with `browser_snapshot`.
   4. Any result other than `true`, including a failed navigation or an unreadable snapshot, stops the instance.
 
-  The probe navigation is audited as the governance layer's, not as a client's, and it does not count towards taint.
+  The probe navigation is audited as the governance layer's, not as a client's, and it does not count towards taint. N1 attributes connections per instance, not per caller, so the exemption needs a mechanism. [Proposed] Two parts:
+  - The probe page is served on a **reserved loopback origin**, a port chosen per instance and known only to the agent. N1 exempts that origin from taint and handoff rules.
+  - N1 refuses that origin to the instance once the probe is done, so a later client navigation to it fails instead of being exempted.
+
+  The probe runs before the instance is attached to any client, so no client call can overlap it. B3 qualifies the mechanism.
 - No setting that hides automation or headless mode: no `--user-agent` override, no device emulation for that purpose.
 
 ### 4. Tool governance (D4, D5; R6, R7, R9)
@@ -415,7 +438,11 @@ The revision 2 review authorized amendments to required changes 1 to 5, and to t
 - `browser_console_messages`, `browser_network_requests` and `browser_network_request` are withheld.
 - Every `filename` argument is refused (screenshot, snapshot, console, network, evaluate); file placement belongs to the governance layer.
 - `browser_tabs` is checked by `action`, and its `url` follows the navigation rules.
-- **Navigation URLs are `http` or `https` only** (R17). This applies to `browser_navigate` `url`, `browser_tabs` `url`, and any other tool argument that names a page. Refused: `javascript:`, `data:`, `blob:`, `file:`, `chrome:` and other browser-internal schemes, `view-source:`, and `about:` except `about:blank`. A `javascript:` or `data:` URL would run page script under `browser:act`, outside the withheld script tools. The check runs on the parsed URL, after normalization (case, whitespace, embedded control characters), not on a string prefix. The rule applies whatever the B1 probe shows; the probe records what unmodified Playwright MCP does. Redirects and page-initiated navigations to such schemes are a B3 test.
+- **Navigation URLs are `http` or `https` only** (R17). This applies to `browser_navigate` `url`, `browser_tabs` `url`, and any other tool argument that names a page. Refused: `javascript:`, `data:`, `blob:`, `file:`, `chrome:` and other browser-internal schemes, `view-source:`, and `about:` except `about:blank`. Why the rule is needed:
+  - Any `http` page also runs script, so script as such is not the risk.
+  - A `javascript:` URL runs **client-written script in the current document's origin**, with access to that page's DOM and storage. That is exactly what the withheld script tools would give, here reached under `browser:act`.
+  - A `data:` URL runs client-written script in an opaque origin. That is less, but it can still send requests through N1 under the instance's policy.
+  - Page-initiated navigations to these schemes run the page's own code, not the client's, so they are a separate B3 test, not part of this rule. The check runs on the parsed URL, after normalization (case, whitespace, embedded control characters), not on a string prefix. The rule applies whatever the B1 probe shows; the probe records what unmodified Playwright MCP does. Redirects and page-initiated navigations to such schemes are a B3 test.
 - `--caps` capabilities (coordinate input, PDF, devtools, tracing, video) are out of scope through B7; each needs its own review.
 
 ### 5. Sensitive content (D6; R8, R10)
@@ -423,8 +450,12 @@ The revision 2 review authorized amendments to required changes 1 to 5, and to t
 - **Snapshots do not identify sensitive fields** [Measured: item 5]. The design must not assume they do.
 - **Fail closed until B4:** all form-field values are suppressed in snapshots (names and roles kept). When a result cannot be filtered safely, it is withheld, not passed through.
 - **Screenshots are covered by the same rule.** A screenshot renders the page, so text suppression in snapshots does not protect what it shows. Chrome masks password inputs on screen, but not card numbers, one-time codes or other field values [Untested assumption: not analysed in B1].
-  - Until B4: `browser_take_screenshot` is withheld whenever the page has a form field holding a value. The governance layer establishes this from an unsuppressed snapshot taken for the purpose and never returned. If it cannot establish it, the screenshot is withheld.
-  - [Proposed] A simpler alternative is to withhold screenshots entirely until B4. The owner chooses between the two before B3.
+  - **Default until B4: `browser_take_screenshot` is withheld entirely.** This is the only option that is fail closed without further qualification.
+  - [Proposed] Alternative: withhold a screenshot only when the page has a form field holding a value. The governance layer would establish that from an unsuppressed snapshot, taken for the purpose and never returned. This check is **not fail closed as stated**, for two reasons:
+    - **Race:** page script can fill a field, or display a value, between the snapshot and the screenshot.
+    - **Coverage:** values in custom widgets, `contenteditable` regions, canvas-drawn inputs or cross-origin frames may not appear as fields in the snapshot. B1 tested none of these.
+
+    B4 qualifies it before it can replace the default. The owner decides between the two before B3 (D16).
   - Either way, a screenshot is never returned with field values masked by image editing: the layer cannot identify reliably which pixels to mask.
 - Results lose the **"Ran Playwright code" section** (it echoes typed text), the **"Events" section** (console excerpts, download paths) and **every link to a file** the server wrote.
 - Errors are replaced by a category, as revision 2.1 already requires.
@@ -485,7 +516,7 @@ The revision 2 review authorized amendments to required changes 1 to 5, and to t
 | Intended browser build (Chrome for Testing 160, revision 1259) | Download host not reachable | **B1 blocker** (rerun items 2–5 and 7) |
 | Navigation schemes other than `file:` (R17) | Not probed in revision 1 | **B1 blocker** (added to the rerun) |
 | Side-effect-free transparency switch and probe-page check (required change 3) | Proposed in revision 3 | **B1 blocker** (added to the rerun) |
-| Screenshots showing field values | Not analysed | Treated as carrying values (required change 5); confirmed in B4 |
+| Screenshots showing field values | Not analysed | Treated as carrying values: withheld by default (required change 5, D16); confirmed in B4 |
 | Per-instance proxy credentials | From code only | [Deferred: B3] (N1 binding) |
 | npm registry signatures and provenance | Sigstore host not reachable | **B1 blocker** |
 | QUIC / HTTP/3 | No HTTP/3 endpoint here | **B1 blocker** (item 4 names it) |
