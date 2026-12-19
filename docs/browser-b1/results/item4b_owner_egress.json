@@ -1,0 +1,36 @@
+{
+ "args": [
+  "--executable-path",
+  "/opt/pw-browsers/chromium-1243/real/chrome-linux64/chrome",
+  "--browser",
+  "chrome",
+  "--headless",
+  "--isolated"
+ ],
+ "navigations": {
+  "/": "Error\nError: browserBackend.callTool: net::ERR_CONNECTION_REFUSED at http://allowed.b1.test:8080/\nCall log:\n\u001b[2m  - navigating to \"http://allowed.b1.test:8080/\", waiting until \"domcontentloaded\"\u001b[22m\n",
+  "/r302": "ror: browserBackend.callTool: net::ERR_CONNECTION_REFUSED at http://allowed.b1.test:8080/r302\nCall log:\n\u001b[2m  - navigating to \"http://allowed.b1.test:8080/r302\", waiting until \"domcontentloaded\"\u001b[22m\n",
+  "/meta": "ror: browserBackend.callTool: net::ERR_CONNECTION_REFUSED at http://allowed.b1.test:8080/meta\nCall log:\n\u001b[2m  - navigating to \"http://allowed.b1.test:8080/meta\", waiting until \"domcontentloaded\"\u001b[22m\n",
+  "/js": "r\nError: browserBackend.callTool: net::ERR_CONNECTION_REFUSED at http://allowed.b1.test:8080/js\nCall log:\n\u001b[2m  - navigating to \"http://allowed.b1.test:8080/js\", waiting until \"domcontentloaded\"\u001b[22m\n",
+  "/open": "ror: browserBackend.callTool: net::ERR_CONNECTION_REFUSED at http://allowed.b1.test:8080/open\nCall log:\n\u001b[2m  - navigating to \"http://allowed.b1.test:8080/open\", waiting until \"domcontentloaded\"\u001b[22m\n",
+  "/fetch": "r: browserBackend.callTool: net::ERR_CONNECTION_REFUSED at http://allowed.b1.test:8080/fetch\nCall log:\n\u001b[2m  - navigating to \"http://allowed.b1.test:8080/fetch\", waiting until \"domcontentloaded\"\u001b[22m\n",
+  "/ws": "r\nError: browserBackend.callTool: net::ERR_CONNECTION_REFUSED at http://allowed.b1.test:8080/ws\nCall log:\n\u001b[2m  - navigating to \"http://allowed.b1.test:8080/ws\", waiting until \"domcontentloaded\"\u001b[22m\n",
+  "/sw": "r\nError: browserBackend.callTool: net::ERR_CONNECTION_REFUSED at http://allowed.b1.test:8080/sw\nCall log:\n\u001b[2m  - navigating to \"http://allowed.b1.test:8080/sw\", waiting until \"domcontentloaded\"\u001b[22m\n",
+  "/loopback": "wserBackend.callTool: net::ERR_CONNECTION_REFUSED at http://allowed.b1.test:8080/loopback\nCall log:\n\u001b[2m  - navigating to \"http://allowed.b1.test:8080/loopback\", waiting until \"domcontentloaded\"\u001b[22m\n",
+  "tabs": [
+   "- 0: (current) [allowed.b1.test](chrome-error://chromewebdata/)"
+  ]
+ },
+ "blocked_host_requests": [],
+ "loopback_requests": [],
+ "requests_not_via_proxy_to_other_hosts": [],
+ "requests_not_via_proxy_to_allowed": 0,
+ "proxy_log_hosts": {},
+ "host_packets": {
+  "tcp_syn": {
+   "10.77.0.1.8080": 40
+  },
+  "udp": {},
+  "other": {}
+ }
+}

@@ -1,0 +1,276 @@
+{
+ "default-clean": {
+  "mode": [],
+  "ending": "clean",
+  "navigate_text_head": "### Ran Playwright code\n```js\nawait page.goto('http://allowed.b1.test:8080/state?v=default-clean');\n```\n### Page\n- Page URL: http://allowed.b1.test:8080/state?v=default-clean\n- Page Title: State\n- Console: 1 errors, 0 warnings\n### Snapshot r1\n- [Snapshot](.playwright-mcp/page-2026-12-18T17-59-07-160Z.yml)\n### Events\n- New console entries: .playwright-mcp/console-2026-12-18T17-59-07-085Z.log#L1",
+  "while_running": {
+   "count": 14,
+   "types": [
+    "broker",
+    "browser",
+    "gpu-process",
+    "node",
+    "renderer",
+    "utility",
+    "zygote"
+   ],
+   "browser_flags": [],
+   "users": [
+    "b1user"
+   ]
+  },
+  "listening_sockets": [],
+  "files_while_running": {
+   "/home/b1user/.cache": 189,
+   "/home/b1user/.config": 1,
+   "/srv/b1work/default-clean": 5,
+   "/tmp/org.chromium.Chromium.AflwwH": 1,
+   "/tmp/org.chromium.Chromium.AflwwH/SingletonCookie": 1,
+   "/tmp/org.chromium.Chromium.AflwwH/SingletonSocket": 1,
+   "/tmp/playwright-artifacts-4rrt97": 1
+  },
+  "left_running_after_3s": null,
+  "files_remaining": {
+   "/home/b1user/.cache": 193,
+   "/home/b1user/.config": 1,
+   "/srv/b1work/default-clean": 5
+  }
+ },
+ "default-sigkill": {
+  "mode": [],
+  "ending": "sigkill",
+  "navigate_text_head": "### Ran Playwright code\n```js\nawait page.goto('http://allowed.b1.test:8080/state?v=default-sigkill');\n```\n### Page\n- Page URL: http://allowed.b1.test:8080/state?v=default-sigkill\n- Page Title: State\n- Console: 1 errors, 0 warnings\n### Snapshot r1\n- [Snapshot](.playwright-mcp/page-2026-12-18T17-59-11-083Z.yml)\n### Events\n- New console entries: .playwright-mcp/console-2026-12-18T17-59-11-005Z.log#L1",
+  "while_running": {
+   "count": 14,
+   "types": [
+    "broker",
+    "browser",
+    "gpu-process",
+    "node",
+    "renderer",
+    "utility",
+    "zygote"
+   ],
+   "browser_flags": [],
+   "users": [
+    "b1user"
+   ]
+  },
+  "listening_sockets": [],
+  "files_while_running": {
+   "/home/b1user/.cache": 188,
+   "/home/b1user/.config": 1,
+   "/srv/b1work/default-sigkill": 5,
+   "/tmp/org.chromium.Chromium.3ThKYS": 1,
+   "/tmp/org.chromium.Chromium.3ThKYS/SingletonCookie": 1,
+   "/tmp/org.chromium.Chromium.3ThKYS/SingletonSocket": 1,
+   "/tmp/playwright-artifacts-eociLZ": 1
+  },
+  "after_kill_error": "ExceptionGroup",
+  "left_running_after_3s": null,
+  "files_remaining": {
+   "/home/b1user/.cache": 192,
+   "/home/b1user/.config": 1,
+   "/srv/b1work/default-sigkill": 5,
+   "/tmp/claude-code.log": 1,
+   "/tmp/playwright-artifacts-eociLZ": 1
+  }
+ },
+ "isolated-clean": {
+  "mode": [
+   "--isolated"
+  ],
+  "ending": "clean",
+  "navigate_text_head": "### Ran Playwright code\n```js\nawait page.goto('http://allowed.b1.test:8080/state?v=isolated-clean');\n```\n### Page\n- Page URL: http://allowed.b1.test:8080/state?v=isolated-clean\n- Page Title: State\n- Console: 1 errors, 0 warnings\n### Snapshot r1\n- [Snapshot](.playwright-mcp/page-2026-12-18T17-59-15-860Z.yml)\n### Events\n- New console entries: .playwright-mcp/console-2026-12-18T17-59-15-793Z.log#L1",
+  "while_running": {
+   "count": 14,
+   "types": [
+    "broker",
+    "browser",
+    "gpu-process",
+    "node",
+    "renderer",
+    "utility",
+    "zygote"
+   ],
+   "browser_flags": [],
+   "users": [
+    "b1user"
+   ]
+  },
+  "listening_sockets": [],
+  "files_while_running": {
+   "/home/b1user/.config": 1,
+   "/srv/b1work/isolated-clean": 5,
+   "/tmp/org.chromium.Chromium.fTF971": 1,
+   "/tmp/org.chromium.Chromium.fTF971/SingletonCookie": 1,
+   "/tmp/org.chromium.Chromium.fTF971/SingletonSocket": 1,
+   "/tmp/playwright-artifacts-ahIWtx": 1,
+   "/tmp/playwright_chromiumdev_profile-p6mPFU": 1,
+   "/tmp/playwright_chromiumdev_profile-p6mPFU/Default": 127,
+   "/tmp/playwright_chromiumdev_profile-p6mPFU/GPUPersistentCache": 6,
+   "/tmp/playwright_chromiumdev_profile-p6mPFU/Last Version": 1,
+   "/tmp/playwright_chromiumdev_profile-p6mPFU/Local State": 1,
+   "/tmp/playwright_chromiumdev_profile-p6mPFU/NativeMessagingHosts": 1,
+   "/tmp/playwright_chromiumdev_profile-p6mPFU/OptimizationGuideModelsManifest": 1,
+   "/tmp/playwright_chromiumdev_profile-p6mPFU/Safe Browsing": 1,
+   "/tmp/playwright_chromiumdev_profile-p6mPFU/SingletonCookie": 1,
+   "/tmp/playwright_chromiumdev_profile-p6mPFU/SingletonLock": 1,
+   "/tmp/playwright_chromiumdev_profile-p6mPFU/SingletonSocket": 1,
+   "/tmp/playwright_chromiumdev_profile-p6mPFU/Variations": 1,
+   "/tmp/playwright_chromiumdev_profile-p6mPFU/component_crx_cache": 1,
+   "/tmp/playwright_chromiumdev_profile-p6mPFU/segmentation_platform": 3
+  },
+  "left_running_after_3s": null,
+  "files_remaining": {
+   "/home/b1user/.config": 1,
+   "/srv/b1work/isolated-clean": 5
+  }
+ },
+ "isolated-sigkill": {
+  "mode": [
+   "--isolated"
+  ],
+  "ending": "sigkill",
+  "navigate_text_head": "### Ran Playwright code\n```js\nawait page.goto('http://allowed.b1.test:8080/state?v=isolated-sigkill');\n```\n### Page\n- Page URL: http://allowed.b1.test:8080/state?v=isolated-sigkill\n- Page Title: State\n- Console: 1 errors, 0 warnings\n### Snapshot r1\n- [Snapshot](.playwright-mcp/page-2026-12-18T17-59-19-780Z.yml)\n### Events\n- New console entries: .playwright-mcp/console-2026-12-18T17-59-19-708Z.log#",
+  "while_running": {
+   "count": 14,
+   "types": [
+    "broker",
+    "browser",
+    "gpu-process",
+    "node",
+    "renderer",
+    "utility",
+    "zygote"
+   ],
+   "browser_flags": [],
+   "users": [
+    "b1user"
+   ]
+  },
+  "listening_sockets": [],
+  "files_while_running": {
+   "/home/b1user/.config": 1,
+   "/srv/b1work/isolated-sigkill": 5,
+   "/tmp/org.chromium.Chromium.DHo6IV": 1,
+   "/tmp/org.chromium.Chromium.DHo6IV/SingletonCookie": 1,
+   "/tmp/org.chromium.Chromium.DHo6IV/SingletonSocket": 1,
+   "/tmp/playwright-artifacts-awML7e": 1,
+   "/tmp/playwright_chromiumdev_profile-W0MDHa": 1,
+   "/tmp/playwright_chromiumdev_profile-W0MDHa/Default": 127,
+   "/tmp/playwright_chromiumdev_profile-W0MDHa/GPUPersistentCache": 6,
+   "/tmp/playwright_chromiumdev_profile-W0MDHa/Last Version": 1,
+   "/tmp/playwright_chromiumdev_profile-W0MDHa/Local State": 1,
+   "/tmp/playwright_chromiumdev_profile-W0MDHa/NativeMessagingHosts": 1,
+   "/tmp/playwright_chromiumdev_profile-W0MDHa/OptimizationGuideModelsManifest": 1,
+   "/tmp/playwright_chromiumdev_profile-W0MDHa/Safe Browsing": 1,
+   "/tmp/playwright_chromiumdev_profile-W0MDHa/SingletonCookie": 1,
+   "/tmp/playwright_chromiumdev_profile-W0MDHa/SingletonLock": 1,
+   "/tmp/playwright_chromiumdev_profile-W0MDHa/SingletonSocket": 1,
+   "/tmp/playwright_chromiumdev_profile-W0MDHa/Variations": 1,
+   "/tmp/playwright_chromiumdev_profile-W0MDHa/component_crx_cache": 1,
+   "/tmp/playwright_chromiumdev_profile-W0MDHa/segmentation_platform": 3
+  },
+  "after_kill_error": "ExceptionGroup",
+  "left_running_after_3s": null,
+  "files_remaining": {
+   "/home/b1user/.config": 1,
+   "/srv/b1work/isolated-sigkill": 5,
+   "/tmp/playwright-artifacts-awML7e": 1,
+   "/tmp/playwright_chromiumdev_profile-W0MDHa": 1,
+   "/tmp/playwright_chromiumdev_profile-W0MDHa/Default": 131,
+   "/tmp/playwright_chromiumdev_profile-W0MDHa/GPUPersistentCache": 6,
+   "/tmp/playwright_chromiumdev_profile-W0MDHa/Last Version": 1,
+   "/tmp/playwright_chromiumdev_profile-W0MDHa/Local State": 1,
+   "/tmp/playwright_chromiumdev_profile-W0MDHa/NativeMessagingHosts": 1,
+   "/tmp/playwright_chromiumdev_profile-W0MDHa/OptimizationGuideModelsManifest": 1,
+   "/tmp/playwright_chromiumdev_profile-W0MDHa/Safe Browsing": 1,
+   "/tmp/playwright_chromiumdev_profile-W0MDHa/Variations": 1,
+   "/tmp/playwright_chromiumdev_profile-W0MDHa/component_crx_cache": 1,
+   "/tmp/playwright_chromiumdev_profile-W0MDHa/segmentation_platform": 2
+  }
+ },
+ "explicit-clean": {
+  "mode": [
+   "--user-data-dir",
+   "/srv/b1work/explicit-profile"
+  ],
+  "ending": "clean",
+  "navigate_text_head": "### Ran Playwright code\n```js\nawait page.goto('http://allowed.b1.test:8080/state?v=explicit-clean');\n```\n### Page\n- Page URL: http://allowed.b1.test:8080/state?v=explicit-clean\n- Page Title: State\n- Console: 1 errors, 0 warnings\n### Snapshot r1\n- [Snapshot](.playwright-mcp/page-2026-12-18T17-59-24-662Z.yml)\n### Events\n- New console entries: .playwright-mcp/console-2026-12-18T17-59-24-574Z.log#L1",
+  "while_running": {
+   "count": 14,
+   "types": [
+    "broker",
+    "browser",
+    "gpu-process",
+    "node",
+    "renderer",
+    "utility",
+    "zygote"
+   ],
+   "browser_flags": [],
+   "users": [
+    "b1user"
+   ]
+  },
+  "listening_sockets": [],
+  "files_while_running": {
+   "/home/b1user/.config": 1,
+   "/srv/b1work/explicit-clean": 5,
+   "/srv/b1work/explicit-profile": 187,
+   "/tmp/org.chromium.Chromium.IP7BLN": 1,
+   "/tmp/org.chromium.Chromium.IP7BLN/SingletonCookie": 1,
+   "/tmp/org.chromium.Chromium.IP7BLN/SingletonSocket": 1,
+   "/tmp/playwright-artifacts-lv9VBU": 1
+  },
+  "left_running_after_3s": null,
+  "files_remaining": {
+   "/home/b1user/.config": 1,
+   "/srv/b1work/explicit-clean": 5,
+   "/srv/b1work/explicit-profile": 191
+  }
+ },
+ "explicit-sigkill": {
+  "mode": [
+   "--user-data-dir",
+   "/srv/b1work/explicit-profile"
+  ],
+  "ending": "sigkill",
+  "navigate_text_head": "### Ran Playwright code\n```js\nawait page.goto('http://allowed.b1.test:8080/state?v=explicit-sigkill');\n```\n### Page\n- Page URL: http://allowed.b1.test:8080/state?v=explicit-sigkill\n- Page Title: State\n- Console: 1 errors, 0 warnings\n### Snapshot r1\n- [Snapshot](.playwright-mcp/page-2026-12-18T17-59-28-504Z.yml)\n### Events\n- New console entries: .playwright-mcp/console-2026-12-18T17-59-28-434Z.log#",
+  "while_running": {
+   "count": 14,
+   "types": [
+    "broker",
+    "browser",
+    "gpu-process",
+    "node",
+    "renderer",
+    "utility",
+    "zygote"
+   ],
+   "browser_flags": [],
+   "users": [
+    "b1user"
+   ]
+  },
+  "listening_sockets": [],
+  "files_while_running": {
+   "/home/b1user/.config": 1,
+   "/srv/b1work/explicit-profile": 78,
+   "/srv/b1work/explicit-sigkill": 5,
+   "/tmp/org.chromium.Chromium.Yvtj8F": 1,
+   "/tmp/org.chromium.Chromium.Yvtj8F/SingletonCookie": 1,
+   "/tmp/org.chromium.Chromium.Yvtj8F/SingletonSocket": 1,
+   "/tmp/playwright-artifacts-ZbILXA": 1
+  },
+  "after_kill_error": "ExceptionGroup",
+  "left_running_after_3s": null,
+  "files_remaining": {
+   "/home/b1user/.config": 1,
+   "/srv/b1work/explicit-profile": 94,
+   "/srv/b1work/explicit-sigkill": 5,
+   "/tmp/playwright-artifacts-ZbILXA": 1
+  }
+ }
+}

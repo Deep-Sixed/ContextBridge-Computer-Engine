@@ -1,0 +1,63 @@
+{
+ "browser_cmdline": [
+  "--disable-field-trial-config",
+  "--disable-background-networking",
+  "--disable-background-timer-throttling",
+  "--disable-backgrounding-occluded-windows",
+  "--disable-back-forward-cache",
+  "--disable-breakpad",
+  "--disable-component-extensions-with-background-pages",
+  "--disable-component-update",
+  "--no-default-browser-check",
+  "--disable-default-apps",
+  "--disable-dev-shm-usage",
+  "--disable-edgeupdater",
+  "--disable-extensions",
+  "--disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,DestroyProfileOnBrowserClose,HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,LensOverlay,MediaRouter,PaintHolding,SuppressFullscreenFromUnfocusedView,ThirdPartyStoragePartitioning,AvoidCorsURLLoaderRestartOnRedirect,TcpPortRandomizationWin,OptimizationHints,NetworkTimeServiceQuerying,AimEnabled,PreconnectToSearch,msForceBrowserSignIn,msEdgeUpdateLaunchServicesPreferredVersion",
+  "--enable-features=CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies",
+  "--allow-pre-commit-input",
+  "--disable-hang-monitor",
+  "--disable-ipc-flooding-protection",
+  "--disable-popup-blocking",
+  "--disable-prompt-on-repost",
+  "--disable-renderer-backgrounding",
+  "--disable-updater-scheduler",
+  "--force-color-profile=srgb",
+  "--metrics-recording-only",
+  "--optimization-guide-performance-class=8",
+  "--no-first-run",
+  "--password-store=basic",
+  "--use-mock-keychain",
+  "--no-service-autorun",
+  "--disable-search-engine-choice-screen",
+  "--unsafely-disable-devtools-self-xss-warnings",
+  "--enable-unsafe-swiftshader",
+  "--edge-skip-compat-layer-relaunch",
+  "--disable-stack-profiler",
+  "--disable-infobars",
+  "--disable-sync",
+  "--do-not-de-elevate",
+  "--headless",
+  "--hide-scrollbars",
+  "--mute-audio",
+  "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4",
+  "--proxy-server=http://127.0.0.1:3128",
+  "--proxy-bypass-list=<-loopback>",
+  "--unsafely-treat-insecure-origin-as-secure=http://allowed.b1.test:8080",
+  "--disable-blink-features=AutomationControlled",
+  "--user-data-dir=/tmp/playwright_chromiumdev_profile-lt6n0c",
+  "--remote-debugging-pipe",
+  "--no-startup-window"
+ ],
+ "browser_fds": [
+  "socket:[31306]",
+  "socket:[31308]"
+ ],
+ "sw_title": "\"sw-registered\"",
+ "sw_requests_after_page_closed": [
+  [
+   "/via-sw-activate",
+   "10.77.0.9"
+  ]
+ ]
+}

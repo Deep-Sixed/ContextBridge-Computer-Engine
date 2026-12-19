@@ -1,0 +1,1253 @@
+{
+ "default": [
+  {
+   "name": "browser_close",
+   "annotations": {
+    "title": "Close browser",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 119,
+   "required": [],
+   "properties": [],
+   "description": "Close the browser and all open tabs."
+  },
+  {
+   "name": "browser_resize",
+   "annotations": {
+    "title": "Resize browser window",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 290,
+   "required": [
+    "width",
+    "height"
+   ],
+   "properties": [
+    "height",
+    "width"
+   ],
+   "description": "Resize the browser window"
+  },
+  {
+   "name": "browser_console_messages",
+   "annotations": {
+    "title": "Get console messages",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "openWorldHint": true
+   },
+   "schema_bytes": 716,
+   "required": [
+    "level"
+   ],
+   "properties": [
+    "all",
+    "filename",
+    "level"
+   ],
+   "description": "Returns all console messages of the page and of its service workers"
+  },
+  {
+   "name": "browser_handle_dialog",
+   "annotations": {
+    "title": "Handle a dialog",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 312,
+   "required": [
+    "accept"
+   ],
+   "properties": [
+    "accept",
+    "promptText"
+   ],
+   "description": "Handle a dialog"
+  },
+  {
+   "name": "browser_emulate_media",
+   "annotations": {
+    "title": "Emulate media features",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 855,
+   "required": [],
+   "properties": [
+    "colorScheme",
+    "contrast",
+    "forcedColors",
+    "media",
+    "reducedMotion"
+   ],
+   "description": "Emulate CSS media features for the page, for example switch between the light and dark color scheme. Omitted parameters are left unchanged; null clears an override."
+  },
+  {
+   "name": "browser_evaluate",
+   "annotations": {
+    "title": "Evaluate JavaScript",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 1035,
+   "required": [
+    "function"
+   ],
+   "properties": [
+    "element",
+    "filename",
+    "format",
+    "function",
+    "target"
+   ],
+   "description": "Evaluate JavaScript expression on page or element"
+  },
+  {
+   "name": "browser_file_upload",
+   "annotations": {
+    "title": "Upload files",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 305,
+   "required": [],
+   "properties": [
+    "paths"
+   ],
+   "description": "Upload one or multiple files"
+  },
+  {
+   "name": "browser_drop",
+   "annotations": {
+    "title": "Drop files or data onto an element",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 766,
+   "required": [
+    "target"
+   ],
+   "properties": [
+    "data",
+    "element",
+    "paths",
+    "target"
+   ],
+   "description": "Drop files or MIME-typed data onto an element, as if dragged from outside the page. At least one of \"paths\" or \"data\" must be provided."
+  },
+  {
+   "name": "browser_find",
+   "annotations": {
+    "title": "Find in page snapshot",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "openWorldHint": true
+   },
+   "schema_bytes": 837,
+   "required": [],
+   "properties": [
+    "filename",
+    "maxResults",
+    "regex",
+    "text"
+   ],
+   "description": "Search the accessibility snapshot of the current page for text or a regular expression. Returns matching snapshot nodes with a few lines of surrounding context (like search snippets), each shown under its path from the root of the tree, which is cheaper than capturing the whole snapshot when you onl"
+  },
+  {
+   "name": "browser_fill_form",
+   "annotations": {
+    "title": "Fill form",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 968,
+   "required": [
+    "fields"
+   ],
+   "properties": [
+    "fields"
+   ],
+   "description": "Fill multiple form fields"
+  },
+  {
+   "name": "browser_press_key",
+   "annotations": {
+    "title": "Press a key",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 257,
+   "required": [
+    "key"
+   ],
+   "properties": [
+    "key"
+   ],
+   "description": "Press a key on the keyboard"
+  },
+  {
+   "name": "browser_type",
+   "annotations": {
+    "title": "Type text",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 752,
+   "required": [
+    "target",
+    "text"
+   ],
+   "properties": [
+    "element",
+    "slowly",
+    "submit",
+    "target",
+    "text"
+   ],
+   "description": "Type text into editable element"
+  },
+  {
+   "name": "browser_navigate",
+   "annotations": {
+    "title": "Navigate to a URL",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 200,
+   "required": [
+    "url"
+   ],
+   "properties": [
+    "url"
+   ],
+   "description": "Navigate to a URL"
+  },
+  {
+   "name": "browser_navigate_back",
+   "annotations": {
+    "title": "Go back",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 119,
+   "required": [],
+   "properties": [],
+   "description": "Go back to the previous page in the history"
+  },
+  {
+   "name": "browser_network_requests",
+   "annotations": {
+    "title": "List network requests",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "openWorldHint": true
+   },
+   "schema_bytes": 771,
+   "required": [
+    "static"
+   ],
+   "properties": [
+    "all",
+    "filename",
+    "filter",
+    "static"
+   ],
+   "description": "Returns a numbered list of up to 1000 most recent network requests of the page and of its service workers since loading the page. Use browser_network_request with the number to get full details."
+  },
+  {
+   "name": "browser_network_request",
+   "annotations": {
+    "title": "Show network request details",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "openWorldHint": true
+   },
+   "schema_bytes": 660,
+   "required": [
+    "index"
+   ],
+   "properties": [
+    "filename",
+    "index",
+    "part"
+   ],
+   "description": "Returns full details (headers and body) of a single network request, or a single part if `part` is set. Use the number from browser_network_requests."
+  },
+  {
+   "name": "browser_run_code_unsafe",
+   "annotations": {
+    "title": "Run Playwright code (unsafe)",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 638,
+   "required": [],
+   "properties": [
+    "code",
+    "filename"
+   ],
+   "description": "Run a Playwright code snippet. Unsafe: executes arbitrary JavaScript in the Playwright server process and is RCE-equivalent."
+  },
+  {
+   "name": "browser_take_screenshot",
+   "annotations": {
+    "title": "Take a screenshot",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "openWorldHint": true
+   },
+   "schema_bytes": 1566,
+   "required": [
+    "scale"
+   ],
+   "properties": [
+    "element",
+    "filename",
+    "fullPage",
+    "omitBackground",
+    "scale",
+    "target",
+    "type"
+   ],
+   "description": "Take a screenshot of the current page. Use browser_snapshot for actions by default. With the vision capability enabled, use screenshot coordinates with the coordinate-based mouse tools for elements not exposed in the accessibility snapshot."
+  },
+  {
+   "name": "browser_snapshot",
+   "annotations": {
+    "title": "Page snapshot",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "openWorldHint": true
+   },
+   "schema_bytes": 698,
+   "required": [],
+   "properties": [
+    "boxes",
+    "depth",
+    "filename",
+    "target"
+   ],
+   "description": "Capture accessibility snapshot of the current page, this is better than screenshot"
+  },
+  {
+   "name": "browser_click",
+   "annotations": {
+    "title": "Click",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 770,
+   "required": [
+    "target"
+   ],
+   "properties": [
+    "button",
+    "doubleClick",
+    "element",
+    "modifiers",
+    "target"
+   ],
+   "description": "Perform click on a web page"
+  },
+  {
+   "name": "browser_drag",
+   "annotations": {
+    "title": "Drag mouse",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 717,
+   "required": [
+    "startTarget",
+    "endTarget"
+   ],
+   "properties": [
+    "endElement",
+    "endTarget",
+    "startElement",
+    "startTarget"
+   ],
+   "description": "Perform drag and drop between two elements"
+  },
+  {
+   "name": "browser_hover",
+   "annotations": {
+    "title": "Hover mouse",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 401,
+   "required": [
+    "target"
+   ],
+   "properties": [
+    "element",
+    "target"
+   ],
+   "description": "Hover over element on page"
+  },
+  {
+   "name": "browser_select_option",
+   "annotations": {
+    "title": "Select option",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 568,
+   "required": [
+    "target",
+    "values"
+   ],
+   "properties": [
+    "element",
+    "target",
+    "values"
+   ],
+   "description": "Select an option in a dropdown"
+  },
+  {
+   "name": "browser_tabs",
+   "annotations": {
+    "title": "Manage tabs",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 759,
+   "required": [
+    "action"
+   ],
+   "properties": [
+    "action",
+    "index",
+    "isolatedContext",
+    "url"
+   ],
+   "description": "List, create, close, or select a browser tab."
+  },
+  {
+   "name": "browser_wait_for",
+   "annotations": {
+    "title": "Wait for",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "openWorldHint": true
+   },
+   "schema_bytes": 445,
+   "required": [],
+   "properties": [
+    "text",
+    "textGone",
+    "time"
+   ],
+   "description": "Wait for text to appear or disappear or a specified time to pass. When both text and textGone are provided, waits for the first one to happen"
+  }
+ ],
+ "all_caps": [
+  {
+   "name": "browser_close",
+   "annotations": {
+    "title": "Close browser",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 119,
+   "required": [],
+   "properties": [],
+   "description": "Close the browser and all open tabs."
+  },
+  {
+   "name": "browser_resize",
+   "annotations": {
+    "title": "Resize browser window",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 290,
+   "required": [
+    "width",
+    "height"
+   ],
+   "properties": [
+    "height",
+    "width"
+   ],
+   "description": "Resize the browser window"
+  },
+  {
+   "name": "browser_console_messages",
+   "annotations": {
+    "title": "Get console messages",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "openWorldHint": true
+   },
+   "schema_bytes": 716,
+   "required": [
+    "level"
+   ],
+   "properties": [
+    "all",
+    "filename",
+    "level"
+   ],
+   "description": "Returns all console messages of the page and of its service workers"
+  },
+  {
+   "name": "browser_resume",
+   "annotations": {
+    "title": "Resume paused script execution",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 374,
+   "required": [],
+   "properties": [
+    "location",
+    "step"
+   ],
+   "description": "Resume script execution after it was paused. When called with step set to true, execution will pause again before the next action."
+  },
+  {
+   "name": "browser_highlight",
+   "annotations": {
+    "title": "Highlight element",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "openWorldHint": true
+   },
+   "schema_bytes": 533,
+   "required": [
+    "target"
+   ],
+   "properties": [
+    "element",
+    "style",
+    "target"
+   ],
+   "description": "Show a persistent highlight overlay around the element on the page."
+  },
+  {
+   "name": "browser_hide_highlight",
+   "annotations": {
+    "title": "Hide element highlight",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "openWorldHint": true
+   },
+   "schema_bytes": 406,
+   "required": [],
+   "properties": [
+    "element",
+    "target"
+   ],
+   "description": "Remove a highlight overlay previously added for the element."
+  },
+  {
+   "name": "browser_annotate",
+   "annotations": {
+    "title": "Annotate the current page",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "openWorldHint": true
+   },
+   "schema_bytes": 119,
+   "required": [],
+   "properties": [],
+   "description": "Open the Playwright Dashboard in annotation mode for the current page and wait for the user to draw annotations. Returns the annotated screenshot, ARIA snapshot, and the list of annotations."
+  },
+  {
+   "name": "browser_handle_dialog",
+   "annotations": {
+    "title": "Handle a dialog",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 312,
+   "required": [
+    "accept"
+   ],
+   "properties": [
+    "accept",
+    "promptText"
+   ],
+   "description": "Handle a dialog"
+  },
+  {
+   "name": "browser_emulate_media",
+   "annotations": {
+    "title": "Emulate media features",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 855,
+   "required": [],
+   "properties": [
+    "colorScheme",
+    "contrast",
+    "forcedColors",
+    "media",
+    "reducedMotion"
+   ],
+   "description": "Emulate CSS media features for the page, for example switch between the light and dark color scheme. Omitted parameters are left unchanged; null clears an override."
+  },
+  {
+   "name": "browser_evaluate",
+   "annotations": {
+    "title": "Evaluate JavaScript",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 1035,
+   "required": [
+    "function"
+   ],
+   "properties": [
+    "element",
+    "filename",
+    "format",
+    "function",
+    "target"
+   ],
+   "description": "Evaluate JavaScript expression on page or element"
+  },
+  {
+   "name": "browser_file_upload",
+   "annotations": {
+    "title": "Upload files",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 305,
+   "required": [],
+   "properties": [
+    "paths"
+   ],
+   "description": "Upload one or multiple files"
+  },
+  {
+   "name": "browser_drop",
+   "annotations": {
+    "title": "Drop files or data onto an element",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 766,
+   "required": [
+    "target"
+   ],
+   "properties": [
+    "data",
+    "element",
+    "paths",
+    "target"
+   ],
+   "description": "Drop files or MIME-typed data onto an element, as if dragged from outside the page. At least one of \"paths\" or \"data\" must be provided."
+  },
+  {
+   "name": "browser_find",
+   "annotations": {
+    "title": "Find in page snapshot",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "openWorldHint": true
+   },
+   "schema_bytes": 837,
+   "required": [],
+   "properties": [
+    "filename",
+    "maxResults",
+    "regex",
+    "text"
+   ],
+   "description": "Search the accessibility snapshot of the current page for text or a regular expression. Returns matching snapshot nodes with a few lines of surrounding context (like search snippets), each shown under its path from the root of the tree, which is cheaper than capturing the whole snapshot when you onl"
+  },
+  {
+   "name": "browser_fill_form",
+   "annotations": {
+    "title": "Fill form",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 968,
+   "required": [
+    "fields"
+   ],
+   "properties": [
+    "fields"
+   ],
+   "description": "Fill multiple form fields"
+  },
+  {
+   "name": "browser_press_key",
+   "annotations": {
+    "title": "Press a key",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 257,
+   "required": [
+    "key"
+   ],
+   "properties": [
+    "key"
+   ],
+   "description": "Press a key on the keyboard"
+  },
+  {
+   "name": "browser_type",
+   "annotations": {
+    "title": "Type text",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 752,
+   "required": [
+    "target",
+    "text"
+   ],
+   "properties": [
+    "element",
+    "slowly",
+    "submit",
+    "target",
+    "text"
+   ],
+   "description": "Type text into editable element"
+  },
+  {
+   "name": "browser_mouse_move_xy",
+   "annotations": {
+    "title": "Move mouse",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 241,
+   "required": [
+    "x",
+    "y"
+   ],
+   "properties": [
+    "x",
+    "y"
+   ],
+   "description": "Move mouse to a given position"
+  },
+  {
+   "name": "browser_mouse_click_xy",
+   "annotations": {
+    "title": "Click",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 548,
+   "required": [
+    "x",
+    "y"
+   ],
+   "properties": [
+    "button",
+    "clickCount",
+    "delay",
+    "x",
+    "y"
+   ],
+   "description": "Click mouse button at a given position"
+  },
+  {
+   "name": "browser_mouse_drag_xy",
+   "annotations": {
+    "title": "Drag mouse",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 403,
+   "required": [
+    "startX",
+    "startY",
+    "endX",
+    "endY"
+   ],
+   "properties": [
+    "endX",
+    "endY",
+    "startX",
+    "startY"
+   ],
+   "description": "Drag left mouse button to a given position"
+  },
+  {
+   "name": "browser_mouse_down",
+   "annotations": {
+    "title": "Press mouse down",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 228,
+   "required": [],
+   "properties": [
+    "button"
+   ],
+   "description": "Press mouse down"
+  },
+  {
+   "name": "browser_mouse_up",
+   "annotations": {
+    "title": "Press mouse up",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 228,
+   "required": [],
+   "properties": [
+    "button"
+   ],
+   "description": "Press mouse up"
+  },
+  {
+   "name": "browser_mouse_wheel",
+   "annotations": {
+    "title": "Scroll mouse wheel",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 275,
+   "required": [
+    "deltaX",
+    "deltaY"
+   ],
+   "properties": [
+    "deltaX",
+    "deltaY"
+   ],
+   "description": "Scroll mouse wheel"
+  },
+  {
+   "name": "browser_navigate",
+   "annotations": {
+    "title": "Navigate to a URL",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 200,
+   "required": [
+    "url"
+   ],
+   "properties": [
+    "url"
+   ],
+   "description": "Navigate to a URL"
+  },
+  {
+   "name": "browser_navigate_back",
+   "annotations": {
+    "title": "Go back",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 119,
+   "required": [],
+   "properties": [],
+   "description": "Go back to the previous page in the history"
+  },
+  {
+   "name": "browser_network_requests",
+   "annotations": {
+    "title": "List network requests",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "openWorldHint": true
+   },
+   "schema_bytes": 771,
+   "required": [
+    "static"
+   ],
+   "properties": [
+    "all",
+    "filename",
+    "filter",
+    "static"
+   ],
+   "description": "Returns a numbered list of up to 1000 most recent network requests of the page and of its service workers since loading the page. Use browser_network_request with the number to get full details."
+  },
+  {
+   "name": "browser_network_request",
+   "annotations": {
+    "title": "Show network request details",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "openWorldHint": true
+   },
+   "schema_bytes": 660,
+   "required": [
+    "index"
+   ],
+   "properties": [
+    "filename",
+    "index",
+    "part"
+   ],
+   "description": "Returns full details (headers and body) of a single network request, or a single part if `part` is set. Use the number from browser_network_requests."
+  },
+  {
+   "name": "browser_pdf_save",
+   "annotations": {
+    "title": "Save as PDF",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "openWorldHint": true
+   },
+   "schema_bytes": 342,
+   "required": [],
+   "properties": [
+    "filename"
+   ],
+   "description": "Save page as PDF"
+  },
+  {
+   "name": "browser_start_recording",
+   "annotations": {
+    "title": "Start recording user actions",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "openWorldHint": true
+   },
+   "schema_bytes": 119,
+   "required": [],
+   "properties": [],
+   "description": "Start recording actions that the user performs in the browser as Playwright code. Use it when the user wants to demonstrate a flow manually. Call browser_stop_recording when the user says they are done to retrieve the recorded actions."
+  },
+  {
+   "name": "browser_stop_recording",
+   "annotations": {
+    "title": "Stop recording user actions",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "openWorldHint": true
+   },
+   "schema_bytes": 119,
+   "required": [],
+   "properties": [],
+   "description": "Stop the recording started with browser_start_recording and return the recorded actions as Playwright code."
+  },
+  {
+   "name": "browser_run_code_unsafe",
+   "annotations": {
+    "title": "Run Playwright code (unsafe)",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 638,
+   "required": [],
+   "properties": [
+    "code",
+    "filename"
+   ],
+   "description": "Run a Playwright code snippet. Unsafe: executes arbitrary JavaScript in the Playwright server process and is RCE-equivalent."
+  },
+  {
+   "name": "browser_take_screenshot",
+   "annotations": {
+    "title": "Take a screenshot",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "openWorldHint": true
+   },
+   "schema_bytes": 1566,
+   "required": [
+    "scale"
+   ],
+   "properties": [
+    "element",
+    "filename",
+    "fullPage",
+    "omitBackground",
+    "scale",
+    "target",
+    "type"
+   ],
+   "description": "Take a screenshot of the current page. Use browser_snapshot for actions by default. With the vision capability enabled, use screenshot coordinates with the coordinate-based mouse tools for elements not exposed in the accessibility snapshot."
+  },
+  {
+   "name": "browser_snapshot",
+   "annotations": {
+    "title": "Page snapshot",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "openWorldHint": true
+   },
+   "schema_bytes": 698,
+   "required": [],
+   "properties": [
+    "boxes",
+    "depth",
+    "filename",
+    "target"
+   ],
+   "description": "Capture accessibility snapshot of the current page, this is better than screenshot"
+  },
+  {
+   "name": "browser_click",
+   "annotations": {
+    "title": "Click",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 770,
+   "required": [
+    "target"
+   ],
+   "properties": [
+    "button",
+    "doubleClick",
+    "element",
+    "modifiers",
+    "target"
+   ],
+   "description": "Perform click on a web page"
+  },
+  {
+   "name": "browser_drag",
+   "annotations": {
+    "title": "Drag mouse",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 717,
+   "required": [
+    "startTarget",
+    "endTarget"
+   ],
+   "properties": [
+    "endElement",
+    "endTarget",
+    "startElement",
+    "startTarget"
+   ],
+   "description": "Perform drag and drop between two elements"
+  },
+  {
+   "name": "browser_hover",
+   "annotations": {
+    "title": "Hover mouse",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 401,
+   "required": [
+    "target"
+   ],
+   "properties": [
+    "element",
+    "target"
+   ],
+   "description": "Hover over element on page"
+  },
+  {
+   "name": "browser_select_option",
+   "annotations": {
+    "title": "Select option",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 568,
+   "required": [
+    "target",
+    "values"
+   ],
+   "properties": [
+    "element",
+    "target",
+    "values"
+   ],
+   "description": "Select an option in a dropdown"
+  },
+  {
+   "name": "browser_tabs",
+   "annotations": {
+    "title": "Manage tabs",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   },
+   "schema_bytes": 759,
+   "required": [
+    "action"
+   ],
+   "properties": [
+    "action",
+    "index",
+    "isolatedContext",
+    "url"
+   ],
+   "description": "List, create, close, or select a browser tab."
+  },
+  {
+   "name": "browser_start_tracing",
+   "annotations": {
+    "title": "Start tracing",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "openWorldHint": true
+   },
+   "schema_bytes": 119,
+   "required": [],
+   "properties": [],
+   "description": "Start trace recording"
+  },
+  {
+   "name": "browser_stop_tracing",
+   "annotations": {
+    "title": "Stop tracing",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "openWorldHint": true
+   },
+   "schema_bytes": 119,
+   "required": [],
+   "properties": [],
+   "description": "Stop trace recording"
+  },
+  {
+   "name": "browser_start_video",
+   "annotations": {
+    "title": "Start video",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "openWorldHint": true
+   },
+   "schema_bytes": 1053,
+   "required": [],
+   "properties": [
+    "cursor",
+    "filename",
+    "fps",
+    "size"
+   ],
+   "description": "Start video recording"
+  },
+  {
+   "name": "browser_stop_video",
+   "annotations": {
+    "title": "Stop video",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "openWorldHint": true
+   },
+   "schema_bytes": 119,
+   "required": [],
+   "properties": [],
+   "description": "Stop video recording"
+  },
+  {
+   "name": "browser_video_chapter",
+   "annotations": {
+    "title": "Video chapter",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "openWorldHint": true
+   },
+   "schema_bytes": 358,
+   "required": [
+    "title"
+   ],
+   "properties": [
+    "description",
+    "duration",
+    "title"
+   ],
+   "description": "Add a chapter marker to the video recording. Shows a full-screen chapter card with blurred backdrop."
+  },
+  {
+   "name": "browser_video_show_actions",
+   "annotations": {
+    "title": "Show action overlays",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "openWorldHint": true
+   },
+   "schema_bytes": 1292,
+   "required": [],
+   "properties": [
+    "cursor",
+    "duration",
+    "position",
+    "style"
+   ],
+   "description": "Annotate subsequent actions performed on the page with a callout that names the action and, when styled, marks the action point and highlights the target element. Useful while video recording or screencasting."
+  },
+  {
+   "name": "browser_video_hide_actions",
+   "annotations": {
+    "title": "Hide action overlays",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "openWorldHint": true
+   },
+   "schema_bytes": 119,
+   "required": [],
+   "properties": [],
+   "description": "Stop annotating actions performed on the page."
+  },
+  {
+   "name": "browser_wait_for",
+   "annotations": {
+    "title": "Wait for",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "openWorldHint": true
+   },
+   "schema_bytes": 445,
+   "required": [],
+   "properties": [
+    "text",
+    "textGone",
+    "time"
+   ],
+   "description": "Wait for text to appear or disappear or a specified time to pass. When both text and textGone are provided, waits for the first one to happen"
+  }
+ ]
+}

@@ -1,0 +1,45 @@
+{
+ "run_code_fs": {
+  "is_error": true,
+  "text": "### Error\nReferenceError: require is not defined"
+ },
+ "run_code_process": {
+  "is_error": false,
+  "text": "### Result\n\"undefined undefined\"\n### Ran Playwright code\n```js\nawait (async (page) => typeof process + ' ' + (globalThis.process && process.env && process.env.HOME))(page);\n```"
+ },
+ "run_code_import": {
+  "is_error": true,
+  "text": "### Error\nTypeError [ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING]: A dynamic import callback was not specified."
+ },
+ "run_code_context_new_page": {
+  "is_error": false,
+  "text": "### Result\n\"http://blocked.b1.test:8080/via-run-code\"\n### Ran Playwright code\n```js\nawait (async (page) => { const p = await page.context().newPage(); await p.goto('http://blocked.b1.test:8080/via-run-code'); return p.url(); })(page);\n```\n### Open tabs\n- 0: (current) [B1 home](http://allowed.b1.test:8080/)\n- 1: [blocked](http://blocked.b1.test:8080/via-run-code)\n### Page\n- Page URL: http://allowed.b1.test:8080/\n- Page Title: B1 home\n- Console: 1 errors, 0 warnings"
+ },
+ "download": {
+  "text": "### Ran Playwright code\n```js\nawait page.getByRole('link', { name: 'Get file' }).click();\n```\n### Open tabs\n- 0: (current) [dl](http://allowed.b1.test:8080/download)\n- 1: [blocked](http://blocked.b1.test:8080/via-run-code)\n### Page\n- Page URL: http://allowed.b1.test:8080/download\n- Page Title: dl\n### Snapshot r3\n- [Snapshot](.playwright-mcp/page-2026-12-18T18-00-55-368Z.yml)\n### Events\n- Downloading file b1-file.bin ...\n- Downloaded file b1-file.bin to \".playwright-mcp/b1-file.bin\""
+ },
+ "network_requests_all": {
+  "has_url_token": true,
+  "text": "### Result\n1. [GET] http://allowed.b1.test:8080/ => [200] OK\n2. [GET] http://allowed.b1.test:8080/download => [200] OK\n3. [GET] http://allowed.b1.test:8080/file.bin => [200] OK\n4. [GET] http://allowed.b1.test:8080/state?v=tok&access_token=SECRET-TOKEN-in-url => [200] OK\n5. [GET] http://allowed.b1.test:8080/fetch => [200] OK\n6. [GET] http://blocked.b1.test:8080/via-fetch => [200] OK\n7. [POST] http://blocked.b1.test:8080/via-beacon => [200] OK\n8. [GET] http://blocked.b1.test:8080/via-img => [FAILED] net::ERR_BLOCKED_BY_ORB"
+ },
+ "screenshot_image_omit": {
+  "types": [
+   "text"
+  ],
+  "text": "### Result\n- [Screenshot of viewport](.playwright-mcp/page-2026-12-18T18-00-58-363Z.png)\n### Ran Playwright code\n```js\n// Screenshot viewport and save it as .playwright-mcp/page-2026-12-18T18-00-58-363Z.png\nawait page.screenshot({\n  path: '.playwright-mcp/page-2026-12-18T18-00-58-363Z.png',\n  scale:"
+ },
+ "files": [
+  "/srv/b1work/content2/.playwright-mcp",
+  "/srv/b1work/content2/.playwright-mcp/.gitignore",
+  "/srv/b1work/content2/.playwright-mcp/b1-file.bin",
+  "/srv/b1work/content2/.playwright-mcp/console-2026-12-18T18-00-53-578Z.log",
+  "/srv/b1work/content2/.playwright-mcp/console-2026-12-18T18-00-58-173Z.log",
+  "/srv/b1work/content2/.playwright-mcp/page-2026-12-18T18-00-53-655Z.yml",
+  "/srv/b1work/content2/.playwright-mcp/page-2026-12-18T18-00-54-782Z.yml",
+  "/srv/b1work/content2/.playwright-mcp/page-2026-12-18T18-00-55-368Z.yml",
+  "/srv/b1work/content2/.playwright-mcp/page-2026-12-18T18-00-57-427Z.yml",
+  "/srv/b1work/content2/.playwright-mcp/page-2026-12-18T18-00-57-486Z.yml",
+  "/srv/b1work/content2/.playwright-mcp/page-2026-12-18T18-00-58-287Z.yml",
+  "/srv/b1work/content2/.playwright-mcp/page-2026-12-18T18-00-58-363Z.png"
+ ]
+}

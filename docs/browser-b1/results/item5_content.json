@@ -1,0 +1,180 @@
+{
+ "navigate_form": {
+  "secrets": [],
+  "blocks": [
+   {
+    "type": "text",
+    "chars": 362
+   }
+  ],
+  "text": "### Ran Playwright code\n```js\nawait page.goto('http://allowed.b1.test:8080/form');\n```\n### Page\n- Page URL: http://allowed.b1.test:8080/form\n- Page Title: Form\n- Console: 1 errors, 0 warnings\n### Snapshot r1\n- [Snapshot](../content-out/page-2026-12-18T18-00-20-177Z.yml)\n### Events\n- New console entries: ../content-out/console-2026-12-18T18-00-20-094Z.log#L1-L2"
+ },
+ "snapshot_form": {
+  "secrets": [
+   "pw-SECRET-123",
+   "4111111111111111"
+  ],
+  "text": "### Page\n- Page URL: http://allowed.b1.test:8080/form\n- Page Title: Form\n- Console: 1 errors, 0 warnings\n### Snapshot r1\n```yaml\n- generic [ref=e2]:\n  - generic [ref=e3]:\n    - text: Name\n    - textbox \"Name\" [ref=e4]: prefill-visible\n  - generic [ref=e5]:\n    - text: Password\n    - textbox \"Password\" [ref=e6]: pw-SECRET-123\n  - generic [ref=e7]:\n    - text: Card\n    - textbox \"Card\" [ref=e8]: \"4111111111111111\"\n  - textbox [ref=e9]: notes-visible\n  - button \"Send\" [ref=e10]\n```"
+ },
+ "type_password_result": {
+  "secrets": [
+   "typed-SECRET-789"
+  ],
+  "text": "### Ran Playwright code\n```js\nawait page.getByRole('textbox', { name: 'Password' }).fill('typed-SECRET-789');\n```"
+ },
+ "snapshot_after_type": {
+  "secrets": [
+   "4111111111111111",
+   "typed-SECRET-789"
+  ]
+ },
+ "evaluate_inputs": {
+  "secrets": [
+   "hidden-SECRET-456",
+   "4111111111111111",
+   "typed-SECRET-789"
+  ],
+  "text": "### Result\n\"name=prefill-visible;pw=typed-SECRET-789;h=hidden-SECRET-456;cc=4111111111111111\"\n### Ran Playwright code\n```js\nawait page.evaluate('() => [...document.querySelectorAll(\\'input\\')].map(i => i.name + \\'=\\' + i.value).join(\\';\\')');\n```"
+ },
+ "screenshot_default": {
+  "blocks": [
+   {
+    "type": "text",
+    "chars": 326
+   },
+   {
+    "type": "image",
+    "bytes": 15148
+   }
+  ],
+  "text": "### Result\n- [Screenshot of viewport](../content-out/page-2026-12-18T18-00-20-776Z.png)\n### Ran Playwright code\n```js\n// Screenshot viewport and save it as ../content-out/page-2026-12-18T18-00-20-776Z.png\nawait page.screenshot({\n  path: '../content-out/page-2026-12-18T18-00-20-776Z.png',\n  scale: 'css',\n  type: 'png'\n});\n```"
+ },
+ "screenshot_named": {
+  "text": "### Result\n- [Screenshot of viewport](./named.png)\n### Ran Playwright code\n```js\n// Screenshot viewport and save it as ./named.png\nawait page.screenshot({\n  path: './named.png',\n  scale: 'css',\n  type: 'png'\n});\n```"
+ },
+ "screenshot_absolute_outside": {
+  "text": "### Error\nError: File access denied: /tmp/b1-outside.png is outside allowed roots. Allowed roots: /srv/b1work/content-out, /srv/b1work/content",
+  "is_error": true,
+  "exists": false
+ },
+ "screenshot_dotdot": {
+  "text": "### Error\nError: File access denied: /srv/b1work/escape.png is outside allowed roots. Allowed roots: /srv/b1work/content-out, /srv/b1work/content",
+  "is_error": true,
+  "exists": false
+ },
+ "navigate_console": {
+  "secrets": [],
+  "text": "### Ran Playwright code\n```js\nawait page.goto('http://allowed.b1.test:8080/console');\n```\n### Page\n- Page URL: http://allowed.b1.test:8080/console\n- Page Title: console\n- Console: 2 errors, 0 warnings\n### Snapshot r3\n- [Snapshot](../content-out/page-2026-12-18T18-00-20-912Z.yml)\n### Events\n- New console entries: ../content-out/console-2026-12-18T18-00-20-875Z.log#L1-L4"
+ },
+ "console_messages": {
+  "secrets": [
+   "SECRET-in-console",
+   "SECRET-in-exception"
+  ],
+  "text": "### Result\nTotal messages: 3 (Errors: 2, Warnings: 0)\n\n[LOG] log-line @ http://allowed.b1.test:8080/console:1\n[ERROR] error-line SECRET-in-console @ http://allowed.b1.test:8080/console:1\nError: page-error SECRET-in-exception\n    at http://allowed.b1.test:8080/console:1:107"
+ },
+ "network_requests": {
+  "has_url_token": false,
+  "text": "### Result\n\nNote: 1 static request not shown, run with \"static\" option to see it."
+ },
+ "navigate_error": {
+  "is_error": true,
+  "text": "### Error\nError: browserBackend.callTool: net::ERR_UNSAFE_PORT at http://unreachable.b1.test:9/\nCall log:\n\u001b[2m  - navigating to \"http://unreachable.b1.test:9/\", waiting until \"domcontentloaded\"\u001b[22m\n"
+ },
+ "navigate_file_url": {
+  "is_error": true,
+  "text": "### Error\nError: Access to \"file:\" protocol is blocked. Attempted URL: \"file:///etc/hostname\""
+ },
+ "download_click": {
+  "text": "### Error\nError: browserBackend.callTool: Execution context was destroyed, most likely because of a navigation"
+ },
+ "upload_click": {
+  "text": "### Ran Playwright code\n```js\nawait page.locator('#f').click();\n```\n### Page\n- Page URL: http://allowed.b1.test:8080/upload\n### Modal state\n- [File chooser]: can be handled by browser_file_upload\n### Snapshot\n- [Snapshot](../content-out/page-2026-12-18T18-00-22-604Z.yml)"
+ },
+ "file_upload_outside": {
+  "is_error": true,
+  "text": "### Error\nError: File access denied: /etc/passwd is outside allowed roots. Allowed roots: /srv/b1work/content-out, /srv/b1work/content"
+ },
+ "run_code_fs": {
+  "is_error": true,
+  "text": "### Error\nError: Tool \"browser_run_code_unsafe\" does not handle the modal state.\n### Modal state\n- [File chooser]: can be handled by browser_file_upload"
+ },
+ "run_code_process": {
+  "is_error": true,
+  "text": "### Error\nError: Tool \"browser_run_code_unsafe\" does not handle the modal state.\n### Modal state\n- [File chooser]: can be handled by browser_file_upload"
+ },
+ "navigate_big": {
+  "chars": 235,
+  "blocks": [
+   {
+    "type": "text",
+    "chars": 235
+   }
+  ]
+ },
+ "snapshot_big": {
+  "chars": 4797917,
+  "json_bytes": 4817988
+ },
+ "screenshot_big_fullpage": {
+  "blocks": [
+   {
+    "type": "text",
+    "chars": 226
+   }
+  ],
+  "text": "### Error\nError: browserBackend.callTool: Protocol error (Page.captureScreenshot): Unable to capture screenshot\nCall log:\n\u001b[2m  - taking page screenshot\u001b[22m\n\u001b[2m  - waiting for fonts to load...\u001b[22m\n\u001b[2m  - fonts loaded\u001b[22m\n"
+ },
+ "files_written": [
+  {
+   "path": "/srv/b1work/content/named.png",
+   "bytes": 11360,
+   "mode": "0o644"
+  },
+  {
+   "path": "/srv/b1work/content-out/page-2026-12-18T18-00-22-604Z.yml",
+   "bytes": 0,
+   "mode": "0o644"
+  },
+  {
+   "path": "/srv/b1work/content-out/console-2026-12-18T18-00-20-875Z.log",
+   "bytes": 258,
+   "mode": "0o644"
+  },
+  {
+   "path": "/srv/b1work/content-out/page-2026-12-18T18-00-20-776Z.png",
+   "bytes": 11360,
+   "mode": "0o644"
+  },
+  {
+   "path": "/srv/b1work/content-out/console-2026-12-18T18-00-20-094Z.log",
+   "bytes": 329,
+   "mode": "0o644"
+  },
+  {
+   "path": "/srv/b1work/content-out/page-2026-12-18T18-00-20-177Z.yml",
+   "bytes": 350,
+   "mode": "0o644"
+  },
+  {
+   "path": "/srv/b1work/content-out/page-2026-12-18T18-00-20-956Z.yml",
+   "bytes": 47,
+   "mode": "0o644"
+  },
+  {
+   "path": "/srv/b1work/content-out/page-2026-12-18T18-00-20-912Z.yml",
+   "bytes": 0,
+   "mode": "0o644"
+  },
+  {
+   "path": "/srv/b1work/content-out/page-2026-12-18T18-00-22-543Z.yml",
+   "bytes": 33,
+   "mode": "0o644"
+  },
+  {
+   "path": "/srv/b1work/content-out/page-2026-12-18T18-00-23-993Z.yml",
+   "bytes": 4797818,
+   "mode": "0o644"
+  }
+ ]
+}
