@@ -242,6 +242,21 @@ def test_descriptions_name_only_real_parameters_tools_and_result_fields(make_pol
         assert not unknown, f"{name}'s description names {sorted(unknown)}, which it neither takes nor returns"
 
 
+def test_long_commands_are_steered_to_sessions(policy, audit):
+    """A client stops waiting for a tool call long before run_command's own timeout: its result would be lost."""
+
+    async def guidance(client):
+        tools = {t.name: t.description or "" for t in await client.list_tools()}
+        return tools["run_command"], client.initialize_result.instructions or ""
+
+    described, instructions = run(
+        create_computer_server(policy, audit=audit, authorize=allow_scopes(*ALL_SCOPES)), guidance
+    )
+    for text in (described, instructions):
+        assert "start_process" in text and "read_process_output" in text and "45 seconds" in text
+    assert_no_injection_text("server instructions", instructions)
+
+
 def test_tool_annotations(policy, audit):
     async def annotations(client):
         return {t.name: t.annotations for t in await client.list_tools()}

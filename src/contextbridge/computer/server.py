@@ -852,6 +852,10 @@ def _instructions(policy: ComputerPolicy | None, remote: bool) -> str:
         parts.append("This gateway has no local device.")
     if remote:
         parts.append("Call list_devices to see remote computers, whether they are online, and their policies.")
+    parts.append(
+        "For a command that may run longer than about 45 seconds, use start_process and poll "
+        "read_process_output, not run_command: clients often stop waiting for a tool call after about a minute."
+    )
     parts.append("Requests outside a device's policy are refused.")
     return " ".join(parts)
 
@@ -1674,12 +1678,16 @@ def create_computer_server(
     async def run_command(
         command: str, cwd: str | None = None, timeout_seconds: float | None = None, device: str = LOCAL_DEVICE
     ) -> dict[str, Any]:
-        """Run a command to completion and return its exit code, stdout, and stderr. Use it for
-        commands that finish on their own; use start_process for servers, watchers, and interactive
-        programs, because run_command gives the command no input. It is killed with its child
-        processes after timeout_seconds (the device's default if omitted). In allowlist mode only
-        listed programs run, without a shell, so pipes, redirects, ; and && are refused. Credentials
-        are removed from its environment. Long output keeps its start and end."""
+        """Run a short command to completion and return its exit code, stdout, and stderr. The call
+        returns only when the command ends, and clients often stop waiting for a tool call after
+        about a minute: the command then keeps running, but its result is lost. For anything that may
+        take longer than about 45 seconds, such as builds, installs, test suites and batch jobs, use
+        start_process and poll read_process_output until the program ends. Use start_process too for
+        servers, watchers, and interactive programs, because run_command gives the command no input.
+        timeout_seconds sets when the command is killed with its child processes (the device's
+        default if omitted), not how long a client waits. In allowlist mode only listed programs run,
+        without a shell, so pipes, redirects, ; and && are refused. Credentials are removed from its
+        environment. Long output keeps its start and end."""
         return await run(device, "run_command", {"command": command, "cwd": cwd, "timeout_seconds": timeout_seconds})
 
     @server.tool(annotations=_EXECUTE)
