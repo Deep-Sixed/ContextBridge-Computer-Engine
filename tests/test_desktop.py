@@ -126,5 +126,5 @@ def test_unsupported_posix_platform_is_named_instead_of_a_misleading_display_err
     from contextbridge.computer import desktop
     monkeypatch.setattr(desktop, "os", SimpleNamespace(name="posix", environ={}))
     monkeypatch.setattr(desktop.sys, "platform", "darwin")
-    with pytest.raises(DesktopUnavailable, match="Windows and Linux .* not darwin"):
+    with pytest.raises(DesktopUnavailable, match="not supported on macOS"):
         desktop.list_windows(authorized=True)

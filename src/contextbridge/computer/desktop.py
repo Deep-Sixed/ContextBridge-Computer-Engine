@@ -126,8 +126,8 @@ def list_windows(*, authorized: bool = False) -> dict:
         raise PermissionError("desktop discovery is disabled")
     if os.name == "nt":
         return _result(_windows_windows())
-    if not sys.platform.startswith("linux"):
-        raise DesktopUnavailable(f"list_windows is supported on Windows and Linux (X11) only, not {sys.platform}")
+    if sys.platform == "darwin":  # POSIX, but no X server by default: the X11 path would blame a missing DISPLAY
+        raise DesktopUnavailable("list_windows is not supported on macOS; it works on Windows and on X11 desktops")
     windows = _linux_windows()
     note = WAYLAND_ONLY_NOTE if os.environ.get("WAYLAND_DISPLAY") else None
     return _result(windows, note)
