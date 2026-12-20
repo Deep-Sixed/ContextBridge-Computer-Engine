@@ -1,12 +1,14 @@
 # Browser interaction (design)
 
-Status: **design for review, revision 3.0. Proposed, not accepted.** Documentation only.
+Status: **design for review, revision 3.0.1. Proposed, not accepted.** Documentation only.
 
 Revision history:
 - **Revision 1** was reviewed on PR #151. The architectural direction was accepted and ten revisions were requested (B0-01 to B0-10).
 - **Revision 2** addressed them.
 - **Revision 2.1** (PR #151, commit `4bcbea8`) applied the review of revision 2 and was approved as the B0 design baseline.
 - **Revision 3.0** (PR #155) changes the browser engine. Revision 2.1 ran unmodified Playwright MCP as a federated MCP server. Revision 3.0 integrates **Playwright for Python natively in ContextBridge** and exposes ContextBridge's own versioned browser tools. **OmniLink ACP is optional**: it may expose those tools to AI clients as an extra, restrictive access plane.
+
+**Revision 3.0.1** applies the owner-authorized review of revision 3.0 (commit `5f15a1a`): D9 marked superseded; gateway-side identity test; pinned build enforced at runtime; Windows platform test in B2; label correction; instance binding rule restored; `browser:script` independence stated; decision dates corrected.
 
 Revision 3.0 consolidates revision 2.1 with the B0 revision 3 amendment (`docs/browser-b0-revision-3-native.md`, drafts r3.1 to r3.3), following that amendment's section-by-section migration map. No instruction to build the browser on federated Playwright MCP remains in force. Revision 2.1 stays readable on PR #151, and the federation-path B1 report on PR #152.
 
@@ -72,7 +74,7 @@ Let an AI client use a web browser on a device when the device's owner allows it
 | **OmniLink ACP** (optional) | An extra MCP access plane that may publish the same tools and refuse more; never runs a browser, never required |
 | **Generic MCP federation** (ContextBridge, existing) | Unchanged; still used for third-party MCP servers that do not warrant native implementation |
 
-The engine is Python-based. Playwright for Python still starts a bundled Node.js driver process and Chromium child processes [Verified for the library's design; native B1 qualifies the pinned release], so process, pipe, sandbox, cleanup, provenance and cancellation behaviour still needs qualification. **Chromium only** at first. Firefox and WebKit each need a separately authorized qualification gate.
+The engine is Python-based. Playwright for Python still starts a bundled Node.js driver process and Chromium child processes [Unverified for the pinned release; native B1 checks it], so process, pipe, sandbox, cleanup, provenance and cancellation behaviour still needs qualification. **Chromium only** at first. Firefox and WebKit each need a separately authorized qualification gate.
 
 ## Architectural invariants
 
@@ -245,7 +247,6 @@ Client via OmniLink ACP --> OmniLink access and deny checks --> CB OAuth gateway
 browser:
   eligible: false             # per-device eligibility; managed browsers run only where true
   engine: chromium            # chromium only until another browser is qualified
-  build: <pinned>             # exact Playwright for Python version and Chromium build, fixed by native B1
   backend: process            # process | container | external
   idle_seconds: 900           # provisional (decision 8)
   handoff_seconds: 1800       # provisional (decision 8)
@@ -256,12 +257,14 @@ browser:
 ```
 
 - **Eligibility** is separate from execution grants and from OmniLink routing. A device not eligible refuses to create an instance. **The OmniLink VPS is ineligible by default** [Decided, revision 3]; making it eligible needs the owner's decision and its own qualification. Ineligibility means ContextBridge runs no managed browser there; it does not stop anyone with unrestricted execution on that machine from running a browser by hand.
+- **The browser build is fixed by ContextBridge's release, not by policy** [Proposed]. Each ContextBridge release pins the exact Playwright for Python version, its bundled driver and the Chromium build, with their hashes, as qualified in native B1. Before starting an instance the engine checks the installed driver and browser against those pins. On any mismatch, missing file or unverifiable hash, managed browsers are unavailable on that device, with a clear reason; the agent and other capabilities keep running. A different build needs requalification and a new release.
 - **ContextBridge builds the launch configuration** from the supported settings above. Operator-supplied browser arguments are not accepted [Decided, revision 3]. A deny list of dangerous flags is a test, not the control.
 
 ### Instance ownership
 
 [Decided, revision 3] **One Playwright driver process tree per `(principal, grant)`**: its own Node driver, browser and child processes, with owned termination. No shared driver or broker. A shared-driver option later needs its own design, authorization and requalification.
 
+- **Everything belongs to one instance.** Pages, frames, service workers, pop-ups, downloads, screenshots, snapshots, element references, pending approvals, events and request interception are bound to the instance that created them, and are never visible to or usable from another instance.
 - Each instance gets its own namespace: HOME, temporary, working, configuration, cache, profile and output directories, owner-only (0700, umask 077, or an owner-only ACL on Windows). [Evidence: B1-F] Chrome wrote under `~/.config` and `/tmp` outside its profile; the per-instance HOME and temporary directory keep those writes inside the namespace [Unverified for the native build; native B1].
 - The driver tree runs with a **minimal environment built by ContextBridge**, not `policy.child_env()`: per platform, a fixed `PATH`, the namespace's directory variables, and on Windows the system variables Node and Chrome need (`SystemRoot`, `windir`, `PATHEXT`, `ComSpec`). No proxy variable, no inherited secret, no `DISPLAY`, `WAYLAND_DISPLAY` or `XAUTHORITY` until headed mode is qualified (B5). [Evidence: B1-F] proxy variables in the environment let loopback connections bypass the proxy. The Windows set is [Unverified]; B2's Windows CI establishes it.
 - **No attachment to unmanaged browsers.** The engine never attaches to a browser it did not launch (no CDP connection to a running browser, no `connect_over_cdp`, no extension bridge) and never uses an existing user profile. Everyday browsers run on deployed devices [Reported]; they are outside governance.
@@ -330,7 +333,7 @@ Governance applies to every browser call, whether it arrives directly or through
 | `browser:observe` | Snapshot, tab list; screenshots only once B4 qualifies them | — |
 | `browser:act` | Navigate within policy, interact by reference, tabs, back and forward, dialogs, handoff and reset requests | — (revision 2.1's `computer:execute` requirement is removed) |
 | `browser:transfer` | Downloads into quarantine; uploads from quarantine | `browser:act`, and the approval flow; withheld until B5 |
-| `browser:script` | A separately reviewed, limited script interface | `browser:act`; approval each call; withheld until B5 |
+| `browser:script` | A separately reviewed, limited script interface | `browser:act`; approval each call; withheld until B5. No `computer:execute` requirement (revision 2.1 had one); the owner confirmed this with R3-4 |
 | `browser:profile` | Persistent profile | Not offered (decision 7) |
 
 Existing scopes keep their authority: `computer:execute` is general-purpose command execution; `desktop:observe` is desktop and window observation.
@@ -613,7 +616,7 @@ The report must establish:
 7. **Cancellation:** a timed-out or cancelled operation stops in the browser; termination stops the tree.
 8. **Resources:** memory, processes and start time per instance with 1, 2 and 4 instances (input to decision 8 and the `max_instances` overflow rule).
 9. **G1 baseline:** a minimal harness with one shared browser context shows shared state, as B2's first failing test.
-10. **Windows planning:** what differs on Windows (temporary locations, ACLs, sandbox, firewall), with the tests B2 and B3-E need there.
+10. **Windows planning:** what differs on Windows (temporary locations, ACLs, sandbox, firewall), with the tests B2 (criterion 20) and B3-E need there. Windows is qualified in B2 and B3-E, not assumed from Linux.
 11. **Inventory:** every requirement in this document the native engine cannot meet as planned, with the integration it needs.
 
 Every [Unverified] item and every [Evidence: B1-F] hypothesis is resolved as confirmed, refuted (with the design change it requires) or not testable. The four drafting corrections deferred from the federation-path report apply to the native report's wording.
@@ -648,6 +651,9 @@ Each list: required positive criteria, then negative tests (each must fail close
 16. Negative: a crash of one instance does not affect another; its taint survives.
 17. Negative: the engine refuses to attach to a running browser or use an existing profile; a device not eligible for managed browsers refuses to create an instance.
 18. Negative: element references from another instance, an earlier document, or before handoff or reset are refused; non-`http(s)` navigations and script are refused.
+19. Negative: a Playwright driver or Chromium build that does not match the release's pinned versions and hashes (substituted, modified or missing) makes managed browsers unavailable on that device; no instance starts and no browser tool is offered from it.
+20. On Windows, checked separately from Linux: the driver tree and Chromium run under a non-administrator account with Chromium's sandbox on; the instance's namespace and temporary directories carry an owner-only ACL; Chrome's writes stay inside the namespace; termination leaves no process of the tree. Linux results are not taken to carry over.
+21. Negative: the gateway, independently of the device, refuses a browser call whose token or grant is revoked, expired, or issued to another client, or which lacks the required browser scope; such a call never reaches the device.
 
 **B3: scopes, tool map, N1**
 
@@ -777,7 +783,7 @@ Correction from the review of revision 2 (kept):
 |---|---|
 | `handoff_sites` allowed observation before handoff | No observation or action on `handoff_sites`; a connection to one moves the instance to `handoff_pending` and taints it; after resumption observation stays withheld unless the owner chooses resume and reset (B3 test 9, B5 test 10) |
 
-Decisions recorded from the federation-path B1 review (owner, 2026-12-18 and 2026-12-19), as they apply to the native engine:
+Decisions recorded from the federation-path B1 review, as they apply to the native engine. D1 to D14 were decided on 2026-12-18; D15 and D16 were recorded as pending on 2026-12-19, and their status changed with revision 3 on 2026-12-20:
 
 | # | Decision | Where applied |
 |---|---|---|
@@ -788,13 +794,14 @@ Decisions recorded from the federation-path B1 review (owner, 2026-12-18 and 202
 | D5 | No arbitrary-code tool in governed sessions | [Browser tool contract](#browser-tool-contract) |
 | D6 | Form-field values suppressed, fail closed until B4 | [Sensitive content](#sensitive-content) |
 | D7, D8 | Termination on revocation and on gateway disconnect | [Revocation, disconnect and policy sync](#revocation-disconnect-and-policy-sync) |
-| D9, D10 | ContextBridge-built launch configuration; no operator browser arguments | [Configuration](#configuration) |
+| D9 | Dedicated governed browser server type, extending federation rather than a parallel engine | **Superseded** by R3-1: the browser is a native engine in ContextBridge, not a federated server |
+| D10 | ContextBridge-controlled launch arguments; no operator browser arguments | [Configuration](#configuration) |
 | D11 | Runtime and dependency provenance | [B1 native](#b1-native-qualification-plan) |
 | D12 | Download quarantine before governed transfers | [Downloads and files](#downloads-and-files) |
 | D13 | Bounded result sizes | [Sensitive content](#sensitive-content) |
 | D14 | Page-opened tabs governed like client tabs | T4; B3 test 11 |
-| D15 | Timing of the Playwright MCP build rerun | **Lapsed** with that route |
-| D16 | Screenshot policy before B4 | **Closed**: withheld entirely |
+| D15 | Timing of the Playwright MCP build rerun | **Lapsed** with that route (2026-12-20) |
+| D16 | Screenshot policy before B4 | **Closed** (2026-12-20): withheld entirely |
 
 Decisions of revision 3 (owner, 2026-12-20):
 
@@ -803,7 +810,7 @@ Decisions of revision 3 (owner, 2026-12-20):
 | R3-1 | Native Playwright for Python in ContextBridge; own versioned contract; generic federation kept for other servers | [Goal and architecture](#goal-and-architecture), invariant 3 |
 | R3-2 | ContextBridge authoritative; OmniLink optional and only restrictive; direct access first-class | [Routing and responsibilities](#routing-and-responsibilities) |
 | R3-3 | One driver process tree per `(principal, grant)`, no shared broker | [Instance ownership](#instance-ownership) |
-| R3-4 | Browser scopes independent of `computer:execute` and `desktop:*` | [Scopes](#scopes) |
+| R3-4 | Browser scopes independent of `computer:execute` and `desktop:*`, including `browser:script` | [Scopes](#scopes) |
 | R3-5 | Restricted browser principal versus privileged computer principal; governance is not containment | [Principal models](#principal-models) |
 | R3-6 | Identity trust design as its own gate (B2-T); gateway compromise stated as not protected | [Principal identity](#principal-identity-and-trust-boundary) |
 | R3-7 | B7 split into B7a (direct) and B7b (OmniLink); OmniLink never gates direct production | [Phases](#phases-dependencies-and-qualification-gates) |
