@@ -332,7 +332,7 @@ A call cut off by termination is audited as `outcome_unknown`. Terminating the p
 - Native browser tools are built-in ContextBridge tools named `browser_<verb>` with no further prefix, like the existing built-in tools (`run_command`, `list_windows`). Through OmniLink ACP they appear under OmniLink's own prefix (for example `cb__browser_navigate`); OmniLink must not rename them otherwise.
 - The prefix names the capability and matches the scope names (`browser:observe`, `browser:act`). It does not name the library: Playwright is an internal implementation detail, and the names stay valid if the engine changes.
 - **Not compatible with Microsoft's `@playwright/mcp`.** Some names coincide with that server's tools (for example `browser_navigate`). Arguments, results and behaviour are ContextBridge's own; no client may assume compatibility (see [Out of scope](#out-of-scope)).
-- **Reserved.** Every name in this table, offered or not yet, is added to `RESERVED_TOOL_NAMES` (`computer/dispatch.py`). A federated MCP server cannot take one, including a server named `browser` whose tools keep their names under `exposed_name` (`computer/federation.py`), and including a federated Playwright MCP server.
+- **Reserved.** Every name in this table, offered or not yet, is added to `RESERVED_TOOL_NAMES` (`computer/dispatch.py`), on agents and gateways alike, whether or not managed browsers are enabled. Reservation in this document is not enough on its own; B2 test 22 proves it in code. A federated MCP server cannot take one, including a server named `browser` whose tools keep their names under `exposed_name` (`computer/federation.py`), and including a federated Playwright MCP server.
 - Considered and not proposed: `pw_browser_*` (names the internal library, suggests Playwright MCP compatibility, and appears as `cb__pw_browser_*` through OmniLink); `cb_browser_*` (repeats the gateway's name, appearing as `cb__cb_browser_*` through OmniLink).
 
 **Inventory.** A tool is offered only from the phase shown, only when that phase has passed on the device's platform, and only to a principal holding its scope. A tool not in this table does not exist. Adding, removing or renaming one is a contract version change and a design amendment.
@@ -700,7 +700,7 @@ Each list: required positive criteria, then negative tests (each must fail close
 19. Negative: a Playwright driver or Chromium build that does not match the release's pinned versions and hashes (substituted, modified or missing) makes managed browsers unavailable on that device; no instance starts and no browser tool is offered from it.
 20. On Windows, checked separately from Linux: the driver tree and Chromium run under a non-administrator account with Chromium's sandbox on; the instance's namespace and temporary directories carry an owner-only ACL; Chrome's writes stay inside the namespace; termination leaves no process of the tree. Linux results are not taken to carry over. This test does **not** establish Windows network isolation: a passing B2 approves no Windows network containment, which is qualified only by B3-E for each mechanism claimed.
 21. Negative: the gateway, independently of the device, refuses a browser call whose token or grant is revoked, expired, or issued to another client, or which lacks the required browser scope; such a call never reaches the device.
-22. Negative: a federated MCP server (including one named `browser`, and a federated Playwright MCP server) cannot expose a tool under any name in the [tool inventory](#tool-inventory); the reserved name is refused at federation start.
+22. Negative, as an automated test: for **every** name in the [tool inventory](#tool-inventory), including tools not yet offered, a federated MCP server exposing that name (a server named `browser`, whose tools keep their names under `exposed_name`, and a federated Playwright MCP server) does not get it: the agent skips the tool and logs it (`Federation._rebuild`), the gateway drops it if an agent reports it (`tools_from_wire`), and the server's other tools still work. This holds whether or not managed browsers are enabled or eligible on the device.
 23. Negative: only the inventory's B2 tools are offered in B2; no later-phase tool (screenshot, reset or handoff request, transfer, script) is offered or callable.
 
 **B3: scopes, tool map, N1**
@@ -872,7 +872,7 @@ Decision requested by revision 3.1 (draft, not accepted):
 
 | # | Decision | Where applied |
 |---|---|---|
-| R3.1-1 | Canonical tool names `browser_<verb>` with no extra prefix; the inventory's scopes and first phases; all inventory names reserved against federated servers | [Tool inventory](#tool-inventory); B2 tests 22 and 23 |
+| R3.1-1 | Canonical tool names `browser_<verb>` with no extra prefix (naming agreed by the owner on 2026-12-20; the rest of revision 3.1 awaits review); the inventory's scopes and first phases; all inventory names reserved against federated servers | [Tool inventory](#tool-inventory); B2 tests 22 and 23 |
 
 ## Review-resolution matrix
 
