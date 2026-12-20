@@ -1,8 +1,8 @@
 # Browser interaction (design)
 
-Status: **B0 design accepted by the owner on 2026-12-20: revision 3.0.2** (content of commit `01caee2`; the commit recording acceptance changes status wording only). Documentation only. Acceptance authorizes no implementation and no further phase (below).
+Status: **B0 design accepted by the owner: revision 3.1.3** (content of commit `6f8f390`, accepted 2026-12-20; it amends revision 3.0.2, accepted 2026-12-20 at `01caee2`). The commits recording acceptance change status wording only. Documentation only. Acceptance authorizes no implementation and no further phase (below).
 
-**Revision 3.1.3: draft amendment (revisions 3.1 to 3.1.3), proposed, not accepted.** It adds the [tool inventory](#tool-inventory): canonical tool names, the scope each requires and the phase that first offers it, and reserves those names. It also sets rules for what action tools return, for keys, and for prompts the browser raises itself. Until the owner accepts it, revision 3.0.2 is the accepted design.
+**Revision 3.1.3 (amendment, revisions 3.1 to 3.1.3), accepted by the owner on 2026-12-20.** It adds the [tool inventory](#tool-inventory): canonical tool names, the scope each requires and the phase that first offers it, and reserves those names. It also sets rules for what action tools return, for keys, and for prompts the browser raises itself.
 
 Revision history:
 - **Revision 1** was reviewed on PR #151. The architectural direction was accepted and ten revisions were requested (B0-01 to B0-10).
@@ -14,13 +14,13 @@ Revision history:
 
 **Revision 3.0.2** applies the owner's review of revision 3.0.1 (commit `1e95ea4`): every evidence label is now one of the defined labels exactly, with qualifiers in parentheses; B2 test 20 states that it does not establish Windows network isolation, which is B3-E's.
 
-**Revision 3.1** (draft) fixes the browser tool interface before native B1: a tool inventory with canonical `browser_*` names, scopes and phases; reservation of those names against federated servers; two B2 tests; decision R3.1-1 requested.
+**Revision 3.1** fixes the browser tool interface before native B1: a tool inventory with canonical `browser_*` names, scopes and phases; reservation of those names against federated servers; two B2 tests; decision R3.1-1 requested.
 
-**Revision 3.1.1** (draft) applies the owner-authorized review of revision 3.1 (commit `609f148`): password-field refusal from B2; a bounded key set with clipboard and browser-menu shortcuts refused; browser-raised prompts (permissions, file pickers, HTTP authentication, printing) denied by default; action tools return only a status; B2 navigation checks only the URL scheme; the scopes table points to the inventory. B2 tests 24 to 27 and native B1 item 12 added.
+**Revision 3.1.1** applies the owner-authorized review of revision 3.1 (commit `609f148`): password-field refusal from B2; a bounded key set with clipboard and browser-menu shortcuts refused; browser-raised prompts (permissions, file pickers, HTTP authentication, printing) denied by default; action tools return only a status; B2 navigation checks only the URL scheme; the scopes table points to the inventory. B2 tests 24 to 27 and native B1 item 12 added.
 
-**Revision 3.1.2** (draft) applies the owner-authorized review of revision 3.1.1 (commit `ea2cbf8`): no function keys in the allowed key set; passkey, payment, federated sign-in, full-screen, mouse-capture, password-saving, autofill and link-handler prompts denied; a prompt that cannot be reliably suppressed makes its capability unavailable; B2 test 26 covers every listed kind; the post-navigation host is withheld for sensitive, handoff or tainted destinations; "password field" is defined.
+**Revision 3.1.2** applies the owner-authorized review of revision 3.1.1 (commit `ea2cbf8`): no function keys in the allowed key set; passkey, payment, federated sign-in, full-screen, mouse-capture, password-saving, autofill and link-handler prompts denied; a prompt that cannot be reliably suppressed makes its capability unavailable; B2 test 26 covers every listed kind; the post-navigation host is withheld for sensitive, handoff or tainted destinations; "password field" is defined.
 
-**Revision 3.1.3** (draft) applies the owner-authorized review of revision 3.1.2 (commit `8c1360f`): every permission request is denied, not only the named examples, and B2 test 26 covers every permission the pinned build supports; B3 test 14 and B4 test 14 check that the post-navigation host is withheld, including after a redirect; revision labels updated.
+**Revision 3.1.3** applies the owner-authorized review of revision 3.1.2 (commit `8c1360f`): every permission request is denied, not only the named examples, and B2 test 26 covers every permission the pinned build supports; B3 test 14 and B4 test 14 check that the post-navigation host is withheld, including after a redirect; revision labels updated.
 
 Revision 3.0 consolidates revision 2.1 with the B0 revision 3 amendment (`docs/browser-b0-revision-3-native.md`, drafts r3.1 to r3.3), following that amendment's section-by-section migration map. No instruction to build the browser on federated Playwright MCP remains in force. Revision 2.1 stays readable on PR #151, and the federation-path B1 report on PR #152.
 
@@ -51,8 +51,8 @@ Every statement is marked with exactly one of these labels. Any qualifier (which
    - [Lifecycle](#lifecycle)
    - [Revocation, disconnect and policy sync](#revocation-disconnect-and-policy-sync) (B0-04, G9)
    - [Browser tool contract](#browser-tool-contract)
-   - [Tool inventory](#tool-inventory) (revision 3.1, draft)
-   - [Keys and browser-raised prompts](#keys-and-browser-raised-prompts) (revision 3.1.1, draft)
+   - [Tool inventory](#tool-inventory) (revision 3.1.3)
+   - [Keys and browser-raised prompts](#keys-and-browser-raised-prompts) (revision 3.1.3)
    - [Generic MCP federation](#generic-mcp-federation) (B0-05)
 7. [Browser governance](#browser-governance)
    - [Scopes](#scopes)
@@ -332,7 +332,7 @@ A call cut off by termination is audited as `outcome_unknown`. Terminating the p
 
 ### Tool inventory
 
-[Proposed] (revisions 3.1 to 3.1.3; decision R3.1-1 requested). This fixes each tool's **name, scope and first phase**. Argument and result schemas, snapshot format and error categories stay [Open] (specification in B2).
+[Decided] (revisions 3.1 to 3.1.3; decision R3.1-1). This fixes each tool's **name, scope and first phase**. Argument and result schemas, snapshot format and error categories stay [Open] (specification in B2).
 
 **Naming.**
 
@@ -373,7 +373,7 @@ Automatic transitions that need no tool (handoff on a connection to a `handoff_s
 
 ### Keys and browser-raised prompts
 
-[Proposed] (revisions 3.1.1 to 3.1.3).
+[Decided] (revisions 3.1.1 to 3.1.3; decision R3.1-1).
 
 **Allowed key set.** `browser_press_key` accepts only named keys from a fixed list: `Enter`, `Tab`, `Shift+Tab`, `Escape`, `Backspace`, `Delete`, `Space`, the arrow keys, `Home`, `End`, `PageUp`, `PageDown`. **No function keys**: in Chromium several of them are browser commands (`F1` help, `F3` find, `F5` reload, `F6` address bar, `F7` caret browsing, `F10` menu, `F11` full screen, `F12` developer tools). A function key may be added only by a design amendment, after native B1 shows it cannot reach browser-level functionality in the managed configuration. Anything else is refused before it reaches the browser, in particular:
 
@@ -677,7 +677,7 @@ Rows T1 to T21 are transposed from revision 2.1; T22 to T27 are new in revision 
 
 | Phase | Deliverable | Depends on | Gate |
 |---|---|---|---|
-| B0 | This design, revision 3.0.2 | — | **Passed**: owner accepted B0 revision 3.0.2 on 2026-12-20 |
+| B0 | This design, revision 3.1.3 | — | **Passed**: owner accepted B0 revision 3.0.2 and its amendment revision 3.1.3 on 2026-12-20 |
 | B1 native | Native Playwright for Python and Chromium qualification (no ContextBridge code) | B0 | Qualification report accepted |
 | B2-T | Identity trust design (documentation only) | B0; may run alongside B1 native | Owner accepts the design |
 | B2 | Native engine: verified identity through the agent, instance per `(principal, grant)`, lifecycle, revocation, disconnect handling, direct MCP access, minimal versioned tool contract | B1 native and B2-T | B2 criteria pass on Linux and Windows CI |
@@ -919,11 +919,11 @@ Decisions of revision 3 (owner, 2026-12-20):
 | R3-11 | Per-device managed-browser eligibility; OmniLink VPS ineligible by default | [Configuration](#configuration) |
 | R3-12 | Consolidated design required before B0 revision 3 acceptance and before native B1 | This document |
 
-Decision requested by revision 3.1 (draft, not accepted):
+Decision of revision 3.1.3 (owner, 2026-12-20):
 
 | # | Decision | Where applied |
 |---|---|---|
-| R3.1-1 | Canonical tool names `browser_<verb>` with no extra prefix (naming agreed by the owner on 2026-12-20; the rest of revision 3.1 awaits review); the inventory's scopes and first phases; all inventory names reserved against federated servers; action tools return only a status; the allowed key set with no function keys; browser-raised prompts denied by default, failing closed where they cannot be; the post-navigation host withheld for sensitive, handoff or tainted destinations (revisions 3.1.1 to 3.1.3) | [Tool inventory](#tool-inventory), [Keys and browser-raised prompts](#keys-and-browser-raised-prompts); B2 tests 22 to 27, B3 test 14, B4 test 14 |
+| R3.1-1 | Canonical tool names `browser_<verb>` with no extra prefix (naming agreed by the owner on 2026-12-20; revision 3.1.3 accepted the same day); the inventory's scopes and first phases; all inventory names reserved against federated servers; action tools return only a status; the allowed key set with no function keys; browser-raised prompts denied by default, failing closed where they cannot be; the post-navigation host withheld for sensitive, handoff or tainted destinations (revisions 3.1.1 to 3.1.3) | [Tool inventory](#tool-inventory), [Keys and browser-raised prompts](#keys-and-browser-raised-prompts); B2 tests 22 to 27, B3 test 14, B4 test 14 |
 
 ## Review-resolution matrix
 
@@ -946,7 +946,7 @@ Decision requested by revision 3.1 (draft, not accepted):
 **Open questions**
 
 - **B2-T:** the call evidence the device verifies and the OmniLink principal mapping.
-- **Contract specification (B2):** argument and result schemas, snapshot schema, versioning, content minimization, accessibility representation, reference lifetime and error categories. Tool names, scopes and first phases are fixed by the [tool inventory](#tool-inventory) if revision 3.1 is accepted.
+- **Contract specification (B2):** argument and result schemas, snapshot schema, versioning, content minimization, accessibility representation, reference lifetime and error categories. Tool names, scopes and first phases are fixed by the [tool inventory](#tool-inventory) (revision 3.1.3).
 - **`max_instances` overflow:** refuse or queue with a bound (decided with native B1's measurements).
 - **Windows mechanisms:** non-root execution, sandbox, temporary locations and N2 on Windows, with negative tests; Linux results are not assumed to carry over.
 - **Automation-transparency switch and probe:** chosen and qualified in native B1 and B3.
