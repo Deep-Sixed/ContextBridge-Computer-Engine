@@ -1,13 +1,20 @@
 # B0 revision 3 — native Playwright execution and optional OmniLink MCP access
 
-**Status: PROPOSED / DESIGN REVIEW ONLY — not accepted. Draft r3.2.**  
+**Status: PROPOSED / DESIGN REVIEW ONLY — not accepted. Draft r3.3.**  
 **Parent baseline:** B0 revision 2.1, commit `4bcbea8`, PR #151.  
 **Prior qualification evidence:** federation-path B1 report revision 3.1, commit `bcaf3f6`, PR #152.  
 **Scope:** design and qualification-route change only. No implementation, grants, runtime installation, deployment, or production enablement is authorized.
 
-This document is the proposed **revision 3 architectural replacement** for the browser execution and federation sections of `docs/browser-design.md` revision 2.1. It deliberately keeps that historical baseline unchanged for review and auditability. **Before owner acceptance of B0 r3, the canonical design must be consolidated so that no contradictory federated-browser implementation instructions remain in force; at minimum the complete section-by-section mapping below must be reviewed and approved.** Native B1 additionally requires an accepted single canonical design incorporating this amendment, rather than relying on two documents with incompatible implementation directions. A new authorization is required for each phase.
+This document is the proposed **revision 3 architectural replacement** for the browser execution and federation sections of `docs/browser-design.md` revision 2.1. It deliberately keeps that historical baseline unchanged for review and auditability. **Before owner acceptance of B0 r3, two things are required: the section-by-section migration map below must be reviewed, and a consolidated canonical design must be accepted in which no contradictory federated-browser implementation instructions remain in force.** The map alone is not sufficient (section 8). Native B1 additionally requires an accepted single canonical design incorporating this amendment, rather than relying on two documents with incompatible implementation directions. A new authorization is required for each phase.
 
-**Draft r3.2** retains the owner-authorized r3.1 review changes from `440fd8d` and resolves the remaining ambiguities:
+**Draft r3.3** applies the owner-authorized review of r3.2 and the owner's live capability audit of 2026-12-20:
+- the migration map splits layer 1 into its five subsections. It lists the "What exists today" subsections and the acceptance criteria separately, and traces O1–O5 and G1–G9;
+- the header agrees with section 8: the map and a consolidated design are both required;
+- section 8 says where consolidation happens: in this PR, as revision 3.0 of `docs/browser-design.md`;
+- the resource cost of one driver tree per `(principal, grant)` is noted;
+- section 3a records the audit's current-state evidence: the command-execution bypass, the window-title channel, and the OmniLink VPS device.
+
+**Draft r3.2** retained the owner-authorized r3.1 review changes from `440fd8d` and resolves the remaining ambiguities:
 - the threat model of device-side verification (section 1);
 - a separate identity trust design gate, B2-T (section 6);
 - B7 split into B7a, direct-mode acceptance, and B7b, the optional OmniLink adapter, so OmniLink does not gate direct production;
@@ -95,6 +102,25 @@ Preserve unchanged in intent:
 
 Existing native computer tools and generic federation must remain backward compatible; browser capabilities are additive and gated.
 
+## 3a. Current-state evidence: live capability audit (2026-12-20)
+
+Reported by the owner from a read-only audit through OmniLink ACP at about 05:53 EST on 2026-12-20. This document did not reproduce it.
+- Five devices were online (Friday, P70 Windows 11, P70-WSL, Thanatos, OmniLink VPS), all on ContextBridge agent 0.5.0.
+- 29 ContextBridge tools were exposed to the auditing client. None was a browser automation tool.
+- Every device grants **unrestricted command execution** to that client. Window observation was enabled on Friday, P70 and Thanatos.
+- `list_windows` succeeded on P70 and Thanatos. On Friday it returned an upstream tool error, which is not diagnosed here.
+
+Consequences for this design:
+
+1. **Command execution bypasses browser governance.** A client holding unrestricted `run_command` or `start_process` on a device can already:
+   - launch a browser with a remote-debugging port;
+   - read the owner's everyday browser profiles;
+   - run its own Playwright.
+
+   Every control in this design (tool allowlist, navigation rules, field suppression, taint, handoff, N1) can be sidestepped through those tools. `browser:act` requires `computer:execute` (section 3), so for a principal with unrestricted execution, browser scopes **add a capability and contain nothing**. Browser governance constrains only principals whose command execution is restricted or absent on that device. The consolidated design must state this in its cross-capability section. It must also decide, before B3, whether the `computer:execute` dependency stays or is replaced by a rule that browser scopes are offered only where execution is restricted. Until then, no document or interface may describe browser governance as containing a principal that also holds unrestricted execution.
+2. **Window titles already expose browsing.** `list_windows` returned page titles from everyday browser windows. That channel exposes page content outside browser governance. The threat model records it as an existing exposure of desktop observation, not something B4 resolves. It is one more reason the native engine never attaches to everyday browsers (no CDP attach to a running browser, no existing user profile).
+3. **The OmniLink VPS is a ContextBridge device with unrestricted execution.** Browser execution stays off the VPS unless separately enabled and qualified (B7b). Because unrestricted execution there would let anyone install and run a browser by hand, that rule is enforced by the VPS's grant policy, not by this design alone. Per-device production approval (B7a, B7b) includes reviewing the device's execution grants.
+
 ## 4. Native engine design obligations
 
 **Owned instance.** Key the instance by an independently validated `(CB principal, CB grant)` pair. Allocate namespace, temporary directory, HOME and browser data directory per instance, with restrictive permissions. **For the initial implementation, use a separate native Python Playwright driver/Node child-process tree per `(principal, grant)` instance, with owned termination and no shared broker.** This matches the isolation objective and makes termination on revocation independently testable. Qualify actual process-tree membership and leftovers in native B1; do not claim that separate processes under one OS account form a security boundary. Never accept directory names derived directly from client input. Bind all pages, frames, service workers, pop-ups, downloads, screenshots, snapshots, pending approvals, events and request interception to that instance.
@@ -107,7 +133,7 @@ Existing native computer tools and generic federation must remain backward compa
 
 **Downloads and files.** Deny downloads until the transfer/quarantine implementation is qualified. If files must temporarily exist during testing, confine them to per-instance owner-only quarantine and prevent client retrieval; do not auto-save readable artifacts. Path-based upload is disallowed; approved quarantine-to-upload flow belongs to B5.
 
-**Lifecycle.** Bound queue, concurrency, timeouts, memory/processes, idle and handoff states. A timeout must stop browser work, not merely return to the caller. On grant/client revocation or gateway disconnect, cancel all ongoing calls, terminate the relevant owned process tree where required, invalidate references and approvals, and prevent resumption until revocation/policy sync. Track orphaned driver/browser processes and crash leftovers. B0 revision 2.1's 4 instances/900-second idle/1800-second handoff values remain **provisional**, not native benchmarks.
+**Lifecycle.** Bound queue, concurrency, timeouts, memory/processes, idle and handoff states. A timeout must stop browser work, not merely return to the caller. On grant/client revocation or gateway disconnect, cancel all ongoing calls, terminate the relevant owned process tree where required, invalidate references and approvals, and prevent resumption until revocation/policy sync. Track orphaned driver/browser processes and crash leftovers. B0 revision 2.1's 4 instances/900-second idle/1800-second handoff values remain **provisional**, not native benchmarks. One driver tree per `(principal, grant)` means the instance count grows with grants, not only with principals. The federation-path B1 measured about 270 MiB and 12 processes per instance on synthetic pages. `max_instances` therefore needs a stated overflow rule: refuse with a category, or queue with a bound and a timeout. Native B1 measures the per-instance cost of the native driver tree.
 
 **Network.** Use per-instance N1 policy plus host-enforced N2 with negative TCP, DNS, UDP/QUIC, loopback, rebinding and private endpoint probes. N3 request routing covers browser-created fetches, redirects, WebSockets, pop-ups, frames and service workers to the extent experimentally demonstrated. Any N3 blind spot fails closed for a policy that depends on it. Requests intercepted or fulfilled by service workers may bypass Playwright's page-level request routing. **Block service workers per context by default** (Playwright's `service_workers="block"` context option); native B1 must qualify that they cannot register, that pop-ups/frames cannot escape this policy, and that N1 still sees all traffic. Do not treat `page.route` as N2 or as a complete N3 boundary.
 
@@ -179,7 +205,7 @@ B7b additional acceptance:
 4. **Snapshot/refs specification:** owner-defined minimal schema, versioning, content minimization, accessibility representation, reference lifetime and tool semantics.
 5. **Windows non-root/sandbox/N2:** concrete platform mechanism and negative tests; do not assert Linux results carry to Windows.
 6. **Automation transparency:** test native Playwright's exact Chromium flags and `navigator.webdriver`, with no browser fingerprint obfuscation.
-7. **Migration acceptance:** the section-level migration matrix below must be reviewed, and the canonical `docs/browser-design.md` must be consolidated to remove contradictory federated-browser execution instructions **before B0 r3 acceptance**. Preserve every B0-01–10 and T1–T21 decision or explain its replacement. Historical PRs remain readable.
+7. **Migration acceptance:** the section-level migration matrix below must be reviewed, and the canonical `docs/browser-design.md` must be consolidated to remove contradictory federated-browser execution instructions **before B0 r3 acceptance**. Preserve every B0-01–10, T1–T21, G1–G9 and O1–O5 item, or explain its replacement. Historical PRs remain readable.
 
 ### Revision 2.1 section-by-section migration map (review required)
 
@@ -187,10 +213,16 @@ B7b additional acceptance:
 |---|---|
 | Goal and two layers | **Replace** federated browser layer with native engine and direct CB MCP, optional OmniLink access; generic MCP federation remains separate |
 | Architectural invariants | **Keep**, except replace preference for Playwright MCP runtime with native engine and explicit optional integration |
-| What exists today | **Keep** as historical verified baseline; do not present older behavior as current implementation |
-| Gaps G1–G9 | **Keep evidence; replace** browser remediation paths and gate references to B2-T/native B2 |
+| What exists today: milestone 8 MCP federation | **Keep** as verified baseline. Generic federation is unchanged; its browser use is superseded |
+| What exists today: identity, revocation and in-flight calls | **Keep** as verified baseline; it is the starting point for B2-T. Add the 2026-12-20 audit (section 3a) as current-state evidence |
+| What exists today: related decisions | **Keep**, with supersession notes where a decision named the federated browser path |
+| Gaps G1–G9 | **Keep evidence; replace** browser remediation paths. Trace each gap to the native phase that closes it; G1 and G9 to B2-T and B2 |
 | Isolation guarantees (B0-01) | **Keep categories and limitations; replace** server-per-principal with driver-tree-per-(principal, grant) |
-| Layer 1 principal-isolated federation (B0-04/B0-05) | **Replace for browser** with device-verifiable identity, native lifecycle and scopes; **keep existing generic federation** unchanged for non-browser servers |
+| Layer 1: configuration | **Replace** with native launch configuration built by ContextBridge; operator-supplied browser arguments are not accepted |
+| Layer 1: principal identity and trust boundary (B0-04) | **Replace** with the B2-T trust design, including the threat model in section 1 |
+| Layer 1: lifecycle | **Transpose** to the native driver tree per `(principal, grant)`, keeping start, idle, stop and crash-cleanup semantics |
+| Layer 1: revocation, disconnect and policy sync (B0-04, G9) | **Keep the requirements**: cancellation of in-flight calls, policy-revision checks, no resumption after revocation, owner-visible audit. Only the mechanism changes, to direct termination of the driver tree |
+| Layer 1: multi-scope federated tools (B0-05) | **Keep** for generic federation. For browser tools, **superseded** by fixed per-tool scopes in the native contract |
 | Layer 2 browser governance: scopes and tool mapping | **Keep policy semantics, replace** upstream Playwright MCP tool map with versioned built-in CB contract |
 | Layer 2 network policy (N1–N3, B0-02) | **Keep N1/N2/N3 split**, add native N3 request governance and default blocked service workers; N2 remains authoritative for egress |
 | Layer 2 consequential actions (B0-03) | **Keep** site classes and handoff fail-closed behavior, update tool-specific interception claims |
@@ -198,11 +230,12 @@ B7b additional acceptance:
 | Layer 2 approvals (B0-07) | **Keep** single-use, digest-bound owner approval semantics |
 | Layer 2 human handoff (B0-10) | **Keep** owner-controlled state machine, references invalidated at handoff |
 | Layer 2 profiles and lifecycle (B0-09) | **Keep** ephemeral-only and no secure erasure claim; adapt process ownership and cleanup to native driver |
-| Cross-capability isolation / phase 2 question 6 (B0-06) | **Keep** and extend bypass tests for native browser paths and processes |
+| Cross-capability isolation / phase 2 question 6 (B0-06) | **Keep** and extend bypass tests for native browser paths and processes. **Add** the command-execution bypass and the window-title channel (section 3a), and the pre-B3 decision on the `computer:execute` dependency |
 | Optional execution backends | **Keep optional**; process path is default; containers/external may be qualified separately |
 | Threat model and control matrix T1–T21 | **Transpose every row** and retain residual threats; add gateway compromise as explicit non-protection |
-| Phases/dependencies and all B1–B7 tests | **Replace browser-specific references**; introduce B2-T, native B1/B2, B7a direct and B7b optional OmniLink |
-| Decision record | **Keep historical decisions with supersession notes**; D15 lapses on MCP route, D16 pre-B4 default closed |
+| Phases and dependencies; B1 federated Playwright qualification | **Replace**: B1 becomes native B1. The federation-path B1 report stays as historical evidence (section 5). Add B2-T, B7a and B7b |
+| Acceptance criteria (B1–B7 tests) | **Transpose every criterion**: keep each test's intent, re-point browser-specific steps to the native engine, and mark any criterion dropped, with the reason |
+| Decision record, including owner decisions O1–O5 | **Keep historical decisions with supersession notes**. O1–O5 stay in force (O2: only the owner resets taint; O3: no TLS interception). D15 lapses with the MCP route; D16's pre-B4 default is closed |
 | Review-resolution matrix B0-01–B0-10 | **Keep traceability** and update affected implementation/testing references |
 | Remaining questions, limitations, blockers | **Update** stale MCP-specific blockers; preserve process-only security warning and production holds |
 | Out of scope | **Keep** no autonomous browser agents, anti-bot evasion, everyday profiles, vault credential injection, etc. |
@@ -210,7 +243,8 @@ B7b additional acceptance:
 ## 8. Release and authorization controls
 
 - **B0 r3 acceptance condition:** the migration matrix is reviewed **and** a consolidated canonical `docs/browser-design.md` is accepted with all obsolete federated-browser instructions reconciled. The matrix documents intent but is **not a substitute** for an internally consistent canonical design. **Native B1 cannot be authorized until that gate is complete.**
-- **No production enablement before B7a** for direct use, and before B7b for OmniLink routing.
+- **Where consolidation happens:** in this PR, as a revision of `docs/browser-design.md` numbered **revision 3.0**, following the migration map row by row. PR #151's branch stays unchanged; the consolidation appears only in this PR's diff. Once revision 3.0 exists, this amendment document is either kept as the change log between revisions 2.1 and 3.0 or removed. The owner decides which at acceptance.
+- **No production enablement before B7a** for direct use, and before B7b for OmniLink routing. Per-device approval includes reviewing that device's execution grants (section 3a).
 - **PR #151** remains draft and unchanged at revision 2.1.
 - **PR #152** remains draft and unchanged at `bcaf3f6`; no build-160 MCP rerun.
 - This proposal must be published in a **separate draft PR**, not merged or interpreted as accepted.
