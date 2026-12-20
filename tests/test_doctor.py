@@ -360,3 +360,102 @@ def test_desktop_doctor_never_locks_or_captures(monkeypatch):
         monkeypatch.setattr(desktop, name, lambda *a, **k: pytest.fail(f"doctor called {name}"))
     monkeypatch.setattr(desktop, "get_desktop_session", lambda **_: _win_session())
     D.DesktopDoctor(None, startups=[]).examine()
+
+
+
+# ------------------------------------------------------------- list_windows from the running agent's own environment
+
+def _with_observe(config: Path) -> Path:
+    data = yaml.safe_load(config.read_text(encoding="utf-8"))
+    data["desktop"] = {"observe": True}
+    config.write_text(yaml.safe_dump(data), encoding="utf-8")
+    return config
+
+
+def test_parse_environ_keeps_only_display_keys():
+    raw = b"HOME=/home/j\0DISPLAY=:0\0API_TOKEN=secret\0XDG_SESSION_TYPE=wayland\0PATH=/usr/bin\0junk\0"
+    assert D.parse_environ(raw) == {"DISPLAY": ":0", "XDG_SESSION_TYPE": "wayland", "PATH": "/usr/bin"}
+
+
+def test_running_agent_environ_prefers_the_units_main_pid(tmp_path):
+    proc = tmp_path / "proc"
+    (proc / "4242").mkdir(parents=True)
+    (proc / "4242" / "environ").write_bytes(b"DISPLAY=:1\0SECRET=x\0")
+    unit = Startup("systemd-user", "cb.service", ["contextbridge-agent"], {"MainPID": "4242"})
+    assert D.running_agent_environ([unit], proc) == (4242, {"DISPLAY": ":1"})
+
+
+def test_running_agent_environ_finds_an_agent_without_a_unit(tmp_path):
+    proc = tmp_path / "proc"
+    for pid, argv in (("10", b"python3\0-m\0http.server\0"), ("11", b"/venv/bin/contextbridge-agent\0run\0--config\0a.yaml\0")):
+        (proc / pid).mkdir(parents=True)
+        (proc / pid / "cmdline").write_bytes(argv)
+        (proc / pid / "environ").write_bytes(b"WAYLAND_DISPLAY=wayland-0\0")
+    (proc / "self").mkdir()
+    assert D.running_agent_environ([], proc) == (11, {"WAYLAND_DISPLAY": "wayland-0"})
+    assert D.running_agent_environ([], tmp_path / "nothing") is None
+
+
+def _which(found):
+    return lambda name, path=None: f"/usr/bin/{name}" if found else None
+
+
+def test_list_windows_findings_for_a_boot_started_agent_without_display():
+    """Friday: a systemd user unit started at boot, nobody signed in to the desktop."""
+    [finding] = D.list_windows_findings((5816, {"PATH": "/usr/bin"}), which=_which(True))
+    assert finding.status == D.WARN
+    assert "list_windows fails for the running agent (pid 5816)" in finding.summary
+    assert "DISPLAY and WAYLAND_DISPLAY are unset" in finding.summary
+    assert "graphical-session.target" in finding.fix and "import-environment" in finding.fix
+
+
+def test_list_windows_findings_wayland_only_missing_wmctrl_and_working():
+    [wayland] = D.list_windows_findings((1, {"WAYLAND_DISPLAY": "wayland-0"}), which=_which(True))
+    assert wayland.status == D.WARN and "Wayland session without an X display" in wayland.summary
+    [missing] = D.list_windows_findings((1, {"DISPLAY": ":0"}), which=_which(False), severity=D.FAIL)
+    assert missing.status == D.FAIL and "apt install wmctrl" in missing.fix
+    [xwayland] = D.list_windows_findings((1, {"DISPLAY": ":0", "WAYLAND_DISPLAY": "w", "XDG_SESSION_TYPE": "wayland"}),
+                                         which=_which(True))
+    assert xwayland.status == D.INFO and "Xwayland" in xwayland.summary
+    [x11] = D.list_windows_findings((1, {"DISPLAY": ":0"}), which=_which(True))
+    assert x11.status == D.OK
+    [unknown] = D.list_windows_findings(None)
+    assert unknown.status == D.INFO
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the agent-environment check is Linux-only")
+def test_agent_doctor_flags_list_windows_when_observe_is_on(tmp_path, monkeypatch):
+    config = _with_observe(make_agent(tmp_path))
+    monkeypatch.setattr(D, "agent_running", lambda path: True)
+    monkeypatch.setattr(D.shutil, "which", lambda name, path=None: "/usr/bin/wmctrl")
+    doctor = Doctor(str(config), offline=True, startups=[], agent_environ=lambda startups: (77, {}))
+    doctor.examine()
+    [finding] = [f for f in doctor.findings if f.check == "desktop"]
+    assert finding.status == D.WARN and "pid 77" in finding.summary
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the agent-environment check is Linux-only")
+def test_agent_doctor_skips_list_windows_when_observe_is_off(tmp_path, monkeypatch):
+    config = make_agent(tmp_path)
+    monkeypatch.setattr(D, "agent_running", lambda path: True)
+    doctor = Doctor(str(config), offline=True, startups=[],
+                    agent_environ=lambda startups: pytest.fail("checked the agent with desktop.observe off"))
+    doctor.examine()
+    assert not [f for f in doctor.findings if f.check == "desktop"]
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the agent-environment check is Linux-only")
+def test_desktop_doctor_fails_when_the_doctor_has_a_display_but_the_agent_does_not(tmp_path, monkeypatch):
+    """The trap on Friday: run from a desktop terminal, the doctor's own session looks fine."""
+    from contextbridge.computer.desktop import describe_linux_session
+
+    config = _with_observe(make_agent(tmp_path))
+    mine = describe_linux_session({"DISPLAY": ":0", "XDG_SESSION_TYPE": "x11"}, {}, modules=set(), tools={"wmctrl"})
+    unit = Startup("systemd-user", "contextbridge-agent.service", ["contextbridge-agent"], {"MainPID": "6595"})
+    doctor = D.DesktopDoctor(str(config), startups=[unit], describe=lambda: mine,
+                             agent_environ=lambda startups: (6595, {"PATH": "/usr/bin"}))
+    doctor.examine()
+    assert _by(doctor, "session")[0].status == D.OK
+    failing = [f for f in _by(doctor, "desktop") if f.status == D.FAIL]
+    assert failing and "pid 6595" in failing[0].summary
+    assert doctor.status == D.FAIL

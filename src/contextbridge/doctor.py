@@ -11,7 +11,8 @@ still helps when the agent is offline, which is when it is needed most:
 
 It checks, in order: this Python and package; the startup definition (Windows scheduled task or systemd unit)
 and the config it starts the agent with; the config itself; the enrollment identity; whether an agent is
-running; what the agent's audit log says about its connection; and DNS, TCP, TLS and the clock against the
+running; what the agent's audit log says about its connection; on Linux with desktop.observe on, whether the running agent's
+own environment lets list_windows work; and DNS, TCP, TLS and the clock against the
 gateway. Each finding says what is wrong and what fixes it.
 
 It only reads. The single exception: to see whether an agent is running it briefly tries the agent's own
@@ -31,6 +32,7 @@ import os
 import platform
 import re
 import shlex
+import shutil
 import socket
 import ssl
 import subprocess
@@ -183,7 +185,8 @@ def systemd_units(run: Runner = subprocess.run) -> list[Startup]:
                 if not any(line.startswith("ExecStart") and AGENT_COMMAND.search(line) for line in text.splitlines()):
                     continue
                 scope = ["--user"] if user else []
-                props = ["ExecStart", "ActiveState", "SubState", "UnitFileState", "Restart", "RestartUSec", "NRestarts", "User"]
+                props = ["ExecStart", "ActiveState", "SubState", "UnitFileState", "Restart", "RestartUSec", "NRestarts", "User",
+                         "MainPID"]
                 proc = run(
                     ["systemctl", *scope, "show", unit.name, *[f"-p{p}" for p in props]],
                     capture_output=True, text=True, timeout=30, check=False,
@@ -259,6 +262,82 @@ def unit_findings(unit: Startup, config_path: Path | None, run: Runner = subproc
     if not out:
         out.append(Finding("startup", OK, f"{name}: {d.get('ActiveState', '?')}, {d.get('UnitFileState', '?')}, Restart={d.get('Restart')}, restarts so far: {d.get('NRestarts', '?')}"))
     return out
+
+
+# Only these are read from the running agent's environment; nothing else (tokens, keys) is kept or printed.
+AGENT_ENV_KEYS = ("DISPLAY", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE", "PATH")
+AgentEnviron = Callable[[list[Startup]], "tuple[int, dict[str, str]] | None"]
+
+
+def parse_environ(raw: bytes) -> dict[str, str]:
+    """The AGENT_ENV_KEYS of a /proc/PID/environ blob."""
+    values = {}
+    for item in raw.split(b"\0"):
+        key, sep, value = item.partition(b"=")
+        name = key.decode("ascii", "replace")
+        if sep and name in AGENT_ENV_KEYS:
+            values[name] = value.decode("utf-8", "replace")[:4096]
+    return values
+
+
+def _agent_pids(startups: list[Startup], proc: Path) -> list[int]:
+    pids = []
+    for startup in startups:
+        with contextlib.suppress(ValueError):
+            pid = int(startup.details.get("MainPID") or 0)
+            if pid > 0:
+                pids.append(pid)
+    if pids:
+        return pids
+    for entry in proc.iterdir() if proc.is_dir() else []:
+        if not entry.name.isdigit() or int(entry.name) == os.getpid():
+            continue
+        with contextlib.suppress(OSError):
+            argv = (entry / "cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace")
+            if AGENT_COMMAND.search(argv) and " run" in argv:
+                pids.append(int(entry.name))
+    return pids
+
+
+def running_agent_environ(startups: list[Startup], proc: Path = Path("/proc")) -> tuple[int, dict[str, str]] | None:
+    """The pid and display-related environment of the running agent (Linux), or None if it cannot be read.
+
+    This is what list_windows sees, which can differ from the shell the doctor runs in: a unit started at boot
+    never gets the desktop's DISPLAY, even after the user signs in."""
+    for pid in _agent_pids(startups, proc):
+        with contextlib.suppress(OSError):
+            return pid, parse_environ((proc / str(pid) / "environ").read_bytes())
+    return None
+
+
+def list_windows_findings(found: tuple[int, dict[str, str]] | None, *, severity: str = WARN,
+                          which: Callable[..., str | None] | None = None) -> list[Finding]:
+    """Whether list_windows can work for the running agent on Linux, from that agent's own environment."""
+    from .computer.desktop import OUTSIDE_SESSION_HINT, linux_windows_problem
+
+    if found is None:
+        return [Finding("desktop", INFO, "could not read the running agent's environment, so list_windows was not checked",
+                        "run the doctor as the user the agent runs as, while the agent is running")]
+    pid, environ = found
+    which = which or shutil.which
+    problem = linux_windows_problem(environ, which("wmctrl", path=environ.get("PATH") or None))
+    where = f"the running agent (pid {pid})"
+    if problem is None:
+        kind = environ.get("XDG_SESSION_TYPE") or ("wayland" if environ.get("WAYLAND_DISPLAY") else "x11")
+        if environ.get("WAYLAND_DISPLAY"):
+            return [Finding("desktop", INFO, f"{where} can list windows on DISPLAY={environ['DISPLAY']} ({kind}); "
+                            "only X11 (Xwayland) windows are listed")]
+        return [Finding("desktop", OK, f"{where} can list windows on DISPLAY={environ['DISPLAY']} ({kind})")]
+    if problem.startswith("wmctrl"):
+        fix = "install wmctrl (Debian/Ubuntu: sudo apt install wmctrl)"
+    elif not environ.get("DISPLAY") and environ.get("WAYLAND_DISPLAY"):
+        fix = "sign in to an X11 session, or enable Xwayland and give the agent DISPLAY; Wayland has no wmctrl equivalent yet"
+    else:
+        fix = ("run the agent from a user unit tied to the desktop (WantedBy=graphical-session.target, "
+               "PartOf=graphical-session.target), or after signing in run `systemctl --user import-environment "
+               "DISPLAY WAYLAND_DISPLAY XDG_SESSION_TYPE` and restart the agent's unit; if nobody is signed in "
+               f"to the desktop there are no windows to list ({OUTSIDE_SESSION_HINT})")
+    return [Finding("desktop", severity, f"desktop.observe is on but list_windows fails for {where}: {problem}", fix)]
 
 
 def agent_running(identity_path: Path) -> bool | None:
@@ -397,8 +476,10 @@ def clock_finding(server_time: datetime | None, local: datetime) -> Finding:
 
 class Doctor:
     def __init__(self, config: str | None, *, offline: bool = False, run: Runner = subprocess.run,
-                 startups: list[Startup] | None = None, now: Callable[[], datetime] | None = None) -> None:
+                 startups: list[Startup] | None = None, now: Callable[[], datetime] | None = None,
+                 agent_environ: AgentEnviron | None = None) -> None:
         self.config_arg = config
+        self.agent_environ = agent_environ or running_agent_environ
         self.offline = offline
         self.run = run
         self.startups = startups
@@ -467,6 +548,8 @@ class Doctor:
             self.add(*self._last_stop(startups))
         else:
             self.add(Finding("process", INFO, "could not tell whether an agent is running"))
+        if config.policy.desktop_observe and sys.platform.startswith("linux") and running is not False:
+            self.add(*list_windows_findings(self.agent_environ(startups)))
 
         self.add(*connection_findings(read_audit(config.audit_path, self.now() - WINDOW), running, self.now()))
 
@@ -618,6 +701,9 @@ class DesktopDoctor(Doctor):
         self.device = config.name
         if config.policy.desktop_observe:
             self.add(Finding("policy", OK, f"{config_path}: desktop.observe is on (list_windows, get_desktop_session; lock_screen also needs desktop:lock in scopes)"))
+            if sys.platform.startswith("linux") and (session or {}).get("platform", "linux") == "linux":
+                # This report describes the doctor's own session; list_windows runs in the agent's.
+                self.add(*list_windows_findings(self.agent_environ(startups), severity=FAIL))
         else:
             self.add(Finding("policy", INFO, f"{config_path}: desktop.observe is off, so list_windows, get_desktop_session "
                              "and lock_screen are not offered", "set desktop: {observe: true} in the agent config to offer them"))

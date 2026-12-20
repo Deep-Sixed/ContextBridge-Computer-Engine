@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from collections.abc import Iterator
 from typing import Any
 
@@ -22,18 +23,58 @@ class DesktopUnavailable(RuntimeError):
     """No supported interactive desktop is available."""
 
 
+WMCTRL_TIMEOUT_SECONDS = 3
+_MAX_DETAIL = 200
+OUTSIDE_SESSION_HINT = (
+    "an agent started at boot (a systemd unit, a lingering user manager) or over SSH does not inherit the "
+    "desktop's DISPLAY; start it from the signed-in user's graphical session"
+)
+WAYLAND_ONLY_NOTE = "Wayland session: wmctrl lists X11 (Xwayland) windows only, so native Wayland windows are missing"
+
+
+def _first_line(text: str | None) -> str:
+    line = next((part.strip() for part in (text or "").splitlines() if part.strip()), "")
+    return line[:_MAX_DETAIL]
+
+
+def linux_windows_problem(environ: Any, wmctrl: str | None) -> str | None:
+    """Why list_windows cannot work in this environment before wmctrl is even run, or None.
+
+    wmctrl talks to an X server, so it needs DISPLAY; WAYLAND_DISPLAY alone is not enough."""
+    display, wayland = environ.get("DISPLAY"), environ.get("WAYLAND_DISPLAY")
+    if not display and not wayland:
+        return f"no graphical desktop session: DISPLAY and WAYLAND_DISPLAY are unset in the agent's environment ({OUTSIDE_SESSION_HINT})"
+    if not display:
+        return ("Wayland session without an X display: DISPLAY is unset, and list_windows uses wmctrl, which lists "
+                "X11 windows only")
+    if not wmctrl:
+        return "wmctrl is not installed (install the wmctrl package)"
+    return None
+
+
 def _linux_windows() -> list[dict[str, str]]:
-    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
-        raise DesktopUnavailable("no graphical desktop session")
-    if not shutil.which("wmctrl"):
-        raise DesktopUnavailable("wmctrl is not installed")
+    problem = linux_windows_problem(os.environ, shutil.which("wmctrl"))
+    if problem:
+        raise DesktopUnavailable(problem)
+    display = os.environ.get("DISPLAY", "")[:32]
     try:
         result = subprocess.run(
-            ["wmctrl", "-l"], capture_output=True, text=True, timeout=3,
-            check=True, encoding="utf-8", errors="replace",
+            ["wmctrl", "-l"], capture_output=True, text=True, timeout=WMCTRL_TIMEOUT_SECONDS,
+            check=False, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
         )
+    except subprocess.TimeoutExpired as exc:
+        raise DesktopUnavailable(
+            f"window inventory unavailable: wmctrl -l did not answer within {WMCTRL_TIMEOUT_SECONDS}s on DISPLAY={display}"
+        ) from exc
     except (OSError, subprocess.SubprocessError) as exc:
-        raise DesktopUnavailable("window inventory unavailable") from exc
+        detail = getattr(exc, "strerror", None) or str(exc) or type(exc).__name__
+        raise DesktopUnavailable(f"window inventory unavailable: wmctrl could not run: {detail[:_MAX_DETAIL]}") from exc
+    if result.returncode != 0:
+        detail = _first_line(result.stderr) or "no error output"
+        raise DesktopUnavailable(
+            f"window inventory unavailable: wmctrl -l exited with {result.returncode} on DISPLAY={display}: {detail}"
+            + (f" ({OUTSIDE_SESSION_HINT})" if "open display" in detail.lower() else "")
+        )
     windows = []
     for line in result.stdout.splitlines()[:200]:
         columns = line.split(None, 3)
@@ -47,8 +88,14 @@ def _windows_windows() -> list[dict[str, str]]:
     from ctypes import wintypes
 
     user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    session = wintypes.DWORD()
+    if kernel32.ProcessIdToSessionId(kernel32.GetCurrentProcessId(), ctypes.byref(session)) and session.value == 0:
+        # Session 0 has a window station but no user desktop: EnumWindows would "succeed" with nothing useful.
+        raise DesktopUnavailable("the agent runs in session 0 (a service or boot task), which has no desktop; "
+                                 "start it at sign-in in the user's session")
     if not user32.GetProcessWindowStation():
-        raise DesktopUnavailable("interactive window station unavailable")
+        raise DesktopUnavailable(f"interactive window station unavailable (error {ctypes.GetLastError()})")
     windows: list[dict[str, str]] = []
     CALLBACK = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
@@ -72,11 +119,22 @@ def _windows_windows() -> list[dict[str, str]]:
 
 
 def list_windows(*, authorized: bool = False) -> dict:
-    """Return bounded window metadata only after explicit host authorization."""
+    """Return bounded window metadata only after explicit host authorization.
+
+    Every failure is a DesktopUnavailable whose message says what is missing, so the caller can act on it."""
     if authorized is not True:
         raise PermissionError("desktop discovery is disabled")
-    windows = _windows_windows() if os.name == "nt" else _linux_windows()
-    return {"windows": windows, "count": len(windows)}
+    if os.name == "nt":
+        return _result(_windows_windows())
+    if not sys.platform.startswith("linux"):
+        raise DesktopUnavailable(f"list_windows is supported on Windows and Linux (X11) only, not {sys.platform}")
+    windows = _linux_windows()
+    note = WAYLAND_ONLY_NOTE if os.environ.get("WAYLAND_DISPLAY") else None
+    return _result(windows, note)
+
+
+def _result(windows: list[dict[str, str]], note: str | None = None) -> dict:
+    return {"windows": windows, "count": len(windows), **({"note": note} if note else {})}
 
 
 # ------------------------------------------------------------------------------------------------------------------
@@ -240,7 +298,6 @@ def per_monitor_dpi() -> Iterator[bool]:
 
 def _windows_session() -> dict[str, Any]:
     import ctypes
-    import sys
     from ctypes import wintypes
 
     user32 = ctypes.windll.user32
