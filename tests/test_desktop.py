@@ -53,6 +53,8 @@ def _linux(monkeypatch, **environ):
     for name, value in environ.items():
         monkeypatch.setenv(name, value)
     monkeypatch.setattr(desktop.sys, "platform", "linux")
+    # Swap only desktop's view of the OS (as the other tests do), so Windows runners take the Linux path too.
+    monkeypatch.setattr(desktop, "os", SimpleNamespace(name="posix", environ=os.environ))
     return desktop
 
 
