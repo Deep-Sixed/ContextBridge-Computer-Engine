@@ -474,7 +474,10 @@ def test_desktop_doctor_warns_when_nobody_is_signed_in_and_fails_wayland_only(tm
     nobody = D.DesktopDoctor(str(config), startups=[], describe=lambda: headless, display_probe=lambda: (None, set()))
     nobody.examine()
     assert [f.status for f in _by(nobody, "desktop")[1:]] == [D.WARN]
+    assert _by(nobody, "session")[0].status == D.WARN
+    assert nobody.status == D.WARN  # the whole report, not just the desktop finding: exit status 0
     wayland = D.DesktopDoctor(str(config), startups=[], describe=lambda: headless,
                               display_probe=lambda: (None, {"wayland"}))
     wayland.examine()
     assert [f.status for f in _by(wayland, "desktop")[1:]] == [D.FAIL]
+    assert wayland.status == D.FAIL  # a confirmed unsupported desktop still fails

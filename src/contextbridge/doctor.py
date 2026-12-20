@@ -606,8 +606,11 @@ def desktop_session_findings(session: dict[str, Any]) -> list[Finding]:
         kind = session.get("session_type") or "no graphical session"
         detail = f"{kind}{', ' + session['desktop'] if session.get('desktop') else ''}"
         if not session.get("graphical"):
-            out.append(Finding("session", FAIL, f"{detail}: {reason}",
-                               "run this doctor, and the agent, inside the signed-in user's graphical session"))
+            # Only this doctor's own session: the agent finds the user's desktop through logind, so whether
+            # list_windows works is the desktop finding's verdict, not this one's.
+            out.append(Finding("session", WARN, f"{detail}: {reason} (this doctor's own session; see the desktop "
+                               "finding for what list_windows will use)",
+                               "run this doctor inside the signed-in user's graphical session to describe that session"))
         elif session.get("usable"):
             out.append(Finding("session", OK if kind == "x11" else WARN, f"{detail}: graphical and unlocked"
                                + ("" if kind == "x11" else "; Wayland needs an engine decision before capture or input"),
