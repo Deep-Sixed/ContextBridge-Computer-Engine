@@ -1,6 +1,6 @@
 # Browser interaction (design)
 
-Status: **design for review, revision 3.0.1. Proposed, not accepted.** Documentation only.
+Status: **design for review, revision 3.0.2. Proposed, not accepted.** Documentation only.
 
 Revision history:
 - **Revision 1** was reviewed on PR #151. The architectural direction was accepted and ten revisions were requested (B0-01 to B0-10).
@@ -10,11 +10,13 @@ Revision history:
 
 **Revision 3.0.1** applies the owner-authorized review of revision 3.0 (commit `5f15a1a`): D9 marked superseded; gateway-side identity test; pinned build enforced at runtime; Windows platform test in B2; label correction; instance binding rule restored; `browser:script` independence stated; decision dates corrected.
 
+**Revision 3.0.2** applies the owner's review of revision 3.0.1 (commit `1e95ea4`): every evidence label is now one of the defined labels exactly, with qualifiers in parentheses; B2 test 20 states that it does not establish Windows network isolation, which is B3-E's.
+
 Revision 3.0 consolidates revision 2.1 with the B0 revision 3 amendment (`docs/browser-b0-revision-3-native.md`, drafts r3.1 to r3.3), following that amendment's section-by-section migration map. No instruction to build the browser on federated Playwright MCP remains in force. Revision 2.1 stays readable on PR #151, and the federation-path B1 report on PR #152.
 
 This document authorizes nothing: no implementation, no native B1 qualification, no Playwright on any device, no change to configuration or grants. Each phase below needs its own explicit authorization and a recorded qualification result.
 
-Every statement is marked:
+Every statement is marked with exactly one of these labels. Any qualifier (which decision, which phase checks it) follows the label in parentheses, outside the brackets:
 
 - **[Verified]**: what the repository does today, with its file and symbol (as of `f35cf35`; the symbols cited were rechecked on PR #155's branch at `c65b6a2`).
 - **[Reported]**: observed by the owner on deployed devices and recorded here, not reproduced by this document.
@@ -64,7 +66,7 @@ Every statement is marked:
 
 Let an AI client use a web browser on a device when the device's owner allows it, with each client in its own browser state, and with what it can reach, read and do set by the owner and enforced by ContextBridge.
 
-[Decided, revision 3] Browser automation is a **native capability of the ContextBridge computer engine**:
+[Decided] (revision 3) Browser automation is a **native capability of the ContextBridge computer engine**:
 
 | Part | Responsibility |
 |---|---|
@@ -74,7 +76,7 @@ Let an AI client use a web browser on a device when the device's owner allows it
 | **OmniLink ACP** (optional) | An extra MCP access plane that may publish the same tools and refuse more; never runs a browser, never required |
 | **Generic MCP federation** (ContextBridge, existing) | Unchanged; still used for third-party MCP servers that do not warrant native implementation |
 
-The engine is Python-based. Playwright for Python still starts a bundled Node.js driver process and Chromium child processes [Unverified for the pinned release; native B1 checks it], so process, pipe, sandbox, cleanup, provenance and cancellation behaviour still needs qualification. **Chromium only** at first. Firefox and WebKit each need a separately authorized qualification gate.
+The engine is Python-based. Playwright for Python still starts a bundled Node.js driver process and Chromium child processes [Unverified] (for the pinned release; native B1 checks it), so process, pipe, sandbox, cleanup, provenance and cancellation behaviour still needs qualification. **Chromium only** at first. Firefox and WebKit each need a separately authorized qualification gate.
 
 ## Architectural invariants
 
@@ -82,7 +84,7 @@ These bind every phase. A phase that cannot meet one stops.
 
 1. **ContextBridge stays independently deployable.** OmniLink ACP, OmniLink Vault, QuorumGit, InferenceDeck, RunnerPool, Podman and Firecracker are optional integrations, never dependencies (consistent with `docs/gateway-federation.md`, "Non-goals and invariants"). Direct ContextBridge access is a complete, supported mode.
 2. **ContextBridge authorization is authoritative at its boundary.** OmniLink may refuse more. It cannot allow what ContextBridge refuses, replace a ContextBridge check, or substitute its own asserted principal for one ContextBridge authenticated.
-3. **Native engine, owned contract.** [Decided, revision 3; replaces revision 2.1's "reuse Playwright MCP"] The browser runs in ContextBridge through the Playwright for Python library, behind a tool contract ContextBridge defines and versions. Upstream MCP tool schemas are not a dependency. Generic MCP federation stays available for other servers.
+3. **Native engine, owned contract.** [Decided] (revision 3; replaces revision 2.1's "reuse Playwright MCP") The browser runs in ContextBridge through the Playwright for Python library, behind a tool contract ContextBridge defines and versions. Upstream MCP tool schemas are not a dependency. Generic MCP federation stays available for other servers.
 4. **No autonomous agent reasoning** inside ContextBridge.
 5. **No anti-bot evasion.** No CAPTCHA solving, no fingerprint hiding, no suppression of automation signals (see [Automation transparency](#automation-transparency)).
 6. **No unverified security guarantees.** A guarantee is stated only with the mechanism that enforces it and the phase that qualifies it. Browser governance is never described as containing a principal it cannot contain (see [principal models](#principal-models)).
@@ -214,7 +216,7 @@ Client via OmniLink ACP --> OmniLink access and deny checks --> CB OAuth gateway
 
 ### Principal identity and trust boundary
 
-(B0-04.) [Proposed; mechanism designed in B2-T.]
+(B0-04.) [Proposed] (mechanism designed in B2-T).
 
 **Who derives identity.** Only ContextBridge, from the authenticated token its gateway verified, never from anything the client or a relay sends. Revision 2.1's derivation stays the starting point:
 
@@ -226,16 +228,16 @@ Client via OmniLink ACP --> OmniLink access and deny checks --> CB OAuth gateway
 
 **Grant binding.** An instance belongs to `(principal, grant_id)`. A call made under a different grant of the same client gets a different instance. A fresh consent never inherits browser state from an earlier one.
 
-**Device-verifiable call evidence [Open: B2-T].** The device verifies a ContextBridge-issued call envelope or delegated token, binding principal, grant, scopes, device, policy revision and a replay key, instead of trusting a bare `principal` or `grant` string on the wire. B2-T defines: format, issuer, audience, expiry, nonce and replay window, canonical scope and grant representation, gateway key rotation, behaviour while a device is offline during revocation, and feature negotiation. An agent that does not support it is offered no browser tools, and a gateway that does not support it is refused them: fail closed, as revision 2.1's `principal_v1` did. The device does not verify such evidence today.
+**Device-verifiable call evidence [Open] (B2-T).** The device verifies a ContextBridge-issued call envelope or delegated token, binding principal, grant, scopes, device, policy revision and a replay key, instead of trusting a bare `principal` or `grant` string on the wire. B2-T defines: format, issuer, audience, expiry, nonce and replay window, canonical scope and grant representation, gateway key rotation, behaviour while a device is offline during revocation, and feature negotiation. An agent that does not support it is offered no browser tools, and a gateway that does not support it is refused them: fail closed, as revision 2.1's `principal_v1` did. The device does not verify such evidence today.
 
 **What device-side verification protects against.** Today the gateway is also the OAuth authorization server, so the gateway issues the evidence the device verifies.
 
 - **It protects against:** identity asserted by any relay between client and device, OmniLink included; replayed or reordered calls; one principal's call being confused with another's on a shared channel; a call outliving its grant's revocation; a client-supplied label being taken as identity.
 - **It does not protect against a compromised gateway.** The gateway holds the signing key, so a compromised gateway can issue valid evidence for any principal. Defending against that needs a trust root outside the gateway (a separate authorization server, owner-held keys, or per-device grant pinning). That is out of scope unless the owner adds it in B2-T. Until then the gateway is inside the trusted computing base, and no document may describe device verification as independent of the gateway (T22).
 
-**OmniLink callers [Open: B2-T].** Each caller routed through OmniLink must map to a distinct, ContextBridge-verified principal and grant: either its own ContextBridge OAuth registration, or explicit verifiable delegation that preserves the upstream actor. One shared OmniLink principal for separately isolated sessions is an isolation failure, not an acceptable mapping. If individually verifiable identity is unavailable, browser tools are withheld.
+**OmniLink callers [Open] (B2-T).** Each caller routed through OmniLink must map to a distinct, ContextBridge-verified principal and grant: either its own ContextBridge OAuth registration, or explicit verifiable delegation that preserves the upstream actor. One shared OmniLink principal for separately isolated sessions is an isolation failure, not an acceptable mapping. If individually verifiable identity is unavailable, browser tools are withheld.
 
-**Not trusted:** any agent or sub-principal identifier from a client or from an upstream gateway such as OmniLink [Decided, decision 4]. Agents that need separate state use separate OAuth clients.
+**Not trusted:** any agent or sub-principal identifier from a client or from an upstream gateway such as OmniLink [Decided] (decision 4). Agents that need separate state use separate OAuth clients.
 
 **Namespace.** Instance state lives under `<agent state>/browser/<principal>/<grant hash>/`, created by ContextBridge with owner-only permissions. No part comes from a client string, so no path can be injected.
 
@@ -256,19 +258,19 @@ browser:
   environment: qualification  # qualification | production
 ```
 
-- **Eligibility** is separate from execution grants and from OmniLink routing. A device not eligible refuses to create an instance. **The OmniLink VPS is ineligible by default** [Decided, revision 3]; making it eligible needs the owner's decision and its own qualification. Ineligibility means ContextBridge runs no managed browser there; it does not stop anyone with unrestricted execution on that machine from running a browser by hand.
+- **Eligibility** is separate from execution grants and from OmniLink routing. A device not eligible refuses to create an instance. **The OmniLink VPS is ineligible by default** [Decided] (revision 3); making it eligible needs the owner's decision and its own qualification. Ineligibility means ContextBridge runs no managed browser there; it does not stop anyone with unrestricted execution on that machine from running a browser by hand.
 - **The browser build is fixed by ContextBridge's release, not by policy** [Proposed]. Each ContextBridge release pins the exact Playwright for Python version, its bundled driver and the Chromium build, with their hashes, as qualified in native B1. Before starting an instance the engine checks the installed driver and browser against those pins. On any mismatch, missing file or unverifiable hash, managed browsers are unavailable on that device, with a clear reason; the agent and other capabilities keep running. A different build needs requalification and a new release.
-- **ContextBridge builds the launch configuration** from the supported settings above. Operator-supplied browser arguments are not accepted [Decided, revision 3]. A deny list of dangerous flags is a test, not the control.
+- **ContextBridge builds the launch configuration** from the supported settings above. Operator-supplied browser arguments are not accepted [Decided] (revision 3). A deny list of dangerous flags is a test, not the control.
 
 ### Instance ownership
 
-[Decided, revision 3] **One Playwright driver process tree per `(principal, grant)`**: its own Node driver, browser and child processes, with owned termination. No shared driver or broker. A shared-driver option later needs its own design, authorization and requalification.
+[Decided] (revision 3) **One Playwright driver process tree per `(principal, grant)`**: its own Node driver, browser and child processes, with owned termination. No shared driver or broker. A shared-driver option later needs its own design, authorization and requalification.
 
 - **Everything belongs to one instance.** Pages, frames, service workers, pop-ups, downloads, screenshots, snapshots, element references, pending approvals, events and request interception are bound to the instance that created them, and are never visible to or usable from another instance.
-- Each instance gets its own namespace: HOME, temporary, working, configuration, cache, profile and output directories, owner-only (0700, umask 077, or an owner-only ACL on Windows). [Evidence: B1-F] Chrome wrote under `~/.config` and `/tmp` outside its profile; the per-instance HOME and temporary directory keep those writes inside the namespace [Unverified for the native build; native B1].
+- Each instance gets its own namespace: HOME, temporary, working, configuration, cache, profile and output directories, owner-only (0700, umask 077, or an owner-only ACL on Windows). [Evidence: B1-F] Chrome wrote under `~/.config` and `/tmp` outside its profile; the per-instance HOME and temporary directory keep those writes inside the namespace [Unverified] (for the native build; native B1).
 - The driver tree runs with a **minimal environment built by ContextBridge**, not `policy.child_env()`: per platform, a fixed `PATH`, the namespace's directory variables, and on Windows the system variables Node and Chrome need (`SystemRoot`, `windir`, `PATHEXT`, `ComSpec`). No proxy variable, no inherited secret, no `DISPLAY`, `WAYLAND_DISPLAY` or `XAUTHORITY` until headed mode is qualified (B5). [Evidence: B1-F] proxy variables in the environment let loopback connections bypass the proxy. The Windows set is [Unverified]; B2's Windows CI establishes it.
 - **No attachment to unmanaged browsers.** The engine never attaches to a browser it did not launch (no CDP connection to a running browser, no `connect_over_cdp`, no extension bridge) and never uses an existing user profile. Everyday browsers run on deployed devices [Reported]; they are outside governance.
-- The control channel between driver and browser is a pipe, never a TCP debugging port [Evidence: B1-F: `--remote-debugging-pipe`; native B1 confirms].
+- The control channel between driver and browser is a pipe, never a TCP debugging port [Evidence: B1-F] (`--remote-debugging-pipe`; native B1 confirms).
 - Chromium's sandbox stays on; the browser runs under a non-root account; `--no-sandbox` is never used [Evidence: B1-F].
 - Separate processes under one OS account are **not** a security boundary (see [Isolation guarantees](#isolation-guarantees)).
 - **Resource cost.** Instance count grows with grants, not only with principals. [Evidence: B1-F] about 270 MiB and 12 processes per instance on synthetic pages. Native B1 measures the native driver tree.
@@ -298,7 +300,7 @@ browser:
 | **Grant revoked** (`revoke_grant`) | Refuses further calls under that grant; tells every connected device holding instances for it | Terminates that instance's driver tree (a running call reports `cancelled`), voids its pending approvals and element references, deletes its namespace. Other grants of the same client are untouched. |
 | **Client revoked or deleted** (`revoke_client`) | As above, for every grant | Every instance of the principal stopped and deleted. |
 | **Device offline during revocation** | Keeps the revoked `(principal, grant)` pairs until each device has acknowledged them | On reconnect, applies the list before accepting any call. |
-| **Gateway disconnects** | n/a | Running browser calls are cancelled and their driver work stopped (not left to finish, unlike built-in tools today); instances are **suspended**: no calls, processes kept until `idle_seconds`. [Decided, D8] |
+| **Gateway disconnects** | n/a | Running browser calls are cancelled and their driver work stopped (not left to finish, unlike built-in tools today); instances are **suspended**: no calls, processes kept until `idle_seconds`. [Decided] (D8) |
 | **Reconnect** | Sends revocations and its feature set | Applies revocations, re-reads its browser policy and recomputes `policy_revision` (a hash of the device's browser policy); only then accepts calls. Approvals and references bound to an earlier revision are void. |
 | **Client re-registers after deletion** | New `registration_id`, so a new principal | Nothing from the old principal survives. |
 
@@ -306,12 +308,12 @@ A call cut off by termination is audited as `outcome_unknown`. Terminating the p
 
 ### Browser tool contract
 
-[Proposed; defined and versioned in B2.]
+[Proposed] (defined and versioned in B2).
 
 - A **versioned ContextBridge contract**, published through the gateway with a version identifier. OmniLink publishes only contract versions the owner approved, never a pass-through.
 - **Minimal first version:** navigate, structured snapshot, element interaction by reference (click, type, select, key), tabs (list as observation; open, select and close as actions), back and forward, bounded wait, handoff and reset requests. Observation and side-effecting operations are separate tools.
 - **Element references** are bound to the instance, the document and its revision; not forgeable; invalidated by navigation, handoff and reset.
-- **The engine owns the snapshot representation**, including field type metadata read by the engine itself (input type, autocomplete hints), the accessible-name model, output caps and reference validity [Open: specification in B2].
+- **The engine owns the snapshot representation**, including field type metadata read by the engine itself (input type, autocomplete hints), the accessible-name model, output caps and reference validity [Open] (specification in B2).
 - **Not in the contract:** script evaluation, arbitrary Playwright code, CDP access, file paths as arguments, caller-supplied launch flags, console and network request lists, coordinate input, tracing, video, PDF. Script is a separate, later interface (`browser:script`, B5).
 - **Navigation URLs are `http:` or `https:` only**, after canonical parsing and normalization (case, whitespace, embedded control characters), never by string prefix. Refused: `javascript:`, `data:`, `blob:`, `file:`, `chrome:` and other browser-internal schemes, `view-source:`, `devtools:`, external protocol handlers, and `about:` other than `about:blank`. A `javascript:` URL would run client-written script in the current document's origin, which is what the withheld script interface would give; a `data:` URL runs client-written script in an opaque origin. Page-initiated navigations to these schemes run the page's own code and are a B3 test.
 - The maintenance of this contract is an explicit cost of the native design.
@@ -326,7 +328,7 @@ Governance applies to every browser call, whether it arrives directly or through
 
 ### Scopes
 
-[Decided, revision 3; supersedes decision 3.] Added to `ALL_SCOPES` (`computer/scopes.py`) with their first tool, never to `LEGACY_SCOPES`. **Browser scopes are independently grantable**: a principal may hold them without any `computer:*` or `desktop:*` scope.
+[Decided] (revision 3; supersedes decision 3). Added to `ALL_SCOPES` (`computer/scopes.py`) with their first tool, never to `LEGACY_SCOPES`. **Browser scopes are independently grantable**: a principal may hold them without any `computer:*` or `desktop:*` scope.
 
 | Scope | Allows | Also requires |
 |---|---|---|
@@ -353,9 +355,9 @@ Each tool in the contract has a built-in scope. Configuration cannot weaken the 
 Rules:
 
 - **Launch flags are not enforcement.** Proxy settings route a well-behaved browser through N1. They do not stop a compromised renderer or a feature that ignores the proxy. Without N2, the network policy is a configuration, not a boundary. [Evidence: B1-F] with the proxy setting, all observed traffic, loopback included, went through the proxy; with proxy variables only, loopback went direct; an owner-match firewall rule stopped a browser with no proxy.
-- **N3 is defence in depth, never a boundary.** Requests made or answered by service workers can bypass page-level routing. **Service workers are blocked per context by default** [Decided, revision 3] (Playwright's `service_workers="block"`). Native B1 qualifies that none can register, that pop-ups and frames do not escape, and that N1 still sees all traffic. Any N3 blind spot fails closed for a policy that depends on it.
+- **N3 is defence in depth, never a boundary.** Requests made or answered by service workers can bypass page-level routing. **Service workers are blocked per context by default** [Decided] (revision 3) (Playwright's `service_workers="block"`). Native B1 qualifies that none can register, that pop-ups and frames do not escape, and that N1 still sees all traffic. Any N3 blind spot fails closed for a policy that depends on it.
 - **[Decided] No security claim without N2.** An instance without a qualified N2 mechanism runs in **qualification mode** only: allowed on disposable test environments with synthetic data, refused (fail closed) where the device policy says `environment: production`.
-- **Path-based rules are N3, not N1.** An HTTPS forward proxy cannot see paths. A TLS-intercepting proxy would see paths and methods, but still could not tell agent-initiated from page-initiated requests, and would see every request body, including credentials typed during handoff. It is **not authorized** [Decided, O3].
+- **Path-based rules are N3, not N1.** An HTTPS forward proxy cannot see paths. A TLS-intercepting proxy would see paths and methods, but still could not tell agent-initiated from page-initiated requests, and would see every request body, including credentials typed during handoff. It is **not authorized** [Decided] (O3).
 
 Destination rules [Proposed], enforced at N1 and backstopped by N2:
 
@@ -378,15 +380,15 @@ Destination rules [Proposed], enforced at N1 and backstopped by N2:
 | Mechanism | Guarantee | Available in the native engine |
 |---|---|---|
 | Tool-call gating (the governance layer refuses or approves an action before it runs) | The agent's own action does not start without approval | Yes |
-| N1 destination policy | No connection to a host outside `allowed_sites` (with N2: as a boundary) | Yes, by launch configuration [Unverified for the native build] |
-| N3 per-request interception (method, URL, frame) | Requests the browser routes through interception can be held or refused | Partly, through context request routing [Unverified extent]; never a boundary |
+| N1 destination policy | No connection to a host outside `allowed_sites` (with N2: as a boundary) | Yes, by launch configuration [Unverified] (for the native build) |
+| N3 per-request interception (method, URL, frame) | Requests the browser routes through interception can be held or refused | Partly, through context request routing [Unverified] (extent); never a boundary |
 | Distinguishing agent-initiated from page-initiated requests | **Not achievable in general.** Timing heuristics are not a guarantee | No |
 
 **Design consequence [Proposed]:**
 
 1. Sites are classified by the owner:
    - `allowed_sites`: the agent may act; the owner accepts that actions there may have consequences.
-   - `observe_only_sites`: navigation and observation only; every action tool refused at the tool-call boundary (fail closed) [Decided, O5]. **Limitation:** requests the page generates by itself are blocked only to the extent N3 is qualified; the dashboard says so for any policy that lists such sites.
+   - `observe_only_sites`: navigation and observation only; every action tool refused at the tool-call boundary (fail closed) [Decided] (O5). **Limitation:** requests the page generates by itself are blocked only to the extent N3 is qualified; the dashboard says so for any policy that lists such sites.
    - `handoff_sites`: sensitive or authentication-related sites (accounts, banking, email, payments). The client may ask to navigate to one, but gets **no observation and no action** there: as soon as N1 records a connection from the instance to a `handoff_sites` host, whichever tab made it, the instance moves to `handoff_pending` and the navigation result carries no page content. Access happens only in [handoff](#human-handoff), by the person. Every `handoff_sites` host is also a `sensitive_sites` host, so the instance is tainted.
 2. **Where an approval boundary cannot be established, the operation is unavailable or requires handoff** (invariant 7). There is no "approve this submission" for page-generated requests.
 3. Purchases, payments, account changes, messages sent on the owner's behalf and similar actions belong on `handoff_sites`. The documentation says that `allowed_sites` means "the agent may cause consequences here".
@@ -397,15 +399,15 @@ Destination rules [Proposed], enforced at N1 and backstopped by N2:
 
 **Attribution.** N1 is per instance: it knows that the instance contacted a host, not which tab or frame did. Page titles, URLs in page content and any text the page controls are never used for policy (website content is untrusted data, never authorization or instructions).
 
-**Instance taint [Proposed].** Once N1 records any connection from an instance to a `sensitive_sites` host, the instance is **tainted**: every observation result is withheld until the **owner** resets it on the authenticated dashboard (all pages closed and the ephemeral profile recreated) [Decided, O2]. The client cannot reset, clear or work around the taint: closing tabs, navigating away or calling any tool leaves it in place. It may only ask the owner, by a reset request that raises a dashboard notice. The taint is recorded against `(principal, grant)` by the governance layer, not held in the browser, so a crash, idle stop or restart does not clear it. Frame-level attribution through N3 would allow finer rules [Unverified]; until then the rule is per instance.
+**Instance taint [Proposed].** Once N1 records any connection from an instance to a `sensitive_sites` host, the instance is **tainted**: every observation result is withheld until the **owner** resets it on the authenticated dashboard (all pages closed and the ephemeral profile recreated) [Decided] (O2). The client cannot reset, clear or work around the taint: closing tabs, navigating away or calling any tool leaves it in place. It may only ask the owner, by a reset request that raises a dashboard notice. The taint is recorded against `(principal, grant)` by the governance layer, not held in the browser, so a crash, idle stop or restart does not clear it. Frame-level attribution through N3 would allow finer rules [Unverified]; until then the rule is per instance.
 
-**Field values [Decided, D6].** [Evidence: B1-F] accessibility snapshots carried password and card values and did not say which fields were sensitive. The native engine reads field metadata itself, but until B4 qualifies selective disclosure, **all form-field values are suppressed** in every observation (names and roles kept), and typed values are never echoed in results.
+**Field values [Decided] (D6).** [Evidence: B1-F] accessibility snapshots carried password and card values and did not say which fields were sensitive. The native engine reads field metadata itself, but until B4 qualifies selective disclosure, **all form-field values are suppressed** in every observation (names and roles kept), and typed values are never echoed in results.
 
 **Every result channel:**
 
 | Channel | Untainted instance, before B4 | Tainted instance |
 |---|---|---|
-| Screenshot | **Withheld entirely** [Decided, D16 default]; B4 qualifies any selective policy (races, frames, canvas, overlays, custom widgets) before it may replace this. Masks alone are not a guarantee | Withheld |
+| Screenshot | **Withheld entirely** [Decided] (D16 default); B4 qualifies any selective policy (races, frames, canvas, overlays, custom widgets) before it may replace this. Masks alone are not a guarantee | Withheld |
 | Snapshot, page text, extracted content | Returned with all form-field values suppressed | Withheld |
 | Typed text | Never echoed | — |
 | Console output, network request lists | Not offered | Not offered |
@@ -413,13 +415,13 @@ Destination rules [Proposed], enforced at N1 and backstopped by N2:
 | Generated artifacts (snapshots, screenshots, downloads) | Written only inside the instance namespace, owner-only; never returned by path; traces and video not offered | Same, and deleted on reset |
 | Audit records | Size and hash of arguments (`digest_args`); scheme and host for navigation; never results | Same |
 
-**Bounded result sizes [Decided, D13].** Every observation result has a size limit below `MAX_RESULT_BYTES`; [Proposed] 1 MiB for snapshots, and 4 MiB for screenshots once B4 enables them. On overflow the call fails with a `result_too_large` category; nothing is truncated or partly returned. The client may retry with a smaller snapshot depth [Unverified that depth reduces size in the native snapshot].
+**Bounded result sizes [Decided] (D13).** Every observation result has a size limit below `MAX_RESULT_BYTES`; [Proposed] 1 MiB for snapshots, and 4 MiB for screenshots once B4 enables them. On overflow the call fails with a `result_too_large` category; nothing is truncated or partly returned. The client may retry with a smaller snapshot depth [Unverified] (that depth reduces size in the native snapshot).
 
 Content returned to the client is marked as untrusted website content, so clients can treat it as data.
 
 ### Downloads and files
 
-[Decided, D12.] Downloads are **refused** until B5 qualifies quarantine and release (Playwright's per-context download setting off [Unverified: native B1 confirms a click-triggered download writes nothing]). If a file must exist during testing, it stays in the instance's owner-only quarantine, is never returned or referenced by path, and is deleted with the instance. No path-based upload; uploads come only from quarantine, after approval (B5).
+[Decided] (D12). Downloads are **refused** until B5 qualifies quarantine and release (Playwright's per-context download setting off [Unverified] (native B1 confirms a click-triggered download writes nothing)). If a file must exist during testing, it stays in the instance's owner-only quarantine, is never returned or referenced by path, and is deleted with the instance. No path-based upload; uploads come only from quarantine, after approval (B5).
 
 ### Approvals
 
@@ -436,7 +438,7 @@ Content returned to the client is marked as untrusted website content, so client
 | `operation` | Kind (`download`, `upload`, `script`) |
 | `operation_digest` | Exactly what: for a download, file name, size and SHA-256 of the quarantined file; for an upload, the same for the file and the target host; for a script, SHA-256 of the script text and the target host |
 | `policy_revision` | The device's browser policy hash when requested |
-| `expires_at` | 120 s [Decided, O4]; a later per-device setting may change it, never above 600 s |
+| `expires_at` | 120 s [Decided] (O4); a later per-device setting may change it, never above 600 s |
 
 **Rules:**
 
@@ -482,10 +484,10 @@ Audit: `handoff_requested`, `handoff_accepted` (dashboard or local input), `hand
 
 ### Automation transparency
 
-[Decided, D3: mandatory.] Pages see that the browser is automated.
+[Decided] (D3: mandatory). Pages see that the browser is automated.
 
 - [Evidence: B1-F] Playwright MCP hid `navigator.webdriver` by default. Native B1 establishes what native Playwright does with the pinned build, and the launch configuration ensures pages see `navigator.webdriver === true`, using a switch chosen to have no other effect.
-- **Fail closed:** before an instance serves its first client call, the engine navigates it to a probe page on a reserved loopback origin (a port chosen per instance), reads the property with a snapshot, and stops the instance on any result other than `true`. N1 exempts that origin from taint and handoff during the probe and refuses it afterwards. The probe is audited as the engine's, not a client's. [Proposed mechanism; B3 qualifies it.]
+- **Fail closed:** before an instance serves its first client call, the engine navigates it to a probe page on a reserved loopback origin (a port chosen per instance), reads the property with a snapshot, and stops the instance on any result other than `true`. N1 exempts that origin from taint and handoff during the probe and refuses it afterwards. The probe is audited as the engine's, not a client's. [Proposed] (mechanism; B3 qualifies it).
 - No setting that hides automation or headless mode: no user-agent override, no device emulation for that purpose.
 
 ## Cross-capability isolation and principal models
@@ -494,7 +496,7 @@ Audit: `handoff_requested`, `handoff_accepted` (dashboard or local input), `hand
 
 ### Principal models
 
-[Decided, revision 3.] A client holding unrestricted `run_command` or `start_process` on a device can already launch a browser with a remote-debugging port, read the owner's everyday browser profiles, or run its own Playwright. Every browser control in this design can be sidestepped through those tools. The threat model therefore distinguishes:
+[Decided] (revision 3). A client holding unrestricted `run_command` or `start_process` on a device can already launch a browser with a remote-debugging port, read the owner's everyday browser profiles, or run its own Playwright. Every browser control in this design can be sidestepped through those tools. The threat model therefore distinguishes:
 
 - **Restricted browser principal:** holds browser scopes and, on that device, no unrestricted execution and no other channel that reaches the browser or its data (`computer:execute`, `computer:process`, `computer:read` or `computer:write` on browser data, desktop capture, `desktop:observe` if everyday window titles are to stay private). Browser governance can constrain this principal, provided those channels are restricted as stated. B3-E and B4 qualification target this model.
 - **Privileged computer principal:** also holds unrestricted execution, or another channel that reaches the browser or its data. Browser governance controls the managed-browser interface. **It cannot contain the principal's wider computer capabilities.** No document, interface or audit message may describe browser governance as containing such a principal.
@@ -505,7 +507,7 @@ Audit: `handoff_requested`, `handoff_accepted` (dashboard or local input), `hand
 
 ### Interactions
 
-[Proposed analysis]
+[Proposed] (analysis)
 
 | Capability | How it could reach a governed instance | Control with `process` backend | Control with security isolation |
 |---|---|---|---|
@@ -516,11 +518,11 @@ Audit: `handoff_requested`, `handoff_accepted` (dashboard or local input), `hand
 | Commands (`computer:execute`) | Run code as the agent's account: read any profile, attach to processes, open direct connections, run its own browser | **Not controllable** (privileged computer principal) | Different account, container or VM |
 | Process tools (`computer:process`, `list_processes`) | See command lines, kill instances | Instance processes hidden from other principals' `list_processes` and refused by `kill_process`; a `computer:execute` caller can still reach them | Not visible to the host |
 
-**Trust assumption [Decided wording]:** with the `process` backend, any client holding `computer:execute` on the device is trusted with every browser principal's state on that device. The dashboard shows this on the device page whenever managed browsers and a `computer:execute` grant coexist.
+**Trust assumption [Decided] (wording):** with the `process` backend, any client holding `computer:execute` on the device is trusted with every browser principal's state on that device. The dashboard shows this on the device page whenever managed browsers and a `computer:execute` grant coexist.
 
 **Deployment restriction [Proposed]:** a device whose browser principals do not all trust each other's `computer:execute` holders must use a backend that provides security isolation. Otherwise governance on that device is qualification-only.
 
-**Phase 2 question 6 [Decided, subject to B4 qualification against whole-desktop access]:**
+**Phase 2 question 6 [Decided] (subject to B4 qualification against whole-desktop access):**
 
 1. Governed instances are hidden from and refuse every desktop tool at both levels, using the controls in the table. "Hidden" is qualified by tests against whole-desktop capture and coordinate input, not assumed.
 2. Everyday browsers (`chrome`, `msedge`, `firefox`, `brave`, `chromium` and similar) join phase 2's built-in application-level refusal list. An owner may allow one with `allow_browser_applications: true`; the consent screen and dashboard then warn that browser governance does not apply to it.
@@ -535,7 +537,7 @@ Phase 2's design should be updated to point here once B0 revision 3.0 is accepte
 | Backend | Adds | Dependency | Used when |
 |---|---|---|---|
 | `process` | State and process isolation: one driver tree per `(principal, grant)` | None | Default |
-| `process` + dedicated OS account | Filesystem separation; N2 by OS firewall rules for that account | Owner runs a one-time, reviewed setup script that creates the account and rules; the agent never holds administrator rights and never runs it [Decided, O1] | B3-E on hosts without containers |
+| `process` + dedicated OS account | Filesystem separation; N2 by OS firewall rules for that account | Owner runs a one-time, reviewed setup script that creates the account and rules; the agent never holds administrator rights and never runs it [Decided] (O1) | B3-E on hosts without containers |
 | `container` | Security isolation to the runtime's strength; N2 by container network with only N1 reachable | A container runtime, only on hosts that configure it | B3-E, B6 |
 | `external` | Delegates instance start, stop and delete to an outside service (for example RunnerPool) | That service, only when configured | B6 |
 
@@ -652,7 +654,7 @@ Each list: required positive criteria, then negative tests (each must fail close
 17. Negative: the engine refuses to attach to a running browser or use an existing profile; a device not eligible for managed browsers refuses to create an instance.
 18. Negative: element references from another instance, an earlier document, or before handoff or reset are refused; non-`http(s)` navigations and script are refused.
 19. Negative: a Playwright driver or Chromium build that does not match the release's pinned versions and hashes (substituted, modified or missing) makes managed browsers unavailable on that device; no instance starts and no browser tool is offered from it.
-20. On Windows, checked separately from Linux: the driver tree and Chromium run under a non-administrator account with Chromium's sandbox on; the instance's namespace and temporary directories carry an owner-only ACL; Chrome's writes stay inside the namespace; termination leaves no process of the tree. Linux results are not taken to carry over.
+20. On Windows, checked separately from Linux: the driver tree and Chromium run under a non-administrator account with Chromium's sandbox on; the instance's namespace and temporary directories carry an owner-only ACL; Chrome's writes stay inside the namespace; termination leaves no process of the tree. Linux results are not taken to carry over. This test does **not** establish Windows network isolation: a passing B2 approves no Windows network containment, which is qualified only by B3-E for each mechanism claimed.
 21. Negative: the gateway, independently of the device, refuses a browser call whose token or grant is revoked, expired, or issued to another client, or which lacks the required browser scope; such a call never reaches the device.
 
 **B3: scopes, tool map, N1**
