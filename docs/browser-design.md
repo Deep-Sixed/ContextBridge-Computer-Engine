@@ -18,6 +18,8 @@ Revision history:
 
 **Revision 3.1.1** (draft) applies the owner-authorized review of revision 3.1 (commit `609f148`): password-field refusal from B2; a bounded key set with clipboard and browser-menu shortcuts refused; browser-raised prompts (permissions, file pickers, HTTP authentication, printing) denied by default; action tools return only a status; B2 navigation checks only the URL scheme; the scopes table points to the inventory. B2 tests 24 to 27 and native B1 item 12 added.
 
+**Revision 3.1.2** (draft) applies the owner-authorized review of revision 3.1.1 (commit `ea2cbf8`): no function keys in the allowed key set; passkey, payment, federated sign-in, full-screen, mouse-capture, password-saving, autofill and link-handler prompts denied; a prompt that cannot be reliably suppressed makes its capability unavailable; B2 test 26 covers every listed kind; the post-navigation host is withheld for sensitive, handoff or tainted destinations; "password field" is defined.
+
 Revision 3.0 consolidates revision 2.1 with the B0 revision 3 amendment (`docs/browser-b0-revision-3-native.md`, drafts r3.1 to r3.3), following that amendment's section-by-section migration map. No instruction to build the browser on federated Playwright MCP remains in force. Revision 2.1 stays readable on PR #151, and the federation-path B1 report on PR #152.
 
 Acceptance of this design authorizes nothing further: no implementation, no native B1 qualification, no Playwright on any device, no change to configuration or grants. Each phase below needs its own explicit authorization and a recorded qualification result.
@@ -365,16 +367,19 @@ A call cut off by termination is audited as `outcome_unknown`. Terminating the p
 
 Automatic transitions that need no tool (handoff on a connection to a `handoff_sites` host, taint) are unchanged.
 
-**What action tools return.** A `browser:act` tool returns a status (done, refused with a category, cancelled, timed out) and, after navigation, the resulting URL's scheme and host. It returns no page content: no text, titles, snapshots or values. Page content reaches the client only through `browser:observe` tools, under the rules in [Sensitive content](#sensitive-content).
+**What action tools return.** A `browser:act` tool returns a status (done, refused with a category, cancelled, timed out) and, after navigation, the resulting URL's scheme and host. The host is withheld, and only a category returned (`handoff_pending`, `sensitive`), when the destination is a `handoff_sites` or `sensitive_sites` host or the instance is tainted, so a redirect cannot reveal where the page went. It returns no page content: no text, titles, snapshots or values. Page content reaches the client only through `browser:observe` tools, under the rules in [Sensitive content](#sensitive-content).
 
 ### Keys and browser-raised prompts
 
 [Proposed] (revision 3.1.1).
 
-**Allowed key set.** `browser_press_key` accepts only named keys from a fixed list: `Enter`, `Tab`, `Shift+Tab`, `Escape`, `Backspace`, `Delete`, `Space`, the arrow keys, `Home`, `End`, `PageUp`, `PageDown`, and `F1` to `F12` except `F5` (reload), `F6` (address bar), `F7` (caret browsing) and `F12` (developer tools). Anything else is refused before it reaches the browser, in particular:
+**Allowed key set.** `browser_press_key` accepts only named keys from a fixed list: `Enter`, `Tab`, `Shift+Tab`, `Escape`, `Backspace`, `Delete`, `Space`, the arrow keys, `Home`, `End`, `PageUp`, `PageDown`. **No function keys**: in Chromium several of them are browser commands (`F1` help, `F3` find, `F5` reload, `F6` address bar, `F7` caret browsing, `F10` menu, `F11` full screen, `F12` developer tools). A function key may be added only by a design amendment, after native B1 shows it cannot reach browser-level functionality in the managed configuration. Anything else is refused before it reaches the browser, in particular:
 
 - clipboard shortcuts (copy, cut, paste, in their `Control` and `Meta` forms), which would move data between the page and the device's clipboard, outside browser governance;
-- browser menu and window shortcuts (save, print, open file, address bar, new window, history, downloads, bookmarks, developer tools, view source, find, zoom, close).
+- browser menu and window shortcuts (save, print, open file, address bar, new window, history, downloads, bookmarks, developer tools, view source, find, zoom, full screen, close);
+- every function key and every combination with `Control`, `Meta` or `Alt`.
+
+**Password field.** A field the engine reads as `type="password"`, or with `autocomplete` `current-password` or `new-password`. Fields that a page masks by its own script are not detected; this is a stated limitation, and sensitivity is never inferred from snapshot text alone.
 
 Characters are entered with `browser_type`, never by key presses. The page's clipboard access (the `clipboard-read` and `clipboard-write` permissions) is denied. [Unverified] (whether simulated shortcuts reach browser menus or the system clipboard at all in the pinned build; native B1 measures it). The refusal does not depend on the answer.
 
@@ -388,8 +393,16 @@ Characters are entered with `browser_type`, never by key presses. The page's cli
 | Print (`window.print()` or a print shortcut) | Suppressed; nothing is printed or saved | No change proposed |
 | External protocol launch (a link opening another application) | Refused | No change proposed |
 | Download | Refused ([Downloads and files](#downloads-and-files)) | B5: quarantine |
+| Passkey and security-key requests (WebAuthn) | Refused; never reaches an operating-system authenticator (such as Windows Hello), a stored passkey or a security key | No change proposed |
+| Payment requests (Payment Request API) | Refused | No change proposed; payments belong on `handoff_sites` |
+| Federated sign-in prompts (FedCM, "sign in with another site") and other credential-manager prompts | Refused | B5: handoff to a person |
+| Full screen and mouse capture (Fullscreen API, pointer lock, keyboard lock) | Refused; the page stays in its window | No change proposed |
+| Offers to save passwords, and form autofill | Off; nothing is saved or filled | No change proposed |
+| Link-handler registration (`registerProtocolHandler`) and app-install prompts | Refused | No change proposed |
 
 Each refusal is audited with the prompt kind and host, never page content.
+
+**Fail closed.** If native B1 or a later qualification shows that a listed prompt kind cannot be reliably denied, cancelled or suppressed in the pinned build on a platform (including permission kinds that behave differently across Chromium versions or operating systems), the capability that can trigger it is unavailable on that platform: the affected tool is not offered, or managed browsers do not start there. A prompt is never left to the browser's default.
 
 ### Generic MCP federation
 
@@ -693,7 +706,7 @@ The report must establish:
 9. **G1 baseline:** a minimal harness with one shared browser context shows shared state, as B2's first failing test.
 10. **Windows planning:** what differs on Windows (temporary locations, ACLs, sandbox, firewall), with the tests B2 (criterion 20) and B3-E need there. Windows is qualified in B2 and B3-E, not assumed from Linux.
 11. **Inventory:** every requirement in this document the native engine cannot meet as planned, with the integration it needs.
-12. **Keys and prompts:** whether simulated key combinations reach browser menus or the system clipboard; that each permission request, file picker, HTTP authentication challenge, print request and external protocol launch can be denied or cancelled per context as [Keys and browser-raised prompts](#keys-and-browser-raised-prompts) requires.
+12. **Keys and prompts:** whether simulated key combinations and each function key (all excluded) reach browser menus, full screen or the system clipboard; that every prompt kind and permission class in [Keys and browser-raised prompts](#keys-and-browser-raised-prompts), including passkeys, payments, federated sign-in, full screen, pointer lock, password saving and autofill, can be denied, cancelled or suppressed per context on Linux and Windows; any that cannot is reported for the fail-closed rule.
 
 Every [Unverified] item and every [Evidence: B1-F] hypothesis is resolved as confirmed, refuted (with the design change it requires) or not testable. The four drafting corrections deferred from the federation-path report apply to the native report's wording.
 
@@ -733,8 +746,8 @@ Each list: required positive criteria, then negative tests (each must fail close
 22. Negative, as an automated test: for **every** name in the [tool inventory](#tool-inventory), including tools not yet offered, a federated MCP server exposing that name (a server named `browser`, whose tools keep their names under `exposed_name`, and a federated Playwright MCP server) does not get it: the agent skips the tool and logs it (`Federation._rebuild`), the gateway drops it if an agent reports it (`tools_from_wire`), and the server's other tools still work. This holds whether or not managed browsers are enabled or eligible on the device.
 23. Negative: only the inventory's B2 tools are offered in B2; no later-phase tool (screenshot, reset or handoff request, transfer, script) is offered or callable.
 24. Negative: from B2, `browser_type` into a password field, and `browser_press_key` with a password field focused, are refused before any input reaches the page.
-25. Negative: every key outside the allowed key set is refused before it reaches the browser, including clipboard shortcuts in `Control` and `Meta` forms and browser menu shortcuts; after an allowed key sequence, the device's clipboard is unchanged and no browser menu, dialog or new window opened.
-26. Negative: a page requesting each listed permission is denied; a click on a file-upload field reads no file; an HTTP authentication challenge is refused; `window.print()` prints and saves nothing; an external protocol link launches nothing. Each refusal is audited with its kind and host only.
+25. Negative: every key outside the allowed key set, including every function key, is refused before it reaches the browser, including clipboard shortcuts in `Control` and `Meta` forms and browser menu shortcuts; after an allowed key sequence, the device's clipboard is unchanged and no browser menu, dialog or new window opened.
+26. Negative: for **every** prompt kind listed in [Keys and browser-raised prompts](#keys-and-browser-raised-prompts), and every permission class in its first row, on each platform separately: a page triggering it is refused, cancelled or suppressed as the table says; no permission is granted; no file is read; no operating-system authenticator, passkey or security key is reached; nothing is printed, saved, filled or launched; the page does not leave its window. Each refusal is audited with its kind and host only. A kind that cannot be refused makes its capability unavailable, as the fail-closed rule requires, and the test checks that too.
 27. Negative: no `browser:act` tool returns page content; `browser_dialog` returns the dialog message only to a principal that also holds `browser:observe`.
 
 **B3: scopes, tool map, N1**
@@ -906,7 +919,7 @@ Decision requested by revision 3.1 (draft, not accepted):
 
 | # | Decision | Where applied |
 |---|---|---|
-| R3.1-1 | Canonical tool names `browser_<verb>` with no extra prefix (naming agreed by the owner on 2026-12-20; the rest of revision 3.1 awaits review); the inventory's scopes and first phases; all inventory names reserved against federated servers; action tools return only a status; the allowed key set; browser-raised prompts denied by default (revision 3.1.1) | [Tool inventory](#tool-inventory), [Keys and browser-raised prompts](#keys-and-browser-raised-prompts); B2 tests 22 to 27 |
+| R3.1-1 | Canonical tool names `browser_<verb>` with no extra prefix (naming agreed by the owner on 2026-12-20; the rest of revision 3.1 awaits review); the inventory's scopes and first phases; all inventory names reserved against federated servers; action tools return only a status; the allowed key set with no function keys; browser-raised prompts denied by default, failing closed where they cannot be (revisions 3.1.1 and 3.1.2) | [Tool inventory](#tool-inventory), [Keys and browser-raised prompts](#keys-and-browser-raised-prompts); B2 tests 22 to 27 |
 
 ## Review-resolution matrix
 
