@@ -2,7 +2,7 @@
 
 Status: **B0 design accepted by the owner on 2026-12-20: revision 3.0.2** (content of commit `01caee2`; the commit recording acceptance changes status wording only). Documentation only. Acceptance authorizes no implementation and no further phase (below).
 
-**Revision 3.1: draft amendment, proposed, not accepted.** It adds the [tool inventory](#tool-inventory): canonical tool names, the scope each requires and the phase that first offers it, and reserves those names. Until the owner accepts it, revision 3.0.2 is the accepted design, and everything else in this document is unchanged from it.
+**Revision 3.1: draft amendment, proposed, not accepted.** It adds the [tool inventory](#tool-inventory): canonical tool names, the scope each requires and the phase that first offers it, and reserves those names. It also sets rules for what action tools return, for keys, and for prompts the browser raises itself. Until the owner accepts it, revision 3.0.2 is the accepted design.
 
 Revision history:
 - **Revision 1** was reviewed on PR #151. The architectural direction was accepted and ten revisions were requested (B0-01 to B0-10).
@@ -15,6 +15,8 @@ Revision history:
 **Revision 3.0.2** applies the owner's review of revision 3.0.1 (commit `1e95ea4`): every evidence label is now one of the defined labels exactly, with qualifiers in parentheses; B2 test 20 states that it does not establish Windows network isolation, which is B3-E's.
 
 **Revision 3.1** (draft) fixes the browser tool interface before native B1: a tool inventory with canonical `browser_*` names, scopes and phases; reservation of those names against federated servers; two B2 tests; decision R3.1-1 requested.
+
+**Revision 3.1.1** (draft) applies the owner-authorized review of revision 3.1 (commit `609f148`): password-field refusal from B2; a bounded key set with clipboard and browser-menu shortcuts refused; browser-raised prompts (permissions, file pickers, HTTP authentication, printing) denied by default; action tools return only a status; B2 navigation checks only the URL scheme; the scopes table points to the inventory. B2 tests 24 to 27 and native B1 item 12 added.
 
 Revision 3.0 consolidates revision 2.1 with the B0 revision 3 amendment (`docs/browser-b0-revision-3-native.md`, drafts r3.1 to r3.3), following that amendment's section-by-section migration map. No instruction to build the browser on federated Playwright MCP remains in force. Revision 2.1 stays readable on PR #151, and the federation-path B1 report on PR #152.
 
@@ -46,6 +48,7 @@ Every statement is marked with exactly one of these labels. Any qualifier (which
    - [Revocation, disconnect and policy sync](#revocation-disconnect-and-policy-sync) (B0-04, G9)
    - [Browser tool contract](#browser-tool-contract)
    - [Tool inventory](#tool-inventory) (revision 3.1, draft)
+   - [Keys and browser-raised prompts](#keys-and-browser-raised-prompts) (revision 3.1.1, draft)
    - [Generic MCP federation](#generic-mcp-federation) (B0-05)
 7. [Browser governance](#browser-governance)
    - [Scopes](#scopes)
@@ -342,17 +345,17 @@ A call cut off by termination is audited as `outcome_unknown`. Terminating the p
 | `browser_snapshot` | `browser:observe` | B2 | Structured snapshot of the current tab with element references; form-field values suppressed; withheld when tainted |
 | `browser_tabs` | `browser:observe` | B2 | List the instance's tabs (title and URL withheld when tainted) |
 | `browser_wait` | `browser:observe` | B2 | Bounded wait for a load state, a time, or an element reference; returns whether it was met, no page content |
-| `browser_navigate` | `browser:act` | B2 | Navigate the current tab to an `http(s)` URL within policy |
+| `browser_navigate` | `browser:act` | B2 | Navigate the current tab to an `http(s)` URL. In B2 only the URL scheme is checked and instances run in qualification mode only; destination policy (site lists, N1) applies from B3 |
 | `browser_back` | `browser:act` | B2 | History back |
 | `browser_forward` | `browser:act` | B2 | History forward |
 | `browser_click` | `browser:act` | B2 | Click an element by reference |
-| `browser_type` | `browser:act` | B2 | Type text into an element by reference; never echoed; refused on password fields (B5 test 9) |
+| `browser_type` | `browser:act` | B2 | Type text into an element by reference; never echoed; refused on password fields from B2 (B2 test 24, B5 test 9) |
 | `browser_select` | `browser:act` | B2 | Choose option(s) in a select element by reference |
-| `browser_press_key` | `browser:act` | B2 | Press a named key or chord on the focused element |
+| `browser_press_key` | `browser:act` | B2 | Press one key from the [allowed key set](#keys-and-browser-raised-prompts) on the focused element; refused on a focused password field |
 | `browser_tab_open` | `browser:act` | B2 | Open a tab at `about:blank` or at a URL checked as for `browser_navigate` |
 | `browser_tab_select` | `browser:act` | B2 | Make a tab current |
 | `browser_tab_close` | `browser:act` | B2 | Close a tab |
-| `browser_dialog` | `browser:act` | B2 | Accept or dismiss the pending JavaScript dialog; dialog text returned as untrusted content, withheld when tainted |
+| `browser_dialog` | `browser:act` | B2 | Accept or dismiss the pending JavaScript dialog (`alert`, `confirm`, `prompt`, `beforeunload`). Its message is returned only to a principal that also holds `browser:observe`, as untrusted content, and never when tainted |
 | `browser_request_reset` | `browser:act` | B4 | Ask the owner to reset a tainted instance; raises a dashboard notice, changes nothing itself (O2) |
 | `browser_screenshot` | `browser:observe` | B4 | Only if B4 qualifies a screenshot policy; withheld entirely before that (D16) |
 | `browser_request_handoff` | `browser:act` | B5 | Ask for human handoff with a short reason; needs a headed instance, qualified in B5 |
@@ -361,6 +364,32 @@ A call cut off by termination is audited as `outcome_unknown`. Terminating the p
 | `browser_script` | `browser:script` | B5 | The separately reviewed, limited script interface; approval per call. Its exact form is designed and accepted before B5 |
 
 Automatic transitions that need no tool (handoff on a connection to a `handoff_sites` host, taint) are unchanged.
+
+**What action tools return.** A `browser:act` tool returns a status (done, refused with a category, cancelled, timed out) and, after navigation, the resulting URL's scheme and host. It returns no page content: no text, titles, snapshots or values. Page content reaches the client only through `browser:observe` tools, under the rules in [Sensitive content](#sensitive-content).
+
+### Keys and browser-raised prompts
+
+[Proposed] (revision 3.1.1).
+
+**Allowed key set.** `browser_press_key` accepts only named keys from a fixed list: `Enter`, `Tab`, `Shift+Tab`, `Escape`, `Backspace`, `Delete`, `Space`, the arrow keys, `Home`, `End`, `PageUp`, `PageDown`, and `F1` to `F12` except `F5` (reload), `F6` (address bar), `F7` (caret browsing) and `F12` (developer tools). Anything else is refused before it reaches the browser, in particular:
+
+- clipboard shortcuts (copy, cut, paste, in their `Control` and `Meta` forms), which would move data between the page and the device's clipboard, outside browser governance;
+- browser menu and window shortcuts (save, print, open file, address bar, new window, history, downloads, bookmarks, developer tools, view source, find, zoom, close).
+
+Characters are entered with `browser_type`, never by key presses. The page's clipboard access (the `clipboard-read` and `clipboard-write` permissions) is denied. [Unverified] (whether simulated shortcuts reach browser menus or the system clipboard at all in the pinned build; native B1 measures it). The refusal does not depend on the answer.
+
+**Browser-raised prompts.** Pages can make the browser ask for things no tool answers. Defaults, per instance:
+
+| Prompt | Default | Later |
+|---|---|---|
+| Permission requests (location, notifications, camera, microphone, clipboard, MIDI, sensors, USB, serial, Bluetooth, screen capture) | Denied; no permission is ever granted | No change proposed |
+| File picker (a click on a file-upload field) | Cancelled; nothing is read | B5: `browser_upload` answers it from quarantine only |
+| HTTP authentication challenge (the server asks for a username and password) | Refused; the request fails | B5: handoff to a person |
+| Print (`window.print()` or a print shortcut) | Suppressed; nothing is printed or saved | No change proposed |
+| External protocol launch (a link opening another application) | Refused | No change proposed |
+| Download | Refused ([Downloads and files](#downloads-and-files)) | B5: quarantine |
+
+Each refusal is audited with the prompt kind and host, never page content.
 
 ### Generic MCP federation
 
@@ -376,15 +405,15 @@ Governance applies to every browser call, whether it arrives directly or through
 
 | Scope | Allows | Also requires |
 |---|---|---|
-| `browser:observe` | Snapshot, tab list; screenshots only once B4 qualifies them | — |
-| `browser:act` | Navigate within policy, interact by reference, tabs, back and forward, dialogs, handoff and reset requests | — (revision 2.1's `computer:execute` requirement is removed) |
-| `browser:transfer` | Downloads into quarantine; uploads from quarantine | `browser:act`, and the approval flow; withheld until B5 |
-| `browser:script` | A separately reviewed, limited script interface | `browser:act`; approval each call; withheld until B5. No `computer:execute` requirement (revision 2.1 had one); the owner confirmed this with R3-4 |
+| `browser:observe` | The observation tools in the [tool inventory](#tool-inventory) | — |
+| `browser:act` | The action tools in the [tool inventory](#tool-inventory); they return only a status | — (revision 2.1's `computer:execute` requirement is removed) |
+| `browser:transfer` | The transfer tools in the [tool inventory](#tool-inventory) | `browser:act`, and the approval flow; withheld until B5 |
+| `browser:script` | The script tool in the [tool inventory](#tool-inventory) | `browser:act`; approval each call; withheld until B5. No `computer:execute` requirement (revision 2.1 had one); the owner confirmed this with R3-4 |
 | `browser:profile` | Persistent profile | Not offered (decision 7) |
 
 Existing scopes keep their authority: `computer:execute` is general-purpose command execution; `desktop:observe` is desktop and window observation.
 
-Each tool in the contract has a built-in scope. Configuration cannot weaken the map, and a tool not in the contract does not exist.
+The [tool inventory](#tool-inventory) is the single list of tools and their scopes; this table only summarizes it. Each tool in the contract has a built-in scope. Configuration cannot weaken the map, and a tool not in the contract does not exist.
 
 ### Network policy
 
@@ -664,6 +693,7 @@ The report must establish:
 9. **G1 baseline:** a minimal harness with one shared browser context shows shared state, as B2's first failing test.
 10. **Windows planning:** what differs on Windows (temporary locations, ACLs, sandbox, firewall), with the tests B2 (criterion 20) and B3-E need there. Windows is qualified in B2 and B3-E, not assumed from Linux.
 11. **Inventory:** every requirement in this document the native engine cannot meet as planned, with the integration it needs.
+12. **Keys and prompts:** whether simulated key combinations reach browser menus or the system clipboard; that each permission request, file picker, HTTP authentication challenge, print request and external protocol launch can be denied or cancelled per context as [Keys and browser-raised prompts](#keys-and-browser-raised-prompts) requires.
 
 Every [Unverified] item and every [Evidence: B1-F] hypothesis is resolved as confirmed, refuted (with the design change it requires) or not testable. The four drafting corrections deferred from the federation-path report apply to the native report's wording.
 
@@ -702,6 +732,10 @@ Each list: required positive criteria, then negative tests (each must fail close
 21. Negative: the gateway, independently of the device, refuses a browser call whose token or grant is revoked, expired, or issued to another client, or which lacks the required browser scope; such a call never reaches the device.
 22. Negative, as an automated test: for **every** name in the [tool inventory](#tool-inventory), including tools not yet offered, a federated MCP server exposing that name (a server named `browser`, whose tools keep their names under `exposed_name`, and a federated Playwright MCP server) does not get it: the agent skips the tool and logs it (`Federation._rebuild`), the gateway drops it if an agent reports it (`tools_from_wire`), and the server's other tools still work. This holds whether or not managed browsers are enabled or eligible on the device.
 23. Negative: only the inventory's B2 tools are offered in B2; no later-phase tool (screenshot, reset or handoff request, transfer, script) is offered or callable.
+24. Negative: from B2, `browser_type` into a password field, and `browser_press_key` with a password field focused, are refused before any input reaches the page.
+25. Negative: every key outside the allowed key set is refused before it reaches the browser, including clipboard shortcuts in `Control` and `Meta` forms and browser menu shortcuts; after an allowed key sequence, the device's clipboard is unchanged and no browser menu, dialog or new window opened.
+26. Negative: a page requesting each listed permission is denied; a click on a file-upload field reads no file; an HTTP authentication challenge is refused; `window.print()` prints and saves nothing; an external protocol link launches nothing. Each refusal is audited with its kind and host only.
+27. Negative: no `browser:act` tool returns page content; `browser_dialog` returns the dialog message only to a principal that also holds `browser:observe`.
 
 **B3: scopes, tool map, N1**
 
@@ -872,7 +906,7 @@ Decision requested by revision 3.1 (draft, not accepted):
 
 | # | Decision | Where applied |
 |---|---|---|
-| R3.1-1 | Canonical tool names `browser_<verb>` with no extra prefix (naming agreed by the owner on 2026-12-20; the rest of revision 3.1 awaits review); the inventory's scopes and first phases; all inventory names reserved against federated servers | [Tool inventory](#tool-inventory); B2 tests 22 and 23 |
+| R3.1-1 | Canonical tool names `browser_<verb>` with no extra prefix (naming agreed by the owner on 2026-12-20; the rest of revision 3.1 awaits review); the inventory's scopes and first phases; all inventory names reserved against federated servers; action tools return only a status; the allowed key set; browser-raised prompts denied by default (revision 3.1.1) | [Tool inventory](#tool-inventory), [Keys and browser-raised prompts](#keys-and-browser-raised-prompts); B2 tests 22 to 27 |
 
 ## Review-resolution matrix
 
