@@ -12,7 +12,11 @@ This document is the proposed **revision 3 architectural replacement** for the b
 - the header agrees with section 8: the map and a consolidated design are both required;
 - section 8 says where consolidation happens: in this PR, as revision 3.0 of `docs/browser-design.md`;
 - the resource cost of one driver tree per `(principal, grant)` is noted;
-- section 3a records the audit's current-state evidence: the command-execution bypass, the window-title channel, and the OmniLink VPS device.
+- section 3a records the audit as current-state evidence, with a disposition for each finding;
+- **owner decision:** browser scopes are independent of `computer:execute`. Revision 2.1's `browser:act` dependency on `computer:execute` is removed;
+- the threat model distinguishes a restricted browser principal from a privileged computer principal: browser governance is not principal containment;
+- managed-browser eligibility is a per-device setting separate from execution grants, and the OmniLink VPS is ineligible by default;
+- the Friday `list_windows` failure is tracked as a separate defect.
 
 **Draft r3.2** retained the owner-authorized r3.1 review changes from `440fd8d` and resolves the remaining ambiguities:
 - the threat model of device-side verification (section 1);
@@ -91,7 +95,7 @@ Preserve unchanged in intent:
 - ContextBridge authorization is authoritative; downstream planes can only restrict.
 - No autonomous agent reasoning in ContextBridge, no CAPTCHA solving, no anti-bot evasion or fingerprint hiding.
 - Fail closed for unsupported/unqualified governance.
-- `browser:observe`, `browser:act`, `browser:transfer`, `browser:script`, and non-offered `browser:profile` scopes, with `browser:act` requiring `computer:execute` until a separately approved gate removes that dependency.
+- `browser:observe`, `browser:act`, `browser:transfer`, `browser:script`, and non-offered `browser:profile` scopes. **Changed in revision 3 (owner decision, draft r3.3):** browser scopes are independently grantable. `browser:act` no longer requires `computer:execute` (section 3a).
 - N1 destination proxy, **N2 enforced OS egress** and N3 in-browser interception remain distinct. N3 is defense in depth and **never** an N2 security boundary; no TLS interception or bypass-evasion authorization is implied.
 - State/process isolation is not security isolation. Shared OS-account processes offer no cross-principal security boundary.
 - Taint follows (principal, grant) over browser crashes, restart and idle stop. **Only the owner** may reset it through the authenticated dashboard.
@@ -110,16 +114,57 @@ Reported by the owner from a read-only audit through OmniLink ACP at about 05:53
 - Every device grants **unrestricted command execution** to that client. Window observation was enabled on Friday, P70 and Thanatos.
 - `list_windows` succeeded on P70 and Thanatos. On Friday it returned an upstream tool error, which is not diagnosed here.
 
-Consequences for this design:
+### Dispositions
 
-1. **Command execution bypasses browser governance.** A client holding unrestricted `run_command` or `start_process` on a device can already:
-   - launch a browser with a remote-debugging port;
-   - read the owner's everyday browser profiles;
-   - run its own Playwright.
+| Finding | Disposition |
+|---|---|
+| Unrestricted command execution on every device | Cross-capability limitation, stated in the threat model; browser scopes made independent of `computer:execute` (below) |
+| Everyday browser window titles returned by `list_windows` | Existing information exposure through `desktop:observe`, outside browser governance |
+| Existing Chrome sessions on the devices | The native engine never attaches to an unmanaged browser and never reuses an everyday profile |
+| OmniLink VPS with unrestricted execution | Managed-browser eligibility is separate from execution grants; the VPS is ineligible by default |
+| `list_windows` upstream error on Friday | Separate defect investigation; not a browser architecture blocker |
 
-   Every control in this design (tool allowlist, navigation rules, field suppression, taint, handoff, N1) can be sidestepped through those tools. `browser:act` requires `computer:execute` (section 3), so for a principal with unrestricted execution, browser scopes **add a capability and contain nothing**. Browser governance constrains only principals whose command execution is restricted or absent on that device. The consolidated design must state this in its cross-capability section. It must also decide, before B3, whether the `computer:execute` dependency stays or is replaced by a rule that browser scopes are offered only where execution is restricted. Until then, no document or interface may describe browser governance as containing a principal that also holds unrestricted execution.
-2. **Window titles already expose browsing.** `list_windows` returned page titles from everyday browser windows. That channel exposes page content outside browser governance. The threat model records it as an existing exposure of desktop observation, not something B4 resolves. It is one more reason the native engine never attaches to everyday browsers (no CDP attach to a running browser, no existing user profile).
-3. **The OmniLink VPS is a ContextBridge device with unrestricted execution.** Browser execution stays off the VPS unless separately enabled and qualified (B7b). Because unrestricted execution there would let anyone install and run a browser by hand, that rule is enforced by the VPS's grant policy, not by this design alone. Per-device production approval (B7a, B7b) includes reviewing the device's execution grants.
+### 1. Independent browser scopes
+
+Native Playwright is a capability the engine owns. A client should not need general-purpose command execution to use a managed browser. Each scope is granted on its own:
+
+| Scope | Authority |
+|---|---|
+| `browser:observe` | Governed observation of managed-browser content |
+| `browser:act` | Governed interaction with the managed browser |
+| `browser:transfer` | Approved file transfers (B5) |
+| `browser:script` | Separately qualified script capabilities (withheld until B5) |
+| `computer:execute` | General-purpose command execution (existing) |
+| `desktop:observe` | Desktop and window observation (existing) |
+
+Revision 2.1 made `browser:act` require `computer:execute`. That dependency is removed: it meant every browser principal could also run commands, so browser governance could never constrain anyone. A principal may hold browser scopes without any `computer:*` or `desktop:*` scope.
+
+### 2. Browser governance is not principal containment
+
+A client holding unrestricted `run_command` or `start_process` on a device can already launch a browser with a remote-debugging port, read the owner's everyday browser profiles, or run its own Playwright. Every control in this design can be sidestepped through those tools: the tool allowlist, navigation rules, field suppression, taint, handoff and N1. The threat model therefore distinguishes two authorization models:
+
+- **Restricted browser principal:** holds browser scopes and, on that device, no unrestricted execution and no other channel that reaches the browser or its data (`computer:execute`, `computer:process`, `computer:read` or `computer:write` on browser data, desktop capture). Browser governance can constrain this principal, provided those other channels are restricted as stated. B4 and B3-E qualification target this model.
+- **Privileged computer principal:** also holds unrestricted execution, or another channel that reaches the browser or its data. Browser governance controls the managed-browser interface. **It cannot contain the principal's wider computer capabilities.** No document, interface or audit message may describe browser governance as containing such a principal.
+
+The security model does not depend on a client choosing the governed browser interface over unrestricted computer tools. ContextBridge enforces its own browser permissions on every call, whether the call arrives directly or through OmniLink. OmniLink may restrict further but cannot replace that enforcement.
+
+[Proposed] The grant and dashboard views show which model each principal falls into on each device. A grant that combines browser scopes with unrestricted execution is labelled as privileged.
+
+### 3. Window titles already expose browsing
+
+`list_windows` (scope `desktop:observe`) returned page titles from everyday browser windows. That channel exposes page content outside browser governance. The threat model records it as an existing exposure of `desktop:observe`, not something B4 resolves. A restricted browser principal must not hold `desktop:observe` on the same device if window titles of everyday browsers are to stay private.
+
+### 4. No attachment to unmanaged browsers
+
+Everyday browsers are running on several devices. The native engine never attaches to a browser it did not launch (no CDP attach, no `connect_over_cdp`, no extension bridge) and never uses an existing user profile. Managed instances use only their own ephemeral profiles (section 4).
+
+### 5. Managed-browser eligibility and the OmniLink VPS
+
+Whether a device may run managed browser instances is a **per-device eligibility setting**, separate from execution grants and from OmniLink routing. The OmniLink VPS is **ineligible by default**. Making it eligible needs the owner's explicit decision and its own qualification. Ineligibility only means ContextBridge will not run managed browsers there. **It does not prevent browser execution on that machine:** any principal with unrestricted execution on the VPS can install and run a browser by hand. Per-device production approval (B7a, B7b) includes reviewing the device's execution grants.
+
+### 6. Friday window-observation failure
+
+`list_windows` returned an upstream tool error on Friday while succeeding on P70 and Thanatos. It is tracked as a separate defect investigation in the existing desktop tools. It is not a blocker for this architecture, and this document does not diagnose it.
 
 ## 4. Native engine design obligations
 
@@ -185,6 +230,7 @@ B2 contract minimum acceptance:
 6. Crash/timeout/disconnect and reconnect do not restore revoked or out-of-policy state.
 7. Unqualified routes/browser builds and unknown tools are withheld; old generic MCP federation continues unchanged.
 8. Element references are isolated and invalidated on document change/handoff/reset; arbitrary script and non-HTTP(S) navigation refused.
+9. A principal holding only browser scopes (no `computer:*` or `desktop:*` scope) can use the browser tools and cannot call any command, process, file or desktop tool. A device not eligible for managed browsers refuses to create an instance.
 
 B7a acceptance:
 - Multiple direct clients, each with its own ContextBridge identity and grant, share no browser state on one device.
@@ -223,6 +269,7 @@ B7b additional acceptance:
 | Layer 1: lifecycle | **Transpose** to the native driver tree per `(principal, grant)`, keeping start, idle, stop and crash-cleanup semantics |
 | Layer 1: revocation, disconnect and policy sync (B0-04, G9) | **Keep the requirements**: cancellation of in-flight calls, policy-revision checks, no resumption after revocation, owner-visible audit. Only the mechanism changes, to direct termination of the driver tree |
 | Layer 1: multi-scope federated tools (B0-05) | **Keep** for generic federation. For browser tools, **superseded** by fixed per-tool scopes in the native contract |
+| Layer 2 browser governance: scopes and tool mapping (scope dependencies) | **Replace** the `browser:act` dependency on `computer:execute` with independent browser scopes (section 3a) |
 | Layer 2 browser governance: scopes and tool mapping | **Keep policy semantics, replace** upstream Playwright MCP tool map with versioned built-in CB contract |
 | Layer 2 network policy (N1–N3, B0-02) | **Keep N1/N2/N3 split**, add native N3 request governance and default blocked service workers; N2 remains authoritative for egress |
 | Layer 2 consequential actions (B0-03) | **Keep** site classes and handoff fail-closed behavior, update tool-specific interception claims |
@@ -230,7 +277,7 @@ B7b additional acceptance:
 | Layer 2 approvals (B0-07) | **Keep** single-use, digest-bound owner approval semantics |
 | Layer 2 human handoff (B0-10) | **Keep** owner-controlled state machine, references invalidated at handoff |
 | Layer 2 profiles and lifecycle (B0-09) | **Keep** ephemeral-only and no secure erasure claim; adapt process ownership and cleanup to native driver |
-| Cross-capability isolation / phase 2 question 6 (B0-06) | **Keep** and extend bypass tests for native browser paths and processes. **Add** the command-execution bypass and the window-title channel (section 3a), and the pre-B3 decision on the `computer:execute` dependency |
+| Cross-capability isolation / phase 2 question 6 (B0-06) | **Keep** and extend bypass tests for native browser paths and processes. **Add** the restricted and privileged principal models, the command-execution bypass, the window-title channel and no attachment to unmanaged browsers (section 3a) |
 | Optional execution backends | **Keep optional**; process path is default; containers/external may be qualified separately |
 | Threat model and control matrix T1–T21 | **Transpose every row** and retain residual threats; add gateway compromise as explicit non-protection |
 | Phases and dependencies; B1 federated Playwright qualification | **Replace**: B1 becomes native B1. The federation-path B1 report stays as historical evidence (section 5). Add B2-T, B7a and B7b |
@@ -244,7 +291,7 @@ B7b additional acceptance:
 
 - **B0 r3 acceptance condition:** the migration matrix is reviewed **and** a consolidated canonical `docs/browser-design.md` is accepted with all obsolete federated-browser instructions reconciled. The matrix documents intent but is **not a substitute** for an internally consistent canonical design. **Native B1 cannot be authorized until that gate is complete.**
 - **Where consolidation happens:** in this PR, as a revision of `docs/browser-design.md` numbered **revision 3.0**, following the migration map row by row. PR #151's branch stays unchanged; the consolidation appears only in this PR's diff. Once revision 3.0 exists, this amendment document is either kept as the change log between revisions 2.1 and 3.0 or removed. The owner decides which at acceptance.
-- **No production enablement before B7a** for direct use, and before B7b for OmniLink routing. Per-device approval includes reviewing that device's execution grants (section 3a).
+- **No production enablement before B7a** for direct use, and before B7b for OmniLink routing. Per-device approval includes reviewing that device's execution grants and its managed-browser eligibility (section 3a). The OmniLink VPS stays ineligible unless the owner decides otherwise.
 - **PR #151** remains draft and unchanged at revision 2.1.
 - **PR #152** remains draft and unchanged at `bcaf3f6`; no build-160 MCP rerun.
 - This proposal must be published in a **separate draft PR**, not merged or interpreted as accepted.
