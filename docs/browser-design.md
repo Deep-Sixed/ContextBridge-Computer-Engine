@@ -1,6 +1,6 @@
 # Browser interaction (design)
 
-Status: **design for review, revision 3.0.2. Proposed, not accepted.** Documentation only.
+Status: **B0 design accepted by the owner on 2026-12-20: revision 3.0.2** (content of commit `01caee2`; the commit recording acceptance changes status wording only). Documentation only. Acceptance authorizes no implementation and no further phase (below).
 
 Revision history:
 - **Revision 1** was reviewed on PR #151. The architectural direction was accepted and ten revisions were requested (B0-01 to B0-10).
@@ -14,7 +14,7 @@ Revision history:
 
 Revision 3.0 consolidates revision 2.1 with the B0 revision 3 amendment (`docs/browser-b0-revision-3-native.md`, drafts r3.1 to r3.3), following that amendment's section-by-section migration map. No instruction to build the browser on federated Playwright MCP remains in force. Revision 2.1 stays readable on PR #151, and the federation-path B1 report on PR #152.
 
-This document authorizes nothing: no implementation, no native B1 qualification, no Playwright on any device, no change to configuration or grants. Each phase below needs its own explicit authorization and a recorded qualification result.
+Acceptance of this design authorizes nothing further: no implementation, no native B1 qualification, no Playwright on any device, no change to configuration or grants. Each phase below needs its own explicit authorization and a recorded qualification result.
 
 Every statement is marked with exactly one of these labels. Any qualifier (which decision, which phase checks it) follows the label in parentheses, outside the brackets:
 
@@ -528,7 +528,7 @@ Audit: `handoff_requested`, `handoff_accepted` (dashboard or local input), `hand
 2. Everyday browsers (`chrome`, `msedge`, `firefox`, `brave`, `chromium` and similar) join phase 2's built-in application-level refusal list. An owner may allow one with `allow_browser_applications: true`; the consent screen and dashboard then warn that browser governance does not apply to it.
 3. Whole-desktop access can still use everyday browsers, as any program.
 
-Phase 2's design should be updated to point here once B0 revision 3.0 is accepted.
+With B0 revision 3.0.2 accepted, phase 2's design should be updated to point here; that update is separate documentation work, not done in this revision.
 
 ## Optional execution backends
 
@@ -589,7 +589,7 @@ Rows T1 to T21 are transposed from revision 2.1; T22 to T27 are new in revision 
 
 | Phase | Deliverable | Depends on | Gate |
 |---|---|---|---|
-| B0 | This design, revision 3.0 | — | Owner accepts B0 revision 3.0 |
+| B0 | This design, revision 3.0.2 | — | **Passed**: owner accepted B0 revision 3.0.2 on 2026-12-20 |
 | B1 native | Native Playwright for Python and Chromium qualification (no ContextBridge code) | B0 | Qualification report accepted |
 | B2-T | Identity trust design (documentation only) | B0; may run alongside B1 native | Owner accepts the design |
 | B2 | Native engine: verified identity through the agent, instance per `(principal, grant)`, lifecycle, revocation, disconnect handling, direct MCP access, minimal versioned tool contract | B1 native and B2-T | B2 criteria pass on Linux and Windows CI |
@@ -605,7 +605,7 @@ Rows T1 to T21 are transposed from revision 2.1; T22 to T27 are new in revision 
 
 ### B1 native: qualification plan
 
-Remains unauthorized until B0 revision 3.0 is accepted. Environment [Decided]: a disposable, non-production host with synthetic sites, accounts and data; no personal profiles, production credentials or authenticated production services. **Browser acquisition** is part of the authorization: either the Playwright browser download host is allowed for the environment, or the pinned build is provisioned on a disposable host and its hash recorded. A substituted build makes the affected items PARTIAL PASS.
+B0 is accepted, but native B1 **remains unauthorized** until the owner authorizes it as a separate decision. Environment [Decided]: a disposable, non-production host with synthetic sites, accounts and data; no personal profiles, production credentials or authenticated production services. **Browser acquisition** is part of the authorization: either the Playwright browser download host is allowed for the environment, or the pinned build is provisioned on a disposable host and its hash recorded. A substituted build makes the affected items PARTIAL PASS.
 
 The report must establish:
 
@@ -862,7 +862,7 @@ Decisions of revision 3 (owner, 2026-12-20):
 
 **Blockers**
 
-- Native B1 is not authorized until B0 revision 3.0 is accepted, and its authorization includes the browser acquisition route.
+- Native B1 needs its own owner authorization (B0 acceptance does not give it), and that authorization includes the browser acquisition route.
 - B2 needs both native B1 and B2-T accepted.
 - B5 depends on phase 2 milestone 2.5 (approval prompts), designed but not implemented.
 - B7a and any production enablement depend on B3-E passing on each target device. B7b depends on B7a.

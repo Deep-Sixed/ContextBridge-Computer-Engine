@@ -1,6 +1,6 @@
 # B0 revision 3 — native Playwright execution and optional OmniLink MCP access
 
-**Status: PROPOSED / DESIGN REVIEW ONLY — not accepted. Draft r3.3.**  
+**Status: ACCEPTED as consolidated into `docs/browser-design.md` revision 3.0.2 (owner, 2026-12-20). Kept as the change log; draft r3.3.**  
 **Parent baseline:** B0 revision 2.1, commit `4bcbea8`, PR #151.  
 **Prior qualification evidence:** federation-path B1 report revision 3.1, commit `bcaf3f6`, PR #152.  
 **Scope:** design and qualification-route change only. No implementation, grants, runtime installation, deployment, or production enablement is authorized.
