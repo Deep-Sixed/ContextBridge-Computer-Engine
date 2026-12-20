@@ -550,8 +550,10 @@ def describe_linux_session(environ: dict[str, str], login: dict[str, str], *, mo
                            tools: set[str]) -> dict[str, Any]:
     """The get_desktop_session result for Linux (kept apart from the probes so it is testable anywhere)."""
     session_type = (login.get("Type") or environ.get("XDG_SESSION_TYPE") or "").lower() or None
-    if session_type in (None, "unspecified"):
-        session_type = "wayland" if environ.get("WAYLAND_DISPLAY") else "x11" if environ.get("DISPLAY") else None
+    if session_type in (None, "unspecified", "tty"):
+        # logind records X started from a console (startx) as a tty session; DISPLAY says what it really is.
+        fallback = "wayland" if environ.get("WAYLAND_DISPLAY") else "x11" if environ.get("DISPLAY") else None
+        session_type = fallback or session_type
     graphical = session_type in ("x11", "wayland") and bool(environ.get("DISPLAY") or environ.get("WAYLAND_DISPLAY"))
     locked = {"yes": True, "no": False}.get(login.get("LockedHint", ""))
     active = {"yes": True, "no": False}.get(login.get("Active", ""))

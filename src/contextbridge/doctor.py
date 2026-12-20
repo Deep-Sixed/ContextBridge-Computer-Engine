@@ -267,14 +267,18 @@ DisplayProbe = Callable[[], "tuple[dict[str, Any] | None, set[str]]"]
 
 
 def list_windows_findings(found: dict[str, Any] | None, kinds: set[str], *, severity: str = WARN,
-                          which: Callable[..., str | None] | None = None) -> list[Finding]:
+                          which: Callable[..., str | None] | None = None,
+                          environ: Any = None) -> list[Finding]:
     """Whether list_windows can work for an agent of this user on Linux.
 
-    The agent uses its own DISPLAY when it has one, and otherwise the user's X11 session from logind, so the
-    answer does not depend on whether it started before anyone signed in. (Its environment cannot be read from
-    outside: it marks itself non-dumpable, which also hides /proc/PID/environ.)"""
+    The agent uses its own DISPLAY when it has one, and otherwise the user's X11 session from logind. The
+    agent's environment cannot be read from outside (it marks itself non-dumpable, which also hides
+    /proc/PID/environ), so when logind lists no X11 session the doctor cannot rule out an X server logind does
+    not record (startx from a tty, Xvfb, ssh -X): that is reported as unconfirmed, at most a warning, and only a
+    missing wmctrl or a Wayland-only desktop is ``severity``. ``environ`` is the doctor's own environment."""
     from .computer.desktop import plan_linux_windows
 
+    environ = os.environ if environ is None else environ
     plan, problem = plan_linux_windows({}, found, kinds, (which or shutil.which)("wmctrl"))
     if problem is None:
         target = plan[0]
@@ -282,12 +286,20 @@ def list_windows_findings(found: dict[str, Any] | None, kinds: set[str], *, seve
         return [Finding("desktop", OK, f"list_windows will use display {target['display']} of {target['source']}"
                         + (f" ({how})" if how else "") + ", even for an agent started before sign-in")]
     if problem.startswith("wmctrl"):
-        fix = "install wmctrl (Debian/Ubuntu: sudo apt install wmctrl)"
-    elif "Wayland" in problem:
-        fix = "sign in to an X11 session (\"on Xorg\" at the login screen) or use a remote desktop such as xrdp"
-    else:
-        fix = "sign in to the desktop as this user, locally or by remote desktop; list_windows works as soon as one is signed in"
-    return [Finding("desktop", severity, f"desktop.observe is on but list_windows cannot work now: {problem}", fix)]
+        return [Finding("desktop", severity, f"desktop.observe is on but list_windows cannot work: {problem}",
+                        "install wmctrl (Debian/Ubuntu: sudo apt install wmctrl)")]
+    display = str(environ.get("DISPLAY") or "")[:32]
+    if display:
+        return [Finding("desktop", INFO, "logind lists no X11 desktop session for this user, so list_windows works "
+                        f"only for an agent started with a DISPLAY of its own, as this doctor was (DISPLAY={display}: "
+                        "startx, Xvfb or ssh -X, say); an agent started at boot would not find it")]
+    if "Wayland" in problem:
+        return [Finding("desktop", severity, f"desktop.observe is on but list_windows cannot work now: {problem}",
+                        "sign in to an X11 session (\"on Xorg\" at the login screen) or use a remote desktop such as xrdp")]
+    return [Finding("desktop", WARN, "list_windows is unconfirmed: logind lists no X11 desktop session for this user, "
+                    "so it works only if the agent was started with a DISPLAY of its own (startx or Xvfb, say)",
+                    "sign in to the desktop as this user, locally or by remote desktop, or run this doctor inside "
+                    "the X session the agent uses")]
 
 
 def agent_running(identity_path: Path) -> bool | None:

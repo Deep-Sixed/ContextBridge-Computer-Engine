@@ -259,3 +259,13 @@ def test_desktop_session_describes_the_session_an_agent_started_at_boot_will_use
     assert session["graphical"] is True and session["session_type"] == "x11" and session["session_id"] == "c2"
     assert session["remote"] is True and session["display_from"] == "session c2 (:10)"
     assert session["backends"]["windows"]["available"] is True
+
+
+def test_startx_session_recorded_as_tty_is_described_as_x11():
+    from contextbridge.computer.desktop import describe_linux_session
+
+    startx = describe_linux_session({"DISPLAY": ":0"}, {"Type": "tty", "Active": "yes"}, modules=set(), tools={"wmctrl"})
+    assert startx["session_type"] == "x11" and startx["graphical"] is True
+    assert startx["backends"]["windows"]["available"] is True
+    console = describe_linux_session({}, {"Type": "tty"}, modules=set(), tools=set())
+    assert console["session_type"] == "tty" and console["graphical"] is False

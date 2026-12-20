@@ -387,26 +387,35 @@ def test_list_windows_findings_for_fridays_xrdp_session():
 
 
 def test_list_windows_findings_nobody_signed_in_wayland_and_missing_wmctrl():
-    [nobody] = D.list_windows_findings(None, set(), which=_which(True))
-    assert nobody.status == D.WARN and "logind lists no X11 desktop session" in nobody.summary
-    assert "sign in to the desktop" in nobody.fix
-    [wayland] = D.list_windows_findings(None, {"wayland"}, which=_which(True), severity=D.FAIL)
+    [nobody] = D.list_windows_findings(None, set(), which=_which(True), severity=D.FAIL, environ={})
+    assert nobody.status == D.WARN and "unconfirmed" in nobody.summary  # never a failure: see the startx test
+    assert "logind lists no X11 desktop session" in nobody.summary and "sign in to the desktop" in nobody.fix
+    [wayland] = D.list_windows_findings(None, {"wayland"}, which=_which(True), severity=D.FAIL, environ={})
     assert wayland.status == D.FAIL and "Wayland" in wayland.summary and "Xorg" in wayland.fix
-    [missing] = D.list_windows_findings(XRDP, {"x11"}, which=_which(False))
+    [missing] = D.list_windows_findings(XRDP, {"x11"}, which=_which(False), environ={})
     assert missing.status == D.WARN and "apt install wmctrl" in missing.fix
+
+
+def test_list_windows_findings_does_not_fail_an_x_server_logind_does_not_record():
+    """startx from a tty, Xvfb or ssh -X: logind has no X11 session with a Display, yet the agent can use its own."""
+    for kinds in (set(), {"wayland"}):
+        [startx] = D.list_windows_findings(None, kinds, which=_which(True), severity=D.FAIL, environ={"DISPLAY": ":0"})
+        assert startx.status == D.INFO and "DISPLAY=:0" in startx.summary
+        assert "started at boot would not find it" in startx.summary
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the list_windows check is Linux-only")
 def test_agent_doctor_warns_but_does_not_fail_when_nobody_is_signed_in(tmp_path, monkeypatch):
     """A missing desktop is a capability warning, not an unhealthy agent."""
     config = _with_observe(make_agent(tmp_path))
+    for name in ("DISPLAY", "WAYLAND_DISPLAY"):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(D, "agent_running", lambda path: True)
     monkeypatch.setattr(D.shutil, "which", lambda name: "/usr/bin/wmctrl")
     doctor = Doctor(str(config), offline=True, startups=[], display_probe=lambda: (None, set()))
     doctor.examine()
     [finding] = [f for f in doctor.findings if f.check == "desktop"]
-    assert finding.status == D.WARN and "cannot work now" in finding.summary
-    assert finding.status != D.FAIL
+    assert finding.status == D.WARN and "unconfirmed" in finding.summary
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the list_windows check is Linux-only")
@@ -439,10 +448,33 @@ def test_desktop_doctor_reports_the_session_a_boot_started_agent_will_use(tmp_pa
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the list_windows check is Linux-only")
-def test_desktop_doctor_fails_list_windows_when_nobody_is_signed_in(tmp_path, monkeypatch):
+def test_desktop_doctor_passes_a_startx_session_logind_does_not_record(tmp_path, monkeypatch):
+    """The review's case: X started with startx (logind Type=tty, no Display), the doctor run in it."""
+    from contextbridge.computer.desktop import describe_linux_session
+
     config = _with_observe(make_agent(tmp_path))
+    monkeypatch.setenv("DISPLAY", ":0")
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
     monkeypatch.setattr(D.shutil, "which", lambda name: "/usr/bin/wmctrl")
-    doctor = D.DesktopDoctor(str(config), startups=[], describe=lambda: {"platform": "linux", "graphical": False},
-                             display_probe=lambda: (None, set()))
+    session = describe_linux_session({"DISPLAY": ":0"}, {"Type": "tty"}, modules=set(), tools={"wmctrl"})
+    doctor = D.DesktopDoctor(str(config), startups=[], describe=lambda: session, display_probe=lambda: (None, set()))
     doctor.examine()
-    assert [f.status for f in _by(doctor, "desktop")[1:]] == [D.FAIL]
+    [desktop] = _by(doctor, "desktop")[1:]
+    assert desktop.status == D.INFO and "DISPLAY=:0" in desktop.summary
+    assert doctor.status != D.FAIL
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the list_windows check is Linux-only")
+def test_desktop_doctor_warns_when_nobody_is_signed_in_and_fails_wayland_only(tmp_path, monkeypatch):
+    config = _with_observe(make_agent(tmp_path))
+    for name in ("DISPLAY", "WAYLAND_DISPLAY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(D.shutil, "which", lambda name: "/usr/bin/wmctrl")
+    headless = {"platform": "linux", "graphical": False}
+    nobody = D.DesktopDoctor(str(config), startups=[], describe=lambda: headless, display_probe=lambda: (None, set()))
+    nobody.examine()
+    assert [f.status for f in _by(nobody, "desktop")[1:]] == [D.WARN]
+    wayland = D.DesktopDoctor(str(config), startups=[], describe=lambda: headless,
+                              display_probe=lambda: (None, {"wayland"}))
+    wayland.examine()
+    assert [f.status for f in _by(wayland, "desktop")[1:]] == [D.FAIL]
