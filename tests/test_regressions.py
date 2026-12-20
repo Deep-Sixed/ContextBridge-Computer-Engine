@@ -38,37 +38,51 @@ def fs_dirs(tmp_path: Path) -> dict[str, Path]:
     return {name: Path(os.path.realpath(path)) for name, path in paths.items()}
 
 
-def _alive(pid: int) -> bool:
+# A child the spawner started: its pid and its start time. The pid alone is not enough: once the
+# child has been killed, Windows can give its pid to an unrelated process within moments, and that
+# process would read as the child still alive (and be the one _kill kills).
+Child = tuple[int, float]
+
+
+def _alive(child: Child) -> bool:
+    pid, created = child
     try:
-        return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+        proc = psutil.Process(pid)
+        return proc.create_time() == created and proc.status() != psutil.STATUS_ZOMBIE
     except psutil.NoSuchProcess:
         return False
 
 
-def _kill(pid: int) -> None:
+def _kill(child: Child) -> None:
+    pid, created = child
     try:
-        psutil.Process(pid).kill()
+        proc = psutil.Process(pid)
+        if proc.create_time() == created:
+            proc.kill()
     except psutil.NoSuchProcess:
         pass
 
 
 def _spawner(pid_file: Path, *, then: str) -> str:
-    """Python code that starts a 60-second child, records its PID, prints, then runs ``then``."""
+    """Python code that starts a 60-second child, records its pid and start time, prints, then runs ``then``."""
     child = "import time; time.sleep(60)"
     return (
-        "import subprocess, sys, time\n"
+        "import os, subprocess, sys, time, psutil\n"
         f"child = subprocess.Popen([sys.executable, '-c', {child!r}])\n"
-        f"open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
+        "record = f'{child.pid} {psutil.Process(child.pid).create_time()!r}'\n"
+        f"open({str(pid_file) + '.tmp'!r}, 'w').write(record)\n"
+        f"os.replace({str(pid_file) + '.tmp'!r}, {str(pid_file)!r})  # never seen half-written\n"
         "print('started', flush=True)\n"
         f"{then}\n"
     )
 
 
-def _wait_for_pid(pid_file: Path) -> int:
+def _wait_for_pid(pid_file: Path) -> Child:
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
         if pid_file.exists() and pid_file.read_text().strip():
-            return int(pid_file.read_text())
+            pid, created = pid_file.read_text().split()
+            return int(pid), float(created)
         time.sleep(0.05)
     raise AssertionError("the child never recorded its PID")
 
