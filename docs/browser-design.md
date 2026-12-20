@@ -743,7 +743,7 @@ Each list: required positive criteria, then negative tests (each must fail close
 - **Hypotheses carried into native B1** (marked [Evidence: B1-F] above): process and pipe lifecycle, sandbox and crash leftovers; persistent and ephemeral profile files and the `basic` password store; proxy routing, loopback and environment variables; owner-match egress; WebSockets and QUIC; automation transparency; resource use.
 - **Not carried over** (specific to Playwright MCP): its 25-tool list and schemas, its snapshot and result format, its automatic files, its default tools including `browser_run_code_unsafe`, and its launch configuration.
 - **Holds:** the build-160 rerun of Playwright MCP is cancelled. D15 (its timing) lapses with that route and is not a pass. The CodeQL alert state and the synthetic test evidence on PR #152 are preserved; no alert action is part of this design.
-- **The amendment** `docs/browser-b0-revision-3-native.md` records drafts r3.1 to r3.3 and the migration map. At acceptance, the owner decides whether it stays as the change log between revisions 2.1 and 3.0 or is removed.
+- **The amendment** `docs/browser-b0-revision-3-native.md` records drafts r3.1 to r3.3 and the migration map. The owner decided (2026-12-20) that it stays as the change log between revisions 2.1 and 3.0. It carries no instruction that revision 3.0 does not; where they differ, revision 3.0 governs.
 
 ## Decision record
 

@@ -4,7 +4,7 @@
 **Parent baseline:** B0 revision 2.1, commit `4bcbea8`, PR #151.  
 **Prior qualification evidence:** federation-path B1 report revision 3.1, commit `bcaf3f6`, PR #152.  
 **Scope:** design and qualification-route change only. No implementation, grants, runtime installation, deployment, or production enablement is authorized.
-**Consolidated design:** `docs/browser-design.md` revision 3.0, in this PR, applies this amendment following the migration map in section 7. At acceptance the owner decides whether this document stays as the change log between revisions 2.1 and 3.0 or is removed.
+**Consolidated design:** `docs/browser-design.md` revision 3.0, in this PR, applies this amendment following the migration map in section 7. **Owner decision (2026-12-20):** this document is kept as the change log between revisions 2.1 and 3.0. Revision 3.0 is the design; where the two differ, revision 3.0 governs.
 
 This document is the proposed **revision 3 architectural replacement** for the browser execution and federation sections of `docs/browser-design.md` revision 2.1. It deliberately keeps that historical baseline unchanged for review and auditability. **Before owner acceptance of B0 r3, two things are required: the section-by-section migration map below must be reviewed, and a consolidated canonical design must be accepted in which no contradictory federated-browser implementation instructions remain in force.** The map alone is not sufficient (section 8). Native B1 additionally requires an accepted single canonical design incorporating this amendment, rather than relying on two documents with incompatible implementation directions. A new authorization is required for each phase.
 
@@ -291,7 +291,7 @@ B7b additional acceptance:
 ## 8. Release and authorization controls
 
 - **B0 r3 acceptance condition:** the migration matrix is reviewed **and** a consolidated canonical `docs/browser-design.md` is accepted with all obsolete federated-browser instructions reconciled. The matrix documents intent but is **not a substitute** for an internally consistent canonical design. **Native B1 cannot be authorized until that gate is complete.**
-- **Where consolidation happens:** in this PR, as a revision of `docs/browser-design.md` numbered **revision 3.0**, following the migration map row by row. PR #151's branch stays unchanged; the consolidation appears only in this PR's diff. Once revision 3.0 exists, this amendment document is either kept as the change log between revisions 2.1 and 3.0 or removed. The owner decides which at acceptance.
+- **Where consolidation happens:** in this PR, as a revision of `docs/browser-design.md` numbered **revision 3.0**, following the migration map row by row. PR #151's branch stays unchanged; the consolidation appears only in this PR's diff. With revision 3.0 in place, this amendment document is kept as the change log between revisions 2.1 and 3.0 (owner decision, 2026-12-20).
 - **No production enablement before B7a** for direct use, and before B7b for OmniLink routing. Per-device approval includes reviewing that device's execution grants and its managed-browser eligibility (section 3a). The OmniLink VPS stays ineligible unless the owner decides otherwise.
 - **PR #151** remains draft and unchanged at revision 2.1.
 - **PR #152** remains draft and unchanged at `bcaf3f6`; no build-160 MCP rerun.
