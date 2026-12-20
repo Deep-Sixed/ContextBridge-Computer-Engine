@@ -2,6 +2,8 @@
 
 Status: **B0 design accepted by the owner on 2026-12-20: revision 3.0.2** (content of commit `01caee2`; the commit recording acceptance changes status wording only). Documentation only. Acceptance authorizes no implementation and no further phase (below).
 
+**Revision 3.1: draft amendment, proposed, not accepted.** It adds the [tool inventory](#tool-inventory): canonical tool names, the scope each requires and the phase that first offers it, and reserves those names. Until the owner accepts it, revision 3.0.2 is the accepted design, and everything else in this document is unchanged from it.
+
 Revision history:
 - **Revision 1** was reviewed on PR #151. The architectural direction was accepted and ten revisions were requested (B0-01 to B0-10).
 - **Revision 2** addressed them.
@@ -11,6 +13,8 @@ Revision history:
 **Revision 3.0.1** applies the owner-authorized review of revision 3.0 (commit `5f15a1a`): D9 marked superseded; gateway-side identity test; pinned build enforced at runtime; Windows platform test in B2; label correction; instance binding rule restored; `browser:script` independence stated; decision dates corrected.
 
 **Revision 3.0.2** applies the owner's review of revision 3.0.1 (commit `1e95ea4`): every evidence label is now one of the defined labels exactly, with qualifiers in parentheses; B2 test 20 states that it does not establish Windows network isolation, which is B3-E's.
+
+**Revision 3.1** (draft) fixes the browser tool interface before native B1: a tool inventory with canonical `browser_*` names, scopes and phases; reservation of those names against federated servers; two B2 tests; decision R3.1-1 requested.
 
 Revision 3.0 consolidates revision 2.1 with the B0 revision 3 amendment (`docs/browser-b0-revision-3-native.md`, drafts r3.1 to r3.3), following that amendment's section-by-section migration map. No instruction to build the browser on federated Playwright MCP remains in force. Revision 2.1 stays readable on PR #151, and the federation-path B1 report on PR #152.
 
@@ -41,6 +45,7 @@ Every statement is marked with exactly one of these labels. Any qualifier (which
    - [Lifecycle](#lifecycle)
    - [Revocation, disconnect and policy sync](#revocation-disconnect-and-policy-sync) (B0-04, G9)
    - [Browser tool contract](#browser-tool-contract)
+   - [Tool inventory](#tool-inventory) (revision 3.1, draft)
    - [Generic MCP federation](#generic-mcp-federation) (B0-05)
 7. [Browser governance](#browser-governance)
    - [Scopes](#scopes)
@@ -311,12 +316,51 @@ A call cut off by termination is audited as `outcome_unknown`. Terminating the p
 [Proposed] (defined and versioned in B2).
 
 - A **versioned ContextBridge contract**, published through the gateway with a version identifier. OmniLink publishes only contract versions the owner approved, never a pass-through.
-- **Minimal first version:** navigate, structured snapshot, element interaction by reference (click, type, select, key), tabs (list as observation; open, select and close as actions), back and forward, bounded wait, handoff and reset requests. Observation and side-effecting operations are separate tools.
+- **Minimal first version:** the B2 tools in the [tool inventory](#tool-inventory). Observation and side-effecting operations are separate tools.
 - **Element references** are bound to the instance, the document and its revision; not forgeable; invalidated by navigation, handoff and reset.
 - **The engine owns the snapshot representation**, including field type metadata read by the engine itself (input type, autocomplete hints), the accessible-name model, output caps and reference validity [Open] (specification in B2).
 - **Not in the contract:** script evaluation, arbitrary Playwright code, CDP access, file paths as arguments, caller-supplied launch flags, console and network request lists, coordinate input, tracing, video, PDF. Script is a separate, later interface (`browser:script`, B5).
 - **Navigation URLs are `http:` or `https:` only**, after canonical parsing and normalization (case, whitespace, embedded control characters), never by string prefix. Refused: `javascript:`, `data:`, `blob:`, `file:`, `chrome:` and other browser-internal schemes, `view-source:`, `devtools:`, external protocol handlers, and `about:` other than `about:blank`. A `javascript:` URL would run client-written script in the current document's origin, which is what the withheld script interface would give; a `data:` URL runs client-written script in an opaque origin. Page-initiated navigations to these schemes run the page's own code and are a B3 test.
 - The maintenance of this contract is an explicit cost of the native design.
+
+### Tool inventory
+
+[Proposed] (revision 3.1; decision R3.1-1 requested). This fixes each tool's **name, scope and first phase**. Argument and result schemas, snapshot format and error categories stay [Open] (specification in B2).
+
+**Naming.**
+
+- Native browser tools are built-in ContextBridge tools named `browser_<verb>` with no further prefix, like the existing built-in tools (`run_command`, `list_windows`). Through OmniLink ACP they appear under OmniLink's own prefix (for example `cb__browser_navigate`); OmniLink must not rename them otherwise.
+- The prefix names the capability and matches the scope names (`browser:observe`, `browser:act`). It does not name the library: Playwright is an internal implementation detail, and the names stay valid if the engine changes.
+- **Not compatible with Microsoft's `@playwright/mcp`.** Some names coincide with that server's tools (for example `browser_navigate`). Arguments, results and behaviour are ContextBridge's own; no client may assume compatibility (see [Out of scope](#out-of-scope)).
+- **Reserved.** Every name in this table, offered or not yet, is added to `RESERVED_TOOL_NAMES` (`computer/dispatch.py`). A federated MCP server cannot take one, including a server named `browser` whose tools keep their names under `exposed_name` (`computer/federation.py`), and including a federated Playwright MCP server.
+- Considered and not proposed: `pw_browser_*` (names the internal library, suggests Playwright MCP compatibility, and appears as `cb__pw_browser_*` through OmniLink); `cb_browser_*` (repeats the gateway's name, appearing as `cb__cb_browser_*` through OmniLink).
+
+**Inventory.** A tool is offered only from the phase shown, only when that phase has passed on the device's platform, and only to a principal holding its scope. A tool not in this table does not exist. Adding, removing or renaming one is a contract version change and a design amendment.
+
+| Tool | Scope | First phase | Effect |
+|---|---|---|---|
+| `browser_snapshot` | `browser:observe` | B2 | Structured snapshot of the current tab with element references; form-field values suppressed; withheld when tainted |
+| `browser_tabs` | `browser:observe` | B2 | List the instance's tabs (title and URL withheld when tainted) |
+| `browser_wait` | `browser:observe` | B2 | Bounded wait for a load state, a time, or an element reference; returns whether it was met, no page content |
+| `browser_navigate` | `browser:act` | B2 | Navigate the current tab to an `http(s)` URL within policy |
+| `browser_back` | `browser:act` | B2 | History back |
+| `browser_forward` | `browser:act` | B2 | History forward |
+| `browser_click` | `browser:act` | B2 | Click an element by reference |
+| `browser_type` | `browser:act` | B2 | Type text into an element by reference; never echoed; refused on password fields (B5 test 9) |
+| `browser_select` | `browser:act` | B2 | Choose option(s) in a select element by reference |
+| `browser_press_key` | `browser:act` | B2 | Press a named key or chord on the focused element |
+| `browser_tab_open` | `browser:act` | B2 | Open a tab at `about:blank` or at a URL checked as for `browser_navigate` |
+| `browser_tab_select` | `browser:act` | B2 | Make a tab current |
+| `browser_tab_close` | `browser:act` | B2 | Close a tab |
+| `browser_dialog` | `browser:act` | B2 | Accept or dismiss the pending JavaScript dialog; dialog text returned as untrusted content, withheld when tainted |
+| `browser_request_reset` | `browser:act` | B4 | Ask the owner to reset a tainted instance; raises a dashboard notice, changes nothing itself (O2) |
+| `browser_screenshot` | `browser:observe` | B4 | Only if B4 qualifies a screenshot policy; withheld entirely before that (D16) |
+| `browser_request_handoff` | `browser:act` | B5 | Ask for human handoff with a short reason; needs a headed instance, qualified in B5 |
+| `browser_download_release` | `browser:transfer` | B5 | Release an approved, quarantined download |
+| `browser_upload` | `browser:transfer` | B5 | Upload an approved, quarantined file to an element by reference |
+| `browser_script` | `browser:script` | B5 | The separately reviewed, limited script interface; approval per call. Its exact form is designed and accepted before B5 |
+
+Automatic transitions that need no tool (handoff on a connection to a `handoff_sites` host, taint) are unchanged.
 
 ### Generic MCP federation
 
@@ -656,6 +700,8 @@ Each list: required positive criteria, then negative tests (each must fail close
 19. Negative: a Playwright driver or Chromium build that does not match the release's pinned versions and hashes (substituted, modified or missing) makes managed browsers unavailable on that device; no instance starts and no browser tool is offered from it.
 20. On Windows, checked separately from Linux: the driver tree and Chromium run under a non-administrator account with Chromium's sandbox on; the instance's namespace and temporary directories carry an owner-only ACL; Chrome's writes stay inside the namespace; termination leaves no process of the tree. Linux results are not taken to carry over. This test does **not** establish Windows network isolation: a passing B2 approves no Windows network containment, which is qualified only by B3-E for each mechanism claimed.
 21. Negative: the gateway, independently of the device, refuses a browser call whose token or grant is revoked, expired, or issued to another client, or which lacks the required browser scope; such a call never reaches the device.
+22. Negative: a federated MCP server (including one named `browser`, and a federated Playwright MCP server) cannot expose a tool under any name in the [tool inventory](#tool-inventory); the reserved name is refused at federation start.
+23. Negative: only the inventory's B2 tools are offered in B2; no later-phase tool (screenshot, reset or handoff request, transfer, script) is offered or callable.
 
 **B3: scopes, tool map, N1**
 
@@ -822,6 +868,12 @@ Decisions of revision 3 (owner, 2026-12-20):
 | R3-11 | Per-device managed-browser eligibility; OmniLink VPS ineligible by default | [Configuration](#configuration) |
 | R3-12 | Consolidated design required before B0 revision 3 acceptance and before native B1 | This document |
 
+Decision requested by revision 3.1 (draft, not accepted):
+
+| # | Decision | Where applied |
+|---|---|---|
+| R3.1-1 | Canonical tool names `browser_<verb>` with no extra prefix; the inventory's scopes and first phases; all inventory names reserved against federated servers | [Tool inventory](#tool-inventory); B2 tests 22 and 23 |
+
 ## Review-resolution matrix
 
 | Item | Request | Resolution | Section |
@@ -843,7 +895,7 @@ Decisions of revision 3 (owner, 2026-12-20):
 **Open questions**
 
 - **B2-T:** the call evidence the device verifies and the OmniLink principal mapping.
-- **Contract specification (B2):** snapshot schema, versioning, content minimization, accessibility representation, reference lifetime and tool semantics.
+- **Contract specification (B2):** argument and result schemas, snapshot schema, versioning, content minimization, accessibility representation, reference lifetime and error categories. Tool names, scopes and first phases are fixed by the [tool inventory](#tool-inventory) if revision 3.1 is accepted.
 - **`max_instances` overflow:** refuse or queue with a bound (decided with native B1's measurements).
 - **Windows mechanisms:** non-root execution, sandbox, temporary locations and N2 on Windows, with negative tests; Linux results are not assumed to carry over.
 - **Automation-transparency switch and probe:** chosen and qualified in native B1 and B3.
