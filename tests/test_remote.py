@@ -320,6 +320,33 @@ def test_unknown_and_offline_devices(tmp_path, workspace):
     assert outcomes[:6] == ["requested", "denied", "requested", "failed", "requested", "denied"]
 
 
+
+def test_a_device_side_list_windows_failure_reaches_the_caller_with_its_reason(tmp_path, workspace, monkeypatch):
+    """A desktop failure on the device must arrive as its reason, not as a bare tool error (seen on Friday)."""
+    from contextbridge.computer import desktop
+
+    reason = "no graphical desktop session: DISPLAY and WAYLAND_DISPLAY are unset in the agent's environment"
+
+    def headless():
+        raise desktop.DesktopUnavailable(reason)
+
+    monkeypatch.setattr(desktop, "_linux_windows", headless)
+    monkeypatch.setattr(desktop, "_windows_windows", headless)
+    monkeypatch.setattr(desktop.sys, "platform", "linux")
+
+    async def scenario():
+        async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw, desktop={"observe": True}):
+            async with mcp(gw) as client:
+                with pytest.raises(ToolError) as raised:
+                    await client.call_tool("list_windows", {"device": DEVICE})
+            return str(raised.value)
+
+    message = asyncio.run(scenario())
+    assert message == f"Device '{DEVICE}': {reason}"
+    failed = [e for e in events(tmp_path / "agent-audit.jsonl") if e.get("tool") == "list_windows" and e["event"] == "failed"]
+    assert failed and failed[0]["reason"] == reason and failed[0]["detail"] == "DesktopUnavailable"
+
+
 # ---------------------------------------------------------- authentication
 
 
