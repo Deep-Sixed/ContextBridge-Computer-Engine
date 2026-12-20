@@ -92,10 +92,18 @@ if IS_WINDOWS:  # pragma: no cover - exercised on Windows CI
     _kernel32.TerminateJobObject.restype = wintypes.BOOL
     _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     _kernel32.CloseHandle.restype = wintypes.BOOL
+    _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _kernel32.OpenProcess.restype = wintypes.HANDLE
+    _kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    _kernel32.WaitForSingleObject.restype = wintypes.DWORD
     _ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
     _ntdll.NtResumeProcess.restype = ctypes.c_long
 
     _JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION = 1
+    _JOB_OBJECT_BASIC_PROCESS_ID_LIST = 3
+    _ERROR_MORE_DATA = 234
+    _SYNCHRONIZE = 0x00100000
+    _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
     _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
     _JOB_OBJECT_LIMIT_JOB_TIME = 0x00000004
@@ -134,6 +142,27 @@ if IS_WINDOWS:  # pragma: no cover - exercised on Windows CI
             return None
         return int(info.ActiveProcesses)
 
+    def _job_pids(job: int) -> list[int]:
+        """The IDs of the processes active in the job; [] if it cannot be queried."""
+        size = 64
+        while True:
+
+            class _IdList(ctypes.Structure):
+                _fields_ = [
+                    ("NumberOfAssignedProcesses", wintypes.DWORD),
+                    ("NumberOfProcessIdsInList", wintypes.DWORD),
+                    ("ProcessIdList", ctypes.c_size_t * size),
+                ]
+
+            ids = _IdList()
+            if _kernel32.QueryInformationJobObject(
+                job, _JOB_OBJECT_BASIC_PROCESS_ID_LIST, ctypes.byref(ids), ctypes.sizeof(ids), None
+            ):
+                return [int(pid) for pid in ids.ProcessIdList[: ids.NumberOfProcessIdsInList]]
+            if ctypes.get_last_error() != _ERROR_MORE_DATA or size >= 65536:
+                return []
+            size = max(size * 2, int(ids.NumberOfAssignedProcesses) + 16)
+
 
 class Limits:
     """CPU-time and memory limits for a process tree: RLIMIT_CPU / RLIMIT_AS on POSIX, Job Object
@@ -152,6 +181,38 @@ class Limits:
 
 # How long release() waits on Windows for a terminated job's processes to be gone.
 _JOB_EXIT_SECONDS = 5.0
+
+
+def _report_survivors(what: str) -> None:  # pragma: no cover - Windows
+    message = f"a finished command's processes did not end within {_JOB_EXIT_SECONDS:.0f} s: {what}"
+    print(f"[computer] {message}", file=sys.stderr, flush=True)
+
+
+def _still_listed(pid: int, created: float | None) -> bool:  # pragma: no cover - Windows
+    """Whether the process with this ID and creation time is still in the system's process list."""
+    if pid not in psutil.pids():
+        return False
+    if created is None:
+        return True
+    try:
+        return psutil.Process(pid).create_time() == created  # a different time: the ID was reused
+    except psutil.NoSuchProcess:
+        return True  # listed a moment ago and being freed now; look again
+    except psutil.Error:
+        return True
+
+
+def _wait_until_unlisted(created: dict[int, float | None], deadline: float) -> None:  # pragma: no cover - Windows
+    """Wait until every exited process has been freed, so none of them is still listed."""
+    pending = dict(created)
+    while pending:
+        pending = {pid: when for pid, when in pending.items() if _still_listed(pid, when)}
+        if not pending:
+            return
+        if time.monotonic() >= deadline:
+            _report_survivors(f"still listed: {sorted(pending)}")
+            return
+        time.sleep(0.01)
 
 
 class ProcessTree:
@@ -256,21 +317,54 @@ class ProcessTree:
             pass
 
     def _end_job(self) -> None:
-        """Windows: end everything in the job and wait until it has actually exited, then close it.
+        """Windows: end everything in the job and wait until it is actually gone, then close it.
 
         Closing a kill-on-close job, like TerminateJobObject, only starts the termination: a
         process can still be running for a moment after the call returns. Callers release a
         tree to promise that nothing the command started is left, so wait for that to be true.
+
+        The job's active-process count is not enough on its own: a process leaves that count
+        early in its exit, before it has finished exiting, and stays in the system's process
+        list after that until the last handle to it is closed and the kernel frees it. A
+        background child's handle is held by the process that started it, itself in the job.
+        So every process in the job is held by a handle of our own (which also keeps its ID
+        from being reused) and waited on until it has exited; the handles are then closed and
+        each process is waited on until it has left the process list.
         """
         job = self._job
         if job is not None:  # pragma: no cover - Windows
-            _kernel32.TerminateJobObject(job, 1)
             deadline = time.monotonic() + _JOB_EXIT_SECONDS
-            while time.monotonic() < deadline:
-                active = _active_processes(job)
-                if not active:  # 0, or None if the job cannot be queried
-                    break
-                time.sleep(0.01)
+            held: dict[int, int] = {}
+            created: dict[int, float | None] = {}
+            try:
+                while True:
+                    # Hold every process before terminating, so none can be missed: a process
+                    # drops out of the job's list once its exit begins.
+                    for pid in _job_pids(job):
+                        if pid != self.proc.pid and pid not in held:
+                            access = _SYNCHRONIZE | _PROCESS_QUERY_LIMITED_INFORMATION
+                            handle = _kernel32.OpenProcess(access, False, pid)
+                            if handle:
+                                held[pid] = handle
+                    _kernel32.TerminateJobObject(job, 1)
+                    if not _active_processes(job):  # 0, or None if the job cannot be queried
+                        break
+                    if time.monotonic() >= deadline:
+                        _report_survivors("still counted as active in its job")
+                        break
+                    time.sleep(0.01)
+                for pid, handle in held.items():
+                    remaining = max(0, int((deadline - time.monotonic()) * 1000))
+                    if _kernel32.WaitForSingleObject(handle, remaining) != 0:  # not WAIT_OBJECT_0
+                        _report_survivors(f"process {pid} had not exited")
+                    try:  # recorded while held, so it is this process's and not a later one's
+                        created[pid] = psutil.Process(pid).create_time()
+                    except psutil.Error:
+                        created[pid] = None
+            finally:
+                for handle in held.values():
+                    _kernel32.CloseHandle(handle)
+            _wait_until_unlisted(created, deadline)
         self._close_job()
 
     def _close_job(self) -> None:
