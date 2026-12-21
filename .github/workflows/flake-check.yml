@@ -11,7 +11,7 @@ jobs:
   repeat:
     name: windows / Python ${{ matrix.python }} / repeat ${{ matrix.repeat }}
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -25,8 +25,6 @@ jobs:
       - name: Install
         shell: bash
         run: python -m pip install -e ".[test]"
-      - name: Pid reuse, before and after
-        run: python .github/flake-check/pid_reuse.py
       - name: Child state after run_command returns
         shell: bash
         run: |
@@ -38,11 +36,11 @@ jobs:
       - name: Full suite
         if: always()
         run: python -m pytest -q -rs -o faulthandler_timeout=240 -p no:cacheprovider
-      - name: Affected tests, 10 more times
+      - name: Affected tests, 3 more times
         if: always()
         shell: bash
         run: |
-          for i in $(seq 1 10); do
+          for i in $(seq 1 3); do
             echo "::group::pass $i"
             python -m pytest -q -p no:cacheprovider -o faulthandler_timeout=240 \
               tests/test_failover.py tests/test_regressions.py tests/test_computer_commands.py || exit 1

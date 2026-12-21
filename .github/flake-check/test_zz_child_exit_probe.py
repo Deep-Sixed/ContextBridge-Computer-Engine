@@ -5,6 +5,7 @@ listed (the process object is kept by an open handle), or still running (not sig
 
 import ctypes
 import os
+import time
 from collections import Counter
 
 import psutil
@@ -42,17 +43,36 @@ def classify(pid: int, created: float) -> str:
     return f"exited (code {code.value}) but pid still listed"
 
 
+def report(line: str) -> None:
+    print(f"\n::warning title=probe::{line}", flush=True)
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as out:
+            out.write(line + "\n\n")
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows probe")
 def test_probe_child_state_after_run_command(policy, workspace):
     seen = Counter()
-    for attempt in range(150):
-        pid_file = workspace / "work" / f"probe{attempt}.pid"
-        run_command(policy, python_cmd(_spawner(pid_file, then="")), timeout_seconds=30)
-        pid, created = _wait_for_pid(pid_file)
-        seen[classify(pid, created)] += 1
-        try:
-            psutil.Process(pid).kill()
-        except psutil.Error:
-            pass
-    print("\nPROBE child state after run_command returned:", dict(seen))
+    examples = []
+    try:
+        for attempt in range(150):
+            pid_file = workspace / "work" / f"probe{attempt}.pid"
+            run_command(policy, python_cmd(_spawner(pid_file, then="")), timeout_seconds=30)
+            pid, created = _wait_for_pid(pid_file)
+            state = classify(pid, created)
+            seen[state] += 1
+            if not state.startswith("gone") and len(examples) < 5:
+                time.sleep(0.5)
+                examples.append(f"attempt {attempt}: {state}; 0.5 s later: {classify(pid, created)}")
+            try:
+                psutil.Process(pid).kill()
+            except psutil.Error:
+                pass
+    except Exception as exc:
+        report(f"PROBE error after {sum(seen.values())} attempts: {exc!r}")
+        raise
+    report(f"PROBE child state after run_command returned: {dict(seen)}")
+    for example in examples:
+        report(f"PROBE {example}")
     assert not any(state.startswith("STILL RUNNING") for state in seen), dict(seen)
