@@ -1,0 +1,245 @@
+{
+  "allowlisted": {
+    "ArrowDown": {
+      "active": "t",
+      "events": [
+        "ArrowDown"
+      ]
+    },
+    "ArrowLeft": {
+      "active": "t",
+      "events": [
+        "ArrowLeft"
+      ]
+    },
+    "ArrowRight": {
+      "active": "t",
+      "events": [
+        "ArrowRight"
+      ]
+    },
+    "ArrowUp": {
+      "active": "t",
+      "events": [
+        "ArrowUp"
+      ]
+    },
+    "Backspace": {
+      "active": "t",
+      "events": [
+        "Backspace"
+      ]
+    },
+    "Delete": {
+      "active": "t",
+      "events": [
+        "Delete"
+      ]
+    },
+    "End": {
+      "active": "t",
+      "events": [
+        "End"
+      ]
+    },
+    "Enter": {
+      "active": "t",
+      "events": [
+        "Enter"
+      ]
+    },
+    "Escape": {
+      "active": "t",
+      "events": [
+        "Escape"
+      ]
+    },
+    "Home": {
+      "active": "t",
+      "events": [
+        "Home"
+      ]
+    },
+    "PageDown": {
+      "active": "t",
+      "events": [
+        "PageDown"
+      ]
+    },
+    "PageUp": {
+      "active": "t",
+      "events": [
+        "PageUp"
+      ]
+    },
+    "Shift+Tab": {
+      "active": "",
+      "events": [
+        "Shift",
+        "Tab"
+      ]
+    },
+    "Space": {
+      "active": "t",
+      "events": [
+        " "
+      ]
+    },
+    "Tab": {
+      "active": "i",
+      "events": [
+        "Tab"
+      ]
+    }
+  },
+  "excluded_combinations": {
+    "Alt+ArrowLeft": {
+      "events": [
+        "Alt",
+        "ArrowLeft"
+      ],
+      "input_value": "synthetic",
+      "new_pages": 0,
+      "page_reloaded_or_navigated": false,
+      "url": "/probe"
+    },
+    "Control+Shift+i": {
+      "events": [
+        "Control",
+        "Shift",
+        "i"
+      ],
+      "input_value": "synthetic",
+      "new_pages": 0,
+      "page_reloaded_or_navigated": false,
+      "url": "/probe"
+    },
+    "Control+a": {
+      "events": [
+        "Control",
+        "a"
+      ],
+      "input_value": "synthetic",
+      "new_pages": 0,
+      "page_reloaded_or_navigated": false,
+      "url": "/probe"
+    },
+    "Control+c": {
+      "events": [
+        "Control",
+        "c"
+      ],
+      "input_value": "synthetic",
+      "new_pages": 0,
+      "page_reloaded_or_navigated": false,
+      "url": "/probe"
+    },
+    "Control+l": {
+      "events": [
+        "Control",
+        "l"
+      ],
+      "input_value": "synthetic",
+      "new_pages": 0,
+      "page_reloaded_or_navigated": false,
+      "url": "/probe"
+    },
+    "Control+p": {
+      "events": [
+        "Control",
+        "p"
+      ],
+      "input_value": "synthetic",
+      "new_pages": 0,
+      "page_reloaded_or_navigated": false,
+      "url": "/probe"
+    },
+    "Control+r": {
+      "events": [
+        "Control",
+        "r"
+      ],
+      "input_value": "synthetic",
+      "new_pages": 0,
+      "page_reloaded_or_navigated": false,
+      "url": "/probe"
+    },
+    "Control+s": {
+      "events": [
+        "Control",
+        "s"
+      ],
+      "input_value": "synthetic",
+      "new_pages": 0,
+      "page_reloaded_or_navigated": false,
+      "url": "/probe"
+    },
+    "Control+t": {
+      "events": [
+        "Control",
+        "t"
+      ],
+      "input_value": "synthetic",
+      "new_pages": 0,
+      "page_reloaded_or_navigated": false,
+      "url": "/probe"
+    },
+    "Control+v": {
+      "events": [
+        "Control",
+        "v"
+      ],
+      "input_value": "synthetic",
+      "new_pages": 0,
+      "page_reloaded_or_navigated": false,
+      "url": "/probe"
+    },
+    "Control+w": {
+      "events": [
+        "Control",
+        "w"
+      ],
+      "input_value": "synthetic",
+      "new_pages": 0,
+      "page_reloaded_or_navigated": false,
+      "url": "/probe"
+    },
+    "F11": {
+      "events": [
+        "F11"
+      ],
+      "input_value": "synthetic",
+      "new_pages": 0,
+      "page_reloaded_or_navigated": false,
+      "url": "/probe"
+    },
+    "F12": {
+      "events": [
+        "F12"
+      ],
+      "input_value": "synthetic",
+      "new_pages": 0,
+      "page_reloaded_or_navigated": false,
+      "url": "/probe"
+    },
+    "F5": {
+      "events": [
+        "F5"
+      ],
+      "input_value": "synthetic",
+      "new_pages": 0,
+      "page_reloaded_or_navigated": false,
+      "url": "/probe"
+    },
+    "Meta+v": {
+      "events": [
+        "Meta",
+        "v"
+      ],
+      "input_value": "synthetic",
+      "new_pages": 0,
+      "page_reloaded_or_navigated": false,
+      "url": "/probe"
+    }
+  }
+}

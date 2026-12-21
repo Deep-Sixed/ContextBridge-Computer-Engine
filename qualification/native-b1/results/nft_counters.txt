@@ -1,0 +1,6 @@
+table inet nb1 {
+	chain out {
+		type filter hook output priority filter; policy accept;
+		meta skuid 30033 oifname != "lo" counter packets 8 bytes 504 reject
+	}
+}

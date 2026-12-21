@@ -1,0 +1,19 @@
+{
+  "env_proxy_nonloopback_error": "Page.goto: net::ERR_EMPTY_RESPONSE at http://nb1-env-proxy.invalid/",
+  "env_proxy_saw_loopback": false,
+  "env_proxy_saw_nonloopback": true,
+  "proxy_log_sample": [
+    "GET http://127.0.0.1:33891/ HTTP/1.1",
+    "GET http://127.0.0.1:33891/sw HTTP/1.1",
+    "GET http://127.0.0.1:33891/sw HTTP/1.1",
+    "GET http://127.0.0.1:33891/ws HTTP/1.1",
+    "CONNECT 127.0.0.1:33891 HTTP/1.1"
+  ],
+  "proxy_saw_loopback_with_launch_proxy": true,
+  "route_saw_navigation": true,
+  "service_worker_controller_after_reload_when_blocked": false,
+  "service_worker_title_when_blocked": "sw-registered",
+  "service_workers_in_context": 0,
+  "sw_js_fetched_when_blocked": false,
+  "websocket_title": "ws-error"
+}

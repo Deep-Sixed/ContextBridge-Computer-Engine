@@ -1,0 +1,6 @@
+{
+  "launch_proxy_error": "Page.goto: net::ERR_EMPTY_RESPONSE at https://127.0.0.1:35417/",
+  "launch_proxy_udp_datagrams": 0,
+  "no_proxy_error": "Page.goto: net::ERR_QUIC_PROTOCOL_ERROR at https://127.0.0.1:35417/",
+  "no_proxy_udp_datagrams": 6
+}

@@ -1,0 +1,47 @@
+{
+  "chromium_new_headless": {
+    "credential_store": "resolved:stored",
+    "files": {
+      "Cookies": {
+        "plaintext_value_in_file": false,
+        "rows": [
+          {
+            "encrypted_len": 67,
+            "name": "nb1cookie",
+            "plain_len": 0,
+            "v10_or_v11_prefix": true
+          }
+        ]
+      },
+      "Login Data": {
+        "plaintext_password_in_file": false,
+        "row_count": 0,
+        "rows_with_v10_or_v11_prefix": 0
+      }
+    }
+  },
+  "headless_shell": {
+    "credential_store": "rejected:NotSupportedError:Error connecting to Credential Management service.",
+    "files": {
+      "Cookies": {
+        "plaintext_value_in_file": false,
+        "rows": [
+          {
+            "encrypted_len": 67,
+            "name": "nb1cookie",
+            "plain_len": 0,
+            "v10_or_v11_prefix": true
+          }
+        ]
+      },
+      "Login Data": "absent"
+    }
+  },
+  "snapshot_ai_mode_contains_password_value": true,
+  "snapshot_bytes_by_depth": {
+    "1": 187,
+    "2": 507,
+    "4": 1607,
+    "full": 13407
+  }
+}

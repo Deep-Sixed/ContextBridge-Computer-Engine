@@ -1,0 +1,63 @@
+{
+  "1": {
+    "processes_per_instance": [
+      8
+    ],
+    "pss_mib_browser_only": [
+      187
+    ],
+    "pss_mib_per_instance": [
+      357
+    ],
+    "rss_mib_per_instance": [
+      659
+    ],
+    "start_seconds_all": 0.56
+  },
+  "2": {
+    "processes_per_instance": [
+      8,
+      8
+    ],
+    "pss_mib_browser_only": [
+      120,
+      123
+    ],
+    "pss_mib_per_instance": [
+      263,
+      269
+    ],
+    "rss_mib_per_instance": [
+      644,
+      660
+    ],
+    "start_seconds_all": 0.61
+  },
+  "4": {
+    "processes_per_instance": [
+      8,
+      8,
+      8,
+      8
+    ],
+    "pss_mib_browser_only": [
+      87,
+      86,
+      88,
+      87
+    ],
+    "pss_mib_per_instance": [
+      213,
+      214,
+      215,
+      214
+    ],
+    "rss_mib_per_instance": [
+      664,
+      651,
+      667,
+      665
+    ],
+    "start_seconds_all": 0.73
+  }
+}

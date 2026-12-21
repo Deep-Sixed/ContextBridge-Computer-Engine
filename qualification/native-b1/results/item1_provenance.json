@@ -1,0 +1,29 @@
+{
+  "binary_launched_by_default": [
+    "/opt/nb1/browsers/chromium_headless_shell-1260/chrome-headless-shell-linux64/chrome-headless-shell",
+    "/opt/nb1/browsers/chromium_headless_shell-1260/chrome-headless-shell-linux64/chrome-headless-shell --type=gpu-process --gpu-recent-crash-count=0 --no-sandbox --disable-dev-shm-usage --disable-breakpad --headless --ozone-platform=headless --use-angle=swiftshader-webgl --enable-unsafe-swiftshader --gpu-preferences=YAAAAAAAAAAgAACBAAAAAAAAAAAAAGAASAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "/opt/nb1/browsers/chromium_headless_shell-1260/chrome-headless-shell-linux64/chrome-headless-shell --type=zygote --no-sandbox --headless",
+    "/opt/nb1/browsers/chromium_headless_shell-1260/chrome-headless-shell-linux64/chrome-headless-shell --type=zygote --no-zygote-sandbox --no-sandbox --headless"
+  ],
+  "browser_version": "161.0.8219.4",
+  "browsers_dir": [
+    ".links",
+    "chromium-1260",
+    "chromium_headless_shell-1260",
+    "ffmpeg-1013"
+  ],
+  "driver_package_version": "1.66.1",
+  "executable_path_property": "/opt/nb1/browsers/chromium-1260/chrome-linux64/chrome",
+  "packages": {
+    "greenlet": "3.5.6",
+    "playwright": "1.66.1",
+    "pyee": "16.1.1"
+  },
+  "sha256": {
+    "chromium-1260/chrome-linux64/chrome": "845dfc68a3c00704d449ff4073a2ac633603fc02348d841f6130b56bc4e442ee",
+    "chromium_headless_shell-1260/chrome-headless-shell-linux64/chrome-headless-shell": "f97d08df3502f909fdcaec1d608ae12b3e0e9b461aa9414e6335a43aa1c764ad",
+    "driver/node": "6ed25b3b5f44fc7cc4802bd4e71535b0a55a0b693f4d60c7f134b0ee06042a33",
+    "driver/package/package.json": "c3cc0e3f4ceb2608406d2a0905599093eded1edf75c8b7072a06e836533392d8",
+    "ffmpeg-1013/ffmpeg-linux": "e829f7f8c497178109f4a388247b778a86637bf075d7bba5834c797a9d61a269"
+  }
+}

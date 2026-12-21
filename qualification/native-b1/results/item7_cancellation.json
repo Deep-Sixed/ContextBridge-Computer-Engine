@@ -1,0 +1,6 @@
+{
+  "busy_page_call": "TimeoutError",
+  "close_seconds": 3.01,
+  "renderers_alive_after_page_close": 0,
+  "renderers_before_close": 1
+}

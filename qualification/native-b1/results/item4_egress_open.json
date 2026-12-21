@@ -1,0 +1,6 @@
+{
+  "direct_http_without_proxy": "error:Page.goto: net::ERR_CONNECTION_REFUSED at http://192.0.2.1/",
+  "loopback_proxy_saw_request": true,
+  "udp_443_send": "sent",
+  "via_loopback_proxy_error": "Page.goto: net::ERR_EMPTY_RESPONSE at http://nb1-egress.invalid/"
+}

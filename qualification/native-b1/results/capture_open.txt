@@ -1,0 +1,5 @@
+00:07:01.183804 IP 192.0.2.2.41672 > 192.0.2.1.80: Flags [S], seq 1178076555, win 65280, options [mss 1360,sackOK,TS val 3933717574 ecr 0,nop,wscale 10], length 0
+00:07:01.183978 IP 192.0.2.1.80 > 192.0.2.2.41672: Flags [R.], seq 0, ack 1178076556, win 0, length 0
+00:07:01.335455 IP 192.0.2.2.50205 > 192.0.2.1.443: UDP, length 32
+00:07:01.335652 IP 192.0.2.1 > 192.0.2.2: ICMP 192.0.2.1 udp port 443 unreachable, length 68
+

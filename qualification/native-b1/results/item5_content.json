@@ -1,0 +1,42 @@
+{
+  "aria_snapshot_contains_card_value": true,
+  "aria_snapshot_contains_password_value": true,
+  "aria_snapshot_marks_password": false,
+  "download_event": "fired",
+  "download_path_error": "Download.path: Pass 'accept_downloads=True' when you are creating your browser context.",
+  "engine_goto_by_scheme": {
+    "about": "navigated:about:blank body=''",
+    "chrome": "error:Page.goto: net::ERR_INVALID_URL at chrome://version",
+    "data": "navigated:data:text/html,<title>d</title> body=''",
+    "file": "navigated:file:///etc/hostname body='vm\\n'",
+    "javascript": "error:Page.goto: net::ERR_ABORTED at javascript:document.title='js'",
+    "view-source": "navigated:http://127.0.0.1:42487/ body='Line wrap\\n\\t<title>NB1 home</title><a id='"
+  },
+  "field_metadata": [
+    {
+      "autocomplete": "username",
+      "id": "u",
+      "type": "text"
+    },
+    {
+      "autocomplete": "current-password",
+      "id": "p",
+      "type": "password"
+    },
+    {
+      "autocomplete": "cc-number",
+      "id": "c",
+      "type": "text"
+    },
+    {
+      "autocomplete": "",
+      "id": "f",
+      "type": "file"
+    }
+  ],
+  "file_bin_requested": true,
+  "namespace_files_before_after_download": [
+    0,
+    0
+  ]
+}
