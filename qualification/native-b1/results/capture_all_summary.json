@@ -1,18 +1,19 @@
 {
   "confined": {
     "by_destination": {
-      "160.79.104.10:443/tcp": 16
+      "session-proxy-upstream:443/tcp": 16
     },
     "packets": 16
   },
   "note": "all outbound packets on eth0 during each phase, any process; destinations only",
   "open": {
     "by_destination": {
-      "160.79.104.10:443/tcp": 11,
       "192.0.2.1:443/udp": 1,
       "192.0.2.1:80/tcp": 1,
-      "203.0.113.53:53/udp": 2
+      "203.0.113.53:53/udp": 2,
+      "session-proxy-upstream:443/tcp": 11
     },
     "packets": 15
-  }
+  },
+  "redacted": "addresses outside the documentation ranges replaced by a label after the run (report revision 1.1.2)"
 }

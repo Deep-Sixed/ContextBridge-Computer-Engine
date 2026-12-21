@@ -29,7 +29,10 @@ for phase in ("open", "confined"):
     for line in open(f"{sys.argv[1]}/all_{phase}.txt"):
         m = re.search(r" > (\d+\.\d+\.\d+\.\d+)\.(\d+): (\w+)", line)
         if m:
-            c[f"{m.group(1)}:{m.group(2)}/{m.group(3).lower()}"] += 1
+            ip = m.group(1)
+            if not ip.startswith(("192.0.2.", "198.51.100.", "203.0.113.", "127.")):
+                ip = "other-host"  # no infrastructure addresses in results
+            c[f"{ip}:{m.group(2)}/{m.group(3).lower()}"] += 1
     out[phase] = {"packets": sum(c.values()), "by_destination": dict(sorted(c.items()))}
 json.dump(out, open("results/capture_all_summary.json", "w"), indent=2, sort_keys=True)
 PY
