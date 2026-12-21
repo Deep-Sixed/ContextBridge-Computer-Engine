@@ -45,12 +45,29 @@ Child = tuple[int, float]
 
 
 def _alive(child: Child) -> bool:
+    """Whether the child has not finished exiting. On Windows a pid stays listed after its process
+    has exited while anything holds a handle to it, which psutil reports as a running process; an
+    exited process's handle is signalled, so ask that."""
     pid, created = child
     try:
         proc = psutil.Process(pid)
-        return proc.create_time() == created and proc.status() != psutil.STATUS_ZOMBIE
+        if proc.create_time() != created:
+            return False  # the pid now belongs to another process
+        if not IS_WINDOWS:
+            return proc.status() != psutil.STATUS_ZOMBIE
     except psutil.NoSuchProcess:
         return False
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    handle = kernel32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+    if not handle:
+        return False  # gone since
+    try:
+        return kernel32.WaitForSingleObject(ctypes.c_void_p(handle), 0) != 0  # not WAIT_OBJECT_0: still exiting
+    finally:
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
 
 
 def _kill(child: Child) -> None:

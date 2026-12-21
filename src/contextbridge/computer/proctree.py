@@ -92,10 +92,21 @@ if IS_WINDOWS:  # pragma: no cover - exercised on Windows CI
     _kernel32.TerminateJobObject.restype = wintypes.BOOL
     _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     _kernel32.CloseHandle.restype = wintypes.BOOL
+    _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _kernel32.OpenProcess.restype = wintypes.HANDLE
+    _kernel32.IsProcessInJob.argtypes = [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
+    _kernel32.IsProcessInJob.restype = wintypes.BOOL
+    _kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    _kernel32.WaitForSingleObject.restype = wintypes.DWORD
     _ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
     _ntdll.NtResumeProcess.restype = ctypes.c_long
 
     _JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION = 1
+    _JOB_OBJECT_BASIC_PROCESS_ID_LIST = 3
+    _SYNCHRONIZE = 0x00100000
+    _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    _WAIT_OBJECT_0 = 0
+    _MAX_LISTED_PIDS = 4096
     _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
     _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
     _JOB_OBJECT_LIMIT_JOB_TIME = 0x00000004
@@ -133,6 +144,51 @@ if IS_WINDOWS:  # pragma: no cover - exercised on Windows CI
         ):
             return None
         return int(info.ActiveProcesses)
+
+    class _ProcessIdList(ctypes.Structure):
+        _fields_ = [
+            ("NumberOfAssignedProcesses", wintypes.DWORD),
+            ("NumberOfProcessIdsInList", wintypes.DWORD),
+            ("ProcessIdList", ctypes.c_size_t * _MAX_LISTED_PIDS),
+        ]
+
+    def _job_pids(job: int) -> list[int] | None:
+        """The pids the job still lists, or None if it cannot be queried."""
+        listed = _ProcessIdList()
+        if not _kernel32.QueryInformationJobObject(
+            job, _JOB_OBJECT_BASIC_PROCESS_ID_LIST, ctypes.byref(listed), ctypes.sizeof(listed), None
+        ):
+            return None
+        return [int(pid) for pid in listed.ProcessIdList[: listed.NumberOfProcessIdsInList]]
+
+    def _open_job_processes(job: int) -> list[int]:
+        """Handles (SYNCHRONIZE) to the processes the job lists, each confirmed to be in the job, so
+        a pid since given to an unrelated process is never included. The caller closes them."""
+        handles = []
+        for pid in _job_pids(job) or []:
+            handle = _kernel32.OpenProcess(_SYNCHRONIZE | _PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not handle:  # already gone
+                continue
+            member = wintypes.BOOL()
+            if _kernel32.IsProcessInJob(handle, job, ctypes.byref(member)) and member.value:
+                handles.append(handle)
+            else:
+                _kernel32.CloseHandle(handle)
+        return handles
+
+    def _wait_and_close(handles: list[int], deadline: float) -> bool:
+        """Wait for each process to finish exiting (its handle signalled), until the deadline, and
+        close the handles. True if any was still exiting when first looked at."""
+        pending = False
+        for handle in handles:
+            try:
+                if _kernel32.WaitForSingleObject(handle, 0) != _WAIT_OBJECT_0:
+                    pending = True
+                    remaining = max(0, int((deadline - time.monotonic()) * 1000))
+                    _kernel32.WaitForSingleObject(handle, remaining)
+            finally:
+                _kernel32.CloseHandle(handle)
+        return pending
 
 
 class Limits:
@@ -260,15 +316,26 @@ class ProcessTree:
 
         Closing a kill-on-close job, like TerminateJobObject, only starts the termination: a
         process can still be running for a moment after the call returns. Callers release a
-        tree to promise that nothing the command started is left, so wait for that to be true.
+        tree to promise that nothing the command started is left, so wait for that to be true:
+        until each of its processes has finished exiting (its handle is signalled) and the job
+        counts none active. The count alone was not enough: on Windows CI runners, a command's
+        child had its exit code but was still being torn down when run_command returned, in
+        about half of 150 tries.
         """
         job = self._job
         if job is not None:  # pragma: no cover - Windows
+            # Hold a handle to each process before terminating: one that is still being torn
+            # down may no longer be listed or counted by the job, but its handle is only
+            # signalled once it has finished exiting.
+            handles = _open_job_processes(job)
             _kernel32.TerminateJobObject(job, 1)
             deadline = time.monotonic() + _JOB_EXIT_SECONDS
+            _wait_and_close(handles, deadline)
             while time.monotonic() < deadline:
                 active = _active_processes(job)
-                if not active:  # 0, or None if the job cannot be queried
+                # Started after the handles were taken: wait for any the job still lists.
+                still_exiting = _wait_and_close(_open_job_processes(job), deadline)
+                if not active and not still_exiting:  # active is 0, or None if the job cannot be queried
                     break
                 time.sleep(0.01)
         self._close_job()
