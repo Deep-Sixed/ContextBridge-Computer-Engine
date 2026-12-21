@@ -41,6 +41,15 @@ PAGES = {
     "/download": "<a id=d href='/file.bin' download>dl</a>",
     "/busy": "<title>busy</title><script>setTimeout(()=>{while(true){}},10)</script>",
     "/probe": "<title>probe</title>",
+    # third-party storage partitioning probe: a localhost frame inside a 127.0.0.1 page writes storage,
+    # then a top-level localhost page reads it (visible only if partitioning is off)
+    "/tp-top": (
+        "<title>tp-top</title><script>const f=document.createElement('iframe');"
+        "f.src=location.protocol+'//localhost:'+location.port+'/tp-frame';"
+        "f.onload=()=>document.title='tp-loaded';document.documentElement.appendChild(f);</script>"
+    ),
+    "/tp-frame": "<script>localStorage.setItem('nb1tp','set-in-frame')</script>",
+    "/tp-read": "<script>document.title='tp:'+localStorage.getItem('nb1tp')</script>",
 }
 
 
@@ -242,4 +251,5 @@ def pss_kib(pid: int) -> int:
 
 def save(name: str, data: dict) -> None:
     RESULTS.mkdir(exist_ok=True)
+    data = dict(data, harness_commit=os.environ.get("NB1_COMMIT", "unrecorded"))
     (RESULTS / f"{name}.json").write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")

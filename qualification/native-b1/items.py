@@ -637,6 +637,150 @@ def item_switches():
     L.save("item12_switches", out)
 
 
+# 5 (part): does a refused download write anywhere? Driver with the default environment, then with the
+# namespace environment; every writable root and the namespace are scanned for new paths and for the body.
+def _scan(roots):
+    found = {}
+    for root in roots:
+        for dirpath, dirnames, filenames in os.walk(root):
+            for n in dirnames + filenames:
+                pth = os.path.join(dirpath, n)
+                try:
+                    found[pth] = os.path.getsize(pth) if os.path.isfile(pth) else -1
+                except OSError:
+                    pass
+    return found
+
+
+def _download_case(driver_in_namespace):
+    site, log, srv = L.start_site()
+    ns = L.Namespace()
+    roots = ["/tmp", "/var/tmp", "/dev/shm", os.path.expanduser("~")]
+    saved_env = dict(os.environ)
+    if driver_in_namespace:
+        os.environ.update(ns.env())
+    before = _scan(roots)
+    r = {}
+    try:
+        with sync_playwright() as p:
+            b = p.chromium.launch(env=ns.env())
+            ctx = b.new_context(accept_downloads=False)
+            pg = ctx.new_page()
+            pg.goto(site + "/download")
+            with pg.expect_download(timeout=3000):
+                pg.click("#d")
+            time.sleep(1)
+            during = _scan(roots + [str(ns.root)])
+            r["new_paths_during_outside_namespace"] = sorted(x for x in set(during) - set(before)
+                                                             if not x.startswith(str(ns.root)))[:40]
+            body_files = []
+            for pth, size in during.items():
+                if size == 1024:
+                    try:
+                        with open(pth, "rb") as f:
+                            if f.read() == b"x" * 1024:
+                                body_files.append(pth)
+                    except OSError:
+                        pass
+            r["files_with_download_body_during"] = body_files
+            r["request_sent"] = "/file.bin" in log
+            b.close()
+        after = _scan(roots)
+        r["new_paths_after_close_outside_namespace"] = sorted(x for x in set(after) - set(before)
+                                                              if not x.startswith(str(ns.root)))[:40]
+    finally:
+        os.environ.clear()
+        os.environ.update(saved_env)
+        srv.shutdown()
+        ns.remove()
+    return r
+
+
+def item_download():
+    L.save("item5_download", {"driver_default_env": _download_case(False),
+                              "driver_in_namespace": _download_case(True),
+                              "scanned_roots": ["/tmp", "/var/tmp", "/dev/shm", "HOME", "namespace"]})
+
+
+# 12 (part): a second --disable-features switch: does Playwright's own list still apply?
+def _default_disable_features(p, ns):
+    b = _launch(p, ns)
+    b.new_page().goto("about:blank")
+    val = None
+    for x in L.children(os.getpid()):
+        c = L.cmdline(x)
+        if c and c[0].endswith("chrome-headless-shell"):
+            vals = [a.split("=", 1)[1] for a in c if a.startswith("--disable-features=")]
+            val = vals[-1] if vals else None
+            break
+    b.close()
+    return val
+
+
+def item_features():
+    out = {}
+    site, log, srv = L.start_site()
+    port = site.rsplit(":", 1)[1]
+    ns = L.Namespace()
+    with sync_playwright() as p:
+        default = _default_disable_features(p, ns)
+        out["playwright_default_disables_ThirdPartyStoragePartitioning"] = "ThirdPartyStoragePartitioning" in (default or "")
+        for label, args in (("default", []), ("extra_switch_FedCm", ["--disable-features=FedCm"]),
+                            ("merged_list_plus_FedCm", ["--disable-features=" + default + ",FedCm"])):
+            b = _launch(p, ns, args=args)
+            ctx = b.new_context()
+            pg = ctx.new_page()
+            pg.goto(f"http://127.0.0.1:{port}/tp-top")
+            pg.wait_for_function("document.title==='tp-loaded'", timeout=5000)
+            pg.goto(f"http://localhost:{port}/tp-read")
+            out[label] = {"top_level_localhost_sees_frame_storage": pg.title() == "tp:set-in-frame",
+                          "fedcm_api_present": pg.evaluate("'IdentityCredential' in window")}
+            b.close()
+    ns.remove()
+    L.save("item12_features", out)
+
+
+# 12 (part): CDP deny scoped to one new browser context, and isolation from a second context
+def item_deny_context():
+    out = {}
+    site, log, srv = L.start_site()
+    ns = L.Namespace()
+    with sync_playwright() as p:
+        for engine, kw in (("headless_shell", {}), ("chromium_new_headless", {"channel": "chromium"})):
+            b = _launch(p, ns, **kw)
+            cdp = b.new_browser_cdp_session()
+            ids0 = set(cdp.send("Target.getBrowserContexts")["browserContextIds"])
+            ctx = b.new_context()
+            ids1 = set(cdp.send("Target.getBrowserContexts")["browserContextIds"])
+            new_ids = sorted(ids1 - ids0)
+            other = b.new_context()
+            setp = {}
+            for n in PERMISSION_NAMES:
+                desc = {"name": n, "sysex": True} if n == "midi" else {"name": n}
+                try:
+                    cdp.send("Browser.setPermission", {"permission": desc, "setting": "denied",
+                                                       "browserContextId": new_ids[0]})
+                    setp[n] = "set"
+                except PWError as e:
+                    setp[n] = "error:" + str(e).splitlines()[0][-60:]
+            q = """async (names) => { const o = {};
+                for (const n of names) { try { o[n] = (await navigator.permissions.query({name: n})).state; }
+                catch (e) { o[n] = 'unsupported:' + e.name; } } return o; }"""
+            pg = ctx.new_page()
+            pg.on("dialog", lambda d: d.dismiss())
+            pg.goto(site + "/probe")
+            po = other.new_page()
+            po.goto(site + "/probe")
+            r = {"context_ids_found": len(new_ids), "set_permission": setp,
+                 "denied_context_query": pg.evaluate(q, PERMISSION_NAMES),
+                 "other_context_query": po.evaluate(q, PERMISSION_NAMES),
+                 "denied_context_probe_with_activation": _probe_all(pg, site, True)}
+            out[engine] = r
+            b.close()
+    ns.remove()
+    L.save("item12_deny_context", out)
+
+
 KEYS = ["Enter", "Tab", "Shift+Tab", "Escape", "Backspace", "Delete", "Space", "ArrowUp", "ArrowDown",
         "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"]
 EXCLUDED = ["F5", "Control+r", "Control+l", "Control+t", "Control+w", "Alt+ArrowLeft", "Control+a", "Control+c",
@@ -722,4 +866,5 @@ if __name__ == "__main__":
     {"process_files": item_process_files, "network": item_network, "content": item_content,
      "transparency": item_transparency, "cancellation": item_cancellation,
      "resources": item_resources, "egress": item_egress, "quic": item_quic, "prompts": item_prompts,
-     "keys": item_keys, "switches": item_switches, "storage": item_storage, "deny": item_deny, "provenance": item_provenance, "g1": item_g1}[sys.argv[1]]()
+     "keys": item_keys, "download": item_download, "features": item_features,
+     "deny_context": item_deny_context, "switches": item_switches, "storage": item_storage, "deny": item_deny, "provenance": item_provenance, "g1": item_g1}[sys.argv[1]]()
