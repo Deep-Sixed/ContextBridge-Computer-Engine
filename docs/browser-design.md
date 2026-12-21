@@ -2,6 +2,8 @@
 
 Status: **B0 design accepted by the owner: revision 3.1.3** (content of commit `6f8f390`, accepted 2026-12-20; it amends revision 3.0.2, accepted 2026-12-20 at `01caee2`). The commits recording acceptance change status wording only. Documentation only. Acceptance authorizes no implementation and no further phase (below).
 
+**Revision 3.2 (DRAFT, not accepted).** It incorporates the native B1 design changes C1–C10, which the owner approved on 2026-12-21 for a separately reviewed amendment (native B1 report revision 1.1.2, PR #161, `35a036f`). Until the owner accepts revision 3.2, the accepted baseline is revision 3.1.3 and every statement marked "(revision 3.2)" below is a proposal. Native B1 is conditionally accepted as a qualification record; its gate is **not** closed.
+
 **Revision 3.1.3 (amendment, revisions 3.1 to 3.1.3), accepted by the owner on 2026-12-20.** It adds the [tool inventory](#tool-inventory): canonical tool names, the scope each requires and the phase that first offers it, and reserves those names. It also sets rules for what action tools return, for keys, and for prompts the browser raises itself.
 
 Revision history:
@@ -22,6 +24,8 @@ Revision history:
 
 **Revision 3.1.3** applies the owner-authorized review of revision 3.1.2 (commit `8c1360f`): every permission request is denied, not only the named examples, and B2 test 26 covers every permission the pinned build supports; B3 test 14 and B4 test 14 check that the post-navigation host is withheld, including after a redirect; revision labels updated.
 
+**Revision 3.2** (draft) incorporates native B1 changes C1–C10: Chromium's sandbox requested explicitly and checked (C1); the driver process started in the namespace environment (C2); `file:` named in the navigation tests (C3); decision R3.2-1 on prompt kinds that cannot be denied (C4); dialogs always answered and prompt waits bounded (C5); permissions denied per context, page-opened windows blocked and feature switches merged (C6); no transparency switch (C7); the pin covers the launched browser's whole directory (C8); a refused download still sends its request (C9); resource figures in PSS (C10). It adds the label [Evidence: NB1] and B2 tests 28 to 31. Statements native B1 resolved but C1–C10 do not touch keep their labels until the native B1 gate closes.
+
 Revision 3.0 consolidates revision 2.1 with the B0 revision 3 amendment (`docs/browser-b0-revision-3-native.md`, drafts r3.1 to r3.3), following that amendment's section-by-section migration map. No instruction to build the browser on federated Playwright MCP remains in force. Revision 2.1 stays readable on PR #151, and the federation-path B1 report on PR #152.
 
 Acceptance of this design authorizes nothing further: no implementation, no native B1 qualification, no Playwright on any device, no change to configuration or grants. Each phase below needs its own explicit authorization and a recorded qualification result.
@@ -31,6 +35,7 @@ Every statement is marked with exactly one of these labels. Any qualifier (which
 - **[Verified]**: what the repository does today, with its file and symbol (as of `f35cf35`; the symbols cited were rechecked on PR #155's branch at `c65b6a2`).
 - **[Reported]**: observed by the owner on deployed devices and recorded here, not reproduced by this document.
 - **[Evidence: B1-F]**: measured by the federation-path B1 report (PR #152, `bcaf3f6`) for unmodified Playwright MCP 0.0.88. It is a hypothesis for native B1, not a native result.
+- **[Evidence: NB1]** (revision 3.2): measured by the native B1 report (PR #161, revision 1.1.2 at `35a036f`) for Playwright for Python 1.66.1 and Chromium build 1260, on Linux, headless. It is a qualification record; the native B1 gate is not closed.
 - **[Proposed]**: new design in this document.
 - **[Decided]**: a proposal the owner settled (see [Decision record](#decision-record)).
 - **[Open]**: still to be decided (see [Remaining open questions](#remaining-open-questions-limitations-and-blockers)).
@@ -271,21 +276,22 @@ browser:
 ```
 
 - **Eligibility** is separate from execution grants and from OmniLink routing. A device not eligible refuses to create an instance. **The OmniLink VPS is ineligible by default** [Decided] (revision 3); making it eligible needs the owner's decision and its own qualification. Ineligibility means ContextBridge runs no managed browser there; it does not stop anyone with unrestricted execution on that machine from running a browser by hand.
-- **The browser build is fixed by ContextBridge's release, not by policy** [Proposed]. Each ContextBridge release pins the exact Playwright for Python version, its bundled driver and the Chromium build, with their hashes, as qualified in native B1. Before starting an instance the engine checks the installed driver and browser against those pins. On any mismatch, missing file or unverifiable hash, managed browsers are unavailable on that device, with a clear reason; the agent and other capabilities keep running. A different build needs requalification and a new release.
+- **The browser build is fixed by ContextBridge's release, not by policy** [Proposed]. Each ContextBridge release pins the exact Playwright for Python version, its bundled driver and the Chromium build, with their hashes, as qualified in native B1. (Revision 3.2, C8) The pin covers the browser actually launched and the launch mode: for headless instances the headless shell, which `chromium.launch()` starts by default although `executable_path` names the full Chromium binary [Evidence: NB1]. It is a hash of the browser's whole directory or of its downloaded archive, not of one binary, because the browser loads shared libraries and resource packs from that directory. `executable_path` is never the pin source. Before starting an instance the engine checks the installed driver and browser against those pins. On any mismatch, missing file or unverifiable hash, managed browsers are unavailable on that device, with a clear reason; the agent and other capabilities keep running. A different build needs requalification and a new release.
 - **ContextBridge builds the launch configuration** from the supported settings above. Operator-supplied browser arguments are not accepted [Decided] (revision 3). A deny list of dangerous flags is a test, not the control.
+- **Feature switches are merged, never repeated** [Proposed] (revision 3.2, C6). Playwright already passes a `--disable-features` list. A second `--disable-features` switch replaces that list instead of adding to it: adding `--disable-features=FedCm` turned third-party storage partitioning back on [Evidence: NB1]. Every feature change is merged into Playwright's list, and before the instance serves a call the engine checks that the browser's main process carries exactly one `--disable-features` containing both Playwright's entries and ContextBridge's (Chromium passes its own copies to child processes).
 
 ### Instance ownership
 
 [Decided] (revision 3) **One Playwright driver process tree per `(principal, grant)`**: its own Node driver, browser and child processes, with owned termination. No shared driver or broker. A shared-driver option later needs its own design, authorization and requalification.
 
 - **Everything belongs to one instance.** Pages, frames, service workers, pop-ups, downloads, screenshots, snapshots, element references, pending approvals, events and request interception are bound to the instance that created them, and are never visible to or usable from another instance.
-- Each instance gets its own namespace: HOME, temporary, working, configuration, cache, profile and output directories, owner-only (0700, umask 077, or an owner-only ACL on Windows). [Evidence: B1-F] Chrome wrote under `~/.config` and `/tmp` outside its profile; the per-instance HOME and temporary directory keep those writes inside the namespace [Unverified] (for the native build; native B1).
+- Each instance gets its own namespace: HOME, temporary, working, configuration, cache, profile and output directories, owner-only (0700, umask 077, or an owner-only ACL on Windows). [Evidence: B1-F] Chrome wrote under `~/.config` and `/tmp` outside its profile; the per-instance HOME and temporary directory keep those writes inside the namespace [Unverified] (for the native build; native B1). (Revision 3.2, C2) **The driver process itself is started with the namespace environment**, not only the browser: Playwright's Node driver creates the temporary profile and artifacts directory in its own temporary directory. With only the browser given the namespace environment, a SIGKILL left 48 entries in the shared `/tmp`; with the driver started in it, nothing was written outside the namespace [Evidence: NB1]. The mechanism (for example a per-instance engine worker process) is specified in B2.
 - The driver tree runs with a **minimal environment built by ContextBridge**, not `policy.child_env()`: per platform, a fixed `PATH`, the namespace's directory variables, and on Windows the system variables Node and Chrome need (`SystemRoot`, `windir`, `PATHEXT`, `ComSpec`). No proxy variable, no inherited secret, no `DISPLAY`, `WAYLAND_DISPLAY` or `XAUTHORITY` until headed mode is qualified (B5). [Evidence: B1-F] proxy variables in the environment let loopback connections bypass the proxy. The Windows set is [Unverified]; B2's Windows CI establishes it.
 - **No attachment to unmanaged browsers.** The engine never attaches to a browser it did not launch (no CDP connection to a running browser, no `connect_over_cdp`, no extension bridge) and never uses an existing user profile. Everyday browsers run on deployed devices [Reported]; they are outside governance.
 - The control channel between driver and browser is a pipe, never a TCP debugging port [Evidence: B1-F] (`--remote-debugging-pipe`; native B1 confirms).
-- Chromium's sandbox stays on; the browser runs under a non-root account; `--no-sandbox` is never used [Evidence: B1-F].
+- Chromium's sandbox stays on; the browser runs under a non-root account; `--no-sandbox` is never used [Evidence: B1-F]. (Revision 3.2, C1) Native Playwright passes `--no-sandbox` unless `chromium_sandbox=True` is set; with it, the renderer ran as the non-root account under a seccomp filter [Evidence: NB1] (Linux). The engine launches with `chromium_sandbox=True` and refuses to start an instance whose browser command line contains `--no-sandbox`. A platform where the sandbox cannot start does not run managed browsers.
 - Separate processes under one OS account are **not** a security boundary (see [Isolation guarantees](#isolation-guarantees)).
-- **Resource cost.** Instance count grows with grants, not only with principals. [Evidence: B1-F] about 270 MiB and 12 processes per instance on synthetic pages. Native B1 measures the native driver tree.
+- **Resource cost.** Instance count grows with grants, not only with principals. [Evidence: B1-F] about 270 MiB and 12 processes per instance on synthetic pages. (Revision 3.2, C10) Resource figures are proportional set size (PSS), not RSS, which counts shared pages repeatedly. [Evidence: NB1] about 205 MiB PSS and 8 processes per instance with 4 instances on synthetic pages, counting one Python process and one driver per instance (an upper bound if one engine process runs several drivers). Input to decision 8 and the `max_instances` overflow rule.
 
 ### Lifecycle
 
@@ -295,7 +301,7 @@ browser:
 |---|---|
 | First call for `(principal, grant)` | Verify evidence; create the namespace; start the driver tree; run the [automation transparency](#automation-transparency) check; run the call. |
 | Later calls | Routed to that instance only. Calls to one instance are serialized; different instances run in parallel up to `max_concurrent`. |
-| Timeout of a call | The browser work stops (the operation is cancelled in the engine, or the instance is terminated); it does not merely return to the caller. [Evidence: B1-F] a federation timeout left browser work running. |
+| Timeout of a call | The browser work stops (the operation is cancelled in the engine, or the instance is terminated); it does not merely return to the caller. [Evidence: B1-F] a federation timeout left browser work running. (Revision 3.2, C5) [Evidence: NB1] a call on a page spinning forever timed out, and closing the page ended its renderer within 1 s. Every operation that can wait on a browser prompt is bounded by the call's timeout and then cancelled this way. |
 | Idle for `idle_seconds` | Instance stopped; namespace deleted. |
 | `max_instances` reached | [Open] overflow rule: refuse with a category, or queue with a bound and a timeout. Idle instances are stopped first; an active one is never evicted. |
 | Instance crash | Restarted on that principal's next call; other instances untouched. Open pages are lost; taint is kept (it is recorded against `(principal, grant)`). Orphaned processes and leftover files are cleaned at the next agent start. |
@@ -327,7 +333,7 @@ A call cut off by termination is audited as `outcome_unknown`. Terminating the p
 - **Element references** are bound to the instance, the document and its revision; not forgeable; invalidated by navigation, handoff and reset.
 - **The engine owns the snapshot representation**, including field type metadata read by the engine itself (input type, autocomplete hints), the accessible-name model, output caps and reference validity [Open] (specification in B2).
 - **Not in the contract:** script evaluation, arbitrary Playwright code, CDP access, file paths as arguments, caller-supplied launch flags, console and network request lists, coordinate input, tracing, video, PDF. Script is a separate, later interface (`browser:script`, B5).
-- **Navigation URLs are `http:` or `https:` only**, after canonical parsing and normalization (case, whitespace, embedded control characters), never by string prefix. Refused: `javascript:`, `data:`, `blob:`, `file:`, `chrome:` and other browser-internal schemes, `view-source:`, `devtools:`, external protocol handlers, and `about:` other than `about:blank`. A `javascript:` URL would run client-written script in the current document's origin, which is what the withheld script interface would give; a `data:` URL runs client-written script in an opaque origin. Page-initiated navigations to these schemes run the page's own code and are a B3 test.
+- **Navigation URLs are `http:` or `https:` only**, after canonical parsing and normalization (case, whitespace, embedded control characters), never by string prefix. Refused: `javascript:`, `data:`, `blob:`, `file:`, `chrome:` and other browser-internal schemes, `view-source:`, `devtools:`, external protocol handlers, and `about:` other than `about:blank`. A `javascript:` URL would run client-written script in the current document's origin, which is what the withheld script interface would give; a `data:` URL runs client-written script in an opaque origin. Page-initiated navigations to these schemes run the page's own code and are a B3 test. (Revision 3.2, C3) The check is ContextBridge's, before every navigation a tool requests: the engine itself navigates to `file:` URLs and returns the file's content, and also to `data:`, `about:` and `view-source:` [Evidence: NB1].
 - The maintenance of this contract is an explicit cost of the native design.
 
 ### Tool inventory
@@ -404,7 +410,17 @@ Characters are entered with `browser_type`, never by key presses. The page's cli
 
 Each refusal is audited with the prompt kind and host, never page content.
 
+**How the defaults are applied** [Proposed] (revision 3.2, C5 and C6):
+
+- **Permissions:** at context creation the engine denies, through CDP `Browser.setPermission` scoped to the instance's context, every permission name the pinned build recognizes. [Evidence: NB1] the deny held for most names and did not affect a second context; `fullscreen` could not be set, `push` needs `userVisibleOnly`, and `midi` and `storage-access` still queried as `prompt` afterwards. Test 26 names each.
+- **Dialogs:** the engine answers every JavaScript dialog (dismiss) and never only observes one. [Evidence: NB1] a dialog handler that only observes leaves the page blocked indefinitely. A dismissed `beforeunload` cancels the navigation that raised it.
+- **Prompts that never settle:** some APIs neither resolve nor reject [Evidence: NB1]; the call's timeout and cancellation (see [Lifecycle](#lifecycle)) bound them, so no prompt holds an instance.
+- **Page-opened windows:** Playwright passes `--disable-popup-blocking`, and `window.open` opened new pages [Evidence: NB1]. The managed configuration adds `--block-new-web-contents`, which blocked them in the headless shell but not in full Chromium. Through B2, page-opened windows are therefore blocked; D14 (page-opened tabs governed like client tabs) applies when B3 qualifies N1 governance of them, and B3 decides whether to allow them then.
+- **FedCM:** disabled by merging `FedCm` into Playwright's `--disable-features` list (see [Configuration](#configuration)).
+
 **Fail closed.** If native B1 or a later qualification shows that a listed prompt kind cannot be reliably denied, cancelled or suppressed in the pinned build on a platform (including permission kinds that behave differently across Chromium versions or operating systems), the capability that can trigger it is unavailable on that platform: the affected tool is not offered, or managed browsers do not start there. A prompt is never left to the browser's default.
+
+**Kinds native B1 could not deny** [Decided] (R3.2-1, owner, 2026-12-21; C4 option C). [Evidence: NB1] full screen, pointer lock and keyboard lock still succeeded after the CDP deny and the switches tested on Linux, and page-opened windows still opened in full Chromium. B2 qualifies a suppression mechanism for them (for example an init script, run in every frame before page script, that makes these calls fail), verified per kind and per platform by test 26. Until it is qualified, the fail-closed rule applies unchanged to **managed** instances: managed browsers do not start. Authorized qualification runs on disposable hosts with synthetic data are outside the rule, since they are how the mechanism is qualified. Nothing extends to headed mode (B5) without its own qualification. Storage access was tested only on a same-site page, where the browser grants it without a prompt; the cross-site case is for test 26.
 
 ### Generic MCP federation
 
@@ -509,7 +525,7 @@ Content returned to the client is marked as untrusted website content, so client
 
 ### Downloads and files
 
-[Decided] (D12). Downloads are **refused** until B5 qualifies quarantine and release (Playwright's per-context download setting off [Unverified] (native B1 confirms a click-triggered download writes nothing)). If a file must exist during testing, it stays in the instance's owner-only quarantine, is never returned or referenced by path, and is deleted with the instance. No path-based upload; uploads come only from quarantine, after approval (B5).
+[Decided] (D12). Downloads are **refused** until B5 qualifies quarantine and release (Playwright's per-context download setting off [Unverified] (native B1 confirms a click-triggered download writes nothing)). (Revision 3.2, C9) [Evidence: NB1] with the driver in the namespace environment (C2), a refused download wrote nothing in any location scanned, but **its request still reached the server**: refusal prevents storage, not transmission. A refused download is an outbound request like any other for N1 and for taint. If a file must exist during testing, it stays in the instance's owner-only quarantine, is never returned or referenced by path, and is deleted with the instance. No path-based upload; uploads come only from quarantine, after approval (B5).
 
 ### Approvals
 
@@ -574,7 +590,7 @@ Audit: `handoff_requested`, `handoff_accepted` (dashboard or local input), `hand
 
 [Decided] (D3: mandatory). Pages see that the browser is automated.
 
-- [Evidence: B1-F] Playwright MCP hid `navigator.webdriver` by default. Native B1 establishes what native Playwright does with the pinned build, and the launch configuration ensures pages see `navigator.webdriver === true`, using a switch chosen to have no other effect.
+- [Evidence: B1-F] Playwright MCP hid `navigator.webdriver` by default. (Revision 3.2, C7) [Evidence: NB1] native Playwright exposes `navigator.webdriver === true` by default with the pinned build (headless shell), and the user agent says `HeadlessChrome`. **No transparency switch is added**; the probe below stays, and an instance that fails it is refused.
 - **Fail closed:** before an instance serves its first client call, the engine navigates it to a probe page on a reserved loopback origin (a port chosen per instance), reads the property with a snapshot, and stops the instance on any result other than `true`. N1 exempts that origin from taint and handoff during the probe and refuses it afterwards. The probe is audited as the engine's, not a client's. [Proposed] (mechanism; B3 qualifies it).
 - No setting that hides automation or headless mode: no user-agent override, no device emulation for that purpose.
 
@@ -712,6 +728,8 @@ The report must establish:
 
 Every [Unverified] item and every [Evidence: B1-F] hypothesis is resolved as confirmed, refuted (with the design change it requires) or not testable. The four drafting corrections deferred from the federation-path report apply to the native report's wording.
 
+**Status (revision 3.2).** Native B1 was authorized on 2026-12-21. Its report (PR #161, revision 1.1.2 at `35a036f`) is conditionally accepted as an accurate qualification record, and its changes C1–C10 are incorporated here. The gate is **not** closed: items 1, 3, 4, 5 and 12 are PARTIAL PASS and must be resolved and retested within native B1, under a corrective-test plan reviewed separately, before the gate closes or B2-T or B2 is authorized.
+
 ### Acceptance criteria
 
 Each list: required positive criteria, then negative tests (each must fail closed). Criteria transposed from revision 2.1 keep their intent; any criterion dropped is listed with its reason at the end.
@@ -741,7 +759,7 @@ Each list: required positive criteria, then negative tests (each must fail close
 15. Negative: the `max_instances + 1`th principal is handled by the overflow rule; no active instance is evicted.
 16. Negative: a crash of one instance does not affect another; its taint survives.
 17. Negative: the engine refuses to attach to a running browser or use an existing profile; a device not eligible for managed browsers refuses to create an instance.
-18. Negative: element references from another instance, an earlier document, or before handoff or reset are refused; non-`http(s)` navigations and script are refused.
+18. Negative: element references from another instance, an earlier document, or before handoff or reset are refused; non-`http(s)` navigations and script are refused, including `file:` (which the engine itself would open and read; revision 3.2, C3).
 19. Negative: a Playwright driver or Chromium build that does not match the release's pinned versions and hashes (substituted, modified or missing) makes managed browsers unavailable on that device; no instance starts and no browser tool is offered from it.
 20. On Windows, checked separately from Linux: the driver tree and Chromium run under a non-administrator account with Chromium's sandbox on; the instance's namespace and temporary directories carry an owner-only ACL; Chrome's writes stay inside the namespace; termination leaves no process of the tree. Linux results are not taken to carry over. This test does **not** establish Windows network isolation: a passing B2 approves no Windows network containment, which is qualified only by B3-E for each mechanism claimed.
 21. Negative: the gateway, independently of the device, refuses a browser call whose token or grant is revoked, expired, or issued to another client, or which lacks the required browser scope; such a call never reaches the device.
@@ -749,8 +767,12 @@ Each list: required positive criteria, then negative tests (each must fail close
 23. Negative: only the inventory's B2 tools are offered in B2; no later-phase tool (screenshot, reset or handoff request, transfer, script) is offered or callable.
 24. Negative: from B2, `browser_type` into a password field, and `browser_press_key` with a password field focused, are refused before any input reaches the page.
 25. Negative: every key outside the allowed key set, including every function key, is refused before it reaches the browser, including clipboard shortcuts in `Control` and `Meta` forms and browser menu shortcuts; after an allowed key sequence, the device's clipboard is unchanged and no browser menu, dialog or new window opened.
-26. Negative: for **every** prompt kind listed in [Keys and browser-raised prompts](#keys-and-browser-raised-prompts), and every permission the pinned build supports (enumerated from the build, not from this list, so a new kind cannot slip through), on each platform separately: a page triggering it is refused, cancelled or suppressed as the table says; no permission is granted; no file is read; no operating-system authenticator, passkey or security key is reached; nothing is printed, saved, filled or launched; the page does not leave its window. Each refusal is audited with its kind and host only. A kind that cannot be refused makes its capability unavailable, as the fail-closed rule requires, and the test checks that too.
+26. Negative: for **every** prompt kind listed in [Keys and browser-raised prompts](#keys-and-browser-raised-prompts), and every permission the pinned build supports (enumerated from the build, not from this list, so a new kind cannot slip through), on each platform separately: a page triggering it is refused, cancelled or suppressed as the table says; no permission is granted; no file is read; no operating-system authenticator, passkey or security key is reached; nothing is printed, saved, filled or launched; the page does not leave its window. Each refusal is audited with its kind and host only. A kind that cannot be refused makes its capability unavailable, as the fail-closed rule requires, and the test checks that too. (Revision 3.2) It covers the suppression mechanism of R3.2-1 for full screen, pointer lock, keyboard lock and page-opened windows; cross-site storage access; `midi` and `storage-access`, which a CDP deny leaves at `prompt`; and each launch switch on its own.
 27. Negative: no `browser:act` tool returns page content; `browser_dialog` returns the dialog message only to a principal that also holds `browser:observe`.
+28. Negative (revision 3.2, C1): on each platform, an instance whose browser command line contains `--no-sandbox`, or whose renderer is not sandboxed (on Linux, no seccomp filter), never serves a call; where the sandbox cannot start, managed browsers are unavailable.
+29. Negative (revision 3.2, C2): after a SIGKILL of the engine's driver process, nothing the instance wrote remains outside its namespace, and the namespace is deleted at the next agent start; checked on Linux here and on Windows by test 20.
+30. Negative (revision 3.2, C6): the browser's main process carries exactly one `--disable-features`, containing Playwright's entries and ContextBridge's; with a deliberately added second switch, the instance never serves a call. The third-party storage-partitioning probe of native B1 shows Playwright's defaults in force.
+31. Negative (revision 3.2, C5): a page that raises dialogs in a loop, or a prompt that never settles, does not hold the instance beyond the call's timeout; the next call on the instance is served.
 
 **B3: scopes, tool map, N1**
 
@@ -925,6 +947,12 @@ Decision of revision 3.1.3 (owner, 2026-12-20):
 |---|---|---|
 | R3.1-1 | Canonical tool names `browser_<verb>` with no extra prefix (naming agreed by the owner on 2026-12-20; revision 3.1.3 accepted the same day); the inventory's scopes and first phases; all inventory names reserved against federated servers; action tools return only a status; the allowed key set with no function keys; browser-raised prompts denied by default, failing closed where they cannot be; the post-navigation host withheld for sensitive, handoff or tainted destinations (revisions 3.1.1 to 3.1.3) | [Tool inventory](#tool-inventory), [Keys and browser-raised prompts](#keys-and-browser-raised-prompts); B2 tests 22 to 27, B3 test 14, B4 test 14 |
 
+Decision of revision 3.2 (owner, 2026-12-21; draft until revision 3.2 is accepted):
+
+| # | Decision | Where applied |
+|---|---|---|
+| R3.2-1 | Native B1 C4, option C: prompt kinds the pinned build could not deny (full screen, pointer lock, keyboard lock; page-opened windows in full Chromium) get a suppression mechanism qualified in B2 by test 26; until then the fail-closed rule applies to managed instances; authorized disposable qualification runs are outside it | [Keys and browser-raised prompts](#keys-and-browser-raised-prompts); B2 test 26 |
+
 ## Review-resolution matrix
 
 | Item | Request | Resolution | Section |
@@ -949,7 +977,7 @@ Decision of revision 3.1.3 (owner, 2026-12-20):
 - **Contract specification (B2):** argument and result schemas, snapshot schema, versioning, content minimization, accessibility representation, reference lifetime and error categories. Tool names, scopes and first phases are fixed by the [tool inventory](#tool-inventory) (revision 3.1.3).
 - **`max_instances` overflow:** refuse or queue with a bound (decided with native B1's measurements).
 - **Windows mechanisms:** non-root execution, sandbox, temporary locations and N2 on Windows, with negative tests; Linux results are not assumed to carry over.
-- **Automation-transparency switch and probe:** chosen and qualified in native B1 and B3.
+- **Automation-transparency probe:** qualified in B3. No switch is needed (revision 3.2, C7).
 - **Selective disclosure (B4):** whether any field value or screenshot may be released, and how.
 
 **Known limitations (stated, not solved)**
@@ -965,7 +993,8 @@ Decision of revision 3.1.3 (owner, 2026-12-20):
 
 **Blockers**
 
-- Native B1 needs its own owner authorization (B0 acceptance does not give it), and that authorization includes the browser acquisition route.
+- Native B1 is authorized and its report conditionally accepted, but its gate is not closed: items 1, 3, 4, 5 and 12 need corrective retests (revision 3.2).
+- Managed browsers cannot start anywhere until B2 qualifies the suppression mechanism of R3.2-1.
 - B2 needs both native B1 and B2-T accepted.
 - B5 depends on phase 2 milestone 2.5 (approval prompts), designed but not implemented.
 - B7a and any production enablement depend on B3-E passing on each target device. B7b depends on B7a.
