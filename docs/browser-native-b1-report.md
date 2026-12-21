@@ -1,8 +1,8 @@
 # Native B1 qualification report: Playwright for Python inside ContextBridge
 
-**Status: DRAFT for owner review.** Revision 1.1.2, 2026-12-21. Branch `claude/browser-native-b1`, based on the accepted B0 design (revision 3.0.2 with the revision 3.1.3 amendment, `docs/browser-design.md` at `54fccfc`).
+**Status: ACCEPTED** by the owner on 2026-12-21: revision 1.1.2 (content of `35a036f`), with design changes C1–C10. Revision 1.1.3 records the acceptance only. Branch `claude/browser-native-b1`, based on the accepted B0 design (revision 3.0.2 with the revision 3.1.3 amendment, `docs/browser-design.md` at `54fccfc`).
 
-Native B1 was authorized by the owner on 2026-12-21, and revision 1.1 (with four re-measurements) on the same day. Every result file was produced by one run of every item at harness commit `462d982` and records that commit. B2-T, B2 and production enablement are **not** authorized. Nothing here implements the design, enables Playwright on any device, or changes configuration, grants, OAuth registrations or deployments.
+Native B1 was authorized by the owner on 2026-12-21, and revision 1.1 (with four re-measurements) on the same day. Every result file was produced by one run of every item at harness commit `462d982` and records that commit. Acceptance authorizes nothing further: B2-T, B2 and production enablement are **not** authorized, and C1–C10 reach `docs/browser-design.md` only by a design amendment. Nothing here implements the design, enables Playwright on any device, or changes configuration, grants, OAuth registrations or deployments.
 
 ## Contents
 
@@ -133,7 +133,7 @@ A second `--disable-features` switch replaces the first. Any feature change must
 
 ## Design changes required
 
-Each change except C4, which the owner has decided, is a proposal for owner review. None is implemented, and none is in `docs/browser-design.md` yet.
+The owner accepted C1–C10 on 2026-12-21 (C4 as option C). None is implemented, and none is in `docs/browser-design.md` yet: they enter the design by an amendment, which needs its own authorization.
 
 | | Change | Evidence | Design section affected |
 |---|---|---|---|
@@ -259,3 +259,4 @@ The harness stores no real secret. Synthetic values (a test card number and fixe
 | 1.1 | 2026-12-21 | Owner-authorized review of 1.0. New measurements: downloads checked in every writable location and the namespace; all-traffic capture on the host interface; deny scoped to one context, with isolation from a second; duplicate `--disable-features` check. All items re-run at one recorded harness commit (`462d982`); figures updated from that run. C4 becomes an owner decision; C6 merges feature switches and limits popup blocking to the headless shell; C1, C8, C10 corrected; item 5 becomes PARTIAL PASS; counts and scope limits corrected. |
 | 1.1.1 | 2026-12-21 | Records the owner's decision on C4: option C. No new measurements. |
 | 1.1.2 | 2026-12-21 | Owner-authorized review of 1.1.1. C4's interim rule applies to managed instances, not to qualification runs; storage access removed from the undeniable kinds (same-site only; cross-site to test 26); speech recognition moved to the inconclusive kinds; C6's single-switch check is on the browser's main process; the session proxy's address in the all-traffic summary replaced by a label after the run, and `egress.sh` now does so itself. `docs/browser-design.md` is unchanged: C1–C10 reach it only by a design amendment after acceptance. No new measurements. |
+| 1.1.3 | 2026-12-21 | Records the owner's acceptance of revision 1.1.2 and of C1–C10. No new measurements. |
