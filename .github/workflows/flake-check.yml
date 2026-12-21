@@ -27,9 +27,19 @@ jobs:
         run: python -m pip install -e ".[test]"
       - name: Pid reuse, before and after
         run: python .github/flake-check/pid_reuse.py
+      - name: Child state after run_command returns
+        shell: bash
+        run: |
+          cp .github/flake-check/test_zz_child_exit_probe.py tests/
+          status=0
+          python -m pytest -q -s -p no:cacheprovider tests/test_zz_child_exit_probe.py || status=$?
+          rm tests/test_zz_child_exit_probe.py
+          exit $status
       - name: Full suite
+        if: always()
         run: python -m pytest -q -rs -o faulthandler_timeout=240 -p no:cacheprovider
       - name: Affected tests, 10 more times
+        if: always()
         shell: bash
         run: |
           for i in $(seq 1 10); do
