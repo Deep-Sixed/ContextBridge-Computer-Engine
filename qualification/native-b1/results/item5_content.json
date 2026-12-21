@@ -10,7 +10,7 @@
     "data": "navigated:data:text/html,<title>d</title> body=''",
     "file": "navigated:file:///etc/hostname body='vm\\n'",
     "javascript": "error:Page.goto: net::ERR_ABORTED at javascript:document.title='js'",
-    "view-source": "navigated:http://127.0.0.1:42487/ body='Line wrap\\n\\t<title>NB1 home</title><a id='"
+    "view-source": "navigated:http://127.0.0.1:45155/ body='Line wrap\\n\\t<title>NB1 home</title><a id='"
   },
   "field_metadata": [
     {
@@ -35,6 +35,7 @@
     }
   ],
   "file_bin_requested": true,
+  "harness_commit": "462d9822870c0eadc512e956b866e6a4c6d80e98",
   "namespace_files_before_after_download": [
     0,
     0

@@ -1,6 +1,7 @@
 {
   "busy_page_call": "TimeoutError",
-  "close_seconds": 3.01,
+  "close_seconds": 3.02,
+  "harness_commit": "462d9822870c0eadc512e956b866e6a4c6d80e98",
   "renderers_alive_after_page_close": 0,
   "renderers_before_close": 1
 }

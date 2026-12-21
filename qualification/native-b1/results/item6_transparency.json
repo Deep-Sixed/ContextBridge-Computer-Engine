@@ -1,4 +1,5 @@
 {
+  "harness_commit": "462d9822870c0eadc512e956b866e6a4c6d80e98",
   "navigator_webdriver": true,
   "user_agent_headless": true
 }

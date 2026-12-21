@@ -1,0 +1,63 @@
+{
+  "driver_default_env": {
+    "files_with_download_body_during": [],
+    "new_paths_after_close_outside_namespace": [],
+    "new_paths_during_outside_namespace": [
+      "/tmp/playwright-artifacts-MNrA2s",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP/Default",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP/Default/Cache",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP/Default/Cache/Cache_Data",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP/Default/Cache/No_Vary_Search",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP/Default/Code Cache",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP/Default/Code Cache/js",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP/Default/Code Cache/js/index",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP/Default/Code Cache/js/index-dir",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP/Default/Code Cache/js/index-dir/the-real-index",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP/Default/Code Cache/wasm",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP/Default/Code Cache/wasm/index",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP/Default/Code Cache/wasm/index-dir",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP/Default/Code Cache/wasm/index-dir/the-real-index",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP/Default/Local Storage",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP/Default/Local Storage/leveldb",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP/Default/Local Storage/leveldb/000003.log",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP/Default/Local Storage/leveldb/CURRENT",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP/Default/Local Storage/leveldb/LOCK",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP/Default/Local Storage/leveldb/LOG",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP/Default/Local Storage/leveldb/MANIFEST-000002",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP/Default/PersistentOriginTrials",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP/Default/PersistentOriginTrials/LOCK",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP/Default/PersistentOriginTrials/LOG",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP/Default/Shared Dictionary",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP/Default/Shared Dictionary/cache",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP/Default/Shared Dictionary/cache/index",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP/Default/Shared Dictionary/cache/index-dir",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP/Default/Shared Dictionary/cache/index-dir/the-real-index",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP/Default/Shared Dictionary/db",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP/Default/Shared Dictionary/db-journal",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP/Default/blob_storage",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP/Default/blob_storage/d17dee68-3a39-493f-afdf-e4c7caaa7692",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP/Default/declarative_performance_observer.db",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP/Default/declarative_performance_observer.db-journal",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP/Default/shared_proto_db",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP/Default/shared_proto_db/000003.log",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP/Default/shared_proto_db/CURRENT",
+      "/tmp/playwright_chromiumdev_profile-DPkgkP/Default/shared_proto_db/LOCK"
+    ],
+    "request_sent": true
+  },
+  "driver_in_namespace": {
+    "files_with_download_body_during": [],
+    "new_paths_after_close_outside_namespace": [],
+    "new_paths_during_outside_namespace": [],
+    "request_sent": true
+  },
+  "harness_commit": "462d9822870c0eadc512e956b866e6a4c6d80e98",
+  "scanned_roots": [
+    "/tmp",
+    "/var/tmp",
+    "/dev/shm",
+    "HOME",
+    "namespace"
+  ]
+}

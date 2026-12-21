@@ -39,6 +39,7 @@
     "webauthn_get": "rejected:SecurityError:This is an invalid domain.",
     "window_management": "rejected:NotAllowedError:Failed to execute 'getScreenDetails' on 'Window': Permission"
   },
+  "harness_commit": "462d9822870c0eadc512e956b866e6a4c6d80e98",
   "headless_shell": {
     "bluetooth": "rejected:TypeError:Cannot read properties of undefined (reading 'requestDevice'",
     "camera_microphone": "rejected:NotFoundError:Requested device not found",

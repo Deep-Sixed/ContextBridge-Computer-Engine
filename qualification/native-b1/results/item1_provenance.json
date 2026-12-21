@@ -1,7 +1,7 @@
 {
   "binary_launched_by_default": [
     "/opt/nb1/browsers/chromium_headless_shell-1260/chrome-headless-shell-linux64/chrome-headless-shell",
-    "/opt/nb1/browsers/chromium_headless_shell-1260/chrome-headless-shell-linux64/chrome-headless-shell --type=gpu-process --gpu-recent-crash-count=0 --no-sandbox --disable-dev-shm-usage --disable-breakpad --headless --ozone-platform=headless --use-angle=swiftshader-webgl --enable-unsafe-swiftshader --gpu-preferences=YAAAAAAAAAAgAACBAAAAAAAAAAAAAGAASAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "/opt/nb1/browsers/chromium_headless_shell-1260/chrome-headless-shell-linux64/chrome-headless-shell --type=gpu-process --gpu-recent-crash-count=0 --no-sandbox --disable-dev-shm-usage --disable-breakpad --headless --ozone-platform=headless --use-angle=swiftshader-webgl --enable-unsafe-swiftshader --gpu-preferences=YAAAAAAAAAAgAACBAAAAAAAAAAAAAGAASAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMAAAAAAAAAAwAAAAAAAAAAAAAAAAAAAACAA",
     "/opt/nb1/browsers/chromium_headless_shell-1260/chrome-headless-shell-linux64/chrome-headless-shell --type=zygote --no-sandbox --headless",
     "/opt/nb1/browsers/chromium_headless_shell-1260/chrome-headless-shell-linux64/chrome-headless-shell --type=zygote --no-zygote-sandbox --no-sandbox --headless"
   ],
@@ -14,6 +14,7 @@
   ],
   "driver_package_version": "1.66.1",
   "executable_path_property": "/opt/nb1/browsers/chromium-1260/chrome-linux64/chrome",
+  "harness_commit": "462d9822870c0eadc512e956b866e6a4c6d80e98",
   "packages": {
     "greenlet": "3.5.6",
     "playwright": "1.66.1",

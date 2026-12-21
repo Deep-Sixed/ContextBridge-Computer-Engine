@@ -2,12 +2,13 @@
   "env_proxy_nonloopback_error": "Page.goto: net::ERR_EMPTY_RESPONSE at http://nb1-env-proxy.invalid/",
   "env_proxy_saw_loopback": false,
   "env_proxy_saw_nonloopback": true,
+  "harness_commit": "462d9822870c0eadc512e956b866e6a4c6d80e98",
   "proxy_log_sample": [
-    "GET http://127.0.0.1:33891/ HTTP/1.1",
-    "GET http://127.0.0.1:33891/sw HTTP/1.1",
-    "GET http://127.0.0.1:33891/sw HTTP/1.1",
-    "GET http://127.0.0.1:33891/ws HTTP/1.1",
-    "CONNECT 127.0.0.1:33891 HTTP/1.1"
+    "GET http://127.0.0.1:42685/ HTTP/1.1",
+    "GET http://127.0.0.1:42685/sw HTTP/1.1",
+    "GET http://127.0.0.1:42685/sw HTTP/1.1",
+    "GET http://127.0.0.1:42685/ws HTTP/1.1",
+    "CONNECT 127.0.0.1:42685 HTTP/1.1"
   ],
   "proxy_saw_loopback_with_launch_proxy": true,
   "route_saw_navigation": true,

@@ -1,5 +1,6 @@
 {
   "direct_http_without_proxy": "error:Page.goto: net::ERR_CONNECTION_REFUSED at http://192.0.2.1/",
+  "harness_commit": "462d9822870c0eadc512e956b866e6a4c6d80e98",
   "loopback_proxy_saw_request": true,
   "udp_443_send": "error:Operation not permitted",
   "via_loopback_proxy_error": "Page.goto: net::ERR_EMPTY_RESPONSE at http://nb1-egress.invalid/"

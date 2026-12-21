@@ -111,6 +111,7 @@
       "window-management": "set"
     }
   },
+  "harness_commit": "462d9822870c0eadc512e956b866e6a4c6d80e98",
   "headless_shell": {
     "permission_query": {
       "accelerometer": "denied",
@@ -156,7 +157,7 @@
       "directory_picker": "rejected:AbortError:Failed to execute 'showDirectoryPicker' on 'Window': The use",
       "display_capture": "rejected:NotSupportedError:Not supported",
       "eyedropper": "rejected:AbortError:Failed to execute 'open' on 'EyeDropper': The user canceled ",
-      "fedcm": "rejected:NetworkError:Error retrieving a token.",
+      "fedcm": "timeout",
       "fullscreen": "resolved:fullscreen",
       "geolocation": "rejected:GeolocationPositionError:1",
       "hid": "resolved:devices:0",

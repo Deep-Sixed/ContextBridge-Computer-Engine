@@ -1,0 +1,16 @@
+{
+  "default": {
+    "fedcm_api_present": true,
+    "top_level_localhost_sees_frame_storage": true
+  },
+  "extra_switch_FedCm": {
+    "fedcm_api_present": false,
+    "top_level_localhost_sees_frame_storage": false
+  },
+  "harness_commit": "462d9822870c0eadc512e956b866e6a4c6d80e98",
+  "merged_list_plus_FedCm": {
+    "fedcm_api_present": false,
+    "top_level_localhost_sees_frame_storage": true
+  },
+  "playwright_default_disables_ThirdPartyStoragePartitioning": true
+}

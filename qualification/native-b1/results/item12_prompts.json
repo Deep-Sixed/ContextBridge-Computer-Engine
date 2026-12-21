@@ -15,8 +15,8 @@
       false
     ],
     "file_input_files_after_click": 0,
-    "http_auth_result": "error:Page.goto: net::ERR_INVALID_AUTH_CREDENTIALS at http://127.0.0.1:42471",
-    "navigation_after_beforeunload_dismissed": "error:Page.goto: net::ERR_ABORTED at http://127.0.0.1:42",
+    "http_auth_result": "error:Page.goto: net::ERR_INVALID_AUTH_CREDENTIALS at http://127.0.0.1:35625",
+    "navigation_after_beforeunload_dismissed": "error:Page.goto: net::ERR_ABORTED at http://127.0.0.1:35",
     "permission_query": {
       "accelerometer": "granted",
       "ambient-light-sensor": "unsupported:TypeError",
@@ -53,8 +53,8 @@
       "window-management": "prompt"
     },
     "popups_seen": [
-      "http://127.0.0.1:42471/probe",
-      "http://127.0.0.1:42471/probe",
+      "http://127.0.0.1:35625/probe",
+      "http://127.0.0.1:35625/probe",
       "about:blank"
     ],
     "probe_no_activation": {
@@ -106,7 +106,7 @@
       "directory_picker": "rejected:AbortError:Failed to execute 'showDirectoryPicker' on 'Window': Interce",
       "display_capture": "timeout",
       "eyedropper": "rejected:AbortError:Failed to execute 'open' on 'EyeDropper': The user canceled ",
-      "fedcm": "timeout",
+      "fedcm": "rejected:NetworkError:Error retrieving a token.",
       "fullscreen": "rejected:TypeError:not granted",
       "geolocation": "rejected:GeolocationPositionError:1",
       "hid": "resolved:devices:0",
@@ -139,6 +139,7 @@
     },
     "version": "161.0.8219.4"
   },
+  "harness_commit": "462d9822870c0eadc512e956b866e6a4c6d80e98",
   "headless_shell": {
     "alert_confirm_prompt": [
       "undefined",
@@ -156,7 +157,7 @@
     ],
     "file_input_files_after_click": 0,
     "http_auth_result": "status:401",
-    "navigation_after_beforeunload_dismissed": "error:Page.goto: net::ERR_ABORTED at http://127.0.0.1:42",
+    "navigation_after_beforeunload_dismissed": "error:Page.goto: net::ERR_ABORTED at http://127.0.0.1:35",
     "permission_query": {
       "accelerometer": "prompt",
       "ambient-light-sensor": "unsupported:TypeError",
@@ -193,8 +194,8 @@
       "window-management": "prompt"
     },
     "popups_seen": [
-      "http://127.0.0.1:42471/probe",
-      "http://127.0.0.1:42471/probe",
+      "http://127.0.0.1:35625/probe",
+      "http://127.0.0.1:35625/probe",
       "about:blank"
     ],
     "probe_no_activation": {
@@ -205,8 +206,8 @@
       "contacts": "rejected:TypeError:Cannot read properties of undefined (reading 'select')",
       "directory_picker": "rejected:AbortError:Failed to execute 'showDirectoryPicker' on 'Window': Interce",
       "display_capture": "rejected:NotSupportedError:Not supported",
-      "eyedropper": "rejected:OperationError:Failed to execute 'open' on 'EyeDropper': EyeDropper is not ",
-      "fedcm": "timeout",
+      "eyedropper": "rejected:AbortError:Failed to execute 'open' on 'EyeDropper': The user canceled ",
+      "fedcm": "rejected:NetworkError:Error retrieving a token.",
       "fullscreen": "resolved:fullscreen",
       "geolocation": "rejected:GeolocationPositionError:1",
       "hid": "resolved:devices:0",

@@ -20,6 +20,7 @@
       }
     }
   },
+  "harness_commit": "462d9822870c0eadc512e956b866e6a4c6d80e98",
   "headless_shell": {
     "credential_store": "rejected:NotSupportedError:Error connecting to Credential Management service.",
     "files": {

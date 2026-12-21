@@ -4,15 +4,15 @@
       8
     ],
     "pss_mib_browser_only": [
-      187
+      177
     ],
     "pss_mib_per_instance": [
-      357
+      333
     ],
     "rss_mib_per_instance": [
-      659
+      573
     ],
-    "start_seconds_all": 0.56
+    "start_seconds_all": 0.62
   },
   "2": {
     "processes_per_instance": [
@@ -20,18 +20,18 @@
       8
     ],
     "pss_mib_browser_only": [
-      120,
-      123
+      118,
+      118
     ],
     "pss_mib_per_instance": [
-      263,
-      269
+      253,
+      248
     ],
     "rss_mib_per_instance": [
-      644,
-      660
+      583,
+      580
     ],
-    "start_seconds_all": 0.61
+    "start_seconds_all": 0.65
   },
   "4": {
     "processes_per_instance": [
@@ -41,23 +41,24 @@
       8
     ],
     "pss_mib_browser_only": [
-      87,
       86,
-      88,
+      86,
+      86,
       87
     ],
     "pss_mib_per_instance": [
-      213,
-      214,
-      215,
-      214
+      207,
+      205,
+      207,
+      207
     ],
     "rss_mib_per_instance": [
-      664,
-      651,
-      667,
-      665
+      588,
+      587,
+      587,
+      588
     ],
-    "start_seconds_all": 0.73
-  }
+    "start_seconds_all": 0.78
+  },
+  "harness_commit": "462d9822870c0eadc512e956b866e6a4c6d80e98"
 }
