@@ -68,13 +68,13 @@ _AUDITED_ARGS = (
     "insert_at",
     "output_path",
 )
-_DIGESTED_ARGS = ("data", "content", "old_string", "new_string", "input", "old_text", "new_text", "rows")
+_DIGESTED_ARGS = ("data", "content", "old_string", "new_string", "input", "old_text", "new_text", "rows", "text")
 _OUTCOME_FIELDS = ("pid", "session_id", "exit_code", "timed_out", "stdout_truncated", "stderr_truncated")
 MAX_AUDIT_VALUE = 1000
 
 
 def summarize_args(arguments: dict[str, Any] | None) -> dict[str, Any]:
-    """Audit-safe view of tool arguments: paths and commands verbatim, content as size + hash."""
+    """Audit-safe view of tool arguments: paths and commands verbatim, content as size + hash, URLs as scheme+host."""
     fields: dict[str, Any] = {}
     args = arguments if isinstance(arguments, dict) else {}
     for key in _AUDITED_ARGS:
@@ -84,6 +84,16 @@ def summarize_args(arguments: dict[str, Any] | None) -> dict[str, Any]:
         if isinstance(value, str) and len(value) > MAX_AUDIT_VALUE:
             value = value[: MAX_AUDIT_VALUE - 3] + "..."
         fields[key] = value
+    raw_url = args.get("url")
+    if isinstance(raw_url, str) and raw_url:
+        from urllib.parse import urlsplit
+
+        try:
+            parts = urlsplit(raw_url)
+            fields["url_scheme"] = parts.scheme.lower()
+            fields["url_host"] = (parts.hostname or "").lower()
+        except ValueError:
+            fields["url_scheme"] = "invalid"
     for key in _DIGESTED_ARGS:
         value = args.get(key)
         if value is not None:
@@ -224,6 +234,11 @@ def current_call() -> CallAudit | None:
 def transfer_owner_key(listener: str, client: str, job: str | None = None) -> str:
     """Namespace authenticated client identities by listener and, for internal copies, job."""
     return hashlib.sha256(json.dumps([listener, client, job], separators=(",", ":")).encode()).hexdigest()
+
+
+def browser_owner_key(listener: str, client: str, grant_id: str) -> str:
+    """Namespace managed browser instances by ``(listener, client, grant_id)``."""
+    return hashlib.sha256(json.dumps(["browser", listener, client, grant_id], separators=(",", ":")).encode()).hexdigest()
 
 
 def mark_started(**fields: Any) -> None:

@@ -157,6 +157,16 @@ def create_remote_server(
     agents_url: str | None = None,
     gateway_checker: DiscoveryChecker | None = None,
 ) -> FastMCP:
+    from ..computer.audit import browser_owner_key
+
+    def _on_grants_revoked(pairs: list[tuple[str, str]]) -> None:
+        for client_id, grant_id in pairs:
+            router.revoke_owner(browser_owner_key("remote", client_id, grant_id))
+
+    store.add_revoke_listener(_on_grants_revoked)
+    if router.hub is not None:
+        router.hub.watch_oauth_store(store, _on_grants_revoked)
+
     provider = ContextBridgeOAuthProvider(
         settings,
         store,

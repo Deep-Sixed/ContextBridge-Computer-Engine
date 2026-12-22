@@ -121,6 +121,7 @@ The computer route serves files, search, commands, processes, and documents on t
 | `list_hardware`, `list_disks`, `list_volumes` | `hardware.discover` is not `false` (on by default; read-only) |
 | `enable_device`, `disable_device` | `hardware.control: true`, on Windows or Linux (see [Hardware and storage discovery](#hardware-and-storage-discovery)) |
 | `wake_device` | Gateway tool: wakes an offline computer listed under `wake.targets` in the gateway's config, through a relay device on its network that set `wake.relay: true` (see [Wake-on-LAN](#wake-on-lan)) |
+| `browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_press_key`, `browser_tabs`, `browser_take_screenshot`, `browser_close` | `browser.enabled: true` (off by default) with `playwright` installed (`pip install 'contextbridge[browser]'`) and explicit `browser.allowed_sites` (see [Managed browser](#managed-browser)). `browser_take_screenshot` also requires `browser.screenshots: true`. |
 | `list_devices` | always |
 
 ### Running it
@@ -147,7 +148,7 @@ There is no unauthenticated mode. Every MCP request is checked against the token
 
 These checks run on **every tool call**, at the moment it executes:
 
-1. **Token scope.** The bearer token must carry the tool's scope: `computer:read` (file reading, search, system info, hardware and storage discovery, process listing, `list_devices`), `computer:write` (file changes), `computer:execute` (commands and sessions, and `enable_device`/`disable_device`), `computer:process` (`kill_process`), `desktop:observe` (`list_windows`, `get_desktop_session`), `desktop:lock` (`lock_screen`), `desktop:app_capture` (`capture_screen`), `media:discover` (`media_inventory`), `admin:write` (`stop_service`; starting, restarting and reconfiguring services also need `computer:execute`; see [Services](#services)), `logs:read` (`read_logs`), `logs:security` (with `logs:read`, the security log; see [Logs](#logs)), or `registry:read` (`read_registry`; `write_registry` needs `admin:write` and `computer:execute`; see [Registry](#registry)). `auth.scopes` in the config sets what the token carries; without it the token carries the first six (the fixed `LEGACY_SCOPES` set: a scope added in a later release is never granted by default and must be listed), but the shipped `configs/computer.yaml` grants only the four `computer:*` scopes. When a tool needs more than one scope, the token must carry all of them. Tools outside those scopes are hidden from the tool list and refused if called anyway.
+1. **Token scope.** The bearer token must carry the tool's scope: `computer:read` (file reading, search, system info, hardware and storage discovery, process listing, `list_devices`), `computer:write` (file changes), `computer:execute` (commands and sessions, and `enable_device`/`disable_device`), `computer:process` (`kill_process`), `desktop:observe` (`list_windows`, `get_desktop_session`), `desktop:lock` (`lock_screen`), `desktop:app_capture` (`capture_screen`), `media:discover` (`media_inventory`), `admin:write` (`stop_service`; starting, restarting and reconfiguring services also need `computer:execute`; see [Services](#services)), `logs:read` (`read_logs`), `logs:security` (with `logs:read`, the security log; see [Logs](#logs)), `registry:read` (`read_registry`; `write_registry` needs `admin:write` and `computer:execute`; see [Registry](#registry)), `browser:observe` (`browser_snapshot`, `browser_take_screenshot`, `browser_tabs` with `action: "list"`), or `browser:act` (`browser_navigate`, `browser_click`, `browser_type`, `browser_press_key`, `browser_close`, and `browser_tabs` with `new`/`select`/`close`; see [Managed browser](#managed-browser)). `auth.scopes` in the config sets what the token carries; without it the token carries the first six (the fixed `LEGACY_SCOPES` set: a scope added in a later release is never granted by default and must be listed), but the shipped `configs/computer.yaml` grants only the four `computer:*` scopes. When a tool needs more than one scope, the token must carry all of them. Tools outside those scopes are hidden from the tool list and refused if called anyway.
 2. **Device.** A remote (OAuth) client may only use the devices its grant names. The local token reaches every device. The device must exist and be online. Its policy must enable the tool. A remote device must also have been granted the tool's scope when it was paired.
 3. **Device's own scope check.** A remote device's agent checks every call's scopes again itself, independently of the gateway. It works out what the call needs from the tool and its arguments, and refuses it unless every scope is within the device's own `scopes` list in `agent.yaml` and was authorized by the gateway for that call. `scopes` is set only by the device's owner, never by the gateway; without it the device allows the six scopes above, and a scope added in a later release must be listed there. Tools needing a scope outside it are not offered. A gateway that skips a check, disagrees about what a call needs, or is compromised therefore cannot get more on a device than that device's owner allows. What the device does *not* do is authenticate the AI client or check its OAuth grant: it trusts the gateway's statement of which scopes it authorized, so a compromised gateway could claim any scope within the device's list. Keep each device's `scopes` as narrow as its use allows, and treat `computer:execute` as administrative access: commands can do much of what narrower tools do. Details: [trust boundary](docs/phase-1-system-admin-design.md#trust-boundary).
 4. **Policy checks.** The device's engine re-validates every path, command, working directory, and limit before acting. For a remote device, that's the agent on that machine, under its own policy.
@@ -389,9 +390,39 @@ Off until the device's owner sets `diagnostics.crash.enabled: true` (in `agent.y
 - **Findings** are `suspected` or `insufficient_evidence`; records alone never make a cause `confirmed`.
 - **Dump analysis.** `analyze_crash_dump` needs `diagnostics:crash` *and* `logs:read`, and `dump_analysis: true` (plus `allow_full_memory_dumps: true` for anything but a Windows small dump; a kdump is always full). It runs the local debugger (`cdb.exe` from the Windows Kits, or `crash`) on a verified private copy of a dump named by its id, with **local symbols only** (`symbol_sources` may list local folders; no symbol servers), CPU and memory limits and a deadline, and returns only parsed fields. The dump never leaves the machine; nothing is uploaded (`allow_external_upload` may only be `false`). Application (user-mode) dumps are refused. `diagnostics:crash` is new: grant it as access to memory contents. `schtasks.exe` is run from `%SystemRoot%\System32` with an argument list, never `/RU` or `/RP`.
 
+### Managed browser
+
+A device can optionally expose a lightweight, native Python Playwright browser (`pip install 'contextbridge[browser]' && playwright install chromium`). It is **disabled by default** (`browser.enabled: false`), requires an OAuth grant (static tokens on the local listener are refused), and uses two dedicated scopes (`browser:observe` and `browser:act`) that are never in `LEGACY_SCOPES`.
+
+```yaml
+browser:
+  enabled: true
+  allowed_sites: ["example.com", "*.docs.example.com"]   # required; empty list fails closed
+  blocked_hosts: []
+  allow_private_networks: false
+  screenshots: false                                     # off by default
+  max_instances: 2
+  idle_timeout_seconds: 300
+  action_timeout_seconds: 30
+```
+
+| Tool | Needs |
+|---|---|
+| `browser_snapshot` | `browser:observe` |
+| `browser_take_screenshot` | `browser:observe` and `browser.screenshots: true` |
+| `browser_tabs` (`action: "list"`) | `browser:observe` |
+| `browser_tabs` (`new`, `select`, `close`) | `browser:observe` and `browser:act` |
+| `browser_navigate`, `browser_click`, `browser_type`, `browser_press_key`, `browser_close` | `browser:act` |
+
+- **Per-grant isolation and mandatory revocation teardown.** Each `(principal, grant)` gets its own headless Chromium worker subprocess inside a dedicated temporary profile directory (`0700`) under the engine's private state folder, contained by `ProcessTree(require_containment=True)`. Revoking or narrowing an OAuth grant (via the dashboard, RFC 7009, refresh-token reuse, or `contextbridge-admin`) immediately sends a `revoke_owner` frame to devices and tears down the worker and its profile directory. Disconnecting from the gateway also tears down workers.
+- **Input and output hygiene.** `browser_snapshot` omits form-field values. `browser_type` and `browser_press_key` refuse password fields, `browser_press_key` admits only a fixed allowlist of navigation/editing keys (no modifier chords or function keys), typed text is never echoed in results or written to audit logs, and audited URLs record scheme and host only. Downloads and service workers are disabled, permissions are denied via CDP, and Chromium's sandbox remains enabled.
+- **Explicit v1 security boundaries (read before enabling).**
+  - **Application-layer URL governance is not OS-level network containment.** `browser.allowed_sites` and private-network checks are enforced in Python before navigation and in Playwright's `context.route` handler; there is no OS firewall, network namespace, or egress proxy in v1. DNS rebinding, non-HTTP protocols (such as WebRTC/UDP), or a compromised renderer can bypass application-layer checks. Restrict `allowed_sites` to explicitly approved, trusted sites during qualification and initial use.
+  - **Shared OS account.** Workers run under the agent's OS user account; per-grant subprocesses isolate browser state (cookies, storage, tabs, temp files) and process lifetimes, not hostile OS-level tenants.
+
 ### MCP servers on a device (federation)
 
-A device can also run other MCP servers, such as agent-desktop for desktop automation or Playwright MCP for a browser, and offer their tools through the same ContextBridge connection. ChatGPT or Claude then needs one connector, not one per server per machine.
+A device can also run other MCP servers, such as agent-desktop for desktop automation or external MCP servers, and offer their tools through the same ContextBridge connection. ChatGPT or Claude then needs one connector, not one per server per machine.
 
 List the servers in that machine's own config (`agent.yaml` on a device, `computer.yaml` for `local`):
 
@@ -407,7 +438,7 @@ mcp_servers:
     # tools: [desktop_snapshot, desktop_click]   # optional allowlist of the server's own tool names
     # env: {NAME: value}                         # added to the credential-stripped environment
     # timeout_seconds: 120                       # per call, at most 600
-  browser:
+  playwright:                    # use a name other than 'browser' so tools do not collide with built-in browser_*
     command: npx
     args: ["-y", "@playwright/mcp@<exact version>"]   # pin a version; never @latest
 ```

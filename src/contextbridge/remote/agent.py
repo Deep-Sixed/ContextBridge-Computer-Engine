@@ -59,6 +59,7 @@ from ..computer.authz import (
     wire_scopes,
 )
 from ..computer.dispatch import (
+    BROWSER_TOOLS,
     OWNED_TOOLS,
     Engine,
     build_federation,
@@ -72,6 +73,7 @@ from ..net import is_loopback
 from .protocol import (
     AGENT_FEATURES,
     FATAL_ERRORS,
+    FEATURE_BROWSER_REVOKE,
     FEATURE_CALL_SCOPES,
     FEATURE_TOOL_UPDATES,
     FEATURE_TRANSFER_OWNER,
@@ -430,6 +432,7 @@ class Agent:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._send_lock = asyncio.Lock()
         self._calls = asyncio.Semaphore(config.max_concurrent_calls)
+        self._browser_calls = asyncio.Semaphore(max(1, config.policy.browser.max_instances))
         self._seen: OrderedDict[str, None] = OrderedDict()
         self._last_seq = 0
         self._gateway_features: frozenset[str] = frozenset()
@@ -525,6 +528,8 @@ class Agent:
                     msg = decode(raw)
                     if msg["type"] == "call":
                         self._accept_call(msg, ws)
+                    elif msg["type"] == "revoke_owner":
+                        self._accept_revoke_owner(msg)
                     elif msg["type"] == "error":
                         text = f"gateway closed the session: {msg.get('code')}: {msg.get('message')}"
                         if msg.get("code") in FATAL_ERRORS:
@@ -536,7 +541,12 @@ class Agent:
                 beat.cancel()
                 self._ws = None
                 self.connected.clear()
-                self._log("gateway_disconnected", gateway=self.config.gateway_url)
+                stopped = await asyncio.to_thread(self.engine.on_gateway_disconnected)
+                self._log(
+                    "gateway_disconnected",
+                    gateway=self.config.gateway_url,
+                    browser_instances_stopped=stopped or None,
+                )
         finally:
             await ws.close()
 
@@ -597,6 +607,23 @@ class Agent:
 
     # ---------------------------------------------------------------- calls
 
+    def _accept_revoke_owner(self, msg: dict[str, Any]) -> None:
+        raw_owner = msg.get("owner")
+        if (
+            not isinstance(raw_owner, str)
+            or len(raw_owner) != 64
+            or any(c not in "0123456789abcdef" for c in raw_owner)
+        ):
+            return
+        scoped = transfer_owner_key(self.identity.gateway_id, self.identity.device_id, raw_owner)
+
+        async def tear_down() -> None:
+            stopped = await asyncio.to_thread(self.engine.revoke_owner, scoped)
+            if stopped:
+                self._log("browser_owner_revoked", owner_prefix=raw_owner[:12])
+
+        self._spawn(tear_down())
+
     def _accept_call(self, msg: dict[str, Any], session: ClientConnection) -> None:
         request_id = msg.get("request_id")
         seq = msg.get("seq")
@@ -655,7 +682,13 @@ class Agent:
         if tool in OWNED_TOOLS:
             if (FEATURE_TRANSFER_OWNER not in self._gateway_features or not isinstance(transfer_owner, str)
                     or len(transfer_owner) != 64 or any(c not in "0123456789abcdef" for c in transfer_owner)):
-                reason = "Upload ownership is missing; upgrade the gateway."
+                reason = "Caller ownership is missing; upgrade the gateway."
+                with contextlib.suppress(AuditError):
+                    self.audit.record("denied", request_id=request_id, tool=tool, client=client, reason=reason)
+                await self._reply(request_id, session, ok=False, kind="denied", message=reason, started=False)
+                return
+            if tool in BROWSER_TOOLS and FEATURE_BROWSER_REVOKE not in self._gateway_features:
+                reason = "Browser grant-revocation teardown is not supported by this gateway; upgrade the gateway."
                 with contextlib.suppress(AuditError):
                     self.audit.record("denied", request_id=request_id, tool=tool, client=client, reason=reason)
                 await self._reply(request_id, session, ok=False, kind="denied", message=reason, started=False)
@@ -673,7 +706,8 @@ class Agent:
 
         call = CallAudit(self.audit, request_id, tool, client, on_started=notify_gateway, transfer_owner=owner,
                          owner_claim=transfer_owner if owner is not None else None)
-        async with self._calls:
+        semaphore = self._browser_calls if tool in BROWSER_TOOLS else self._calls
+        async with semaphore:
             binding = bind_call(call)
             try:
                 result = await asyncio.to_thread(self.engine.execute, tool, args)

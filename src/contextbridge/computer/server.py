@@ -61,6 +61,7 @@ from .audit import (
     CallAudit,
     ComputerAuditLog,
     bind_call,
+    browser_owner_key,
     current_call,
     digest_args,
     mark_started,
@@ -84,10 +85,12 @@ from .authz import (
     resolve_call,
     tool_scopes,
 )
+from .browser import BrowserError
 from .commands import CommandError
 from .copyjobs import Caller, CallerSource, CopyError, CopyJobs
 from .direct import DIRECT_TOOLS
 from .dispatch import (
+    BROWSER_TOOLS,
     COMMAND_TOOLS,
     DELETE_TOOL,
     DESKTOP_TOOLS,
@@ -132,6 +135,8 @@ from .scopes import (
     ALL_SCOPES,
     LEGACY_SCOPES,
     SCOPE_ADMIN_WRITE,
+    SCOPE_BROWSER_ACT,
+    SCOPE_BROWSER_OBSERVE,
     SCOPE_DESKTOP_APP_CAPTURE,
     SCOPE_DESKTOP_LOCK,
     SCOPE_DESKTOP_OBSERVE,
@@ -463,6 +468,13 @@ class DeviceRouter:
                     row["wakeable"] = True  # wake_device can wake it when it is offline
         return [row for row in rows if devices is None or row["device"] in devices]
 
+    def revoke_owner(self, owner_key: str) -> None:
+        """Tear down managed browser state owned by ``owner_key`` on local and all connected remote devices."""
+        if self.local is not None:
+            self.local.revoke_owner(owner_key)
+        if self.hub is not None:
+            self.hub.revoke_owner(owner_key)
+
 
 def _device_errors() -> tuple[type[Exception], ...]:
     from ..remote.hub import DeviceUnavailable, RemoteFailed
@@ -483,6 +495,7 @@ async def _invoke(router: DeviceRouter, device: str, tool: str, args: dict[str, 
     except (
         FileNotFoundError, FileOperationError, CommandError, UnicodeDecodeError, InvalidArguments, FederationError,
         HardwareError, ServiceError, LogError, RegistryError, TaskError, CrashError, DesktopUnavailable, WakeError,
+        BrowserError,
     ) as exc:
         raise ToolError(str(exc)) from exc
     except _device_errors() as exc:
@@ -492,12 +505,12 @@ async def _invoke(router: DeviceRouter, device: str, tool: str, args: dict[str, 
 
 
 def capture_result(result: dict[str, Any]) -> ToolResult:
-    """capture_screen's device result as MCP content: the image, then its details as text and structured data."""
+    """capture_screen / browser_take_screenshot result as MCP content: image, then details."""
     details = {k: v for k, v in result.items() if k != "image"}
     image = result.get("image") or {}
     data, mime = image.get("data"), image.get("mime_type")
     if not isinstance(data, str) or mime not in ("image/png", "image/jpeg"):
-        raise ToolError("capture_screen returned no image")
+        raise ToolError("screenshot returned no image")
     return ToolResult(
         content=[ImageContent(type="image", data=data, mimeType=mime),
                  TextContent(type="text", text=json.dumps(details))],
@@ -653,6 +666,38 @@ class ComputerPolicyMiddleware(Middleware):
         self._router.check(device, name, tool.scope)
         return client, tool
 
+    def _current_token(self) -> Any:
+        try:
+            from fastmcp.server.dependencies import get_access_token
+
+            return get_access_token()
+        except Exception:
+            return None
+
+    def _has_browser_grant(self) -> bool:
+        """True when the caller has an OAuth grant claim (or uses an in-process test authorizer)."""
+        token = self._current_token()
+        if token is not None:
+            claims = getattr(token, "claims", None) or {}
+            grant_id = claims.get("grant")
+            return isinstance(grant_id, str) and bool(grant_id)
+        return self._authorize is not token_authorizer
+
+    def _browser_owner(self, client: str) -> str:
+        """Per-(listener, client, grant) owner key for managed browser isolation and revocation."""
+        token = self._current_token()
+        if token is not None:
+            claims = getattr(token, "claims", None) or {}
+            grant_id = claims.get("grant")
+            if not isinstance(grant_id, str) or not grant_id:
+                raise AuthorizationError(
+                    "Managed browser tools require an OAuth grant (not a static token)."
+                )
+            return browser_owner_key(self._listener, client, grant_id)
+        if self._authorize is token_authorizer:
+            raise AuthorizationError("Authentication required.")
+        return browser_owner_key(self._listener, client, f"direct:{client}")
+
     async def on_list_tools(self, context: MiddlewareContext[Any], call_next: Any) -> Sequence[Tool]:
         if context.fastmcp_context is not None:
             with contextlib.suppress(RuntimeError):  # no session (direct, in-process listing)
@@ -683,6 +728,8 @@ class ComputerPolicyMiddleware(Middleware):
                 if waker is None or not waker.wakeable(self._devices_holding(tool_scopes(WAKE_TOOL))):
                     continue
             elif tool.name not in GATEWAY_TOOLS:
+                if tool.name in BROWSER_TOOLS and not self._has_browser_grant():
+                    continue
                 scopes = tool_scopes(tool.name)
                 if not scopes:
                     continue
@@ -720,6 +767,11 @@ class ComputerPolicyMiddleware(Middleware):
 
         try:
             client, updates, authorized = self._check(name, device, arguments)
+            owner = (
+                self._browser_owner(client)
+                if name in BROWSER_TOOLS
+                else transfer_owner_key(self._listener, client)
+            )
             if updates:
                 # Run with exactly the values that were authorized (see ArgumentRule).
                 message_args = getattr(context.message, "arguments", None)
@@ -735,7 +787,7 @@ class ComputerPolicyMiddleware(Middleware):
             raise ToolError(str(exc)) from exc
 
         call = CallAudit(self._audit, request_id, name, client, device=device, scopes=authorized,
-                         transfer_owner=transfer_owner_key(self._listener, client))
+                         transfer_owner=owner)
         binding = bind_call(call)
         try:
             result = await call_next(context)
@@ -1764,6 +1816,73 @@ def create_computer_server(
         TerminateProcess on Windows). For a program started with start_process, use force_terminate
         instead. System processes and the gateway itself are protected."""
         return await run(device, "kill_process", {"pid": pid, "force": force})
+
+    # ------------------------------------------------------- browser tools
+
+    @server.tool(annotations=_EXECUTE)
+    async def browser_navigate(url: str, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """Navigate the caller's isolated managed Chromium instance to an allowed http/https URL
+        and return the final URL, title, HTTP status, and active tab_id. Each OAuth grant gets its
+        own subprocess and temporary profile; disabled by default and restricted to browser.allowed_sites.
+        Needs browser:act."""
+        return await run(device, "browser_navigate", {"url": url})
+
+    @server.tool(annotations=_READ_ONLY)
+    async def browser_snapshot(
+        max_depth: int | None = None, device: str = LOCAL_DEVICE
+    ) -> dict[str, Any]:
+        """Return a structured accessibility snapshot of the active page with interactive element
+        refs (valid until the next navigation) for browser_click and browser_type. Form-field values
+        are omitted. Needs browser:observe."""
+        return await run(device, "browser_snapshot", {"max_depth": max_depth})
+
+    @server.tool(annotations=_EXECUTE)
+    async def browser_click(ref: str, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """Click an interactive element identified by a ref from the latest browser_snapshot.
+        Needs browser:act."""
+        return await run(device, "browser_click", {"ref": ref})
+
+    @server.tool(annotations=_EXECUTE)
+    async def browser_type(
+        ref: str, text: str, clear: bool = False, device: str = LOCAL_DEVICE
+    ) -> dict[str, Any]:
+        """Type text into an input element identified by a ref from the latest browser_snapshot.
+        Set clear=true to replace existing content. Refuses password fields. Typed text is never
+        echoed in the result or written to audit logs. Needs browser:act."""
+        return await run(device, "browser_type", {"ref": ref, "text": text, "clear": clear})
+
+    @server.tool(annotations=_EXECUTE)
+    async def browser_press_key(key: str, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """Press a single allowed navigation or editing key (Enter, Tab, Escape, Space, Backspace,
+        Delete, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Home, End, PageUp, PageDown) on the
+        focused element. Modifier chords and function keys are refused; refused when a password
+        field is focused. Needs browser:act."""
+        return await run(device, "browser_press_key", {"key": key})
+
+    @server.tool(annotations=_EXECUTE)
+    async def browser_tabs(
+        action: str = "list",
+        url: str | None = None,
+        tab_id: str | None = None,
+        device: str = LOCAL_DEVICE,
+    ) -> dict[str, Any]:
+        """Manage tabs in the caller's managed browser: action='list' (needs browser:observe), or
+        'new' (optional url), 'select' (tab_id), 'close' (optional tab_id) (also needs browser:act)."""
+        return await run(device, "browser_tabs", {"action": action, "url": url, "tab_id": tab_id})
+
+    @server.tool(annotations=_READ_ONLY)
+    async def browser_take_screenshot(
+        full_page: bool = False, device: str = LOCAL_DEVICE
+    ) -> ToolResult:
+        """Capture a PNG screenshot of the active page in the caller's managed browser. Disabled by
+        default (requires browser.screenshots: true on the device). Needs browser:observe."""
+        return capture_result(await run(device, "browser_take_screenshot", {"full_page": full_page}))
+
+    @server.tool(annotations=_WRITE)
+    async def browser_close(device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """Terminate the caller's managed browser subprocess and remove its temporary profile
+        directory. Needs browser:act."""
+        return await run(device, "browser_close", {})
 
     server.add_middleware(ComputerPolicyMiddleware(router, audit, authorize, devices, listener))
     return server

@@ -36,10 +36,11 @@ from ..computer.authz import (
     needs_explicit_authorization,
     required_scopes,
 )
-from ..computer.dispatch import ENGINE_TOOLS, OWNED_TOOLS, RESERVED_TOOL_NAMES
+from ..computer.dispatch import BROWSER_TOOLS, ENGINE_TOOLS, OWNED_TOOLS, RESERVED_TOOL_NAMES
 from ..computer.federation import FederatedTool, tools_from_wire
 from ..computer.policy import PolicyViolation
 from .protocol import (
+    FEATURE_BROWSER_REVOKE,
     FEATURE_HOST_SCOPES,
     FEATURE_TRANSFER_OWNER,
     GATEWAY_FEATURES,
@@ -246,7 +247,34 @@ class AgentHub:
         self._background: set[asyncio.Task[None]] = set()
         # Called when the tools a device offers change: it connects, disconnects, or reports new MCP tools.
         self._tools_listeners: list[Callable[[], None]] = []
+        self._oauth_store: Any = None
+        self._oauth_stamp: Any = None
+        self._active_grants: set[tuple[str, str]] = set()
+        self._on_grants_revoked: Callable[[list[tuple[str, str]]], None] | None = None
         self.port: int | None = None
+
+    def watch_oauth_store(
+        self, store: Any, on_revoked: Callable[[list[tuple[str, str]]], None]
+    ) -> None:
+        """Poll ``store`` in the hub monitor so out-of-process CLI revocations tear down live browser instances."""
+        self._oauth_store = store
+        self._on_grants_revoked = on_revoked
+        with contextlib.suppress(Exception):
+            self._active_grants = set(store.active_grant_owners())
+            self._oauth_stamp = store._file_stamp()
+
+    def revoke_owner(self, owner: str) -> None:
+        """Broadcast ``revoke_owner`` to every connected agent that supports browser revocation teardown."""
+        for conn in list(self._connections.values()):
+            if FEATURE_BROWSER_REVOKE not in conn.features:
+                continue
+            task = asyncio.create_task(self._send_revoke_owner(conn, owner))
+            self._background.add(task)
+            task.add_done_callback(self._background.discard)
+
+    async def _send_revoke_owner(self, conn: AgentConnection, owner: str) -> None:
+        with contextlib.suppress(ConnectionClosed, OSError):
+            await conn.send({"type": "revoke_owner", "owner": owner})
 
     # ------------------------------------------------------------ lifecycle
 
@@ -362,7 +390,11 @@ class AgentHub:
                 )
         if tool in OWNED_TOOLS and (FEATURE_TRANSFER_OWNER not in conn.features
                 or call is None or not call.transfer_owner):
-            raise RemoteDenied(f"Device '{name}' needs an ownership-aware agent and authenticated caller for uploads.")
+            raise RemoteDenied(f"Device '{name}' needs an ownership-aware agent and authenticated caller for '{tool}'.")
+        if tool in BROWSER_TOOLS and FEATURE_BROWSER_REVOKE not in conn.features:
+            raise RemoteDenied(
+                f"Device '{name}' runs an agent that does not support browser grant-revocation teardown; upgrade it."
+            )
         request_id = call.request_id if call is not None else uuid.uuid4().hex[:16]
         future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         conn.pending[request_id] = _Pending(future, call)
@@ -730,6 +762,7 @@ class AgentHub:
             await asyncio.sleep(MONITOR_INTERVAL_SECONDS)
             try:
                 self._check_connections()
+                self._check_oauth_revocations()
             except Exception as exc:  # noqa: BLE001 -- the monitor must outlive any one bad pass
                 if str(exc) != problem:  # once per problem, not twice a second
                     problem = str(exc)
@@ -738,6 +771,22 @@ class AgentHub:
                 problem = None
             if self._connections and time.monotonic() - self._last_seen_saved >= LAST_SEEN_SAVE_SECONDS:
                 self._save_last_seen()
+
+    def _check_oauth_revocations(self) -> None:
+        """Detect out-of-process OAuthStore revocations (e.g. contextbridge-admin CLI) and notify callbacks."""
+        store = self._oauth_store
+        cb = self._on_grants_revoked
+        if store is None or cb is None:
+            return
+        stamp = store._file_stamp()
+        if stamp == self._oauth_stamp:
+            return
+        self._oauth_stamp = stamp
+        current = set(store.active_grant_owners())
+        revoked = sorted(self._active_grants - current)
+        self._active_grants = current
+        if revoked:
+            cb(revoked)
 
     # ------------------------------------------------------- last seen
 

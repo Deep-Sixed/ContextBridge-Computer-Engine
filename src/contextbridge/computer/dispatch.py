@@ -17,6 +17,7 @@ from typing import Any
 from pydantic import ValidationError, validate_call
 
 from . import (
+    browser,
     capture,
     commands,
     crash,
@@ -50,12 +51,18 @@ TRANSFER_WRITE_TOOLS = frozenset({"upload_begin", "upload_chunk", "upload_status
 DIRECT_READ_TOOLS = frozenset({"direct_prepare", "direct_send", "direct_status", "direct_abort", "direct_renew_source"})
 DIRECT_WRITE_TOOLS = frozenset({"direct_listen", "direct_renew_receiver"})
 DIRECT_TOOLS = DIRECT_READ_TOOLS | DIRECT_WRITE_TOOLS
+# Native Python Playwright browser tools (browser.py): disabled by default; per-(principal, grant) isolated.
+BROWSER_TABS_TOOL = "browser_tabs"
+BROWSER_SCREENSHOT_TOOL = "browser_take_screenshot"
+BROWSER_OBSERVE_TOOLS = frozenset({"browser_snapshot", BROWSER_SCREENSHOT_TOOL})
+BROWSER_ACT_TOOLS = frozenset({"browser_navigate", "browser_click", "browser_type", "browser_press_key", "browser_close"})
+BROWSER_TOOLS = BROWSER_OBSERVE_TOOLS | BROWSER_ACT_TOOLS | {BROWSER_TABS_TOOL}
 # Sends a Wake-on-LAN packet for the gateway's wake_device (wake.py): offered only where the device's policy
 # opts in (wake.relay), and called only by the gateway, with a configured target's values.
 WAKE_RELAY_TOOL = wake.RELAY_TOOL
 # Device tools only the gateway calls; never offered to, or callable by, MCP clients.
 INTERNAL_TOOLS = DIRECT_TOOLS | {WAKE_RELAY_TOOL}
-OWNED_TOOLS = TRANSFER_WRITE_TOOLS | DIRECT_WRITE_TOOLS
+OWNED_TOOLS = TRANSFER_WRITE_TOOLS | DIRECT_WRITE_TOOLS | BROWSER_TOOLS
 READ_TOOLS = frozenset(
     {"list_directory", "read_file", "get_file_info", "search_files", "search_code", "get_system_info"}
 ) | TRANSFER_READ_TOOLS
@@ -99,7 +106,7 @@ CRASH_TOOLS = CRASH_LOG_TOOLS | {CRASH_READ_TOOL, DUMP_TOOL}
 ENGINE_TOOLS = (
     READ_TOOLS | WRITE_TOOLS | COMMAND_TOOLS | DESKTOP_TOOLS | {CAPTURE_TOOL} | MEDIA_TOOLS
     | HARDWARE_READ_TOOLS | HARDWARE_CONTROL_TOOLS | DOCUMENT_READ_TOOLS | DOCUMENT_WRITE_TOOLS
-    | SERVICE_TOOLS | {LOG_TOOL} | REGISTRY_TOOLS | TASK_TOOLS | CRASH_TOOLS
+    | SERVICE_TOOLS | {LOG_TOOL} | REGISTRY_TOOLS | TASK_TOOLS | CRASH_TOOLS | BROWSER_TOOLS
     | {PROCESS_LIST_TOOL, PROCESS_KILL_TOOL, DELETE_TOOL, TRASH_READ_TOOL, TRASH_RESTORE_TOOL, TRASH_EMPTY_TOOL}
     | INTERNAL_TOOLS
 )
@@ -110,6 +117,9 @@ _DOCUMENT_LIBRARIES = ("pypdf", "docx", "openpyxl", "reportlab")
 def documents_available() -> bool:
     return all(importlib.util.find_spec(name) is not None for name in _DOCUMENT_LIBRARIES)
 
+
+def browser_available() -> bool:
+    return importlib.util.find_spec("playwright") is not None
 
 
 def build_federation(servers: tuple[McpServerConfig, ...], policy: ComputerPolicy) -> Federation | None:
@@ -163,6 +173,8 @@ def available_tools(policy: ComputerPolicy) -> frozenset[str]:
             names.add(DESKTOP_LOCK_TOOL)
     if policy.desktop.capture == "application" and policy.windows and capture.capture_supported():
         names.add(CAPTURE_TOOL)
+    if policy.browser.enabled and browser_available():
+        names |= BROWSER_TOOLS - ({BROWSER_SCREENSHOT_TOOL} if not policy.browser.screenshots else set())
     if policy.hardware_discover:
         names |= HARDWARE_READ_TOOLS
     if policy.hardware_control and hardware.device_control_supported(policy):
@@ -225,12 +237,21 @@ class Engine:
         on_exit: ExitCallback | None = None,
         federation: Federation | None = None,
         transfer_dir: Any = None,
+        browser_worker_cmd: tuple[str, ...] | list[str] | None = None,
     ) -> None:
         state = Path(transfer_dir if transfer_dir is not None else transfer.default_state_dir()).resolve()
         self.policy = replace(policy, private_roots=policy.private_roots | {state})
         self.uploads = transfer.Uploads(self.policy, state)
         self.direct: Any = None  # a DirectService, attached by an agent whose policy enables direct transfers
-        self.tools = available_tools(policy)
+        self.browser = (
+            browser.BrowserManager(self.policy.browser, state / "browser", worker_cmd=browser_worker_cmd)
+            if self.policy.browser.enabled
+            else None
+        )
+        tools = available_tools(policy)
+        if self.policy.browser.enabled and browser_worker_cmd is not None:
+            tools = tools | (BROWSER_TOOLS - ({BROWSER_SCREENSHOT_TOOL} if not self.policy.browser.screenshots else set()))
+        self.tools = tools
         self.sessions = SessionManager(policy, on_exit=on_exit) if policy.commands_enabled else None
         self.federation = federation
 
@@ -247,7 +268,11 @@ class Engine:
         try:
             return handler(self, **(args or {}))
         except ValidationError as exc:
-            problems = "; ".join(f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}" for e in exc.errors())
+            if tool in BROWSER_TOOLS:
+                # Never echo browser argument values (typed text, URL tokens) in validation errors.
+                problems = "; ".join(f"{'.'.join(str(p) for p in e['loc'])}: {e['type']}" for e in exc.errors())
+            else:
+                problems = "; ".join(f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}" for e in exc.errors())
             raise InvalidArguments(f"Invalid arguments for '{tool}': {problems}") from None
 
     def _execute_federated(self, tool: str, args: dict[str, Any] | None) -> dict[str, Any]:
@@ -261,7 +286,21 @@ class Engine:
         mark_started(mcp_server=self.federation.server_for(tool), **digest)
         return self.federation.call(tool, arguments)
 
+    def revoke_owner(self, owner_key: str) -> bool:
+        """Immediately terminate managed browser state owned by ``owner_key``."""
+        if self.browser is not None:
+            return self.browser.revoke_owner(owner_key)
+        return False
+
+    def on_gateway_disconnected(self) -> int:
+        """Cancel and stop active/idle managed browser workers when the gateway disconnects."""
+        if self.browser is not None:
+            return self.browser.on_gateway_disconnected()
+        return 0
+
     def shutdown(self) -> None:
+        if self.browser is not None:
+            self.browser.shutdown()
         if self.direct is not None:
             self.direct.shutdown()
         if self.sessions is not None:
@@ -801,6 +840,54 @@ def _analyze_crash_dump(engine: Any, id: str) -> dict[str, Any]:
 @_handler("get_system_reliability")
 def _get_system_reliability(engine: Any, days: int = 30) -> dict[str, Any]:
     return crash.get_system_reliability(engine.policy, days=days)
+
+
+def _browser(engine: Any) -> browser.BrowserManager:
+    if engine.browser is None:
+        raise PolicyViolation("Managed browser is disabled on this computer.")
+    return engine.browser
+
+
+@_handler("browser_navigate")
+def _browser_navigate(engine: Any, url: str) -> dict[str, Any]:
+    return _browser(engine).navigate(url)
+
+
+@_handler("browser_snapshot")
+def _browser_snapshot(engine: Any, max_depth: int | None = None) -> dict[str, Any]:
+    return _browser(engine).snapshot(max_depth=max_depth)
+
+
+@_handler("browser_click")
+def _browser_click(engine: Any, ref: str) -> dict[str, Any]:
+    return _browser(engine).click(ref)
+
+
+@_handler("browser_type")
+def _browser_type(engine: Any, ref: str, text: str, clear: bool = False) -> dict[str, Any]:
+    return _browser(engine).type_text(ref, text, clear=clear)
+
+
+@_handler("browser_press_key")
+def _browser_press_key(engine: Any, key: str) -> dict[str, Any]:
+    return _browser(engine).press_key(key)
+
+
+@_handler("browser_tabs")
+def _browser_tabs(
+    engine: Any, action: str = "list", url: str | None = None, tab_id: str | None = None
+) -> dict[str, Any]:
+    return _browser(engine).tabs(action=action, url=url, tab_id=tab_id)
+
+
+@_handler("browser_take_screenshot")
+def _browser_take_screenshot(engine: Any, full_page: bool = False) -> dict[str, Any]:
+    return _browser(engine).take_screenshot(full_page=full_page)
+
+
+@_handler("browser_close")
+def _browser_close(engine: Any) -> dict[str, Any]:
+    return _browser(engine).close()
 
 
 if set(_HANDLERS) != ENGINE_TOOLS:

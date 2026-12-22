@@ -53,6 +53,8 @@ from ..computer.audit import AuditError, ComputerAuditLog
 from ..computer.server import (
     ALL_SCOPES,
     SCOPE_ADMIN_WRITE,
+    SCOPE_BROWSER_ACT,
+    SCOPE_BROWSER_OBSERVE,
     LEGACY_SCOPES,
     SCOPE_EXECUTE,
     SCOPE_LOGS_READ,
@@ -84,6 +86,8 @@ SCOPE_DESCRIPTIONS = {
     SCOPE_DESKTOP_APP_CAPTURE: (
         "See the windows of the applications this device's owner has chosen, and nothing else on the screen"
     ),
+    SCOPE_BROWSER_OBSERVE: "Observe pages and tabs inside a managed headless browser on authorized devices",
+    SCOPE_BROWSER_ACT: "Navigate and interact with approved websites inside a managed headless browser on authorized devices",
     SCOPE_MEDIA_DISCOVER: "Inspect media-device availability without recording",
     SCOPE_WRITE: "Create, edit, move, and delete files and documents in writable folders",
     SCOPE_EXECUTE: "Run commands and interactive sessions",

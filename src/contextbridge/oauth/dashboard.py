@@ -77,6 +77,8 @@ SCOPE_LABELS = {
     "computer:process": ("Process", "End processes"),
     "desktop:observe": ("Desktop", "See window titles and the desktop session"),
     "media:discover": ("Media", "See which cameras and microphones exist"),
+    "browser:observe": ("Browser view", "Observe pages and tabs in a managed browser"),
+    "browser:act": ("Browser act", "Navigate and interact in a managed browser"),
 }
 
 
