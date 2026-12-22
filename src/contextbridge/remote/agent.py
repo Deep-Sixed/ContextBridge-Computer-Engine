@@ -615,10 +615,13 @@ class Agent:
             or any(c not in "0123456789abcdef" for c in raw_owner)
         ):
             return
+        permanent = bool(msg.get("permanent", True))
         scoped = transfer_owner_key(self.identity.gateway_id, self.identity.device_id, raw_owner)
+        # Fence synchronously on the event loop so no racing call frame can spawn a replacement worker.
+        self.engine.fence_owner(scoped, permanent=permanent)
 
         async def tear_down() -> None:
-            stopped = await asyncio.to_thread(self.engine.revoke_owner, scoped)
+            stopped = await asyncio.to_thread(self.engine.revoke_owner, scoped, permanent=permanent)
             if stopped:
                 self._log("browser_owner_revoked", owner_prefix=raw_owner[:12])
 

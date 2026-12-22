@@ -10,10 +10,14 @@ Security boundaries (explicitly stated for v1):
   worker subprocesses and ephemeral namespaces keep callers' cookies, storage,
   and tabs apart, but do NOT form an OS security boundary against a compromised
   renderer or a caller holding ``computer:execute`` on the same device.
-- **Application-layer URL/host governance only:** ``validate_url`` and the
-  worker's in-browser ``context.route`` enforce ``http(s)`` schemes,
-  ``allowed_sites`` (fail closed when empty), and private/loopback/metadata
-  refusal. This is NOT an OS-level network containment boundary (N2).
+- **Application-layer URL/host governance only (NOT SSRF-proof):**
+  ``validate_url`` and the worker's in-browser ``context.route`` enforce
+  ``http(s)`` schemes, ``allowed_sites`` (fail closed when empty), and
+  private/loopback/metadata refusal at validation time. Chromium resolves DNS
+  independently when opening sockets, so DNS answers may change between
+  validation and connection (DNS rebinding). This is NOT an OS-level network
+  containment boundary (N2) and ``allowed_sites`` must NOT be treated as
+  SSRF-proof enforcement against untrusted or attacker-controlled domains.
 """
 
 from __future__ import annotations
@@ -29,6 +33,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -73,6 +78,7 @@ _METADATA_HOSTS: frozenset[str] = frozenset(
 )
 _REAPER_INTERVAL_SECONDS = 15.0
 _STARTUP_TIMEOUT_SECONDS = 30.0
+_MAX_REVOKED_FENCE = 10_000
 
 
 class BrowserError(RuntimeError):
@@ -295,8 +301,10 @@ class _WorkerInstance:
     namespace: Path
     tree: ProcessTree
     call_lock: threading.Lock = field(default_factory=threading.Lock)
+    term_lock: threading.Lock = field(default_factory=threading.Lock)
     last_used: float = field(default_factory=time.monotonic)
     closed: bool = False
+    terminated: bool = False
 
 
 class BrowserManager:
@@ -321,7 +329,13 @@ class BrowserManager:
             sys.executable, "-m", "contextbridge.computer.browser_worker",
         )
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
         self._instances: dict[str, _WorkerInstance] = {}
+        self._starting: set[str] = set()
+        self._spawning_instances: dict[str, _WorkerInstance] = {}
+        self._owner_gen: dict[str, int] = {}
+        self._revoked_owners: OrderedDict[str, float] = OrderedDict()
+        self._disconnect_gen = 0
         self._stop_reaper = threading.Event()
         self._reaper = threading.Thread(
             target=self._reap_loop, args=(reaper_interval,), name="contextbridge-browser-reaper", daemon=True
@@ -343,28 +357,83 @@ class BrowserManager:
         """Stop and clean up instances idle longer than ``policy.idle_seconds``."""
         now = time.monotonic()
         expired: list[_WorkerInstance] = []
-        with self._lock:
+        with self._cond:
             for owner, inst in list(self._instances.items()):
                 if now - inst.last_used >= self.policy.idle_seconds and not inst.call_lock.locked():
+                    inst.closed = True
                     expired.append(self._instances.pop(owner))
+            if expired:
+                self._cond.notify_all()
         for inst in expired:
             self._terminate(inst)
         return len(expired)
 
-    def revoke_owner(self, owner_key: str) -> bool:
-        """Immediately terminate ``owner_key``'s browser worker tree and delete its namespace."""
-        with self._lock:
+    def _fence_owner_locked(self, owner_key: str, *, permanent: bool) -> None:
+        self._owner_gen[owner_key] = self._owner_gen.get(owner_key, 0) + 1
+        if permanent:
+            self._revoked_owners[owner_key] = time.monotonic()
+            self._revoked_owners.move_to_end(owner_key)
+            while len(self._revoked_owners) > _MAX_REVOKED_FENCE:
+                self._revoked_owners.popitem(last=False)
+
+    def fence_owner(self, owner_key: str, *, permanent: bool = True) -> None:
+        """Non-blocking revocation fence: immediately blocks new or in-flight spawns for ``owner_key``."""
+        with self._cond:
+            self._fence_owner_locked(owner_key, permanent=permanent)
+            inst = self._instances.get(owner_key)
+            if inst is not None:
+                inst.closed = True
+            spawning = self._spawning_instances.get(owner_key)
+            if spawning is not None:
+                spawning.closed = True
+            self._cond.notify_all()
+
+    def is_revoked(self, owner_key: str) -> bool:
+        with self._cond:
+            return owner_key in self._revoked_owners
+
+    def revoke_owner(self, owner_key: str, *, permanent: bool = True) -> bool:
+        """Fence ``owner_key`` and immediately terminate any active or spawning browser worker tree."""
+        to_kill: list[_WorkerInstance] = []
+        with self._cond:
+            self._fence_owner_locked(owner_key, permanent=permanent)
             inst = self._instances.pop(owner_key, None)
-        if inst is None:
-            return False
+            if inst is not None:
+                inst.closed = True
+                to_kill.append(inst)
+            spawning = self._spawning_instances.get(owner_key)
+            if spawning is not None:
+                spawning.closed = True
+                to_kill.append(spawning)
+            self._cond.notify_all()
+        for inst in to_kill:
+            self._terminate(inst)
+        return bool(to_kill)
+
+    def _evict_owner(self, owner_key: str, expected: _WorkerInstance | None = None) -> bool:
+        """Stop and remove ``owner_key``'s current instance without permanently fencing the grant."""
+        with self._cond:
+            inst = self._instances.get(owner_key)
+            if inst is None or (expected is not None and inst is not expected):
+                return False
+            self._instances.pop(owner_key, None)
+            inst.closed = True
+            self._cond.notify_all()
         self._terminate(inst)
         return True
 
     def on_gateway_disconnected(self) -> int:
-        """Stop all active/idle workers when the gateway disconnects (cancels in-flight work)."""
-        with self._lock:
+        """Stop all active/idle/spawning workers when the gateway disconnects (cancels in-flight work)."""
+        with self._cond:
+            self._disconnect_gen += 1
             items = list(self._instances.values())
             self._instances.clear()
+            for inst in items:
+                inst.closed = True
+            for sp in self._spawning_instances.values():
+                sp.closed = True
+                items.append(sp)
+            self._cond.notify_all()
         for inst in items:
             self._terminate(inst)
         return len(items)
@@ -375,37 +444,41 @@ class BrowserManager:
         self._reaper.join(timeout=2)
 
     def active_count(self) -> int:
-        with self._lock:
+        with self._cond:
             return len(self._instances)
 
     def _terminate(self, inst: _WorkerInstance) -> None:
-        inst.closed = True
-        descendants: list[psutil.Process] = []
-        with contextlib.suppress(Exception):
-            descendants = psutil.Process(inst.tree.pid).children(recursive=True)
-        with contextlib.suppress(Exception):
-            if inst.tree.proc.stdin is not None:
-                inst.tree.proc.stdin.close()
-        with contextlib.suppress(Exception):
-            inst.tree.kill()
-        with contextlib.suppress(Exception):
-            inst.tree.proc.wait(timeout=5)
-        if descendants:
+        with inst.term_lock:
+            if inst.terminated:
+                return
+            inst.closed = True
+            descendants: list[psutil.Process] = []
             with contextlib.suppress(Exception):
-                _, alive = psutil.wait_procs(descendants, timeout=5)
-                for proc in alive:
-                    with contextlib.suppress(psutil.Error):
-                        proc.kill()
-                if alive:
-                    psutil.wait_procs(alive, timeout=2)
-        with contextlib.suppress(Exception):
-            inst.tree.release()
-        with contextlib.suppress(Exception):
-            if inst.tree.proc.stdout is not None:
-                inst.tree.proc.stdout.close()
-            if inst.tree.proc.stderr is not None:
-                inst.tree.proc.stderr.close()
-        shutil.rmtree(inst.namespace, ignore_errors=True)
+                descendants = psutil.Process(inst.tree.pid).children(recursive=True)
+            with contextlib.suppress(Exception):
+                if inst.tree.proc.stdin is not None:
+                    inst.tree.proc.stdin.close()
+            with contextlib.suppress(Exception):
+                inst.tree.kill()
+            with contextlib.suppress(Exception):
+                inst.tree.proc.wait(timeout=5)
+            if descendants:
+                with contextlib.suppress(Exception):
+                    _, alive = psutil.wait_procs(descendants, timeout=5)
+                    for proc in alive:
+                        with contextlib.suppress(psutil.Error):
+                            proc.kill()
+                    if alive:
+                        psutil.wait_procs(alive, timeout=2)
+            with contextlib.suppress(Exception):
+                inst.tree.release()
+            with contextlib.suppress(Exception):
+                if inst.tree.proc.stdout is not None:
+                    inst.tree.proc.stdout.close()
+                if inst.tree.proc.stderr is not None:
+                    inst.tree.proc.stderr.close()
+            shutil.rmtree(inst.namespace, ignore_errors=True)
+            inst.terminated = True
 
     # -------------------------------------------------------------- workers
 
@@ -420,25 +493,75 @@ class BrowserManager:
     def _get_or_start(self, owner: str) -> _WorkerInstance:
         if not self.policy.enabled:
             raise PolicyViolation("Managed browser is disabled on this device.")
-        with self._lock:
-            existing = self._instances.get(owner)
-            if existing is not None and not existing.closed and existing.tree.proc.poll() is None:
-                existing.last_used = time.monotonic()
-                return existing
-            if existing is not None:
-                self._instances.pop(owner, None)
-                self._terminate(existing)
-        self.reap_idle()
-        with self._lock:
-            if len(self._instances) >= self.policy.max_instances:
-                raise PolicyViolation(
-                    f"Maximum managed browser instances ({self.policy.max_instances}) reached on this device."
-                )
-            inst = self._spawn(owner)
-            self._instances[owner] = inst
-            return inst
+        stale: _WorkerInstance | None = None
+        while True:
+            reap_needed = False
+            with self._cond:
+                if owner in self._revoked_owners:
+                    raise PolicyViolation("Browser access for this grant has been revoked.")
+                if owner in self._starting:
+                    self._cond.wait(timeout=0.5)
+                    continue
+                existing = self._instances.get(owner)
+                if existing is not None and not existing.closed and existing.tree.proc.poll() is None:
+                    existing.last_used = time.monotonic()
+                    return existing
+                if existing is not None:
+                    self._instances.pop(owner, None)
+                    existing.closed = True
+                    stale = existing
+                if len(self._instances) + len(self._starting) >= self.policy.max_instances:
+                    reap_needed = True
+                else:
+                    self._starting.add(owner)
+                    start_gen = self._owner_gen.get(owner, 0)
+                    start_dc = self._disconnect_gen
+                    break
+            if stale is not None:
+                self._terminate(stale)
+                stale = None
+            if reap_needed:
+                if self.reap_idle() == 0:
+                    with self._cond:
+                        if owner in self._revoked_owners:
+                            raise PolicyViolation("Browser access for this grant has been revoked.")
+                        if len(self._instances) + len(self._starting) >= self.policy.max_instances:
+                            raise PolicyViolation(
+                                f"Maximum managed browser instances ({self.policy.max_instances}) reached on this device."
+                            )
+        if stale is not None:
+            self._terminate(stale)
 
-    def _spawn(self, owner: str) -> _WorkerInstance:
+        inst: _WorkerInstance | None = None
+        try:
+            inst = self._spawn(owner, start_gen=start_gen, start_dc=start_dc)
+            with self._cond:
+                self._starting.discard(owner)
+                self._spawning_instances.pop(owner, None)
+                fenced = (
+                    owner in self._revoked_owners
+                    or self._owner_gen.get(owner, 0) != start_gen
+                    or self._disconnect_gen != start_dc
+                    or inst.closed
+                )
+                if not fenced:
+                    self._instances[owner] = inst
+                    self._cond.notify_all()
+                    return inst
+                inst.closed = True
+                self._cond.notify_all()
+            self._terminate(inst)
+            raise PolicyViolation("Browser access for this grant has been revoked.")
+        except Exception:
+            with self._cond:
+                self._starting.discard(owner)
+                self._spawning_instances.pop(owner, None)
+                self._cond.notify_all()
+            if inst is not None:
+                self._terminate(inst)
+            raise
+
+    def _spawn(self, owner: str, *, start_gen: int, start_dc: int) -> _WorkerInstance:
         ns = _create_namespace(self.state_dir, owner)
         env = worker_env(ns)
         try:
@@ -455,6 +578,18 @@ class BrowserManager:
             shutil.rmtree(ns, ignore_errors=True)
             raise BrowserError(f"Could not start contained browser worker: {exc}") from None
         inst = _WorkerInstance(owner=owner, namespace=ns, tree=tree)
+        with self._cond:
+            if (
+                owner in self._revoked_owners
+                or self._owner_gen.get(owner, 0) != start_gen
+                or self._disconnect_gen != start_dc
+            ):
+                inst.closed = True
+            else:
+                self._spawning_instances[owner] = inst
+        if inst.closed:
+            self._terminate(inst)
+            raise PolicyViolation("Browser access for this grant has been revoked.")
         try:
             reply = self._rpc(
                 inst,
@@ -465,6 +600,13 @@ class BrowserManager:
                 raise BrowserError(str(reply.get("error") or "browser worker failed to initialize"))
         except Exception:
             self._terminate(inst)
+            with self._cond:
+                if (
+                    owner in self._revoked_owners
+                    or self._owner_gen.get(owner, 0) != start_gen
+                    or self._disconnect_gen != start_dc
+                ):
+                    raise PolicyViolation("Browser access for this grant has been revoked.") from None
             raise
         return inst
 
@@ -507,15 +649,19 @@ class BrowserManager:
         inst = self._get_or_start(owner)
         timeout = self.policy.timeout_seconds + 5.0
         with inst.call_lock:
-            if inst.closed:
-                raise BrowserError("Browser instance was closed or revoked.")
+            if inst.closed or self.is_revoked(owner):
+                raise PolicyViolation("Browser access for this grant has been revoked.")
             try:
                 reply = self._rpc(inst, {"op": op, "params": params}, timeout=timeout)
             except TimeoutError:
-                self.revoke_owner(owner)
+                self._evict_owner(owner, expected=inst)
+                if self.is_revoked(owner):
+                    raise PolicyViolation("Browser access for this grant has been revoked.") from None
                 raise BrowserError(f"Browser operation '{op}' timed out; instance terminated.") from None
             except BrowserError:
-                self.revoke_owner(owner)
+                self._evict_owner(owner, expected=inst)
+                if self.is_revoked(owner):
+                    raise PolicyViolation("Browser access for this grant has been revoked.") from None
                 raise
             inst.last_used = time.monotonic()
         if not reply.get("ok"):
@@ -590,5 +736,5 @@ class BrowserManager:
     def close(self, *, owner: str | None = None) -> dict[str, Any]:
         who = self._owner(owner)
         mark_started()
-        closed = self.revoke_owner(who)
+        closed = self._evict_owner(who)
         return {"status": "closed" if closed else "not_running"}

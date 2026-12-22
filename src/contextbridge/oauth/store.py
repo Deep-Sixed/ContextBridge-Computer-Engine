@@ -98,15 +98,27 @@ class OAuthStore:
         self._state: dict[str, Any] | None = None
         self._stamp: tuple[int, int, int] | None = None
         self._revoke_listeners: list[Callable[[list[tuple[str, str]]], None]] = []
+        self._narrow_listeners: list[Callable[[list[tuple[str, str]]], None]] = []
 
     def add_revoke_listener(self, listener: Callable[[list[tuple[str, str]]], None]) -> None:
-        """Called with ``[(client_id, grant_id), ...]`` immediately after grants are revoked in-process."""
+        """Called with ``[(client_id, grant_id), ...]`` immediately after grants are permanently revoked in-process."""
         self._revoke_listeners.append(listener)
+
+    def add_narrow_listener(self, listener: Callable[[list[tuple[str, str]]], None]) -> None:
+        """Called with ``[(client_id, grant_id), ...]`` when a live grant loses browser scopes via narrowing."""
+        self._narrow_listeners.append(listener)
 
     def _notify_revoked(self, pairs: list[tuple[str, str]]) -> None:
         if not pairs:
             return
         for listener in list(self._revoke_listeners):
+            with contextlib.suppress(Exception):
+                listener(pairs)
+
+    def _notify_narrowed(self, pairs: list[tuple[str, str]]) -> None:
+        if not pairs:
+            return
+        for listener in list(self._narrow_listeners):
             with contextlib.suppress(Exception):
                 listener(pairs)
 
@@ -594,7 +606,7 @@ class OAuthStore:
                 history.insert(0, {"at": now, "by": by, "text": text})
             del history[MAX_HISTORY:]
         if narrowed_owner:
-            self._notify_revoked(narrowed_owner)
+            self._notify_narrowed(narrowed_owner)
 
     def request_reauth(self, grant_id: str, scopes: list[str], wanted: dict[str, list[str]] | None = None) -> None:
         """Ask the client to authorize again for ``scopes``.

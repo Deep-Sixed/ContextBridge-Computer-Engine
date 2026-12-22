@@ -375,6 +375,29 @@ def test_validate_url_dns_rebinding_private_ip_refused(monkeypatch):
         validate_url(pol, "https://rebind.example.com/", resolve_dns=True)
 
 
+def test_validate_url_dns_answer_change_caught_on_revalidation_and_not_ip_pinned(monkeypatch):
+    """Qualify P2: DNS changes are caught when re-validated, but validate_url does not pin IPs for Chromium."""
+    pol = BrowserPolicy(enabled=True, allowed_sites=("flapping.example.com",))
+    answers = iter(["93.184.216.34", "127.0.0.1", "169.254.169.254"])
+
+    def flapping_getaddrinfo(host, port, type=0):
+        ip = next(answers)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", flapping_getaddrinfo)
+    # First lookup resolves to public IP: validate_url returns (scheme, hostname, port) without IP pinning.
+    assert validate_url(pol, "https://flapping.example.com/start", resolve_dns=True) == (
+        "https",
+        "flapping.example.com",
+        None,
+    )
+    # Subsequent lookups that rebind to loopback or cloud metadata are refused on re-validation.
+    with pytest.raises(PolicyViolation, match="loopback|private|local"):
+        validate_url(pol, "https://flapping.example.com/next", resolve_dns=True)
+    with pytest.raises(PolicyViolation, match="metadata|link-local|private|local"):
+        validate_url(pol, "https://flapping.example.com/meta", resolve_dns=True)
+
+
 def test_validate_url_test_only_loopback_exception():
     pol = BrowserPolicy(
         enabled=True,
@@ -676,6 +699,131 @@ def test_action_timeout_kills_hung_worker_tree_and_deletes_namespace(tmp_path: P
         mgr.shutdown()
 
 
+def test_revoked_owner_cannot_start_replacement_worker(tmp_path: Path, fake_worker):
+    """P1: permanent revocation fences the grant so no racing/later call can spawn a replacement worker."""
+    policy = _make_policy(tmp_path)
+    audit = ComputerAuditLog(tmp_path / "audit.jsonl", echo=False)
+    state_dir = tmp_path / "browser-state"
+    mgr = BrowserManager(policy.browser, state_dir, worker_cmd=fake_worker)
+    try:
+        # 1. Pre-revoked owner cannot spawn at all.
+        pre_revoked = browser_owner_key("remote", "c1", "grant_pre")
+        mgr.revoke_owner(pre_revoked)
+        tok = _bind_owner(audit, pre_revoked)
+        try:
+            with pytest.raises(PolicyViolation, match="revoked"):
+                mgr.navigate("https://example.com")
+        finally:
+            unbind_call(tok)
+        assert mgr.active_count() == 0
+        assert not list(state_dir.glob("ns-*"))
+
+        # 2. Active worker revoked -> terminated and fenced against replacement.
+        active_owner = browser_owner_key("remote", "c1", "grant_active")
+        tok = _bind_owner(audit, active_owner)
+        try:
+            r = mgr.navigate("https://example.com")
+        finally:
+            unbind_call(tok)
+        pid, child, ns = r["worker_pid"], r["child_pid"], Path(r["home"]).parent
+        assert mgr.revoke_owner(active_owner) is True
+        assert not _pid_alive(pid)
+        assert not _pid_alive(child)
+        assert not ns.exists()
+
+        tok = _bind_owner(audit, active_owner)
+        try:
+            with pytest.raises(PolicyViolation, match="revoked"):
+                mgr.navigate("https://example.com")
+        finally:
+            unbind_call(tok)
+        assert mgr.active_count() == 0
+        assert not list(state_dir.glob("ns-*"))
+
+        # 3. Voluntary browser_close() evicts without permanently fencing a still-valid grant.
+        valid_owner = browser_owner_key("remote", "c1", "grant_valid")
+        tok = _bind_owner(audit, valid_owner)
+        try:
+            r1 = mgr.navigate("https://example.com")
+            assert mgr.close()["status"] == "closed"
+            r2 = mgr.navigate("https://example.com")
+            assert r2["worker_pid"] != r1["worker_pid"]
+        finally:
+            unbind_call(tok)
+    finally:
+        mgr.shutdown()
+
+
+def test_concurrent_revoke_during_worker_spawn_prevents_replacement(tmp_path: Path):
+    """P1: an already-authorized call racing with revocation during worker init cannot leave a live worker."""
+    pid_file = tmp_path / "spawning_pids.json"
+    slow_init_script = tmp_path / "slow_init_worker.py"
+    slow_init_script.write_text(
+        f"""\
+import json, os, subprocess, sys, time
+from pathlib import Path
+
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"])
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    if req.get("op") == "init":
+        Path({str(pid_file)!r}).write_text(json.dumps({{"pid": os.getpid(), "child": child.pid}}), encoding="utf-8")
+        time.sleep(2.0)
+        reply = {{"ok": True, "result": {{"status": "ready"}}}}
+    else:
+        reply = {{"ok": True, "result": {{"status": "done", "scheme": "https", "host": "example.com"}}}}
+    sys.stdout.write(json.dumps(reply) + "\\n")
+    sys.stdout.flush()
+""",
+        encoding="utf-8",
+    )
+
+    policy = _make_policy(tmp_path)
+    audit = ComputerAuditLog(tmp_path / "audit.jsonl", echo=False)
+    state_dir = tmp_path / "browser-state"
+    mgr = BrowserManager(policy.browser, state_dir, worker_cmd=(sys.executable, str(slow_init_script)))
+    owner = browser_owner_key("remote", "racing-client", "grant_race")
+    outcomes: list[BaseException | dict[str, Any]] = []
+
+    def in_flight_call() -> None:
+        tok = _bind_owner(audit, owner)
+        try:
+            outcomes.append(mgr.navigate("https://example.com"))
+        except BaseException as exc:  # noqa: BLE001
+            outcomes.append(exc)
+        finally:
+            unbind_call(tok)
+
+    try:
+        t1 = threading.Thread(target=in_flight_call)
+        t2 = threading.Thread(target=in_flight_call)
+        t1.start()
+        # Wait until the worker process is actively inside init RPC before firing concurrent revoke + second call.
+        deadline = time.monotonic() + 5.0
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert pid_file.exists(), "slow worker did not reach init in time"
+        pids = json.loads(pid_file.read_text(encoding="utf-8"))
+        t2.start()
+        time.sleep(0.05)
+
+        mgr.revoke_owner(owner)
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+
+        assert len(outcomes) == 2
+        assert all(isinstance(o, PolicyViolation) and "revoked" in str(o).lower() for o in outcomes), outcomes
+        assert mgr.active_count() == 0
+        assert not _pid_alive(pids["pid"])
+        assert not _pid_alive(pids["child"])
+        assert not list(state_dir.glob("ns-*"))
+    finally:
+        mgr.shutdown()
+
+
 # ------------------------------------------------------------------ remote gateway + revocation
 
 
@@ -725,9 +873,14 @@ async def _remote_env(tmp_path: Path, fake_worker: tuple[str, ...]):
 
     def on_revoked(revoked: list[tuple[str, str]]) -> None:
         for cid, gid in revoked:
-            router.revoke_owner(browser_owner_key("remote", cid, gid))
+            router.revoke_owner(browser_owner_key("remote", cid, gid), permanent=True)
+
+    def on_narrowed(narrowed: list[tuple[str, str]]) -> None:
+        for cid, gid in narrowed:
+            router.revoke_owner(browser_owner_key("remote", cid, gid), permanent=False)
 
     store.add_revoke_listener(on_revoked)
+    store.add_narrow_listener(on_narrowed)
     hub.watch_oauth_store(store, on_revoked)
 
     try:
@@ -788,6 +941,15 @@ def test_remote_in_process_oauth_revocation_tears_down_worker_and_namespace(tmp_
             env.store.revoke_grant(grant_id, by="test")
             await _wait_for(lambda: not _pid_alive(pid) and not ns.exists(), timeout=5.0)
             assert not _pid_alive(child)
+            assert env.agent.engine.browser.active_count() == 0
+
+            # Even a late/already-authorized call arriving for the revoked grant is refused by the agent fence!
+            tok_late = _bind_owner(env.gw_audit, owner)
+            try:
+                with pytest.raises(Exception, match="revoked"):
+                    await env.router.call("worker-box", "browser_navigate", {"url": "https://example.com"})
+            finally:
+                unbind_call(tok_late)
             assert env.agent.engine.browser.active_count() == 0
 
             # Also verify narrowing a grant via set_device_scopes tears down live browser workers!
@@ -964,6 +1126,10 @@ class _SyntheticHandler(http.server.BaseHTTPRequestHandler):
             self.send_response(200)
             self.end_headers()
             self.wfile.write(b"late")
+        elif self.path == "/redirect-blocked":
+            self.send_response(302)
+            self.send_header("Location", "http://169.254.169.254/latest/meta-data/")
+            self.end_headers()
         else:
             self.send_response(404)
             self.end_headers()
@@ -1140,6 +1306,10 @@ def test_live_playwright_full_8_tool_flow_and_security_controls(tmp_path: Path, 
         raw_png = base64.b64decode(shot["image"]["data"])
         assert raw_png.startswith(b"\x89PNG\r\n\x1a\n")
         assert shot["bytes"] == len(raw_png)
+
+        # Server-side redirect to cloud metadata IP is blocked by context.route / post-redirect validation!
+        with pytest.raises((BrowserError, PolicyViolation)):
+            mgr.navigate(f"{synthetic_site}/redirect-blocked")
 
         # Close terminates entire process tree and removes namespace!
         ns_path = inst.namespace

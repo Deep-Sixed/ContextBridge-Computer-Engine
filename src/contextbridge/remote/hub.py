@@ -263,18 +263,18 @@ class AgentHub:
             self._active_grants = set(store.active_grant_owners())
             self._oauth_stamp = store._file_stamp()
 
-    def revoke_owner(self, owner: str) -> None:
+    def revoke_owner(self, owner: str, *, permanent: bool = True) -> None:
         """Broadcast ``revoke_owner`` to every connected agent that supports browser revocation teardown."""
         for conn in list(self._connections.values()):
             if FEATURE_BROWSER_REVOKE not in conn.features:
                 continue
-            task = asyncio.create_task(self._send_revoke_owner(conn, owner))
+            task = asyncio.create_task(self._send_revoke_owner(conn, owner, permanent=permanent))
             self._background.add(task)
             task.add_done_callback(self._background.discard)
 
-    async def _send_revoke_owner(self, conn: AgentConnection, owner: str) -> None:
+    async def _send_revoke_owner(self, conn: AgentConnection, owner: str, *, permanent: bool = True) -> None:
         with contextlib.suppress(ConnectionClosed, OSError):
-            await conn.send({"type": "revoke_owner", "owner": owner})
+            await conn.send({"type": "revoke_owner", "owner": owner, "permanent": permanent})
 
     # ------------------------------------------------------------ lifecycle
 

@@ -468,12 +468,12 @@ class DeviceRouter:
                     row["wakeable"] = True  # wake_device can wake it when it is offline
         return [row for row in rows if devices is None or row["device"] in devices]
 
-    def revoke_owner(self, owner_key: str) -> None:
+    def revoke_owner(self, owner_key: str, *, permanent: bool = True) -> None:
         """Tear down managed browser state owned by ``owner_key`` on local and all connected remote devices."""
         if self.local is not None:
-            self.local.revoke_owner(owner_key)
+            self.local.revoke_owner(owner_key, permanent=permanent)
         if self.hub is not None:
-            self.hub.revoke_owner(owner_key)
+            self.hub.revoke_owner(owner_key, permanent=permanent)
 
 
 def _device_errors() -> tuple[type[Exception], ...]:
