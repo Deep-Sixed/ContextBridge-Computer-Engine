@@ -6,6 +6,7 @@ import asyncio
 import os
 import json
 import time
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,9 +18,15 @@ from fastmcp import Client
 from fastmcp.exceptions import ToolError
 from helpers import PY, python_cmd
 
-from contextbridge.computer.audit import ComputerAuditLog
+from contextbridge.computer.audit import CallAudit, ComputerAuditLog
 from contextbridge.computer.policy import PolicyError
-from contextbridge.computer.server import ALL_SCOPES, TOOL_SCOPES, AuthorizationError, create_computer_server
+from contextbridge.computer.server import (
+    ALL_SCOPES,
+    AuthorizationError,
+    as_scopes,
+    create_computer_server,
+    tool_scopes,
+)
 from contextbridge.computer.server import main as computer_main
 from contextbridge.remote.agent import Agent, FatalAgentError, Identity, enroll, load_agent_config
 from contextbridge.remote.hub import AgentHub, RemoteDenied, _Pending
@@ -45,8 +52,9 @@ HI = python_cmd("print('hi')")
 
 
 def allow_scopes(*scopes: str):
-    def authorize(tool: str, scope: str | None = None) -> str:
-        if (scope or TOOL_SCOPES.get(tool)) not in scopes:
+    def authorize(tool: str, scope=None) -> str:
+        needs = as_scopes(scope) or tool_scopes(tool)
+        if not needs or any(s not in scopes for s in needs):
             raise AuthorizationError(f"Token is not authorized for '{tool}'.")
         return "test-client"
 
@@ -108,8 +116,11 @@ async def gateway(tmp_path: Path, *, heartbeat: float = 15.0, tls: bool = False)
 
 
 @asynccontextmanager
-async def connected_agent(tmp_path: Path, workspace: Path, gw, *, scopes=ALL_SCOPES, **config_overrides):
+async def connected_agent(tmp_path: Path, workspace: Path, gw, *, scopes=ALL_SCOPES, host_scopes=None, **config_overrides):
+    """An enrolled, connected agent. ``scopes`` is its registry record; ``host_scopes`` its own ceiling."""
     code, _ = gw.registry.create_enrollment(DEVICE, list(scopes))
+    if host_scopes is not None:
+        config_overrides["scopes"] = list(host_scopes)
     gateway_cfg = {"url": gw.url}
     if gw.fingerprint:
         gateway_cfg["fingerprint"] = gw.fingerprint
@@ -192,6 +203,11 @@ def test_local_and_remote_devices_side_by_side(tmp_path, workspace, policy):
 # ------------------------------------------------------------- enforcement
 
 
+def authorized(gw, tool: str, scopes=ALL_SCOPES) -> CallAudit:
+    """A call as the gateway sends it after authorizing it for ``scopes``."""
+    return CallAudit(ComputerAuditLog(gw.audit_path, echo=False), uuid.uuid4().hex[:16], tool, "test", scopes=tuple(scopes))
+
+
 def test_agent_policy_is_authoritative_even_if_the_gateway_is_not(tmp_path, workspace):
     """A compromised gateway that ignores the agent's capabilities still cannot widen them."""
 
@@ -202,12 +218,16 @@ def test_agent_policy_is_authoritative_even_if_the_gateway_is_not(tmp_path, work
             conn = gw.hub.connection(DEVICE)
             assert "write_file" not in conn.tools
             conn.tools = conn.tools | {"write_file", "kill_process"}  # gateway lies about what is allowed
+            # Each call is sent as authorized for every scope, so it reaches the agent's own file and
+            # command policy, which still refuses it.
             with pytest.raises(RemoteDenied, match="not enabled on this computer"):
-                await gw.hub.call(DEVICE, "write_file", {"path": "work/x.txt", "content": "x"}, None)
+                await gw.hub.call(DEVICE, "write_file", {"path": "work/x.txt", "content": "x"}, authorized(gw, "write_file"))
             with pytest.raises(RemoteDenied, match="outside"):
-                await gw.hub.call(DEVICE, "read_file", {"path": "../outside.txt"}, None)
+                await gw.hub.call(DEVICE, "read_file", {"path": "../outside.txt"}, authorized(gw, "read_file"))
             with pytest.raises(RemoteDenied, match="allowlist"):
-                await gw.hub.call(DEVICE, "run_command", {"command": "touch pwned", "cwd": "work"}, None)
+                await gw.hub.call(
+                    DEVICE, "run_command", {"command": "touch pwned", "cwd": "work"}, authorized(gw, "run_command")
+                )
 
     asyncio.run(scenario())
     assert not (workspace / "work" / "x.txt").exists()
@@ -255,6 +275,19 @@ def test_device_scopes_are_enforced_by_the_gateway(tmp_path, workspace):
     assert agent_tools == ["read_file"]  # the denied call never reached the agent
 
 
+def test_catalogue_lists_only_tools_the_device_record_allows(tmp_path, workspace):
+    """The token holds every scope; the device's registry record holds only computer:read."""
+
+    async def scenario():
+        async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw, scopes=["computer:read"]):
+            async with mcp(gw) as client:
+                return {t.name for t in await client.list_tools()}
+
+    names = asyncio.run(scenario())
+    assert "read_file" in names
+    assert "run_command" not in names and "write_file" not in names and "start_process" not in names
+
+
 def test_token_scopes_still_apply_to_remote_devices(tmp_path, workspace):
     async def scenario():
         async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw):
@@ -285,6 +318,33 @@ def test_unknown_and_offline_devices(tmp_path, workspace):
     assert devices[0]["device"] == DEVICE and devices[0]["online"] is False
     outcomes = [e["event"] for e in events(tmp_path / "gateway-audit.jsonl") if e.get("request_id")]
     assert outcomes[:6] == ["requested", "denied", "requested", "failed", "requested", "denied"]
+
+
+
+def test_a_device_side_list_windows_failure_reaches_the_caller_with_its_reason(tmp_path, workspace, monkeypatch):
+    """A desktop failure on the device must arrive as its reason, not as a bare tool error (seen on Friday)."""
+    from contextbridge.computer import desktop
+
+    reason = "no graphical desktop session: DISPLAY and WAYLAND_DISPLAY are unset in the agent's environment"
+
+    def headless():
+        raise desktop.DesktopUnavailable(reason)
+
+    monkeypatch.setattr(desktop, "_linux_windows", headless)
+    monkeypatch.setattr(desktop, "_windows_windows", headless)
+    monkeypatch.setattr(desktop.sys, "platform", "linux")
+
+    async def scenario():
+        async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw, desktop={"observe": True}):
+            async with mcp(gw) as client:
+                with pytest.raises(ToolError) as raised:
+                    await client.call_tool("list_windows", {"device": DEVICE})
+            return str(raised.value)
+
+    message = asyncio.run(scenario())
+    assert message == f"Device '{DEVICE}': {reason}"
+    failed = [e for e in events(tmp_path / "agent-audit.jsonl") if e.get("tool") == "list_windows" and e["event"] == "failed"]
+    assert failed and failed[0]["reason"] == reason and failed[0]["detail"] == "DesktopUnavailable"
 
 
 # ---------------------------------------------------------- authentication
@@ -434,7 +494,7 @@ def test_tls_with_pinned_fingerprint(tmp_path, workspace):
             async with connected_agent(tmp_path, workspace, gw):
                 conn = gw.hub.connection(DEVICE)
                 assert conn.ws.transport.get_extra_info("ssl_object") is not None
-                result = await gw.hub.call(DEVICE, "read_file", {"path": "docs/notes.md"}, None)
+                result = await gw.hub.call(DEVICE, "read_file", {"path": "docs/notes.md"}, authorized(gw, "read_file"))
                 assert result["content"].startswith("alpha")
             wrong = "sha256:" + ":".join(["00"] * 32)
             config = load_agent_config(
@@ -473,7 +533,7 @@ def test_agent_config_requires_tls_off_this_machine(tmp_path, workspace):
 def test_replayed_and_out_of_order_calls_are_refused(tmp_path, workspace):
     async def scenario():
         async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw):
-            first = await gw.hub.call(DEVICE, "read_file", {"path": "docs/notes.md"}, None)
+            first = await gw.hub.call(DEVICE, "read_file", {"path": "docs/notes.md"}, authorized(gw, "read_file"))
             assert first["content"].startswith("alpha")
             conn = gw.hub.connection(DEVICE)
             loop = asyncio.get_running_loop()
@@ -481,7 +541,7 @@ def test_replayed_and_out_of_order_calls_are_refused(tmp_path, workspace):
             async def raw_call(seq: int, request_id: str) -> dict:
                 future = loop.create_future()
                 conn.pending[request_id] = _Pending(future, None)
-                frame = {"type": "call", "seq": seq, "request_id": request_id, "tool": "read_file"}
+                frame = {"type": "call", "seq": seq, "request_id": request_id, "tool": "read_file", "scopes": ["computer:read"]}
                 await conn.ws.send(encode({**frame, "args": {"path": "docs/notes.md"}}))
                 return await asyncio.wait_for(future, 5)
 
@@ -525,7 +585,7 @@ def test_agent_reconnects_after_gateway_restart(tmp_path, workspace):
             try:
                 await asyncio.wait_for(remote.agent.connected.wait(), 10)
                 await wait_for(lambda: restarted.connection(DEVICE) is not None)
-                result = await restarted.call(DEVICE, "read_file", {"path": "docs/notes.md"}, None)
+                result = await restarted.call(DEVICE, "read_file", {"path": "docs/notes.md"}, authorized(gw, "read_file"))
                 assert result["content"].startswith("alpha")
             finally:
                 await restarted.close()
@@ -586,7 +646,7 @@ def test_duplicate_agent_cannot_displace_a_live_connection(tmp_path, workspace):
                 await wait_for(lambda: count(gw.audit_path, "device_duplicate_refused") >= 2, timeout=10)
                 assert gw.hub.connection(DEVICE) is first and not first.dropped
                 assert remote.agent.connected.is_set() and not duplicate.connected.is_set()
-                result = await gw.hub.call(DEVICE, "read_file", {"path": "docs/notes.md"}, None)
+                result = await gw.hub.call(DEVICE, "read_file", {"path": "docs/notes.md"}, authorized(gw, "read_file"))
                 assert result["content"].startswith("alpha")
             finally:
                 duplicate.stop()
@@ -617,7 +677,7 @@ def test_restarted_agent_takes_over_a_connection_that_stopped_answering(tmp_path
                 # The old agent is told it was replaced; when it comes back, it is the duplicate.
                 await wait_for(lambda: count(gw.audit_path, "device_duplicate_refused") >= 1, timeout=10)
                 assert gw.hub.connection(DEVICE) is fresh
-                result = await gw.hub.call(DEVICE, "read_file", {"path": "docs/notes.md"}, None)
+                result = await gw.hub.call(DEVICE, "read_file", {"path": "docs/notes.md"}, authorized(gw, "read_file"))
                 assert result["content"].startswith("alpha")
             finally:
                 restarted.stop()
@@ -642,7 +702,7 @@ def test_only_one_newcomer_takes_over_a_stale_connection(tmp_path, workspace):
                 await wait_for(lambda: count(gw.audit_path, "device_duplicate_refused") >= 1, timeout=10)
                 winners = [agent for agent in newcomers if agent.connected.is_set()]
                 assert len(winners) == 1
-                result = await gw.hub.call(DEVICE, "read_file", {"path": "docs/notes.md"}, None)
+                result = await gw.hub.call(DEVICE, "read_file", {"path": "docs/notes.md"}, authorized(gw, "read_file"))
                 assert result["content"].startswith("alpha")
             finally:
                 stale.ws.transport.resume_reading()
@@ -719,7 +779,7 @@ def test_remote_session_exit_reaches_the_gateway_audit(tmp_path, workspace):
     async def scenario():
         async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw):
             exit_3 = {"command": python_cmd("import sys; sys.exit(3)"), "wait_seconds": 2}
-            session = await gw.hub.call(DEVICE, "start_process", exit_3, None)
+            session = await gw.hub.call(DEVICE, "start_process", exit_3, authorized(gw, "start_process"))
             await wait_for(
                 lambda: any(e["event"] == "exited" for e in events(tmp_path / "gateway-audit.jsonl")), timeout=15
             )
@@ -832,3 +892,135 @@ def test_a_failed_welcome_does_not_leave_a_dead_connection_registered(tmp_path, 
     reasons = [e["reason"] for e in events(tmp_path / "gateway-audit.jsonl") if e["event"] == "device_disconnected"]
     assert reasons[0] == "connection lost", reasons
     assert "the previous connection stopped answering" not in reasons
+
+
+def test_tool_from_a_newer_agent_fails_closed_without_disrupting_known_tools(tmp_path, workspace, monkeypatch):
+    """Milestone 1.1: a tool this gateway does not know is dropped, denied and audited once."""
+    from contextbridge.computer import authz, dispatch
+    from contextbridge.remote import agent as agent_mod
+
+    original = dispatch.available_tools
+    monkeypatch.setattr(dispatch, "available_tools", lambda policy: original(policy) | {"ping_host"})
+    # A newer agent knows the new tool's scopes; this gateway does not.
+    monkeypatch.setattr(
+        agent_mod, "tool_scopes", lambda t: ("computer:read",) if t == "ping_host" else authz.tool_scopes(t)
+    )
+
+    async def scenario():
+        async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw):
+            assert "ping_host" not in gw.hub.connection(DEVICE).tools
+            async with mcp(gw) as client:
+                assert "ping_host" not in {t.name for t in await client.list_tools()}
+                with pytest.raises(ToolError):
+                    await client.call_tool("ping_host", {"device": DEVICE})
+                await client.call_tool("read_file", {"path": "docs/notes.md", "device": DEVICE})  # still works
+
+    asyncio.run(scenario())
+    unknown = [e for e in events(tmp_path / "gateway-audit.jsonl") if e["event"] == "device_tool_unknown"]
+    assert len(unknown) == 1
+    assert unknown[0]["device"] == DEVICE and unknown[0]["kind"] == "builtin" and unknown[0]["tools"] == ["ping_host"]
+    agent_tools = [e["tool"] for e in events(tmp_path / "agent-audit.jsonl") if e["event"] == "requested"]
+    assert agent_tools == ["read_file"]  # the unknown tool never reached the agent
+
+
+def test_remote_upload_ownership_is_enforced_on_agent(tmp_path, workspace):
+    from contextbridge.computer.audit import transfer_owner_key
+    from contextbridge.remote.protocol import FEATURE_TRANSFER_OWNER
+
+    async def scenario():
+        async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw):
+            conn = gw.hub.connection(DEVICE)
+            assert FEATURE_TRANSFER_OWNER in conn.features
+
+            async def call(client, tool, args):
+                audit = authorized(gw, tool)
+                audit.transfer_owner = transfer_owner_key("remote", client)
+                return await gw.hub.call(DEVICE, tool, args, audit)
+
+            tid = (await call("alice", "upload_begin", {"path": "work/owned-remote.bin", "size": 1}))["transfer_id"]
+            for tool, extra in [
+                ("upload_status", {}),
+                ("upload_chunk", {"offset": 0, "data": "YQ=="}),
+                ("upload_commit", {"sha256": "0" * 64}),
+                ("upload_cancel", {}),
+            ]:
+                with pytest.raises(RemoteDenied, match="not owned"):
+                    await call("bob", tool, {"transfer_id": tid, **extra})
+            assert (await call("alice", "upload_status", {"transfer_id": tid}))["received"] == 0
+            features = conn.features
+            conn.features = features - {FEATURE_TRANSFER_OWNER}
+            with pytest.raises(RemoteDenied, match="ownership-aware"):
+                await call("alice", "upload_status", {"transfer_id": tid})
+            conn.features = features
+            assert (await call("alice", "upload_cancel", {"transfer_id": tid}))["cancelled"]
+
+    asyncio.run(scenario())
+
+
+# ------------------------------------------------------------------ Wake-on-LAN through a relay agent
+
+
+def _offline_target(gw, name: str = "friday", scopes=ALL_SCOPES) -> None:
+    """Enroll ``name`` without connecting it, as a computer that is asleep would be."""
+    import base64
+
+    from cryptography.hazmat.primitives import serialization
+
+    key = Ed25519PrivateKey.generate().public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw
+    )
+    gw.registry.register(name, base64.b64encode(key).decode(), list(scopes))
+
+
+@pytest.mark.parametrize("ceiling, sends", [(None, True), (["computer:read"], False)])
+def test_wake_device_reaches_a_relay_agent_only_within_its_own_ceiling(tmp_path, workspace, monkeypatch, ceiling, sends):
+    # A relay whose own ceiling lacks computer:execute does not offer send_wake_packet at all, so the
+    # gateway never sends it the call (the agent's check of a call that did arrive: tests/test_wake.py).
+    from contextbridge.computer import wake
+    from contextbridge.computer.server import build_router
+    from contextbridge.computer.wake import WakeTarget, magic_packet
+
+    packets: list = []
+
+    class Sock:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def setsockopt(self, *args):
+            pass
+
+        def sendto(self, data, address):
+            packets.append((bytes(data), address))
+
+    monkeypatch.setattr(wake, "_udp_socket", Sock)
+    monkeypatch.setattr(wake, "PACKET_INTERVAL_SECONDS", 0)
+    mac = "e0:3f:49:7a:ad:e6"
+
+    async def scenario():
+        async with gateway(tmp_path) as gw, connected_agent(
+            tmp_path, workspace, gw, host_scopes=ceiling, wake={"relay": True}
+        ):
+            _offline_target(gw)
+            audit = ComputerAuditLog(gw.audit_path, echo=False)
+            router = build_router(None, audit=audit, hub=gw.hub,
+                                  wake_targets={"friday": WakeTarget("friday", mac, (DEVICE,), "10.0.0.255", 9)})
+            server = create_computer_server(None, audit=audit, router=router, authorize=allow_scopes(*ALL_SCOPES))
+            async with Client(server) as client:
+                if not sends:
+                    with pytest.raises(ToolError, match="'send_wake_packet' is not enabled on device 'thanatos'"):
+                        await client.call_tool("wake_device", {"device": "friday"})
+                    return None
+                return (await client.call_tool("wake_device", {"device": "friday"})).structured_content
+
+    result = asyncio.run(scenario())
+    agent_log = [e for e in events(tmp_path / "agent-audit.jsonl") if e.get("tool") == "send_wake_packet"]
+    if not sends:
+        assert packets == [] and agent_log == []
+        return
+    assert result["state"] == "sent" and result["relays"] == [{"relay": DEVICE, "sent": True, "packets_sent": 3}]
+    assert packets == [(magic_packet(mac), ("10.0.0.255", 9))] * 3
+    assert [e["event"] for e in agent_log] == ["requested", "started", "completed"]
+    assert agent_log[1]["mac"] == mac

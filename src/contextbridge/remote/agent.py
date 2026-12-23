@@ -15,7 +15,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
-from contextlib import contextmanager
 import json
 import os
 import platform
@@ -28,6 +27,7 @@ import sys
 import time
 from collections import OrderedDict
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -47,16 +47,36 @@ from ..computer.audit import (
     bind_call,
     outcome_fields,
     summarize_args,
+    transfer_owner_key,
     unbind_call,
 )
-from ..computer.dispatch import Engine, build_federation, call_succeeded
+from ..computer.authz import (
+    HostScopeDenied,
+    host_allows,
+    host_authorize,
+    load_host_scopes,
+    tool_scopes,
+    wire_scopes,
+)
+from ..computer.dispatch import (
+    BROWSER_TOOLS,
+    OWNED_TOOLS,
+    Engine,
+    build_federation,
+    call_succeeded,
+)
 from ..computer.federation import McpServerConfig, load_mcp_servers
 from ..computer.policy import ComputerPolicy, PolicyError, PolicyViolation, load_policy
+from ..computer.scopes import LEGACY_SCOPES
 from ..hardening import protect_process_secrets
 from ..net import is_loopback
 from .protocol import (
+    AGENT_FEATURES,
     FATAL_ERRORS,
+    FEATURE_BROWSER_REVOKE,
+    FEATURE_CALL_SCOPES,
     FEATURE_TOOL_UPDATES,
+    FEATURE_TRANSFER_OWNER,
     HANDSHAKE_TIMEOUT_SECONDS,
     MAX_MESSAGE_BYTES,
     PROTOCOL_VERSION,
@@ -139,6 +159,9 @@ class AgentConfig:
     policy: ComputerPolicy
     max_concurrent_calls: int = 8
     mcp_servers: tuple[McpServerConfig, ...] = ()
+    scopes: frozenset[str] = frozenset(LEGACY_SCOPES)
+    """The device's own scope ceiling (``scopes`` in agent.yaml): no call needing a scope outside it runs
+    here, whatever the gateway authorized. Defaults to the legacy scopes."""
 
     @property
     def tls(self) -> bool:
@@ -183,7 +206,10 @@ def load_agent_config(path: str | Path) -> AgentConfig:
     if not isinstance(max_calls, int) or max_calls < 1:
         raise PolicyError("max_concurrent_calls must be a positive integer")
     servers = load_mcp_servers(cfg, base=base)
-    return AgentConfig(config_path, name, url, fingerprint, ca_file, identity, audit, policy, max_calls, servers)
+    scopes = load_host_scopes(cfg.get("scopes"))
+    return AgentConfig(
+        config_path, name, url, fingerprint, ca_file, identity, audit, policy, max_calls, servers, scopes
+    )
 
 
 # ------------------------------------------------------------------- identity
@@ -391,11 +417,22 @@ class Agent:
         self.audit = audit
         federation = build_federation(config.mcp_servers, config.policy)
         self.engine = Engine(config.policy, on_exit=self._on_exit, federation=federation)
+        if config.policy.direct_enabled:
+            from ..computer.direct import DirectService
+
+            def log_direct(event: str, **fields: Any) -> None:
+                with contextlib.suppress(AuditError):
+                    self.audit.record(event, **fields)
+
+            self.engine.direct = DirectService(
+                self.engine, device_id=identity.device_id, sign=lambda payload: identity.sign(payload), log=log_direct,
+            )
         self.connected = asyncio.Event()
         self._ws: ClientConnection | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._send_lock = asyncio.Lock()
         self._calls = asyncio.Semaphore(config.max_concurrent_calls)
+        self._browser_calls = asyncio.Semaphore(max(1, config.policy.browser.max_instances))
         self._seen: OrderedDict[str, None] = OrderedDict()
         self._last_seq = 0
         self._gateway_features: frozenset[str] = frozenset()
@@ -456,10 +493,11 @@ class Agent:
                 raise ProtocolError("challenge nonce must be 32 bytes")
             signature = self.identity.sign(auth_payload(self.identity.gateway_id, self.identity.device_id, nonce))
             capabilities = {
-                "tools": sorted(self.engine.tools),
-                "policy": self.config.policy.summary(),
+                "tools": self._offered_tools(),
+                "policy": {**self.config.policy.summary(), "scopes": sorted(self.config.scopes)},
                 "info": _host_info(),
                 "federated": self._federated_wire(),
+                "features": list(AGENT_FEATURES),
             }
             await ws.send(encode({"type": "auth", "signature": signature, "capabilities": capabilities}))
             welcome = await _expect(ws, "welcome")
@@ -480,8 +518,8 @@ class Agent:
             self._log(
                 "gateway_connected",
                 gateway=self.config.gateway_url,
-                tools=sorted(self.engine.tools),
-                mcp_tools=sorted(self.engine.federated) or None,
+                tools=self._offered_tools(),
+                mcp_tools=[t["name"] for t in self._federated_wire()] or None,
             )
             beat = asyncio.create_task(self._heartbeats(ws, heartbeat))
             await self._report_tools()  # in case they changed during the handshake
@@ -490,6 +528,8 @@ class Agent:
                     msg = decode(raw)
                     if msg["type"] == "call":
                         self._accept_call(msg, ws)
+                    elif msg["type"] == "revoke_owner":
+                        self._accept_revoke_owner(msg)
                     elif msg["type"] == "error":
                         text = f"gateway closed the session: {msg.get('code')}: {msg.get('message')}"
                         if msg.get("code") in FATAL_ERRORS:
@@ -501,12 +541,26 @@ class Agent:
                 beat.cancel()
                 self._ws = None
                 self.connected.clear()
-                self._log("gateway_disconnected", gateway=self.config.gateway_url)
+                stopped = await asyncio.to_thread(self.engine.on_gateway_disconnected)
+                self._log(
+                    "gateway_disconnected",
+                    gateway=self.config.gateway_url,
+                    browser_instances_stopped=stopped or None,
+                )
         finally:
             await ws.close()
 
+    def _offered_tools(self) -> list[str]:
+        """Built-in tools to advertise: those the policy enables whose base scopes the ceiling allows."""
+        return sorted(t for t in self.engine.tools if host_allows(tool_scopes(t), self.config.scopes))
+
     def _federated_wire(self) -> list[dict[str, Any]]:
-        return [tool.to_wire() for _, tool in sorted(self.engine.federated.items())]
+        """Federated tools to advertise: those whose configured scope the ceiling allows."""
+        return [
+            tool.to_wire()
+            for _, tool in sorted(self.engine.federated.items())
+            if tool.scope in self.config.scopes
+        ]
 
     def _federation_changed(self) -> None:
         """Runs on the federation thread when the MCP tools this agent offers change."""
@@ -553,6 +607,25 @@ class Agent:
 
     # ---------------------------------------------------------------- calls
 
+    def _accept_revoke_owner(self, msg: dict[str, Any]) -> None:
+        raw_owner = msg.get("owner")
+        if (
+            not isinstance(raw_owner, str)
+            or len(raw_owner) != 64
+            or any(c not in "0123456789abcdef" for c in raw_owner)
+        ):
+            return
+        scoped = transfer_owner_key(self.identity.gateway_id, self.identity.device_id, raw_owner)
+        # Fence synchronously on the event loop so no racing call frame can spawn a replacement worker.
+        self.engine.fence_owner(scoped)
+
+        async def tear_down() -> None:
+            stopped = await asyncio.to_thread(self.engine.revoke_owner, scoped)
+            if stopped:
+                self._log("browser_owner_revoked", owner_prefix=raw_owner[:12])
+
+        self._spawn(tear_down())
+
     def _accept_call(self, msg: dict[str, Any], session: ClientConnection) -> None:
         request_id = msg.get("request_id")
         seq = msg.get("seq")
@@ -568,7 +641,7 @@ class Agent:
             self._seen[request_id] = None
             if len(self._seen) > SEEN_REQUEST_IDS:
                 self._seen.popitem(last=False)
-            self._spawn(self._run_call(request_id, msg.get("tool"), msg.get("args"), session))
+            self._spawn(self._run_call(request_id, msg.get("tool"), msg.get("args"), session, msg.get("scopes"), msg.get("transfer_owner")))
             return
         self._log("denied", request_id=str(request_id)[:64], tool=str(msg.get("tool"))[:64], reason=reason)
         if isinstance(request_id, str):
@@ -579,7 +652,10 @@ class Agent:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    async def _run_call(self, request_id: str, tool: Any, args: Any, session: ClientConnection) -> None:
+    async def _run_call(
+        self, request_id: str, tool: Any, args: Any, session: ClientConnection, scopes: Any = None,
+        transfer_owner: Any = None
+    ) -> None:
         client = f"gateway:{self.identity.gateway_id}"
         tool_name = tool if isinstance(tool, str) else "<invalid>"
         try:
@@ -596,6 +672,30 @@ class Agent:
                 )
             await self._reply(request_id, session, ok=False, kind="denied", message="malformed call", started=False)
             return
+        try:
+            args = {**args, **self._authorize(tool, args, scopes)}
+        except HostScopeDenied as exc:
+            with contextlib.suppress(AuditError):
+                self.audit.record("denied", request_id=request_id, tool=tool, client=client, reason=str(exc))
+            await self._reply(request_id, session, ok=False, kind="denied", message=str(exc), started=False)
+            return
+
+        owner = None
+        if tool in OWNED_TOOLS:
+            if (FEATURE_TRANSFER_OWNER not in self._gateway_features or not isinstance(transfer_owner, str)
+                    or len(transfer_owner) != 64 or any(c not in "0123456789abcdef" for c in transfer_owner)):
+                reason = "Caller ownership is missing; upgrade the gateway."
+                with contextlib.suppress(AuditError):
+                    self.audit.record("denied", request_id=request_id, tool=tool, client=client, reason=reason)
+                await self._reply(request_id, session, ok=False, kind="denied", message=reason, started=False)
+                return
+            if tool in BROWSER_TOOLS and FEATURE_BROWSER_REVOKE not in self._gateway_features:
+                reason = "Browser grant-revocation teardown is not supported by this gateway; upgrade the gateway."
+                with contextlib.suppress(AuditError):
+                    self.audit.record("denied", request_id=request_id, tool=tool, client=client, reason=reason)
+                await self._reply(request_id, session, ok=False, kind="denied", message=reason, started=False)
+                return
+            owner = transfer_owner_key(self.identity.gateway_id, self.identity.device_id, transfer_owner)
 
         loop = asyncio.get_running_loop()
 
@@ -606,8 +706,10 @@ class Agent:
             )
             future.result(timeout=STARTED_NOTIFY_TIMEOUT_SECONDS)
 
-        call = CallAudit(self.audit, request_id, tool, client, on_started=notify_gateway)
-        async with self._calls:
+        call = CallAudit(self.audit, request_id, tool, client, on_started=notify_gateway, transfer_owner=owner,
+                         owner_claim=transfer_owner if owner is not None else None)
+        semaphore = self._browser_calls if tool in BROWSER_TOOLS else self._calls
+        async with semaphore:
             binding = bind_call(call)
             try:
                 result = await asyncio.to_thread(self.engine.execute, tool, args)
@@ -633,6 +735,24 @@ class Agent:
         with contextlib.suppress(AuditError):
             call.emit("completed", success=call_succeeded(tool, result), **outcome_fields(result))
         await self._reply(request_id, session, ok=True, result=result, started=True)
+
+    def _authorize(self, tool: str, args: dict[str, Any], scopes: Any) -> dict[str, Any]:
+        """This device's own check of a call (see :func:`host_authorize`); returns normalized arguments.
+
+        A gateway that announced ``call_scopes`` must send the scopes it authorized with every call; one
+        that predates it sends none, and then only the device's ceiling applies.
+        """
+        authorized = wire_scopes(scopes)
+        if authorized is None and FEATURE_CALL_SCOPES in self._gateway_features:
+            raise HostScopeDenied(f"The call to '{tool}' carries no authorization from the gateway.")
+        federated = self.engine.federated.get(tool)
+        return host_authorize(
+            tool,
+            args,
+            ceiling=self.config.scopes,
+            authorized=authorized,
+            federated_scope=federated.scope if federated is not None else None,
+        )
 
     async def _reply(self, request_id: str, session: ClientConnection, *, ok: bool, started: bool, **body: Any) -> None:
         message: dict[str, Any] = {"type": "result", "request_id": request_id, "ok": ok, "started": started}

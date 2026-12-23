@@ -191,6 +191,9 @@ class _Session:
         self.tree = tree
         self.proc = proc = tree.proc
         self.started = time.time()
+        # When the process was first seen to have exited; runtime stops counting there.
+        self.ended: float | None = None
+        self._end_lock = threading.Lock()
         self.cap = cap
         self.buffer = bytearray()
         self.base = 0  # absolute offset of buffer[0]
@@ -212,6 +215,7 @@ class _Session:
 
     def _wait_for_exit(self) -> None:
         self.proc.wait()
+        self._mark_ended()
         if self.proc.stdin is not None:  # the program is gone; keep no pipe open for a finished session
             with contextlib.suppress(OSError, ValueError):
                 self.proc.stdin.close()
@@ -226,6 +230,17 @@ class _Session:
             self._on_exit(self.status())
         except Exception as exc:  # an exit report must never crash the waiter thread
             print(f"[computer] could not report exit of session {self.id}: {exc}", file=sys.stderr, flush=True)
+
+    def _mark_ended(self) -> float:
+        """Record the end time the first time the exit is seen, and keep it from then on.
+
+        The exit waiter normally records it, but ``proc.poll()`` in a status read can see the
+        exit first; recording it there keeps the reported runtime from moving afterwards.
+        """
+        with self._end_lock:
+            if self.ended is None:
+                self.ended = time.time()
+            return self.ended
 
     def _append(self, chunk: bytes) -> None:
         with self.changed:
@@ -295,6 +310,7 @@ class _Session:
 
     def status(self) -> dict[str, Any]:
         code = self.proc.poll()
+        until = time.time() if code is None else self._mark_ended()
         with self.changed:
             prompt = self.prompt()
         return {
@@ -305,7 +321,7 @@ class _Session:
             "running": code is None,
             "exit_code": code,
             "timed_out": self.timed_out,
-            "runtime_seconds": round(time.time() - self.started, 1),
+            "runtime_seconds": round(max(0.0, until - self.started), 1),
             "unread_bytes": max(0, self.end - max(self.cursor, self.base)),
             "waiting_for_input": prompt is not None,
             "prompt": prompt.text if prompt else None,
@@ -460,39 +476,59 @@ class SessionManager:
 # ---------------------------------------------------------------- processes
 
 
+def _process_infos(attrs: list[str]) -> list[dict[str, Any]]:
+    """One fresh snapshot of every process, with ``attrs`` read for each.
+
+    Not ``psutil.process_iter``: it keeps the ``Process`` objects of earlier calls, keyed by pid, and
+    reuses the one cached for a pid that is still in use. When that pid has since been given to a new
+    process, the stale object's check finds the pid reused and psutil drops the pid from that listing,
+    so a process just started is missing until the next call. Windows reuses pids within seconds, so a
+    client's ``start_process`` then ``list_processes`` could miss its own program
+    (test_failover.py:406 failed that way). A new ``Process`` per pid each time has no history.
+    """
+    infos = []
+    for pid in psutil.pids():
+        try:
+            infos.append(psutil.Process(pid).as_dict(attrs=attrs))
+        except (psutil.NoSuchProcess, psutil.AccessDenied):  # gone since pids(), or not even its identity
+            continue
+    return infos
+
+
 def list_processes(*, name_filter: str | None = None, limit: int = 200, command_lines: bool = False) -> dict[str, Any]:
-    """List processes. Without ``command_lines`` only each program is shown, never its arguments.
+    """List processes, newest first. Without ``command_lines`` only each program is shown, never its arguments.
 
     The filter then matches the name and program only, so arguments cannot be probed by filtering on guesses.
+    Newest first means that when more processes match than ``limit``, the oldest are left out: on a busy
+    machine a process a client just started is still listed, whatever its pid (psutil goes in pid order,
+    and pids wrap). Processes whose start time cannot be read come last.
     """
     needle = (name_filter or "").casefold()
     mark_started(name_filter=name_filter)
-    rows: list[dict[str, Any]] = []
     attrs = ["pid", "ppid", "name", "username", "status", "create_time", "memory_info", "cmdline"]
     total = 0
-    for proc in psutil.process_iter(attrs):
-        info = proc.info
+    found: list[tuple[float, dict[str, Any]]] = []  # (exact start time: "started" is rounded, row)
+    for info in _process_infos(attrs):
         argv = info.get("cmdline") or []
         cmdline = " ".join(argv) if command_lines else (argv[0] if argv else "")
         name = info.get("name") or ""
         if needle and needle not in name.casefold() and needle not in cmdline.casefold():
             continue
         total += 1
-        if len(rows) >= limit:
-            continue
         memory = info.get("memory_info")
-        rows.append(
-            {
-                "pid": info["pid"],
-                "ppid": info.get("ppid"),
-                "name": name,
-                "user": info.get("username"),
-                "status": info.get("status"),
-                "rss_bytes": memory.rss if memory else None,
-                "started": round(info["create_time"]) if info.get("create_time") else None,
-                "cmdline": cmdline[:300],
-            }
-        )
+        row = {
+            "pid": info["pid"],
+            "ppid": info.get("ppid"),
+            "name": name,
+            "user": info.get("username"),
+            "status": info.get("status"),
+            "rss_bytes": memory.rss if memory else None,
+            "started": round(info["create_time"]) if info.get("create_time") else None,
+            "cmdline": cmdline[:300],
+        }
+        found.append((info.get("create_time") or 0.0, row))
+    found.sort(key=lambda item: (-item[0], item[1]["pid"]))
+    rows = [row for _, row in found[:limit]]
     result: dict[str, Any] = {"processes": rows, "matched": total, "truncated": total > len(rows)}
     if not command_lines:
         result["note"] = "Arguments are hidden; cmdline shows each program only (processes.command_lines enables them)."

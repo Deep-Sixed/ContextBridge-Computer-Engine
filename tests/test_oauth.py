@@ -27,6 +27,7 @@ from contextbridge.computer.audit import ComputerAuditLog
 from contextbridge.computer.dispatch import available_tools
 from contextbridge.computer.server import (
     ALL_SCOPES,
+    LEGACY_SCOPES,
     LIST_DEVICES_TOOL,
     SCOPE_EXECUTE,
     SCOPE_READ,
@@ -263,7 +264,7 @@ def test_device_grant_limits_tools_and_listing(policy, tmp_path):
     audit = ComputerAuditLog(tmp_path / "audit.jsonl", echo=False)
 
     def authorize(tool: str) -> str:
-        if TOOL_SCOPES[tool] != SCOPE_READ:
+        if TOOL_SCOPES[tool] != (SCOPE_READ,):
             raise AuthorizationError("no")
         return "remote-client"
 
@@ -280,7 +281,7 @@ def test_device_grant_limits_tools_and_listing(policy, tmp_path):
             return tools, [d["device"] for d in devices], read
 
     tools, devices, read = anyio.run(scenario, frozenset({"local"}))
-    assert tools == {t for t in available_tools(policy) if TOOL_SCOPES[t] == SCOPE_READ} | {LIST_DEVICES_TOOL}
+    assert tools == {t for t in available_tools(policy) if TOOL_SCOPES[t] == (SCOPE_READ,)} | {LIST_DEVICES_TOOL}
     assert devices == ["local"] and read == "ok"
 
     tools, devices, read = anyio.run(scenario, frozenset({"thanatos"}))
@@ -493,7 +494,7 @@ def test_consent_flow_issues_tokens_limited_to_approved_scopes_and_devices(remot
     async def scenario():
         async with await remote.client() as http:
             client_id = (await register(http, name="<script>alert(1)</script>")).json()["client_id"]
-            verifier, page = await start_authorization(http, client_id, scope=" ".join(ALL_SCOPES))
+            verifier, page = await start_authorization(http, client_id, scope=" ".join(LEGACY_SCOPES))
             wrong = await approve(http, page, remote.store, code="12345x")
             # execute is not allowed remotely and thanatos is not offered: both are dropped silently.
             granted = await approve(
@@ -536,7 +537,8 @@ def test_consent_flow_issues_tokens_limited_to_approved_scopes_and_devices(remot
 
 def test_registration_flood_during_consent_does_not_undo_the_owners_approval(remote):
     # While the owner is on the consent page, strangers can register enough clients to push the
-    # waiting one out of the full table. The owner's approval must still produce a working client.
+    # waiting one out of the full table: an open consent request needs no credentials, so it does not
+    # protect a never-approved client (review finding CB-01). The owner's approval puts it back.
     async def scenario():
         async with await remote.client() as http:
             client_id = (await register(http)).json()["client_id"]
@@ -1039,7 +1041,7 @@ def test_remote_endpoint_end_to_end(tmp_path, workspace):
             return tools, devices, text, failures
 
         tools, devices, text, failures = call(resource, access, use)
-        assert tools and all(TOOL_SCOPES[t] == SCOPE_READ for t in tools)
+        assert tools and all(TOOL_SCOPES[t] == (SCOPE_READ,) for t in tools)
         assert "write_file" not in tools and "run_command" not in tools
         assert [d["device"] for d in devices] == ["local"]
         assert text["content"] == "alpha\nbeta\ngamma\n"

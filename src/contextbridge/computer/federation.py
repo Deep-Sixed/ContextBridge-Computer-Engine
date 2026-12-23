@@ -201,8 +201,14 @@ def _check_schema(schema: Any) -> dict[str, Any]:
     return schema
 
 
-def tools_from_wire(raw: Any, *, reserved: frozenset[str]) -> dict[str, FederatedTool]:
-    """Validate the federated tools an agent reports; anything malformed is dropped."""
+def tools_from_wire(
+    raw: Any, *, reserved: frozenset[str], unknown_scope: list[str] | None = None
+) -> dict[str, FederatedTool]:
+    """Validate the federated tools an agent reports; anything malformed is dropped.
+
+    A well-formed tool whose scope this gateway does not know (a newer agent's) is dropped too, and
+    its name is appended to ``unknown_scope`` when given, so the caller can audit it.
+    """
     tools: dict[str, FederatedTool] = {}
     if not isinstance(raw, list):
         return tools
@@ -212,7 +218,11 @@ def tools_from_wire(raw: Any, *, reserved: frozenset[str]) -> dict[str, Federate
         name, server, scope = item.get("name"), item.get("server"), item.get("scope")
         if not isinstance(name, str) or not TOOL_NAME.match(name) or name in reserved or name in tools:
             continue
-        if not isinstance(server, str) or not SERVER_NAME.match(server) or scope not in ALL_SCOPES:
+        if not isinstance(server, str) or not SERVER_NAME.match(server):
+            continue
+        if scope not in ALL_SCOPES:
+            if unknown_scope is not None:
+                unknown_scope.append(name)
             continue
         try:
             schema = _check_schema(item.get("input_schema"))

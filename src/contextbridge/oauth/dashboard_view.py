@@ -222,6 +222,7 @@ _ICONS = {
     "user": '<circle cx="12" cy="8" r="4"/><path d="M4 20c1.5-4 4.5-6 8-6s6.5 2 8 6"/>',
     "shield": '<path d="M12 3l8 3v6c0 4.5-3.4 8.2-8 9-4.6-.8-8-4.5-8-9V6z"/><path d="M9 12l2 2 4-4"/>',
     "download": '<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>',
+    "folder": '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
     "x": '<path d="M6 6l12 12M18 6L6 18"/>',
     "pending": '<path d="M12 3a9 9 0 1 0 9 9"/>',
 }
@@ -242,6 +243,7 @@ def hidden(name: str, value: str) -> str:
 NAV = (
     ("devices", "/devices", "Devices", "desktop"),
     ("endpoints", "/devices/endpoints", "Endpoints", "plugs"),
+    ("files", "/devices/files", "Files", "folder"),
     ("usage", "/devices/usage", "Usage", "chart"),
     ("settings", "/devices/settings", "Settings", "gear"),
 )
