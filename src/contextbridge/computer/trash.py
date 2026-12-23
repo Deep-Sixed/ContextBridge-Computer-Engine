@@ -127,6 +127,7 @@ def delete_file(policy: ComputerPolicy, path: str, *, recursive: bool = False) -
             {
                 "trash_id": trash_id,
                 "original_path": str(target),
+                "root": str(root),
                 "name": target.name,
                 "type": kind,
                 "entries": entries,
@@ -146,9 +147,26 @@ def delete_file(policy: ComputerPolicy, path: str, *, recursive: bool = False) -
     return {**result, "mode": "trash", "trash_id": trash_id, "restorable": True}
 
 
+def _on_this_drive(record: dict[str, Any], root: Path) -> dict[str, Any]:
+    """``record`` with its original path on the drive as it is mounted now.
+
+    A drive can come back under another letter, and its old one may now be a different drive: an item must go
+    back to the drive whose trash holds it. The result is still checked against the policy before a restore.
+    """
+    original = Path(record["original_path"])
+    if original.is_relative_to(root):
+        return record
+    old_root = record.get("root")
+    base = Path(old_root) if isinstance(old_root, str) and old_root else Path(original.anchor)
+    if not original.is_relative_to(base):
+        return record
+    return {**record, "original_path": str(root / original.relative_to(base))}
+
+
 def _manifests(policy: ComputerPolicy) -> list[tuple[Path, dict[str, Any]]]:
     found = []
-    for root in policy.writable_roots:
+    drives = policy.drive_roots()
+    for root in policy.all_writable_roots():
         trash = root / TRASH_DIRNAME
         if not trash.is_dir():
             continue
@@ -161,6 +179,8 @@ def _manifests(policy: ComputerPolicy) -> list[tuple[Path, dict[str, Any]]]:
                 continue
             if not isinstance(record, dict) or not isinstance(record.get("original_path"), str):
                 continue
+            if root in drives:
+                record = _on_this_drive(record, root)
             # The filesystem route's manifests carry less: derive what they leave out.
             # The item's name always comes from its original path, never from the manifest's own fields:
             # a manifest edited outside ContextBridge must not point restore at a file elsewhere.
