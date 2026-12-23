@@ -6,7 +6,7 @@ The daily cloud review reads GitHub only: PRs, CI on GitHub's runners, and test 
 
 **Which deployment it fits:** the scripts were written for the original Tailscale layout: the gateway on Friday with its agent listener on a tailnet IP, and Thanatos connecting over the tailnet. On a VPS gateway behind Cloudflare Tunnel ([vps-gateway.md](vps-gateway.md)), expect these lines, which do not mean anything is broken:
 
-- `check-gateway.sh`: `tailscale` is `SKIP` (no CLI) or `FAIL` (CLI installed but not running), and there is no Thanatos peer line. The listener checks read the configured addresses, so they still apply.
+- `check-gateway.sh`: `tailscale` is `SKIP` (no CLI) or `FAIL` (CLI installed but not running), and there is no Thanatos peer line. The listener checks read the configured addresses, so they still apply. `agents.admission` is `INFO` (`device-key`) instead of a `tailnet_node_ids` line, and `agents.client_ip_header` is `WARN` until you set it.
 - `check-agent.ps1`: the `gateway reachable` check runs only when `gateway.url` names a port explicitly (`wss://host:8792`). With `wss://agents.example.com` on the default port it prints nothing for that check. Its `tailscale` lines do not apply either.
 
 ## 1. Automated checks
@@ -34,13 +34,14 @@ scripts/healthcheck/check-gateway.sh --fetch --drill
 | Deployed revision | HEAD compared with `origin/main`; uncommitted changes; installed package version | Same |
 | Service running | One gateway process; no stray local agents or leftover test processes | Scheduled task state, last result, logon type (S4U or sign-in); run level (`Limited`, or `Highest` with `-ExpectElevated` for a task installed with `install-agent.ps1 -Elevated`); exactly one agent running the checked config (a venv launcher and its child process count as one); a warning for each agent running a different config |
 | Listeners and exposure | 8791 (and 8793 if enabled) on loopback; agent listener on its configured host and port; no 8790–8794 on `0.0.0.0`; Tailscale Funnel off: remote clients come in through Cloudflare Tunnel (WARN while Funnel is on) | Gateway reachable over TCP (only when `gateway.url` has an explicit port); firewall profiles on; no inbound allow rule for Python |
-| Enrollment | `contextbridge-admin devices` (active and pending) | Identity file present, with the enrolled device name |
+| Enrollment | `contextbridge-admin devices` (active and pending); how agents are admitted: `tailnet_node_ids` pinned (FAIL if empty), or `device-key` and whether `client_ip_header` is set | Identity file present, with the enrolled device name; gateway fingerprint is not the example placeholder |
 | Connection history | `device_connected`, `disconnected`, `heartbeat_lost`, `auth_failed`, `duplicate_refused`, `tailnet_admission_denied`; each device's last connect and agent version | `gateway_connected`, `disconnected`, `unreachable`, `result_undelivered`; restarts since boot |
 | Reboot recovery | n/a | Seconds from boot to first `gateway_connected` (WARN over 180 s) |
 | Duplicate launches | `device_duplicate_refused` count | Instance-lock refusals in the task's agent log (`audit\agent.log` by default); Task Scheduler start, skip and failure counts |
 | Tailscale | Backend running; a peer whose hostname contains `thanatos` is online (no line if there is none) | Backend running; unattended mode (`ForceDaemon`) on |
+| Config review | WARN for `git`, a shell or an interpreter in the local device's command allowlist, for `commands.mode: unrestricted`, and for `remote.allow_devices: "*"`; the published OAuth address; the filesystem token is in `ALWAYS_STRIPPED_ENV` | WARN for `git`, a shell or an interpreter in the agent's allowlist, and for `commands.mode: unrestricted` |
 
-The scripts do not check policy or config contents: neither looks at the command allowlist, `agents.tailnet_node_ids`, `remote.allow_devices`, or whether the agent's gateway fingerprint is still the example placeholder. Review those by hand.
+The config lines come from `scripts/healthcheck/audit_summary.py`, which both scripts run. A `WARN` there describes a choice in your config, not a fault: `allow_devices: "*"`, for example, is what the [VPS guide](vps-gateway.md) uses. `ALWAYS_STRIPPED_ENV` should be `PASS`; a `WARN` means the host runs an old revision. These checks are not a full policy review: scopes, file roots and the deny list still need reading by hand.
 
 ## 2. Recovery tests (disruptive, opt-in)
 
