@@ -16,6 +16,8 @@ comes from sysfs and ``lsblk``.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -354,10 +356,22 @@ _WIN_DISKS = r"""
 $media = @{}
 try { Get-PhysicalDisk | ForEach-Object { $media[[string]$_.DeviceId] = [string]$_.MediaType } } catch {}
 $parts = @(Get-Partition -ErrorAction SilentlyContinue)
+$vols = @{}
+try { Get-Volume | ForEach-Object { $vols[[string]$_.Path] = [string]$_.FileSystemType } } catch {}
+$vss = $null
+try { $vss = [string](Get-Service -Name VSS).StartType } catch {}
+$shell = $null
+try { $shell = New-Object -ComObject Shell.Application } catch {}
 $out = foreach ($d in (Get-Disk | Sort-Object Number)) {
   $p = foreach ($x in ($parts | Where-Object DiskNumber -eq $d.Number | Sort-Object PartitionNumber)) {
     $letter = if ([string]$x.DriveLetter -match '^[A-Za-z]$') { [string]$x.DriveLetter + ':' } else { $null }
-    [pscustomobject]@{ number = [int]$x.PartitionNumber; mount = $letter; type = [string]$x.Type;
+    $fs = $null
+    foreach ($a in @($x.AccessPaths)) { if ($a -and $vols.ContainsKey([string]$a)) { $fs = $vols[[string]$a] } }
+    $bl = $null
+    if ($letter -and $shell) {
+      try { $bl = $shell.NameSpace($letter).Self.ExtendedProperty('System.Volume.BitLockerProtection') } catch {}
+    }
+    [pscustomobject]@{ filesystem = $fs; bitlocker = $bl; number = [int]$x.PartitionNumber; mount = $letter; type = [string]$x.Type;
       size_bytes = [int64]$x.Size; is_boot = [bool]$x.IsBoot; is_system = [bool]$x.IsSystem }
   }
   [pscustomobject]@{
@@ -365,37 +379,151 @@ $out = foreach ($d in (Get-Disk | Sort-Object Number)) {
     media_type = $media[[string]$d.Number]; size_bytes = [int64]$d.Size;
     partition_style = [string]$d.PartitionStyle; status = [string]$d.OperationalStatus;
     health = [string]$d.HealthStatus; is_offline = [bool]$d.IsOffline; is_read_only = [bool]$d.IsReadOnly;
-    is_boot = [bool]$d.IsBoot; is_system = [bool]$d.IsSystem; partitions = @($p)
+    is_boot = [bool]$d.IsBoot; is_system = [bool]$d.IsSystem; partitions = @($p);
+    raw_serial = [string]$d.SerialNumber; raw_unique_id = [string]$d.UniqueId;
+    raw_unique_id_format = [string]$d.UniqueIdFormat; raw_guid = [string]$d.Guid;
+    raw_signature = [string]$d.Signature; vss = $vss
   }
 }
 ConvertTo-Json -InputObject @($out) -Depth 5 -Compress
 """
 
 
-def _windows_disks(policy: ComputerPolicy) -> list[dict[str, Any]]:
-    disks = []
+# A disk's identity. The raw serial number, WWN and partition-table ID never leave this module: they are
+# hashed with a key that belongs to this OS installation (as machine-id(5) asks of anything derived from it),
+# so an ID is stable here, cannot be matched against another machine, and is not a serial number to look up.
+
+IDENTITY_UNIQUE = "unique"
+IDENTITY_AMBIGUOUS = "ambiguous"
+IDENTITY_UNAVAILABLE = "unavailable"
+_PLACEHOLDER_SERIALS = ("0123456789abcdefghij", "1234567890abcdefghij", "12345678901234567890")
+_WIN_GLOBAL_ID_FORMATS = frozenset({"eui64", "fcph name", "2", "3"})
+
+
+def _machine_key() -> bytes | None:
+    """The secret disk IDs are keyed with, or None when this installation has none."""
+    if IS_WINDOWS:
+        try:
+            import winreg
+
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography", 0,
+                                winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+                value = str(winreg.QueryValueEx(key, "MachineGuid")[0])
+        except (ImportError, OSError):
+            return None
+        value = value.strip().strip("{}").replace("-", "").lower()
+    else:
+        value = (_read(Path("/etc/machine-id")) or _read(Path("/var/lib/dbus/machine-id")) or "").strip().lower()
+    return value.encode() if re.fullmatch(r"[0-9a-f]{32}", value) and value.strip("0") else None
+
+
+def _usable_serial(value: Any) -> str | None:
+    """A serial number or WWN in compared form, or None for a blank or placeholder one."""
+    text = re.sub(r"[^0-9a-z]", "", str(value or "").lower())
+    if len(text) < 4 or len(set(text)) == 1 or any(p.startswith(text) for p in _PLACEHOLDER_SERIALS):
+        return None
+    return text
+
+
+def _opaque(key: bytes, kind: str, value: str) -> str:
+    digest = hmac.new(key, f"contextbridge {kind} v1\0{value}".encode(), hashlib.sha256).hexdigest()
+    return f"{kind}_{digest[:24]}"
+
+
+def _identify(disks: list[tuple[dict[str, Any], str | None, str | None]]) -> list[str]:
+    """Set ``disk_id``, ``identity``, ``identity_reason`` and ``table_id`` on each ``(disk, hardware ID,
+    partition-table ID)``, and return the names of the disks that cannot be told apart safely.
+
+    Two disks with one hardware ID (cloned USB adapters, a disk seen over two paths) both get no ID.
+    """
+    key = _machine_key()
+    ids = [hardware_id for _, hardware_id, _ in disks]
+    unsafe = []
+    for disk, hardware_id, table in disks:
+        reason = None
+        if hardware_id is None:
+            identity, reason = IDENTITY_UNAVAILABLE, "no_hardware_id"
+        elif ids.count(hardware_id) > 1:
+            identity, reason = IDENTITY_AMBIGUOUS, "duplicate_hardware_id"
+        elif key is None:
+            identity, reason = IDENTITY_UNAVAILABLE, "no_machine_key"
+        else:
+            identity = IDENTITY_UNIQUE
+        disk["disk_id"] = _opaque(key, "disk", hardware_id) if identity == IDENTITY_UNIQUE else None
+        disk["identity"] = identity
+        disk["identity_reason"] = reason
+        disk["table_id"] = _opaque(key, "table", table) if key and table else None
+        if reason:
+            unsafe.append(disk["name"])
+    return unsafe
+
+
+# System.Volume.BitLockerProtection, which the shell answers without administrator rights.
+_BITLOCKER = {
+    1: ("bitlocker", "unlocked"), 2: ("none", None), 3: ("bitlocker", "encrypting"), 4: ("bitlocker", "decrypting"),
+    5: ("bitlocker", "suspended"), 6: ("bitlocker", "locked"),
+}
+
+
+def _windows_partition(p: dict[str, Any], vss: str | None) -> dict[str, Any]:
+    fs = p.get("filesystem") or None
+    p["filesystem"] = None if fs == "Unknown" else fs
+    p["encryption"], p["encryption_state"] = _BITLOCKER.get(p.pop("bitlocker", None), ("unknown", None))
+    support, method = "unknown", None
+    if p["filesystem"] in ("NTFS", "ReFS"):
+        # Demand start is normal: Windows starts VSS when a snapshot is asked for.
+        if vss == "Disabled":
+            support = "no"
+        elif vss:
+            support, method = "yes", "vss"
+    elif p["filesystem"]:
+        support = "no"
+    p["snapshot_support"], p["snapshot_method"] = support, method
+    return p
+
+
+def _windows_disks(policy: ComputerPolicy) -> tuple[list[dict[str, Any]], list[str]]:
+    found = []
     for row in _as_list(_powershell(policy, _WIN_DISKS)):
         if not isinstance(row, dict):
             continue
         row["name"] = f"Disk {row.get('number')}"
-        row["partitions"] = [p for p in _as_list(row.get("partitions")) if isinstance(p, dict)]
+        vss = row.pop("vss", None)
+        row["partitions"] = [_windows_partition(p, vss) for p in _as_list(row.get("partitions")) if isinstance(p, dict)]
         if row.get("media_type") in ("", "Unspecified"):
             row["media_type"] = None
-        disks.append(row)
-    return disks
+        roles = [role for role in ("boot", "system") if row.get(f"is_{role}")]
+        row["in_use_by"] = roles
+        row["system_disk"] = bool(roles)
+        raw = {k: row.pop(k, None) for k in
+               ("raw_serial", "raw_unique_id", "raw_unique_id_format", "raw_guid", "raw_signature")}
+        hardware_id = _usable_serial(raw["raw_serial"])
+        # Other formats are made up by the driver, often from the port the disk is plugged into.
+        if hardware_id is None and str(raw["raw_unique_id_format"]).lower() in _WIN_GLOBAL_ID_FORMATS:
+            hardware_id = _usable_serial(raw["raw_unique_id"])
+        table = str(raw["raw_guid"] or "").strip("{}").lower()
+        if not table and str(raw["raw_signature"] or "0") != "0":
+            table = str(raw["raw_signature"])
+        found.append((row, hardware_id, table or None))
+    return [row for row, _, _ in found], _identify(found)
 
 
-def _linux_disks() -> list[dict[str, Any]]:
+_LSBLK_COLUMNS = "NAME,PATH,TYPE,SIZE,MODEL,TRAN,ROTA,RM,RO,PTTYPE,FSTYPE,LABEL,"
+_LSBLK_IDENTITY = "KNAME,UUID,PTUUID,WWN,SERIAL,"
+MAX_STORAGE_DEPTH = 8
+
+
+def _linux_disks() -> tuple[list[dict[str, Any]], list[str]]:
     exe = shutil.which("lsblk")
     if not exe:
         raise HardwareError("lsblk is not installed")
-    cols = "NAME,PATH,TYPE,SIZE,MODEL,TRAN,ROTA,RM,RO,PTTYPE,FSTYPE,LABEL,"
     # MOUNTPOINTS (util-linux 2.37+) lists every place a device is mounted; MOUNTPOINT shows only one,
     # which hides "/" on a WSL root disk that is also mounted at /mnt/wslg/distro. Older lsblk refuses
-    # the column, so fall back to MOUNTPOINT there.
-    for mount_col in ("MOUNTPOINTS", "MOUNTPOINT"):
+    # the column, so fall back to MOUNTPOINT there, and then to the columns every lsblk has.
+    for columns in (_LSBLK_COLUMNS + _LSBLK_IDENTITY + "MOUNTPOINTS", _LSBLK_COLUMNS + _LSBLK_IDENTITY + "MOUNTPOINT",
+                    _LSBLK_COLUMNS + "MOUNTPOINT"):
         try:
-            proc = subprocess.run([exe, "-J", "-b", "-o", cols + mount_col], capture_output=True, text=True,
+            proc = subprocess.run([exe, "-J", "-b", "-o", columns], capture_output=True, text=True,
                                   timeout=QUERY_TIMEOUT_SECONDS, check=False)
         except (OSError, subprocess.SubprocessError) as exc:
             raise HardwareError(f"lsblk failed: {exc}") from exc
@@ -407,7 +535,13 @@ def _linux_disks() -> list[dict[str, Any]]:
         tree = json.loads(proc.stdout).get("blockdevices") or []
     except (ValueError, AttributeError) as exc:
         raise HardwareError("lsblk returned output that is not JSON") from exc
-    return [_linux_disk(d) for d in tree if isinstance(d, dict) and d.get("type") == "disk"]
+    storage = _Storage([d for d in tree if isinstance(d, dict)])
+    found = []
+    for d in storage.roots:
+        if d.get("type") == "disk":
+            hardware_id = _usable_serial(d.get("serial")) or _usable_serial(d.get("wwn"))
+            found.append((_linux_disk(d, storage), hardware_id, str(d.get("ptuuid") or "").lower() or None))
+    return [disk for disk, _, _ in found], _identify(found)
 
 
 def _flag(value: Any) -> bool:
@@ -445,17 +579,134 @@ def _is_virtual_disk(name: str | None, model: str | None) -> bool:
     return bool(name) and name.startswith(_VIRTUAL_NAME_PREFIXES)
 
 
-def _linux_disk(d: dict[str, Any]) -> dict[str, Any]:
-    parts = []
-    for i, p in enumerate(d.get("children") or [], start=1):
-        mounts = _mounts(p)
-        for child in p.get("children") or []:
-            mounts += [m for m in _mounts(child) if m not in mounts]
-        parts.append({
-            "number": i, "name": p.get("name"), "mount": _primary_mount(mounts), "mounts": mounts,
-            "type": p.get("type"), "filesystem": p.get("fstype"), "label": p.get("label"),
-            "size_bytes": int(p.get("size") or 0),
-        })
+class _Storage:
+    """What lsblk reported, as a graph: an array or a volume group sits on several disks, and lsblk may
+    print it under only one of them, so each device's children are completed from sysfs ``holders``."""
+
+    def __init__(self, roots: list[dict[str, Any]]) -> None:
+        self.roots = roots
+        self._by_name: dict[str, dict[str, Any]] = {}
+        self._btrfs: dict[str, list[str]] = {}
+        stack = list(roots)
+        while stack:
+            d = stack.pop()
+            name = self.kname(d)
+            children = [c for c in d.get("children") or [] if isinstance(c, dict)]
+            if name not in self._by_name or children:
+                self._by_name[name] = d
+            if d.get("fstype") == "btrfs" and d.get("uuid"):
+                self._btrfs.setdefault(d["uuid"], []).extend(_mounts(d))
+            stack.extend(children)
+
+    @staticmethod
+    def kname(d: dict[str, Any]) -> str:
+        return str(d.get("kname") or d.get("name") or "")
+
+    def children(self, d: dict[str, Any]) -> list[dict[str, Any]]:
+        d = self._by_name.get(self.kname(d), d)
+        found = [c for c in d.get("children") or [] if isinstance(c, dict)]
+        names = {self.kname(c) for c in found}
+        try:
+            holders = sorted(p.name for p in (SYS / "class" / "block" / self.kname(d) / "holders").iterdir())
+        except OSError:
+            holders = []
+        return found + [self._by_name[h] for h in holders if h in self._by_name and h not in names]
+
+    def below(self, d: dict[str, Any], depth: int = 0) -> list[dict[str, Any]]:
+        """``d`` and everything built on it, each device once."""
+        found = {self.kname(d): d}
+        if depth < MAX_STORAGE_DEPTH:
+            for child in self.children(d):
+                for x in self.below(child, depth + 1):
+                    found.setdefault(self.kname(x), x)
+        return list(found.values())
+
+    def mounts(self, d: dict[str, Any]) -> list[str]:
+        return list(dict.fromkeys(m for x in self.below(d) for m in _mounts(x)))
+
+    def use(self, d: dict[str, Any]) -> tuple[list[str], bool | None]:
+        """What depends on this disk, and whether the running system does (None: cannot tell)."""
+        roles, unresolved = set(), False
+        for x in self.below(d):
+            kind, fs = str(x.get("type") or ""), str(x.get("fstype") or "")
+            mounts = _mounts(x)
+            if fs == "btrfs":  # each member of a multi-device file system holds part of it
+                mounts = mounts + self._btrfs.get(x.get("uuid") or "", [])
+            for m in mounts:
+                roles.add(_MOUNT_ROLES.get(m, "mounted"))
+            for role, matches in (("raid", kind.startswith("raid") or fs.endswith("_raid_member")),
+                                  ("lvm", kind == "lvm" or fs == "LVM2_member"), ("zfs", fs == "zfs_member")):
+                if matches:
+                    roles.add(role)
+            if fs == "zfs_member" or (fs in _CONTAINER_FSTYPES and fs != "crypto_LUKS" and not self.children(x)):
+                unresolved = True  # what is on the pool, group or array is not visible from here
+        system = True if roles & _SYSTEM_ROLES else (None if unresolved else False)
+        return sorted(roles), system
+
+
+_MOUNT_ROLES = {"/": "root", "/usr": "root", "/var": "root", "/boot": "boot", "/boot/efi": "efi", "/efi": "efi",
+                "[SWAP]": "swap"}
+_SYSTEM_ROLES = frozenset({"root", "boot", "efi", "swap"})
+_CONTAINER_FSTYPES = frozenset({"LVM2_member", "crypto_LUKS", "linux_raid_member", "isw_raid_member", "ddf_raid_member"})
+
+
+def _linux_encryption(d: dict[str, Any], storage: _Storage, outer: str | None) -> tuple[str, str | None]:
+    """Encryption of one device. ``outer`` is the encryption it sits inside, if any."""
+    fs = d.get("fstype")
+    if fs in ("crypto_LUKS", "BitLocker"):
+        opened = any(c.get("type") == "crypt" for c in storage.children(d))
+        return ("luks" if fs == "crypto_LUKS" else "bitlocker"), ("unlocked" if opened else "locked")
+    if outer or d.get("type") == "crypt":
+        return outer or "dm-crypt", "unlocked"
+    return ("none" if fs else "unknown"), None
+
+
+def _linux_snapshot(d: dict[str, Any], on_lvm: bool) -> tuple[str | None, str | None]:
+    """Whether a mounted file system can be frozen in a snapshot; None for a device that holds none."""
+    fs = d.get("fstype")
+    if not fs:
+        return "unknown", None
+    if fs in _CONTAINER_FSTYPES or fs in ("swap", "BitLocker"):
+        return None, None
+    if fs in ("btrfs", "zfs_member"):
+        return "yes", "zfs" if fs == "zfs_member" else "btrfs"
+    # LVM needs free space in the volume group (or a thin pool), which only root can read.
+    return ("conditional", "lvm") if on_lvm else ("no", None)
+
+
+def _partition_number(d: dict[str, Any]) -> int | None:
+    """The number in the partition table; None for a device that is not a partition."""
+    if d.get("type") != "part":
+        return None
+    name = _Storage.kname(d)
+    raw = _read(SYS / "class" / "block" / name / "partition") or ""
+    if not raw.isdigit():
+        match = re.search(r"(?:\dp|[a-z])(\d+)$", name)
+        raw = match.group(1) if match else ""
+    return int(raw) if raw else None
+
+
+def _linux_volume(d: dict[str, Any], storage: _Storage, outer: str | None = None, on_lvm: bool = False,
+                  depth: int = 0) -> dict[str, Any]:
+    """One partition, or one device built on it, with whatever is built on that in ``volumes``."""
+    mounts = storage.mounts(d)
+    on_lvm = on_lvm or d.get("type") == "lvm"
+    encryption, state = _linux_encryption(d, storage, outer)
+    support, method = _linux_snapshot(d, on_lvm)
+    inside = encryption if encryption not in ("none", "unknown") else None
+    children = storage.children(d) if depth < MAX_STORAGE_DEPTH else []
+    return {
+        "name": d.get("name"), "mount": _primary_mount(mounts), "mounts": mounts,
+        "type": d.get("type"), "filesystem": d.get("fstype"), "label": d.get("label"),
+        "size_bytes": int(d.get("size") or 0), "encryption": encryption, "encryption_state": state,
+        "snapshot_support": support, "snapshot_method": method,
+        "volumes": [_linux_volume(c, storage, inside, on_lvm, depth + 1) for c in children],
+    }
+
+
+def _linux_disk(d: dict[str, Any], storage: _Storage) -> dict[str, Any]:
+    children = storage.children(d)
+    parts = [{"number": _partition_number(p), **_linux_volume(p, storage)} for p in children]
     rota = d.get("rota")
     model = (d.get("model") or "").strip() or None
     mounts = _mounts(d)
@@ -467,6 +718,11 @@ def _linux_disk(d: dict[str, Any]) -> dict[str, Any]:
         "filesystem": d.get("fstype"), "mount": _primary_mount(mounts), "mounts": mounts, "partitions": parts,
         "virtual": _is_virtual_disk(d.get("name"), model),
     }
+    disk["in_use_by"], disk["system_disk"] = storage.use(d)
+    # A file system on the whole disk, with no partition table. Otherwise each partition says for itself.
+    whole = bool(d.get("fstype"))
+    disk["encryption"], disk["encryption_state"] = _linux_encryption(d, storage, None) if whole else (None, None)
+    disk["snapshot_support"], disk["snapshot_method"] = _linux_snapshot(d, False) if whole else (None, None)
     if disk["virtual"]:
         disk["note"] = "Virtual disk: media_type is what the kernel reports, not the physical drive behind it."
     return disk
@@ -477,7 +733,7 @@ def list_disks(policy: ComputerPolicy) -> dict[str, Any]:
     if not policy.hardware_discover:
         raise PolicyViolation("hardware discovery is disabled on this computer (hardware.discover)")
     mark_started()
-    disks = _windows_disks(policy) if IS_WINDOWS else _linux_disks()
+    disks, unsafe = _windows_disks(policy) if IS_WINDOWS else _linux_disks()
     unmounted = [
         d["name"] for d in disks
         if not d.get("mount") and not any(p.get("mount") for p in d["partitions"])
@@ -487,6 +743,7 @@ def list_disks(policy: ComputerPolicy) -> dict[str, Any]:
         "count": len(disks),
         "total_bytes": sum(int(d.get("size_bytes") or 0) for d in disks),
         "disks_without_mounted_volume": unmounted,
+        "disks_without_safe_identity": unsafe,
     }
 
 
