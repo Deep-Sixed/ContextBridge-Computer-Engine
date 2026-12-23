@@ -3,7 +3,8 @@
 Each window has its own thread and message loop. Only that loop decides that a button was pressed: it takes a
 mouse or key message straight from the queue and asks Windows where it came from
 (``GetCurrentInputMessageSource``). ``WM_COMMAND`` is ignored, so ``SendInput``, a posted click, ``BM_CLICK`` and
-UI Automation's ``Invoke`` (which sends ``BM_CLICK``) don't count. This still isn't a security boundary: another
+UI Automation's ``Invoke`` (which sends ``BM_CLICK``) can't allow anything. Remote-control programs click with
+``SendInput`` too, so they can refuse but not allow, and the prompt says so. This still isn't a security boundary: another
 program of the same user can interfere with this process in other ways.
 
 Both windows' titles contain "ContextBridge", which is on the built-in sensitive list, so captures blank them.
@@ -30,6 +31,8 @@ from .desktop import DesktopUnavailable, per_monitor_dpi
 
 GUARD_SECONDS = 1.0  # clicks and keys already on their way when the prompt appears are ignored
 IMO_HARDWARE = 1
+NEEDS_HARDWARE_TEXT = ("Viewing was not allowed. \u201cAllow viewing\u201d only works with this computer's own mouse or "
+                       "keyboard, not over remote control. The other buttons work either way.")
 BANNER_TITLE = "ContextBridge: an AI can see your screen"
 
 WM_DESTROY, WM_CLOSE, WM_SETFONT = 0x0002, 0x0010, 0x0030
@@ -43,30 +46,36 @@ SESSION_ENDS = {2: "disconnected", 4: "disconnected", 6: "signed_out", 7: "locke
 
 
 class ButtonPresses:
-    """Which button the person pressed, from the messages one window thread receives.
+    """Which button was pressed, from the messages one window thread receives, and whether by hand.
 
-    A press is a physical button-down and button-up on the same button, or a physical Space down and up while it
-    has the focus. Kept free of Windows calls so the rule itself is tested everywhere."""
+    A press is a button-down and button-up on the same button, or Space down and up while it has the focus. It is
+    physical only if both halves came from hardware. Kept free of Windows calls so the rule itself is tested
+    everywhere."""
 
     def __init__(self) -> None:
-        self._mouse: Any = None
-        self._space: Any = None
+        self._mouse: tuple[Any, bool] = (None, False)
+        self._space: tuple[Any, bool] = (None, False)
 
-    def feed(self, message: int, window: Any, key: int, *, hardware: bool, inside: bool) -> Any:
-        """The pressed button's window, or None."""
+    def feed(self, message: int, window: Any, key: int, *, hardware: bool, inside: bool) -> tuple[Any, bool] | None:
+        """(the pressed button's window, whether the press was physical), or None."""
         if message in (WM_LBUTTONDOWN, WM_LBUTTONDBLCLK):
-            self._mouse = window if hardware else None
+            self._mouse = (window, hardware)
         elif message == WM_LBUTTONUP:
-            down, self._mouse = self._mouse, None
-            if hardware and inside and down == window:
-                return window
+            (down, physical), self._mouse = self._mouse, (None, False)
+            if window is not None and inside and down == window:
+                return window, physical and hardware
         elif message == WM_KEYDOWN and key == VK_SPACE:
-            self._space = window if hardware else None
+            self._space = (window, hardware)
         elif message == WM_KEYUP and key == VK_SPACE:
-            down, self._space = self._space, None
-            if hardware and down == window:
-                return window
+            (down, physical), self._space = self._space, (None, False)
+            if window is not None and down == window:
+                return window, physical and hardware
         return None
+
+
+def accepts(answer: str, physical: bool) -> bool:
+    """Allowing takes a physical press. Refusing is always safe, so any press does, remote control included."""
+    return physical or answer in (DENY, DENY_TODAY)
 
 
 class _Api:  # pragma: no cover - Windows
@@ -314,7 +323,9 @@ def _ask(api: _Api, prompt: Prompt, timeout: float, cancelled: Callable[[], bool
         for text, font in ((prompt.heading, window.font(14, bold=True)),
                            *((p, window.font(10.5)) for p in prompt.paragraphs)):
             height = window.text_height(text, font, width)
-            window.child("STATIC", text, font, margin, y, width, height, SS_NOPREFIX)
+            if text == prompt.paragraphs[-1]:  # may be replaced by the note, so leave room for either
+                height = max(height, window.text_height(NEEDS_HARDWARE_TEXT, font, width))
+            last_text = window.child("STATIC", text, font, margin, y, width, height, SS_NOPREFIX)
             y += height + gap
         y += window.px(8)
         font, button_height = window.font(10.5), window.px(34)
@@ -342,12 +353,23 @@ def _ask(api: _Api, prompt: Prompt, timeout: float, cancelled: Callable[[], bool
         while u.GetMessageW(api.ctypes.byref(message), None, 0, 0) > 0:
             kind = message.message
             if WM_KEYDOWN <= kind <= WM_KEYLAST or kind in (WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK):
-                hardware = api.from_hardware() and time.monotonic() - opened >= GUARD_SECONDS
-                if not hardware:
-                    continue  # injected, posted, or on its way before the prompt could be read
+                if time.monotonic() - opened < GUARD_SECONDS:
+                    continue  # on its way before the prompt could be read
+                hardware = api.from_hardware()
                 if kind == WM_KEYDOWN and message.wParam == VK_ESCAPE:
                     finish(DISMISSED)
                     continue
+                target = message.hWnd if message.hWnd in answers else None
+                pressed = presses.feed(kind, target, message.wParam, hardware=hardware,
+                                       inside=target is not None and window.inside(target, message.lParam))
+                if pressed is not None:
+                    if accepts(answers[pressed[0]], pressed[1]):
+                        finish(answers[pressed[0]])
+                    else:
+                        u.SetWindowTextW(last_text, NEEDS_HARDWARE_TEXT)
+                    continue
+                if not hardware:
+                    continue  # software must not move the focus either: a person's next Space could then allow
                 if kind == WM_KEYDOWN and (message.wParam == VK_TAB or VK_LEFT <= message.wParam <= VK_DOWN):
                     focus = u.GetFocus()
                     back = message.wParam in (VK_LEFT, VK_UP) or (message.wParam == VK_TAB and u.GetKeyState(VK_SHIFT) < 0)
@@ -356,12 +378,6 @@ def _ask(api: _Api, prompt: Prompt, timeout: float, cancelled: Callable[[], bool
                     continue
                 if message.wParam == VK_RETURN and kind in (WM_KEYDOWN, WM_KEYUP):
                     continue  # Enter alone does nothing
-                target = message.hWnd if message.hWnd in answers else None
-                pressed = presses.feed(kind, target, message.wParam, hardware=True,
-                                       inside=target is not None and window.inside(target, message.lParam))
-                if pressed is not None:
-                    finish(answers[pressed])
-                    continue
             u.TranslateMessage(api.ctypes.byref(message))
             u.DispatchMessageW(api.ctypes.byref(message))
         return outcome[0] if outcome else DISMISSED

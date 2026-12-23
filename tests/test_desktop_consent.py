@@ -51,6 +51,7 @@ from contextbridge.computer.consent_windows import (
     WM_LBUTTONDOWN,
     WM_LBUTTONUP,
     ButtonPresses,
+    accepts,
 )
 from contextbridge.computer.dispatch import ACCESS_TOOLS, Engine, available_tools, call_succeeded
 from contextbridge.computer.policy import DesktopConsentPolicy, PolicyError, PolicyViolation, load_policy
@@ -189,14 +190,21 @@ def feed(presses, *messages):
     return [presses.feed(m, w, k, hardware=h, inside=i) for m, w, k, h, i in messages][-1]
 
 
-def test_only_physical_presses_count():
+def test_only_presses_physical_throughout_are_physical():
     P = ButtonPresses
-    assert feed(P(), (WM_LBUTTONDOWN, 5, 1, True, True), (WM_LBUTTONUP, 5, 0, True, True)) == 5
-    assert feed(P(), (WM_KEYDOWN, 5, VK_SPACE, True, False), (WM_KEYUP, 5, VK_SPACE, True, False)) == 5
+    assert feed(P(), (WM_LBUTTONDOWN, 5, 1, True, True), (WM_LBUTTONUP, 5, 0, True, True)) == (5, True)
+    assert feed(P(), (WM_KEYDOWN, 5, VK_SPACE, True, False), (WM_KEYUP, 5, VK_SPACE, True, False)) == (5, True)
     # Injected, wholly or in part (acceptance criterion 21).
     for down, up in ((False, False), (True, False), (False, True)):
-        assert feed(P(), (WM_LBUTTONDOWN, 5, 1, down, True), (WM_LBUTTONUP, 5, 0, up, True)) is None
-        assert feed(P(), (WM_KEYDOWN, 5, VK_SPACE, down, False), (WM_KEYUP, 5, VK_SPACE, up, False)) is None
+        assert feed(P(), (WM_LBUTTONDOWN, 5, 1, down, True), (WM_LBUTTONUP, 5, 0, up, True)) == (5, False)
+        assert feed(P(), (WM_KEYDOWN, 5, VK_SPACE, down, False), (WM_KEYUP, 5, VK_SPACE, up, False)) == (5, False)
+
+
+def test_software_can_refuse_but_never_allow():
+    # Remote-control programs inject their clicks, and so could an AI (acceptance criterion 21).
+    assert accepts("allow", True) and not accepts("allow", False)
+    for answer in ("deny", "deny_today"):
+        assert accepts(answer, True) and accepts(answer, False)
 
 
 def test_half_presses_and_enter_do_not_count():
@@ -722,6 +730,39 @@ def test_real_windows_prompt_ignores_injected_clicks_and_times_out():
     result = ui.ask(prompt, 3, lambda: False)
     thread.join()
     assert clicked and result == TIMEOUT
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows prompt and banner")
+@pytest.mark.parametrize(("label", "answer"), [("Deny", "deny"), ("Don't ask again today", "deny_today")])
+def test_real_windows_prompt_can_be_refused_by_software(label, answer):
+    import ctypes
+
+    from contextbridge.computer.consent_windows import WindowsConsentUI
+
+    ui = WindowsConsentUI()
+    if not ui.session().get("usable"):
+        pytest.skip("no usable desktop")
+    prompt = Prompt("Test client", APPS, 15, "Automated test: this closes by itself")
+    user32 = ctypes.WinDLL("user32")
+    user32.FindWindowW.restype = user32.FindWindowExW.restype = ctypes.c_void_p
+    user32.FindWindowExW.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p]
+    user32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
+    done = threading.Event()
+
+    def click():
+        while not done.wait(0.2):
+            window = user32.FindWindowW(None, prompt.title)
+            button = user32.FindWindowExW(window, None, "Button", label) if window else None
+            if button:
+                user32.PostMessageW(button, WM_LBUTTONDOWN, 1, 0x00050005)
+                user32.PostMessageW(button, WM_LBUTTONUP, 0, 0x00050005)
+
+    thread = threading.Thread(target=click)
+    thread.start()
+    result = ui.ask(prompt, 6, lambda: False)
+    done.set()
+    thread.join()
+    assert result == answer
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows prompt and banner")
