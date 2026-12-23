@@ -1,0 +1,31 @@
+name: Windows flake diagnosis (temporary)
+on:
+  push:
+    branches: [claude/friendly-johnson-kn0vr2]
+permissions:
+  contents: read
+jobs:
+  diag:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.13", "3.14", "3.15"]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
+      - run: python -m pip install -e ".[test]"
+      - name: Probe
+        run: python diag/probe.py 200
+      - name: Loop the test 50 times
+        shell: bash
+        run: |
+          fails=0
+          for i in $(seq 50); do
+            python -m pytest -q -p no:cacheprovider "tests/test_regressions.py::test_every_finished_command_has_ended_its_children_by_the_time_it_returns" > out.txt 2>&1 || { fails=$((fails+1)); grep -m1 "attempt" out.txt; }
+          done
+          echo "FAILURES: $fails / 50"
