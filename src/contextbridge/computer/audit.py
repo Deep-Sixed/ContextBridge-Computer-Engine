@@ -69,7 +69,7 @@ _AUDITED_ARGS = (
     "output_path",
 )
 _DIGESTED_ARGS = ("data", "content", "old_string", "new_string", "input", "old_text", "new_text", "rows", "text")
-_OUTCOME_FIELDS = ("pid", "session_id", "exit_code", "timed_out", "stdout_truncated", "stderr_truncated")
+_OUTCOME_FIELDS = ("pid", "session_id", "exit_code", "timed_out", "stdout_truncated", "stderr_truncated", "decision", "access_id")
 MAX_AUDIT_VALUE = 1000
 
 
@@ -200,6 +200,12 @@ class CallAudit:
     """On a device, the owner value exactly as the gateway sent it (``transfer_owner`` is derived from it).
     A direct-transfer ticket names the owner by this value, so the device can check it. None on the
     gateway, where ``transfer_owner`` is that value."""
+
+    caller_name: str | None = None
+    """What the calling client calls itself (its own claim, never verified), for the consent prompt."""
+
+    caller_key: str | None = None
+    """Opaque key of the client itself, the same for all its grants; consent prompt limits count by it."""
 
     def emit(self, event: str, **fields: Any) -> None:
         self.log.record(

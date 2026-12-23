@@ -41,6 +41,7 @@ from contextbridge.computer.scopes import (
     ALL_SCOPES,
     LEGACY_SCOPES,
     SCOPE_DESKTOP_APP_CAPTURE,
+    SCOPE_DESKTOP_CONSENT_REQUEST,
     SCOPE_DESKTOP_OBSERVE,
 )
 from contextbridge.computer.server import (
@@ -519,8 +520,26 @@ def test_gateway_returns_the_image_and_audits_no_pixels(tmp_path, monkeypatch):
     audit_path = tmp_path / "audit.jsonl"
     audit = ComputerAuditLog(audit_path, echo=False)
 
+    class AllowUI:  # the person at the computer clicks Allow (tests/test_desktop_consent.py has the rest)
+        def session(self):
+            return {"usable": True, "interactive": True, "state": "active", "session_id": 1, "user": "ann"}
+
+        def hotkey_available(self):
+            return True
+
+        def ask(self, prompt, timeout, cancelled):
+            return "allow"
+
+        def show_banner(self, text, on_stop):
+            return type("Banner", (), {"close": lambda self: None})()
+
+    monkeypatch.setattr("contextbridge.computer.consent_windows.WindowsConsentUI", AllowUI)
+
     async def call(client):
         names = {t.name for t in await client.list_tools()}
+        with pytest.raises(ToolError, match="consent_required"):
+            await client.call_tool("capture_screen", {"monitor": 1})
+        await client.call_tool("request_desktop_access", {"reason": "Test"})
         result = await client.call_tool("capture_screen", {"monitor": 1})
         return names, result
 
@@ -531,7 +550,7 @@ def test_gateway_returns_the_image_and_audits_no_pixels(tmp_path, monkeypatch):
 
         return anyio.run(inner)
 
-    granted = create_computer_server(policy, audit=audit, authorize=_allow(SCOPE_DESKTOP_APP_CAPTURE))
+    granted = create_computer_server(policy, audit=audit, authorize=_allow(SCOPE_DESKTOP_APP_CAPTURE, SCOPE_DESKTOP_CONSENT_REQUEST))
     names, result = run(granted, call)
     assert "capture_screen" in names
     assert result.content[0].type == "image" and result.content[0].data == pixels

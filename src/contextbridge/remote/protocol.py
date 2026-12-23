@@ -36,6 +36,10 @@ within the device's own ceiling (``scopes`` in ``agent.yaml``) and among ``scope
 (a gateway that predates them) an agent runs only a tool that needs a single scope from
 ``LEGACY_SCOPES`` and has no argument-dependent scope, within its ceiling.
 
+A call of a desktop access tool (``capture_screen``, ``request_desktop_access``, ``end_desktop_access``) also
+carries ``caller``: ``{"key", "name"}``, an opaque key of the client and what it calls itself, for the consent
+prompt. Such calls pass only between peers that both list ``desktop_consent_v1``.
+
 An agent that performs that check lists ``host_scopes`` in ``capabilities.features``. A gateway resolves
 each call's requirements itself and never sends one whose ``scopes`` would not cover them, nor one
 needing more than one scope, a scope outside ``LEGACY_SCOPES`` or governed by an argument rule to an
@@ -65,11 +69,15 @@ FEATURE_TOOL_UPDATES = "tool_updates"
 FEATURE_CALL_SCOPES = "call_scopes"
 FEATURE_TRANSFER_OWNER = "transfer_owner_v1"
 FEATURE_BROWSER_REVOKE = "browser_revoke_v1"
-GATEWAY_FEATURES = (FEATURE_TOOL_UPDATES, FEATURE_CALL_SCOPES, FEATURE_TRANSFER_OWNER, FEATURE_BROWSER_REVOKE)
+# Consent from the person at the computer (milestone 2.3c). The gateway names the caller in each access call and
+# reports revoked owners; the agent runs capture_screen only in an access session granted on its own screen.
+FEATURE_DESKTOP_CONSENT = "desktop_consent_v1"
+GATEWAY_FEATURES = (FEATURE_TOOL_UPDATES, FEATURE_CALL_SCOPES, FEATURE_TRANSFER_OWNER, FEATURE_BROWSER_REVOKE,
+                    FEATURE_DESKTOP_CONSENT)
 
 # Optional behaviour an agent declares in "auth" capabilities.
 FEATURE_HOST_SCOPES = "host_scopes"  # the agent checks every call's scopes itself (milestone 1.1b)
-AGENT_FEATURES = (FEATURE_HOST_SCOPES, FEATURE_TRANSFER_OWNER, FEATURE_BROWSER_REVOKE)
+AGENT_FEATURES = (FEATURE_HOST_SCOPES, FEATURE_TRANSFER_OWNER, FEATURE_BROWSER_REVOKE, FEATURE_DESKTOP_CONSENT)
 _MAX_FEATURES = 32
 
 

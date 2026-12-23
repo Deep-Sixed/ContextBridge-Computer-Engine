@@ -404,6 +404,17 @@ Two findings from that run:
 - **The lock flag was read from the wrong offset** in 2.2. Every active session was reported as locked, which would have refused every capture. It is fixed in Deep-Sixed/ContextBridge-Computer-Engine#145.
 - **An elevated agent can't choose programs.** Thanatos's agent runs as an elevated administrator, and administrators can add files to `C:\Windows\System32` and Program Files, so the writability check refuses every program there. This works as designed: an agent that can replace a program can't promise to show only that program. Running application-level capture on such a machine needs either a non-elevated agent for the desktop, or an explicit owner opt-out. The opt-out is not built.
 
+### Milestone 2.3c implementation notes (consent for viewing)
+
+- **Device owner.** ContextBridge doesn't store the owner's name, so the prompt says "on behalf of this device's owner".
+- **The accept rule is stricter than specified.** The window's message loop takes each click or key from the queue and checks its source itself; button notifications are ignored. So `BM_CLICK` and UI Automation's `Invoke` don't answer the prompt either. The prompt is still not a boundary, for the reasons above.
+- **One access session per device at a time.** A second client is refused with `prompt_limited`.
+- **Asking again while access is live** returns the same session without a prompt or more time, because many clients stop waiting for a tool call after about a minute.
+- **Stop starts the same cooldown as Deny.** The stop key combination is fixed (Ctrl+Alt+Shift+S) and ends the access session; `stop_hotkey` and its own cool-down stay in 2.4.
+- **Prompt limits count per client,** not per grant, and are kept in the agent's state folder.
+- **Older peers fail closed.** Both sides announce `desktop_consent_v1`; without it the access tools, `capture_screen` included, are refused.
+- **Federated tools.** Where `desktop.capture` is on, an MCP server whose tools map to `desktop:app_capture` or `desktop:consent_request` is a configuration error (acceptance criterion 27).
+
 Milestone 2.3 is split like 1.7. **2.3a** is `capture_screen` at application level, which the design fully decides. **2.3b** is `read_screen_text` and `get_ui_elements`; their engines are decided (open question 3), and they wait for **2.3c**, consent for viewing, which comes first.
 
 - **Scope and policy.** Adds `desktop:app_capture` to `ALL_SCOPES` (never to `LEGACY_SCOPES`) and `desktop.capture: off | application`, `applications`, `sensitive_windows` and `max_capture_pixels`.

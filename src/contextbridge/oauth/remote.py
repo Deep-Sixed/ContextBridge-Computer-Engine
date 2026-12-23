@@ -166,10 +166,14 @@ def create_remote_server(
     store.add_revoke_listener(_on_grants_revoked)
     if router.hub is not None:
         router.hub.watch_oauth_store(store, _on_grants_revoked)
-    elif router.local is not None and router.local.browser is not None:
-        # Without a hub monitor, the local browser's own housekeeping thread looks for grants revoked by the
-        # command line. It reads through its own store, since this one belongs to the server's thread.
-        router.local.browser.on_reap.append(GrantWatcher(OAuthStore(store.path), _on_grants_revoked).poll)
+    elif router.local is not None and (router.local.browser is not None or router.local.access is not None):
+        # Without a hub monitor, the local browser's own housekeeping thread, and the thread that watches a
+        # desktop access session, look for grants revoked by the command line. Each reads through its own store,
+        # since this one belongs to the server's thread.
+        if router.local.browser is not None:
+            router.local.browser.on_reap.append(GrantWatcher(OAuthStore(store.path), _on_grants_revoked).poll)
+        if router.local.access is not None:
+            router.local.access.on_watch.append(GrantWatcher(OAuthStore(store.path), _on_grants_revoked).poll)
 
     provider = ContextBridgeOAuthProvider(
         settings,
@@ -186,6 +190,7 @@ def create_remote_server(
         listener="remote",
         name=name,
         caller=remote_caller(settings, provider),
+        client_name=lambda client_id: (store.get_client(client_id) or {}).get("client_name"),
     )
     if registry is not None:
         # With an agent listener, new devices can be added from the browser at /activate.
