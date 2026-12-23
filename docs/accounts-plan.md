@@ -1,6 +1,6 @@
 # Accounts: site admin and user accounts (plan)
 
-Status: proposal. Nothing here is implemented yet. Statements about current behaviour were first checked against `main` at commit `8bb244d` and re-checked at `525d7ea` (2026-12-23); anything described as new still needs building and testing.
+Status: PR 1 (accounts and sign-in) is implemented; see "User accounts" in the [README](../README.md#user-accounts) and [how it differs](#pr-1-as-built). PR 2 and PR 3 are proposals. Statements about current behaviour were first checked against `main` at commit `8bb244d` and re-checked at `525d7ea` (2026-12-23); anything described as new still needs building and testing.
 
 Today a ContextBridge gateway has exactly one person behind it, the **owner**. `contextbridge-admin owner-init` creates a passphrase and an authenticator (TOTP) secret, and every page that approves something checks for them: the consent page, `/activate`, and the `/devices` dashboard, whose Files page also reads and writes files on every device. Every device and every assistant grant belongs to that one owner.
 
@@ -85,6 +85,14 @@ The order matters for safety. Today, anyone who passes the approval check can ap
   - invites expire, work once, and are invalidated by a newer one; a Google sign-in whose verified email differs from the invite is refused; a password account created from an invite is marked *email unverified*;
   - Google ID token checks: bad signature, wrong `iss` or `aud`, expired, wrong nonce, and `email_verified: false` are each refused;
   - sessions expire, are revoked by password change and **Sign out everywhere**, and user sign-in failures never lock the admin out.
+
+#### PR 1 as built
+
+- Accounts are off until `remote.accounts.enabled` is set, so a standalone gateway shows nothing new.
+- Invite links are `<public_url>/account/invite?token=…`, not a separate `invite.` hostname, so they need no extra DNS or tunnel route. The access log leaves the token out.
+- PR 1 rewrites only `oauth.json`, in one rename, so it needs no `migration.json` marker. PR 2, which changes two files, adds it.
+- Adding Google to a password account, or a password to a Google account, is not built. Neither is removing an account: suspend it. Both belong with PR 2, which decides what happens to the account's devices.
+- Old audit entries are pruned at startup and then daily.
 
 ### PR 2: ownership and enforcement
 

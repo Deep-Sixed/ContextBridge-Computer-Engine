@@ -33,7 +33,8 @@ try:
 except ImportError:  # the gateway runs on Linux
     fcntl = None  # type: ignore[assignment]
 
-STATE_VERSION = 1
+STATE_VERSION = 2  # 2 adds accounts and invites (oauth/accounts.py); see oauth/migrate.py
+READABLE_VERSIONS = (1, STATE_VERSION)
 LOCKOUT_FAILURES = 5
 LOCKOUT_WINDOW_SECONDS = 15 * 60
 LOCKOUT_SECONDS = 15 * 60
@@ -162,6 +163,8 @@ class OAuthStore:
             "clients": {},
             "codes": {},
             "grants": {},
+            "accounts": {},
+            "invites": {},
         }
 
     def _file_stamp(self) -> tuple[int, int, int] | None:
@@ -178,7 +181,9 @@ class OAuthStore:
             state = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise OAuthStateError(f"cannot read OAuth state {self.path}: {exc}") from None
-        if not isinstance(state, dict) or state.get("version") != STATE_VERSION:
+        if not isinstance(state, dict) or state.get("version") not in READABLE_VERSIONS:
+            # A version 1 file stays version 1 until the gateway upgrades it at startup, so the admin CLI can
+            # still work on it beside a gateway that has not been restarted yet.
             raise OAuthStateError(f"{self.path} is not a version {STATE_VERSION} OAuth state file")
         return state
 
@@ -321,6 +326,13 @@ class OAuthStore:
             state["owner"] = {"passphrase": hashed, "totp_secret": totp_secret, "totp_last_counter": 0}
             state["lockout"] = {"failures": [], "locked_until": 0}
             state.pop("lockouts", None)
+            if state["version"] == STATE_VERSION and not any(
+                a["kind"] == "admin" for a in state["accounts"].values()
+            ):
+                from .accounts import new_admin_account
+
+                admin = new_admin_account()
+                state["accounts"][admin["id"]] = admin
 
     @staticmethod
     def _lockout(state: dict[str, Any], client: str | None) -> dict[str, Any]:

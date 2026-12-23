@@ -29,10 +29,13 @@ from ..computer.server import (
     tool_scopes,
 )
 from ..remote.registry import DeviceRegistry
+from .account_pages import AccountPages
+from .accounts import Accounts
 from .activation import ActivationBroker
 from .dashboard import OwnerDashboard
 from .gateways import DiscoveryChecker
 from .explorer import DeviceFiles
+from .google import GoogleLogin
 from .provider import (
     SCOPE_DESCRIPTIONS,
     ContextBridgeOAuthProvider,
@@ -156,7 +159,10 @@ def create_remote_server(
     registry: DeviceRegistry | None = None,
     agents_url: str | None = None,
     gateway_checker: DiscoveryChecker | None = None,
+    retention_days: int | None = None,
+    google: GoogleLogin | None = None,
 ) -> FastMCP:
+    """``retention_days`` turns user accounts on: it is what their privacy notice says about the audit log."""
     from ..computer.audit import browser_owner_key
 
     def _on_grants_revoked(triples: list[tuple[str, str, int]]) -> None:
@@ -187,6 +193,14 @@ def create_remote_server(
         name=name,
         caller=remote_caller(settings, provider),
     )
+    pages = None
+    if retention_days is not None:
+        # Invited users sign in here. Nothing on these pages, or that a user's session opens, reaches a device.
+        pages = AccountPages(
+            Accounts(store), public_url=settings.public_url, retention_days=retention_days, audit=audit,
+            client_address=provider._client_address, page=_page, google=google,
+        )
+        provider.extra_routes.extend(pages.routes())
     if registry is not None:
         # With an agent listener, new devices can be added from the browser at /activate.
         broker = ActivationBroker(
@@ -217,6 +231,7 @@ def create_remote_server(
             ),
             allowed_redirect_hosts=settings.allowed_redirect_hosts,
             gateway_checker=gateway_checker,
+            accounts=pages.accounts if pages is not None else None,
         )
         provider.extra_routes.extend(dashboard.routes())
     server.auth = provider
