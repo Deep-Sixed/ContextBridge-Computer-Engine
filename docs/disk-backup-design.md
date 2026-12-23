@@ -1,6 +1,6 @@
 # Disk backup and recovery (design)
 
-Status: **design for review, revision 1 (milestone S0)**. This document sets the design and acceptance criteria only. Nothing in it is implemented. Implementation, permission changes, agent upgrades and deployment each need separate approval, milestone by milestone.
+Status: **revision 2**. Decisions D1 to D5 are accepted by the owner. Milestone S1 is implemented and merged (Deep-Sixed/ContextBridge-Computer-Engine#173); nothing later is implemented or authorized. Implementation, permission changes, agent upgrades and deployment each need separate approval, milestone by milestone.
 
 ## Goal
 
@@ -27,12 +27,14 @@ Phase 1's principles hold (`phase-1-system-admin-design.md`): AND-combined scope
 | Long jobs with progress, cancel and re-authorization | The pattern in `copyjobs.py`. Its jobs live in the **gateway's** memory, which does not suit a backup (see [Jobs](#jobs)) |
 | Administrator token on Windows | `install-agent.ps1 -Elevated`, chosen by the owner; off by default |
 
-Gaps in `list_disks` to close first (S1):
+S1 closed these gaps in `list_disks` (fields are described in the README):
 
-- **No stable identity.** It returns names (`Disk 1`, `sda`), which can change between boots, plus model and size. Model and size are not enough: a machine can hold two disks of the same model and size, one full and one empty. S1 adds a `disk_id` made from the hardware unique ID or serial number, and the partition-table GUID or MBR signature. A disk with no usable or a duplicated ID is reported as unidentifiable and refused by later tools.
-- **Nested Linux storage is missed.** `_linux_disk` reads mounts one level below a partition. With LUKS holding LVM, `/` is two levels down, so the system disk can be listed as having no mounted volume. S1 walks the whole tree and marks each disk that backs `/`, `/boot`, swap, an array or a volume group.
-- **Linux partition numbers are positions in the list**, not the numbers in the partition table. S1 reports the real number.
-- **Encryption and snapshot support are not shown.** S1 adds BitLocker or LUKS state where the account can read it (`unknown` otherwise), and whether each volume can be snapshotted.
+- **Stable identity.** Names (`Disk 1`, `sda`) can change between boots, and a machine can hold two disks of the same model and size, one full and one empty. `disk_id` is a keyed hash of the serial number or WWN; raw identifiers are never returned. The partition table has its own `table_id`, so repartitioning does not change a disk's identity. A disk with a missing, placeholder or duplicated hardware ID has a null `disk_id` and must be refused by every later tool.
+- **Nested Linux storage.** LUKS, LVM and RAID are followed to whatever is mounted. `system_disk` is null when a disk's use cannot be seen; later tools treat null as true.
+- **Partition numbers** on Linux are the ones in the partition table.
+- **Encryption and snapshot support** are reported per volume.
+
+`disk_id` changes when the OS is reinstalled or the disk moves to another computer. An entry in `backup.sources` then matches nothing and the backup is refused until the owner updates it. Restoring must therefore never depend on a `disk_id`; the manifest is for finding a backup, and the person restoring confirms the disk.
 
 ## Backends
 
@@ -45,7 +47,7 @@ Gaps in `list_disks` to close first (S1):
 | **Disk2vhd** | Produces a mountable VHDX using VSS | Cannot convert BitLocker volumes; command-line VSS behaviour is unclear; redistribution terms unchecked |
 | **Own block-level imager on VSS** | Full control | Largest cost and risk; we would also have to write the restore side |
 
-Recommendation: evaluate `wbadmin` first and `wimlib` as the fallback. Do not write an imager.
+Decided (D1, D2): evaluate `wbadmin` first and `wimlib` as the fallback. No imager of our own.
 
 ### Linux, live
 
@@ -104,14 +106,14 @@ Imaging needs administrator or root rights, and the agent normally has neither. 
 | **A. Elevate the whole agent** | Exists on Windows (`-Elevated`). Every other tool, including `run_command`, gains the same rights |
 | **B. A separate privileged helper** | Runs only backup jobs, accepts only a plan from the local agent, and re-checks the policy file, which only an administrator can write. The agent stays unprivileged |
 
-Recommendation: **B** before general use; A is acceptable for the S2 evaluation on one machine. Without rights, `backup_plan` reports `needs_elevation` and nothing starts.
+Decided (D3): **B** before general use; A only for the S2 evaluation, on one machine. Without rights, `backup_plan` reports `needs_elevation` and nothing starts.
 
 ## Jobs
 
 A full image takes much longer than the hub's 660-second call limit, and must survive a gateway restart. So, unlike `copy_file`, the job runs on and belongs to the **device**:
 
 - `backup_create` returns a job ID at once; its state is on the device's disk.
-- A dropped gateway connection does not stop the job. Revoking the caller's access stops new calls; whether it should also stop a running backup is an open decision (D5).
+- A dropped gateway connection does not stop the job. Revoking the caller's access does (D5): the gateway cancels the job as `backup_cancel` would. If the device is offline at that moment, the gateway cancels it when the device reconnects.
 - One backup at a time per device. A job stops when free space falls below `min_free_bytes`.
 - Output is written under a temporary name and renamed after verification, so a partial image is never listed as a backup.
 - Snapshots are removed on success, failure and cancellation, and orphans are removed when the agent starts. Only snapshots recorded as made by ContextBridge are ever removed.
@@ -123,8 +125,8 @@ Each is a separate PR needing its own authorization.
 
 | | Scope | Done when |
 |---|---|---|
-| **S0** | This design | Decisions below are made |
-| **S1** | `list_disks`: stable IDs, full Linux tree, encryption and snapshot support. Read-only | Two same-model disks are told apart; LVM inside LUKS is recognized as the system disk |
+| **S0** | This design | Done: D1 to D5 accepted |
+| **S1** | `list_disks`: stable IDs, full Linux tree, encryption and snapshot support. Read-only | Done: merged in Deep-Sixed/ContextBridge-Computer-Engine#173. Nested storage was tested with constructed `lsblk` output, and BitLocker state not on a protected volume |
 | **S2** | Manual `wbadmin` / `wimlib` evaluation on one Windows machine, then `backup_plan`, `backup_list`, `backup_get` | An evaluation image has **booted** on a spare disk or VM |
 | **S3** | Windows `backup_create`, `status`, `cancel`, `verify`, and the privileged helper | Acceptance criteria below |
 | **S4** | Linux live backup for LVM, Btrfs and ZFS | Same, on Linux; plain ext4 is refused |
@@ -144,18 +146,21 @@ A disk the running system uses is always restored offline, from recovery media.
 7. A full destination, an unplugged destination and a cancellation each end with a clear outcome and no partial backup.
 8. One flipped byte in an image fails `backup_verify`.
 9. A mounted filesystem with no snapshot support is refused.
-10. A restored image boots, and a sample of its files matches the source.
+10. Revoking the caller's access stops its running backup and removes the partial output, including when the device was offline at the time.
+11. A restored image boots, and a sample of its files matches the source.
 
-## Decisions requested
+## Decisions
 
-| | Decision | Recommendation |
+Accepted by the owner on 2026-12-23. Accepting them does not authorize S2.
+
+| | Question | Decision |
 |---|---|---|
 | D1 | Orchestrate existing tools, or build an imager? | Orchestrate |
 | D2 | First Windows backend to evaluate | `wbadmin`, then `wimlib` |
 | D3 | Elevated agent or separate helper | Helper; elevated agent for the S2 evaluation only |
-| D4 | Remote restore and clone | Leave out; revisit at S6 |
+| D4 | Remote restore and clone | Left out; revisit at S6 |
 | D5 | Does revoking an assistant stop its running backup? | Yes, matching `copy_file` |
-| D6 | Is S1 authorized? | Yes: read-only and useful by itself |
+| D6 | Is S1 authorized? | Yes; implemented and accepted |
 
 ## To verify before S2
 
