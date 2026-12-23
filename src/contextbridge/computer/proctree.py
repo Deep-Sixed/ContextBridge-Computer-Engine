@@ -337,8 +337,9 @@ class ProcessTree:
         Closing a kill-on-close job, like TerminateJobObject, only starts the termination: a
         process can still be running for a moment after the call returns. Callers release a
         tree to promise that nothing the command started is left, so wait for that to be true:
-        for every process handle to be signalled, and for the job to count no active process,
-        which covers one started while the handles were being opened.
+        for every process handle to be signalled, and for the job to count no active process.
+        The count alone vouches only for a process that could not be listed or opened, such as
+        one started in the instant between opening the handles and terminating the job.
         """
         self._terminate_job()
         job = self._job
