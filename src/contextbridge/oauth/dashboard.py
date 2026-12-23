@@ -57,6 +57,7 @@ from ..computer.scopes import ALL_SCOPES, SCOPE_READ
 from ..remote.registry import DeviceRegistry, RegistryError
 from . import explorer, gateways
 from . import store as store_limits
+from .accounts import AccountError, Accounts
 from .dashboard_view import STYLE, centered, esc, hidden, icon, shell
 from .logo import logo
 from .store import MIN_PASSPHRASE_LENGTH, OAuthStateError, OAuthStore, assistant_key, clean_label, grant_label
@@ -154,6 +155,7 @@ class OwnerDashboard:
         files: explorer.DeviceFiles | None = None,
         allowed_redirect_hosts: tuple[str, ...] = (),
         gateway_checker: gateways.DiscoveryChecker | None = None,
+        accounts: Accounts | None = None,
     ) -> None:
         self.public_url = public_url.rstrip("/")
         self.registry = registry
@@ -170,6 +172,7 @@ class OwnerDashboard:
         # Only used to tell gateway origins apart for display: authorization never reads it from here.
         self.allowed_redirect_hosts = tuple(h.lower() for h in allowed_redirect_hosts)
         self.gateway_checks = gateway_checker or gateways.DiscoveryChecker()
+        self.accounts = accounts
         self.gateway_name = socket.gethostname().split(".")[0].lower()
         self._sessions: dict[str, dict[str, Any]] = {}
         secure = urlsplit(self.public_url).scheme == "https"
@@ -221,6 +224,10 @@ class OwnerDashboard:
             Route("/devices/gateways/check", self._check_gateway, methods=["POST"]),
             Route("/devices/passphrase", self._passphrase, methods=["POST"]),
             Route("/devices/theme", self._theme, methods=["POST"]),
+            *([
+                Route("/devices/accounts", self._accounts, methods=["GET"]),
+                Route("/devices/accounts/change", self._change_account, methods=["POST"]),
+            ] if self.accounts is not None else []),
         ]
 
     # ------------------------------------------------------------ helpers
@@ -270,7 +277,7 @@ class OwnerDashboard:
         ])
         body = shell(
             flash + content, current=current, device_count=len(self._devices()), gateway=self.gateway_name,
-            calls_this_month=int(self.usage.summary()["this_month"]),
+            calls_this_month=int(self.usage.summary()["this_month"]), accounts=self.accounts is not None,
         )
         return self._render(request, body, status=status, title=title or current.title(), scripts=scripts)
 
@@ -325,7 +332,7 @@ class OwnerDashboard:
 <div class="field"><label for="code">Authenticator code</label>
 <input class="input mono" id="code" name="totp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]*" required></div>
 <button class="btn btn-primary">Sign in</button>
-</form>""")
+</form>{'<p class="sm muted">Were you invited? <a href="/account">Sign in to your account</a>.</p>' if self.accounts else ""}""")
         return self._render(request, body, status=status, title="Sign in")
 
     # ------------------------------------------------------------ devices
@@ -2218,6 +2225,93 @@ goes through the device's own policy and is recorded in the audit log.</p></div>
  <div class="bars">{bars}</div><span></span><div class="xaxis">{labels}</div></div>
 </div>"""
         return self._screen(request, session, "usage", content)
+
+    # ----------------------------------------------------------- accounts
+
+    def _accounts_page(
+        self, request: Request, session: dict[str, Any], *, notice: str = "", error: str = "", status: int = 200,
+        link: tuple[str, str] | None = None,
+    ) -> Response:
+        assert self.accounts is not None
+        csrf = self._csrf(session)
+
+        def button(action: str, target: str, label: str) -> str:
+            return f"""<form method="post" action="/devices/accounts/change">{csrf}{hidden("action", action)}
+ {hidden("target", target)}<button class="btn btn-quiet">{label}</button></form>"""
+
+        rows = []
+        for account in self.accounts.all():
+            if account["kind"] == "admin":
+                rows.append("""
+<div class="item"><div class="grow stack" style="gap:2px"><span class="name">Site admin</span>
+ <span class="small muted">Signs in with the passphrase and an authenticator code</span></div>
+ <span class="tag tag-accent">Admin</span></div>""")
+                continue
+            method = "Google" if account["google_sub"] else "email and password"
+            proven = "" if account["email_verified"] else " · email unverified"
+            seen = f"Last signed in {ago(_parse(account['last_sign_in']))}" if account["last_sign_in"] else "Never signed in"
+            suspended = account["suspended_at"] is not None
+            rows.append(f"""
+<div class="item"><div class="grow stack" style="gap:2px"><span class="name">{esc(account["email"])}</span>
+ <span class="small muted">{method}{proven} · {seen}</span></div>
+ <span class="tag {'tag-neutral' if suspended else 'tag-accent'}">{'Suspended' if suspended else 'Active'}</span>
+ {button("reset", account["id"], "Reset password") if account["password"] else ""}
+ {button("unsuspend", account["id"], "Unsuspend") if suspended else button("suspend", account["id"], "Suspend")}</div>""")
+        invites = "".join(f"""
+<div class="item"><div class="grow stack" style="gap:2px"><span class="name">{esc(row["email"])}</span>
+ <span class="small muted">Invited · expires {_stamp(row["expires_at"])} UTC</span></div>
+ {button("cancel", row["key"], "Cancel invite")}</div>""" for row in self.accounts.pending_invites())
+        shown = f"""<div class="panel pad stack gap2"><span class="panel-title">{esc(link[0])}</span>
+ <input class="input mono" readonly value="{esc(link[1])}" aria-label="Link">
+ <span class="small muted">Shown once. Anyone who opens this link can use it, so send it privately to that person
+ alone.</span></div>""" if link else ""
+        content = f"""
+<header class="page-head"><div><h2>Accounts</h2><p>People who can sign in to this gateway. A user account cannot reach
+or approve any device yet.</p></div></header>{shown}
+<form method="post" action="/devices/accounts/change" class="panel pad row wrap">{csrf}{hidden("action", "invite")}
+ <div class="field grow"><label for="invite">Invite by email</label>
+ <input class="input" id="invite" type="email" name="target" maxlength="254" autocomplete="off" required></div>
+ <button class="btn btn-primary">Create invite link</button></form>
+<section class="panel"><div class="list-head"><span class="panel-title">Accounts</span></div>{"".join(rows)}</section>
+{f'<section class="panel"><div class="list-head"><span class="panel-title">Waiting</span></div>{invites}</section>' if invites else ""}"""
+        return self._screen(request, session, "accounts", content, notice=notice, error=error, status=status)
+
+    async def _accounts(self, request: Request) -> Response:
+        session = self._session(request)
+        return self._accounts_page(request, session) if session is not None else self._signed_out()
+
+    async def _change_account(self, request: Request) -> Response:
+        assert self.accounts is not None
+        session, form = await self._authorized_form(request)
+        if session is None:
+            return self._signed_out()
+        action, target = str(form.get("action", "")), str(form.get("target", ""))
+        link = None
+        try:
+            if action == "invite":
+                token = self.accounts.invite(target)
+                self._log("account_invited")
+                notice = "Invite created. It works once, for 7 days, and replaces any earlier one for that address."
+                link = (f"Invite link for {target.strip().lower()}", f"{self.public_url}/account/invite?token={token}")
+            elif action == "reset":
+                token = self.accounts.reset_link(target)
+                self._log("account_reset_link_created", account=target)
+                notice = "Reset link created. It works once, for 1 hour."
+                link = ("Password reset link", f"{self.public_url}/account/reset?token={token}")
+            elif action == "cancel":
+                cancelled = self.accounts.cancel_invite(target)
+                if cancelled:
+                    self._log("account_invite_cancelled")
+                notice = "Invite cancelled." if cancelled else "That invite was already used or has expired."
+            elif action in ("suspend", "unsuspend"):
+                self.accounts.set_suspended(target, action == "suspend")
+                self._log(f"account_{action}ed", account=target)
+                notice = "Suspended and signed out." if action == "suspend" else "The account can sign in again."
+            else:
+                raise AccountError("unknown action")
+        except (AccountError, OAuthStateError) as exc:
+            return self._accounts_page(request, session, error=f"Not done: {exc}.", status=400)
+        return self._accounts_page(request, session, notice=notice, link=link)
 
     # ----------------------------------------------------------- settings
 

@@ -133,3 +133,28 @@ def test_friendly_names_and_the_bound_on_stored_names(store):  # noqa: F811
         state["gateway_profiles"] = {f"k{i}": {"name": "n", "at": i} for i in range(MAX_PROFILES)}
     store.set_profile_name("new", "New")
     assert len(store.profile_names()) == MAX_PROFILES and "k0" not in store.profile_names()
+
+
+def test_names_and_last_activity_survive_the_state_upgrade_and_a_pruned_log(store, tmp_path):  # noqa: F811
+    from contextbridge.oauth.migrate import migrate_oauth_state
+
+    approve(store, hosted("claude-2", client_id="omni-1"))
+    key = profile_key(OMNI, "claude-2")
+    store.set_profile_name(key, "Laptop")
+    with store.update() as state:
+        state["version"] = 1
+        del state["accounts"], state["invites"]
+    assert migrate_oauth_state(store) and store.profile_names() == {key: "Laptop"}
+
+    log = tmp_path / "calls.jsonl"
+
+    def line(day: int, client: str) -> str:
+        return json.dumps({"ts": f"2026-12-{day:02d}T10:00:00Z", "event": "completed", "client": client, "tool": "read_file"}) + "\n"
+
+    log.write_text(line(1, "gone") + line(20, "omni-1"))
+    counter = UsageCounter(log)
+    assert set(counter.last_calls()) == {"gone", "omni-1"}
+    kept = tmp_path / "kept"
+    kept.write_text(line(20, "omni-1"))  # as retention does: the kept entries, renamed over the log
+    kept.replace(log)
+    assert counter.last_calls() == {"omni-1": {"at": "2026-12-20T10:00:00Z", "tool": "read_file", "device": ""}}

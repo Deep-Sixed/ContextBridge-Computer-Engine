@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import os
+import shutil
 import stat
 import sys
 from pathlib import Path
@@ -60,3 +62,21 @@ def open_private_log(path: str | Path) -> TextIO:
         os.close(fd)
         raise
     return os.fdopen(fd, "a", buffering=1, encoding="utf-8")
+
+
+def prune_private_log(path: str | Path, offset: int) -> None:
+    """Drop the first ``offset`` bytes of a log: the rest is copied to a new 0600 file that replaces it."""
+    p = Path(path)
+    tmp = p.with_name(p.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        with os.fdopen(fd, "wb") as out, open(p, "rb") as src:
+            src.seek(offset)
+            shutil.copyfileobj(src, out, 1024 * 1024)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, p)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise

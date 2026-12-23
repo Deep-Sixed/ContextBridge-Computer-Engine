@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TextIO
 
-from ..hardening import open_private_log
+from ..hardening import open_private_log, prune_private_log
 
 
 class AuditError(RuntimeError):
@@ -170,11 +170,52 @@ class ComputerAuditLog:
             if self._echo:
                 print(f"[{self.route} audit] {line}", file=sys.stderr, flush=True)
 
+    def prune(self, before: str, archive: Callable[[Path], None] | None = None) -> int:
+        """Delete the entries at the start of the log older than ``before`` (``YYYY-MM-DD``). Returns the bytes freed.
+
+        ``archive`` first sees the whole log, for example to keep its daily call counts; if it fails,
+        nothing is deleted. Calls wait while the log is rewritten, so no entry is lost. If the log cannot
+        be opened again afterwards, recording fails (and so do calls) instead of going unlogged.
+        """
+        with self._lock:
+            if self.path is None or self._fh is None:
+                return 0
+            size = self.path.stat().st_size
+            offset = _first_entry_since(self.path, before)
+            if offset == 0:
+                return 0
+            if archive is not None:
+                archive(self.path)
+            self._fh.close()  # stays set: a closed file makes record() raise
+            try:
+                prune_private_log(self.path, offset)
+            finally:
+                self._fh = open_private_log(self.path)
+            return size - self.path.stat().st_size
+
     def close(self) -> None:
         with self._lock:
             if self._fh is not None:
                 self._fh.close()
                 self._fh = None
+
+
+def _first_entry_since(path: Path, before: str) -> int:
+    """The offset of the first entry dated ``before`` or later, or the end of the last complete line."""
+    offset = 0
+    with open(path, "rb") as fh:
+        for line in fh:
+            if not line.endswith(b"\n"):
+                break
+            try:
+                entry = json.loads(line)
+                stamp = entry.get("ts") if isinstance(entry, dict) else None
+            except ValueError:
+                stamp = None  # an unreadable line goes with the entries around it
+            if isinstance(stamp, str) and stamp[:10] >= before:
+                break
+            offset += len(line)
+    return offset
 
 
 @dataclass
