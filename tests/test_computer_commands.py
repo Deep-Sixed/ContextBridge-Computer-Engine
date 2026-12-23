@@ -167,7 +167,8 @@ def test_list_processes_keeps_the_newest_processes_when_it_truncates(monkeypatch
     fresh = _FakeProc(3_900, now)  # just started: the highest pid
     wrapped = _FakeProc(50, now - 1)  # pids wrapped: new, but a low pid
     unknown = _FakeProc(60, None)  # start time unreadable
-    monkeypatch.setattr(commands.psutil, "process_iter", lambda attrs: iter([wrapped, unknown, *old, fresh]))
+    rows = [p.info for p in (wrapped, unknown, *old, fresh)]
+    monkeypatch.setattr(commands, "_process_infos", lambda attrs: rows)
     result = commands.list_processes(limit=1000)
     pids = [row["pid"] for row in result["processes"]]
     assert pids[:2] == [3_900, 50]  # newest first
@@ -175,6 +176,25 @@ def test_list_processes_keeps_the_newest_processes_when_it_truncates(monkeypatch
     assert 60 not in pids  # unknown start times sort last
     every = commands.list_processes(limit=5000)["processes"]
     assert every[-1]["pid"] == 60 and len(every) == 3_703
+
+
+def test_list_processes_shows_a_process_whose_pid_an_earlier_listing_saw_for_another():
+    """Windows reuses pids within seconds. psutil.process_iter caches each pid's Process object
+    across calls and, when the cached one turns out to be an older process with the same pid, leaves
+    the pid out of that listing, so a process just started was missing (test_failover.py:406 failed
+    that way on Windows). Here an earlier listing has cached this process's pid for an older one."""
+    me = os.getpid()
+    list(psutil.process_iter(["pid"]))
+    stale = psutil.Process(me)
+    stale._create_time = stale.create_time() - 100  # the same pid, an older process
+    stale._ident = (me, stale._create_time)
+    cache = getattr(psutil, "_pmap", None)
+    assert isinstance(cache, dict), "psutil no longer caches process_iter's Process objects here"
+    cache[me] = stale
+    try:
+        assert me in {row["pid"] for row in commands.list_processes(limit=100_000)["processes"]}
+    finally:
+        cache.pop(me, None)
 
 
 def test_kill_process_refuses_protected_pids():

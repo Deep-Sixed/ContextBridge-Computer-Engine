@@ -476,6 +476,25 @@ class SessionManager:
 # ---------------------------------------------------------------- processes
 
 
+def _process_infos(attrs: list[str]) -> list[dict[str, Any]]:
+    """One fresh snapshot of every process, with ``attrs`` read for each.
+
+    Not ``psutil.process_iter``: it keeps the ``Process`` objects of earlier calls, keyed by pid, and
+    reuses the one cached for a pid that is still in use. When that pid has since been given to a new
+    process, the stale object's check finds the pid reused and psutil drops the pid from that listing,
+    so a process just started is missing until the next call. Windows reuses pids within seconds, so a
+    client's ``start_process`` then ``list_processes`` could miss its own program
+    (test_failover.py:406 failed that way). A new ``Process`` per pid each time has no history.
+    """
+    infos = []
+    for pid in psutil.pids():
+        try:
+            infos.append(psutil.Process(pid).as_dict(attrs=attrs))
+        except (psutil.NoSuchProcess, psutil.AccessDenied):  # gone since pids(), or not even its identity
+            continue
+    return infos
+
+
 def list_processes(*, name_filter: str | None = None, limit: int = 200, command_lines: bool = False) -> dict[str, Any]:
     """List processes, newest first. Without ``command_lines`` only each program is shown, never its arguments.
 
@@ -489,8 +508,7 @@ def list_processes(*, name_filter: str | None = None, limit: int = 200, command_
     attrs = ["pid", "ppid", "name", "username", "status", "create_time", "memory_info", "cmdline"]
     total = 0
     found: list[tuple[float, dict[str, Any]]] = []  # (exact start time: "started" is rounded, row)
-    for proc in psutil.process_iter(attrs):
-        info = proc.info
+    for info in _process_infos(attrs):
         argv = info.get("cmdline") or []
         cmdline = " ".join(argv) if command_lines else (argv[0] if argv else "")
         name = info.get("name") or ""
