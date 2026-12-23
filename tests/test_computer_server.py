@@ -15,12 +15,16 @@ from fastmcp.exceptions import ToolError
 from helpers import PY, assert_no_injection_text
 
 from contextbridge.computer.audit import AuditError, ComputerAuditLog
+from contextbridge.computer.dispatch import BROWSER_TOOLS, SERVICE_TOOLS
 from contextbridge.computer.policy import PolicyError, load_policy
 from contextbridge.computer.server import (
     ALL_SCOPES,
+    LEGACY_SCOPES,
     COMMAND_TOOLS,
     DOCUMENT_READ_TOOLS,
     DOCUMENT_WRITE_TOOLS,
+    HARDWARE_CONTROL_TOOLS,
+    HARDWARE_READ_TOOLS,
     READ_TOOLS,
     SCOPE_READ,
     SERVER_TOOLS,
@@ -28,19 +32,24 @@ from contextbridge.computer.server import (
     WRITE_TOOLS,
     AuthorizationError,
     advertised_tool_names,
+    as_scopes,
     computer_tool_names,
     create_computer_server,
     load_scopes,
+    tool_scopes,
 )
 
 posix_only = pytest.mark.skipif(os.name == "nt", reason="uses POSIX utilities")
+
+COPY_TOOLS = {"copy_file", "copy_status", "copy_cancel", "copy_resume", "sync_folders"}
 
 
 def allow_scopes(*scopes: str):
     """Authorizer standing in for a bearer token that carries ``scopes``."""
 
-    def authorize(tool: str, scope: str | None = None) -> str:
-        if (scope or TOOL_SCOPES.get(tool)) not in scopes:
+    def authorize(tool: str, scope=None) -> str:
+        needs = as_scopes(scope) or tool_scopes(tool)
+        if not needs or any(s not in scopes for s in needs):
             raise AuthorizationError(f"Token is not authorized for '{tool}'.")
         return "test-client"
 
@@ -84,7 +93,7 @@ def run(server, fn):
 def test_read_only_policy_exposes_only_read_tools(workspace, audit):
     policy = load_policy({"filesystem": {"roots": [str(workspace)]}, "processes": {"list": False}})
     server = create_computer_server(policy, audit=audit, authorize=allow_scopes(*ALL_SCOPES))
-    readable = READ_TOOLS | DOCUMENT_READ_TOOLS
+    readable = READ_TOOLS | DOCUMENT_READ_TOOLS | HARDWARE_READ_TOOLS
     assert computer_tool_names(policy) == readable
     assert advertised_tool_names(server) == SERVER_TOOLS  # registered once; filtered per caller and device
 
@@ -115,20 +124,38 @@ def test_full_policy_surface(make_policy, audit):
         | COMMAND_TOOLS
         | DOCUMENT_READ_TOOLS
         | DOCUMENT_WRITE_TOOLS
+        | HARDWARE_READ_TOOLS
         | {"list_processes", "kill_process", "delete_file", "list_deleted", "restore_deleted"}
     )
     assert computer_tool_names(policy) == expected
-    assert set(TOOL_SCOPES) == expected | {"list_devices", "list_windows", "media_inventory"} == SERVER_TOOLS
+    from contextbridge.computer.direct import DIRECT_TOOLS
+
+    assert (
+        # direct-transfer tools and send_wake_packet are device tools only the gateway calls, never MCP tools
+        set(TOOL_SCOPES) - DIRECT_TOOLS - {"send_wake_packet"}
+        == expected | {"list_devices", "list_windows", "get_desktop_session", "lock_screen", "capture_screen",
+                       "media_inventory"}
+        | {"wake_device"} | HARDWARE_CONTROL_TOOLS | COPY_TOOLS
+        | SERVICE_TOOLS | {"read_logs", "read_registry", "write_registry", "empty_trash"}
+        | {"list_scheduled_tasks", "create_scheduled_task", "delete_scheduled_task"}
+        | {"get_reboot_history", "list_system_crashes", "get_crash_details", "get_system_reliability",
+           "analyze_crash_dump"}
+        | BROWSER_TOOLS
+        == SERVER_TOOLS
+    )
+    assert DIRECT_TOOLS <= set(TOOL_SCOPES) and not DIRECT_TOOLS & SERVER_TOOLS
+    assert "send_wake_packet" in TOOL_SCOPES and "send_wake_packet" not in SERVER_TOOLS
     server = create_computer_server(policy, audit=audit, authorize=allow_scopes(*ALL_SCOPES))
 
     async def listed(client):
         return {t.name for t in await client.list_tools()}
 
-    assert run(server, listed) == expected | {"list_devices"}
+    # The copy tools are listed because this device can be both read from and written to.
+    assert run(server, listed) == expected | {"list_devices"} | COPY_TOOLS
 
 
 def test_every_tool_has_a_plain_description(make_policy, audit):
-    policy = make_policy(processes={"allow_kill": True})
+    policy = make_policy(processes={"allow_kill": True}, filesystem={"empty_trash": True})
 
     async def described(client):
         return {t.name: t.description or "" for t in await client.list_tools()}
@@ -154,8 +181,9 @@ _PLAIN_FIELDS = {
 
 def test_descriptions_name_only_real_parameters_tools_and_result_fields(make_policy, audit, workspace):
     """Every parameter, tool or result field a description names exists, the fields in real results."""
-    policy = make_policy(processes={"allow_kill": True})
+    policy = make_policy(processes={"allow_kill": True}, filesystem={"empty_trash": True})
     (workspace / "work" / "old.txt").write_text("x\n", encoding="utf-8")
+    (workspace / "work" / "gone.txt").write_text("x\n", encoding="utf-8")
 
     async def explore(client):
         tools = {t.name: t for t in await client.list_tools()}
@@ -172,7 +200,36 @@ def test_descriptions_name_only_real_parameters_tools_and_result_fields(make_pol
             "delete_file": await call("delete_file", {"path": "work/old.txt"}),
             "start_process": session,
             "read_process_output": await call("read_process_output", {"session_id": session["session_id"]}),
+            "list_volumes": (await call("list_volumes", {}))["volumes"][0],
         }
+        import base64
+        import hashlib
+
+        body = b"\x00\x01binary"
+        digest = hashlib.sha256(body).hexdigest()
+        begun = await call("upload_begin", {"path": "work/new.bin", "size": len(body), "sha256": digest})
+        tid = begun["transfer_id"]
+        results["upload_begin"] = begun
+        results["upload_chunk"] = await call(
+            "upload_chunk", {"transfer_id": tid, "offset": 0, "data": base64.b64encode(body).decode()}
+        )
+        results["upload_status"] = await call("upload_status", {"transfer_id": tid})
+        results["upload_commit"] = await call("upload_commit", {"transfer_id": tid})
+        other = await call("upload_begin", {"path": "work/other.bin", "size": 1})
+        results["upload_cancel"] = await call("upload_cancel", {"transfer_id": other["transfer_id"]})
+        results["file_checksum"] = await call("file_checksum", {"path": "work/new.bin"})
+        results["read_file_bytes"] = await call("read_file_bytes", {"path": "work/new.bin"})
+        copied = await call("copy_file", {"source_path": "docs/notes.md", "destination_path": "work/copied.md"})
+        results["copy_file"] = copied
+        results["copy_status"] = await call("copy_status", {"job_id": copied["job_id"]})
+        results["copy_cancel"] = await call("copy_cancel", {"job_id": copied["job_id"]})
+        results["copy_resume"] = copied
+        synced = await call("sync_folders", {"source_path": "docs", "destination_path": "work/mirror", "dry_run": True})
+        results["sync_folders"] = synced
+        hardware = await call("list_hardware", {})  # its description names a device field too
+        results["list_hardware"] = {**hardware, **hardware["categories"][0]["devices"][0]}
+        gone = await call("delete_file", {"path": "work/gone.txt"})
+        results["empty_trash"] = await call("empty_trash", {"trash_id": gone["trash_id"]})
         results["list_deleted"] = (await call("list_deleted", {}))["items"][0]
         await call("force_terminate", {"session_id": session["session_id"]})
         return tools, results
@@ -184,6 +241,21 @@ def test_descriptions_name_only_real_parameters_tools_and_result_fields(make_pol
         named = set(_IDENTIFIER.findall(tool.description or "")) | _PLAIN_FIELDS.get(name, set())
         unknown = named - parameters - set(tools) - fields
         assert not unknown, f"{name}'s description names {sorted(unknown)}, which it neither takes nor returns"
+
+
+def test_long_commands_are_steered_to_sessions(policy, audit):
+    """A client stops waiting for a tool call long before run_command's own timeout: its result would be lost."""
+
+    async def guidance(client):
+        tools = {t.name: t.description or "" for t in await client.list_tools()}
+        return tools["run_command"], client.initialize_result.instructions or ""
+
+    described, instructions = run(
+        create_computer_server(policy, audit=audit, authorize=allow_scopes(*ALL_SCOPES)), guidance
+    )
+    for text in (described, instructions):
+        assert "start_process" in text and "read_process_output" in text and "45 seconds" in text
+    assert_no_injection_text("server instructions", instructions)
 
 
 def test_tool_annotations(policy, audit):
@@ -385,7 +457,7 @@ def test_shipped_config_loads():
 
 
 def test_scope_config_defaults_and_validation():
-    assert load_scopes({}) == ALL_SCOPES
+    assert load_scopes({}) == LEGACY_SCOPES  # never a scope added since (admin:write)
     assert load_scopes({"auth": {"scopes": ["computer:read", "computer:read"]}}) == ("computer:read",)
     for bad in ([], ["computer:root"], "computer:read"):
         with pytest.raises(PolicyError):
@@ -394,7 +466,8 @@ def test_scope_config_defaults_and_validation():
 
 def test_desktop_observe_requires_host_opt_in_and_explicit_client_scope(workspace, audit, monkeypatch):
     from contextbridge.computer import desktop
-    monkeypatch.setattr(desktop, "_linux_windows", lambda: [{"id": "0x1", "title": "Editor"}])
+    monkeypatch.setattr(desktop, "_linux_windows",
+                        lambda: ([{"id": "0x1", "title": "Editor"}], {"display": ":0", "source": "environment"}))
     # Swap only desktop's view of the OS: patching os.name itself breaks pathlib on Windows.
     monkeypatch.setattr(desktop, "os", SimpleNamespace(name="posix", environ=os.environ))
     policy = load_policy({"filesystem": {"roots": [str(workspace)]}, "desktop": {"observe": True}})

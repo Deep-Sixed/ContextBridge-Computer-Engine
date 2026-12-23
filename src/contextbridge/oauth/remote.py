@@ -8,33 +8,50 @@ against ``remote.allow_scopes`` / ``remote.allow_devices`` on every call.
 
 from __future__ import annotations
 
+import time
+from typing import Any
+
 from fastmcp import FastMCP
 
 from ..computer.audit import ComputerAuditLog
+from ..computer.copyjobs import Caller, CallerSource
 from ..computer.server import (
     TOOL_SCOPES,
     AuthorizationError,
     Authorizer,
+    CallerFactory,
     DeviceGrant,
     DeviceRouter,
+    ScopeSpec,
+    as_scopes,
     create_computer_server,
     token_authorizer,
+    tool_scopes,
 )
 from ..remote.registry import DeviceRegistry
 from .activation import ActivationBroker
 from .dashboard import OwnerDashboard
-from .provider import SCOPE_DESCRIPTIONS, ContextBridgeOAuthProvider, RemoteSettings, _page
-from .store import OAuthStore
+from .gateways import DiscoveryChecker
+from .explorer import DeviceFiles
+from .provider import (
+    SCOPE_DESCRIPTIONS,
+    ContextBridgeOAuthProvider,
+    RemoteSettings,
+    _page,
+)
+from .store import GrantWatcher, OAuthStore
 
 
 def remote_authorizer(settings: RemoteSettings) -> Authorizer:
     """Token scope check, capped by the scopes the config allows remote clients today."""
 
-    def authorize(tool: str, scope: str | None = None) -> str:
+    def authorize(tool: str, scope: ScopeSpec = None) -> str:
         client = token_authorizer(tool, scope)
-        scope = scope or TOOL_SCOPES[tool]
-        if scope not in settings.allow_scopes:
-            raise AuthorizationError(f"Remote clients may not use '{scope}' (remote.allow_scopes).")
+        needs = as_scopes(scope) or tool_scopes(tool)
+        blocked = [s for s in needs if s not in settings.allow_scopes]
+        if not needs or blocked:
+            names = ", ".join(blocked) or tool
+            raise AuthorizationError(f"Remote clients may not use '{names}' (remote.allow_scopes).")
         return client
 
     return authorize
@@ -69,6 +86,66 @@ def remote_devices(settings: RemoteSettings) -> DeviceGrant:
     return devices
 
 
+def _remote_builder(settings: RemoteSettings) -> Any:
+    def build(token: Any) -> Caller:
+        claims = token.claims or {}
+        granted = claims.get("devices") if isinstance(claims.get("devices"), list) else []
+        per_device = claims.get("device_scopes") if isinstance(claims.get("device_scopes"), dict) else {}
+        scopes = frozenset(token.scopes or ())
+
+        def allows(device: str, scope: str) -> bool:
+            return (
+                scope in scopes
+                and scope in settings.allow_scopes
+                and device in granted
+                and settings.device_allowed(device)
+                and scope in (per_device.get(device) or ())
+            )
+
+        return Caller(token.client_id, allows, "remote")
+
+    return build
+
+
+def remote_caller(settings: RemoteSettings, provider: ContextBridgeOAuthProvider) -> CallerFactory:
+    """The OAuth caller, looked up again from its token before every device call a copy makes.
+
+    A revoked grant, an expired token, or a grant the owner narrowed takes effect at the copy's next
+    chunk, exactly as it would for the assistant's next request. Within one token's life (at most an
+    hour) a copy keeps going; past it the copy stops and ``copy_resume`` continues it with the
+    caller's new token.
+    """
+
+    build = _remote_builder(settings)
+
+    def make() -> tuple[Caller, CallerSource]:
+        from fastmcp.server.dependencies import get_access_token
+
+        token = get_access_token()
+        if token is None:
+            raise AuthorizationError("Authentication required.")
+        return remote_caller_for(settings, provider, token, build)
+
+    return make
+
+
+def remote_caller_for(
+    settings: RemoteSettings, provider: Any, token: Any, build: Any = None
+) -> tuple[Caller, CallerSource]:
+    """The caller for ``token`` now, and a source that looks the token up again each time it is called."""
+    if build is None:
+        build = _remote_builder(settings)
+    raw = token.token
+
+    async def source() -> Caller | None:
+        fresh = await provider.load_access_token(raw)
+        if fresh is None or (fresh.expires_at is not None and fresh.expires_at <= time.time()):
+            return None
+        return build(fresh)
+
+    return build(token), source
+
+
 def create_remote_server(
     router: DeviceRouter,
     *,
@@ -78,7 +155,28 @@ def create_remote_server(
     name: str = "ContextBridge Computer",
     registry: DeviceRegistry | None = None,
     agents_url: str | None = None,
+    gateway_checker: DiscoveryChecker | None = None,
 ) -> FastMCP:
+    from ..computer.audit import browser_owner_key
+
+    def _on_grants_revoked(triples: list[tuple[str, str, int]]) -> None:
+        for client_id, grant_id, rev in triples:
+            router.revoke_owner(browser_owner_key("remote", client_id, grant_id, rev))
+
+    store.add_revoke_listener(_on_grants_revoked)
+    if router.hub is not None:
+        router.hub.watch_oauth_store(store, _on_grants_revoked)
+    elif router.local is not None and router.local.browser is not None:
+        # Without a hub monitor, the local browser's own housekeeping thread looks for grants revoked by the
+        # command line. It reads through its own store, since this one belongs to the server's thread.
+        router.local.browser.on_reap.append(GrantWatcher(OAuthStore(store.path), _on_grants_revoked).poll)
+
+    provider = ContextBridgeOAuthProvider(
+        settings,
+        store,
+        audit,
+        offered_devices=lambda: [row["device"] for row in router.describe()],
+    )
     server = create_computer_server(
         None,
         audit=audit,
@@ -87,12 +185,7 @@ def create_remote_server(
         devices=remote_devices(settings),
         listener="remote",
         name=name,
-    )
-    provider = ContextBridgeOAuthProvider(
-        settings,
-        store,
-        audit,
-        offered_devices=lambda: [row["device"] for row in router.describe()],
+        caller=remote_caller(settings, provider),
     )
     if registry is not None:
         # With an agent listener, new devices can be added from the browser at /activate.
@@ -119,6 +212,11 @@ def create_remote_server(
             allow_scopes=settings.allow_scopes,
             device_allowed=settings.device_allowed,
             tool_scopes=TOOL_SCOPES,
+            files=DeviceFiles(
+                router, audit, allow_scopes=settings.allow_scopes, device_allowed=settings.device_allowed,
+            ),
+            allowed_redirect_hosts=settings.allowed_redirect_hosts,
+            gateway_checker=gateway_checker,
         )
         provider.extra_routes.extend(dashboard.routes())
     server.auth = provider

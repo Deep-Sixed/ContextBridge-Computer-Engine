@@ -19,6 +19,8 @@ and nothing ever touched a tripwire or the network.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 import re
@@ -28,8 +30,8 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
-from types import SimpleNamespace
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import anyio
@@ -70,7 +72,32 @@ THANATOS = "thanatos"
 # work on both devices.
 NOT_EXERCISED = {
     "list_windows": "needs a graphical session; the device policies leave desktop observation off",
+    "get_desktop_session": "the device policies leave desktop observation off",
+    "lock_screen": "locks the desktop; Windows only, and the device policies leave desktop observation off",
+    "capture_screen": "needs an interactive Windows desktop; the device policies leave desktop capture off",
     "media_inventory": "the device policies leave media discovery off",
+    "empty_trash": "permanent; the device policies leave filesystem.empty_trash off",
+    "list_disks": "needs lsblk and real block devices, which the jail does not provide",
+    "enable_device": "changes real hardware; the device policies leave hardware control off",
+    "disable_device": "changes real hardware; the device policies leave hardware control off",
+    "wake_device": "broadcasts on a real network; the deployment configures no wake.targets (tests/test_wake.py)",
+    **{
+        name: "changes or reads system services; the device policies leave admin.services off"
+        for name in ("list_services", "get_service", "start_service", "stop_service", "restart_service",
+                     "set_service_start_type")
+    },
+    "read_logs": "reads system and security logs; the device policies leave admin.logs off",
+    "read_registry": "Windows only; the device policies leave admin.registry off",
+    "write_registry": "Windows only; the device policies leave admin.registry off",
+    "list_scheduled_tasks": "the device policies leave admin.scheduled_tasks off",
+    "create_scheduled_task": "Windows only; the device policies leave admin.scheduled_tasks off",
+    "delete_scheduled_task": "Windows only; the device policies leave admin.scheduled_tasks off",
+    **{name: "reads crash records; the device policies leave diagnostics.crash off"
+       for name in ("get_reboot_history", "list_system_crashes", "get_crash_details", "get_system_reliability",
+                    "analyze_crash_dump")},
+    **{name: "optional Playwright browser; the device policies leave browser off"
+       for name in ("browser_navigate", "browser_snapshot", "browser_click", "browser_type",
+                    "browser_press_key", "browser_tabs", "browser_take_screenshot", "browser_close")},
 }
 
 
@@ -213,7 +240,8 @@ def run_async(fn, *args):
 
 
 async def with_client(url: str, token: str, fn):
-    async with Client(url, auth=BearerAuth(token), timeout=120) as client:
+    # Longer than any one tool's own limit (a cold Windows hardware query has 120 s), so the device's answer arrives.
+    async with Client(url, auth=BearerAuth(token), timeout=300) as client:
         return await fn(client)
 
 
@@ -249,6 +277,76 @@ def failed_checks(report: dict) -> list[str]:
     for device in report["devices"]:
         bad += [f"{device['device']}/{c['name']}: {c['detail']}" for c in device["checks"] if c["status"] == "fail"]
     return bad
+
+
+# ---------------------------------------------- copies between devices
+
+COPY_TOOLS = ("copy_file", "copy_status", "copy_cancel", "copy_resume", "sync_folders")
+
+
+async def exercise_copies(client, used: dict[str, set[str]]) -> None:
+    """Copy a binary file from each device to the other through the gateway, and check the job tools."""
+
+    async def call(tool: str, **args):
+        return (await client.call_tool(tool, args)).structured_content
+
+    for src, dst in (("local", THANATOS), (THANATOS, "local")):
+        job = await call(
+            "copy_file", source_device=src, source_path="work/failover/blob.bin",
+            destination_device=dst, destination_path=f"work/failover/from-{src}.bin", wait_seconds=60,
+        )
+        assert job["state"] == "completed", job
+        landed = await client.call_tool("file_checksum", {"path": f"work/failover/from-{src}.bin", "device": dst})
+        assert landed.structured_content["sha256"] == job["sha256"]
+        assert (await call("copy_status", job_id=job["job_id"]))["state"] == "completed"
+        assert (await call("copy_cancel", job_id=job["job_id"]))["state"] == "completed"  # too late to cancel
+        with pytest.raises(ToolError, match="already finished"):
+            await client.call_tool("copy_resume", {"job_id": job["job_id"]})
+        for device in (src, dst):
+            used.setdefault(device, set()).update(COPY_TOOLS)
+    # A whole folder, gateway to device, verified file by file.
+    folder = await call(
+        "copy_file", source_device="local", source_path="work/failover", destination_device=THANATOS,
+        destination_path="work/failover-from-local", recursive=True, wait_seconds=60,
+    )
+    assert folder["state"] == "completed" and folder["kind"] == "directory", folder
+    assert folder["files"]["failed"] == 0 and folder["files"]["done"] == folder["files"]["total"] > 3
+    # Then keep it in sync: one new file at the source, one stray file at the destination.
+    await client.call_tool("write_file", {"path": "work/failover/added.txt", "content": "new\n", "device": "local"})
+    await client.call_tool(
+        "write_file", {"path": "work/failover-from-local/stray.txt", "content": "stray\n", "device": THANATOS}
+    )
+    sync = {
+        "source_device": "local", "source_path": "work/failover", "destination_device": THANATOS,
+        "destination_path": "work/failover-from-local", "delete_extra": True, "wait_seconds": 60,
+    }
+    preview = await call("sync_folders", **sync, dry_run=True)
+    assert preview["state"] == "completed" and preview["plan"]["new"] == 1 and preview["plan"]["extra"] == 1, preview
+    assert preview["plan"]["unchanged"] > 3 and preview["plan"]["changed"] == 0
+    synced = await call("sync_folders", **sync)
+    assert synced["state"] == "completed" and synced["files"]["failed"] == 0, synced
+    again = await call("sync_folders", **sync)  # incremental: nothing changed, nothing re-read
+    assert again["incremental"] is True and again["plan"]["quick"] == again["plan"]["unchanged"] > 3, again
+    assert again["plan"]["hashed"] == 0 and again["plan"]["new"] == again["plan"]["changed"] == 0
+    # Two ways: a new file on each device, one sync, both devices hold both.
+    await client.call_tool("write_file", {"path": "work/failover/from-friday.txt", "content": "f\n", "device": "local"})
+    await client.call_tool(
+        "write_file", {"path": "work/failover-from-local/from-thanatos.txt", "content": "t\n", "device": THANATOS}
+    )
+    both = {k: v for k, v in sync.items() if k != "delete_extra"}
+    merged = await call("sync_folders", **both, two_way=True)
+    assert merged["state"] == "completed" and merged["direction"] == "two_way", merged
+    assert merged["plan"]["to_destination"] == 1 and merged["plan"]["to_source"] == 1 and merged["plan"]["conflicts"] == 0
+    # A folder deleted on one device goes from the other too, recoverably, once deletions are passed on.
+    await client.call_tool("create_directory", {"path": "work/failover/old-project/notes", "device": "local"})
+    await client.call_tool("write_file", {"path": "work/failover/old-project/notes/n.txt", "content": "n\n", "device": "local"})
+    await call("sync_folders", **both, two_way=True)
+    gone = await client.call_tool(
+        "delete_file", {"path": "work/failover-from-local/old-project", "recursive": True, "device": THANATOS}
+    )
+    assert gone.structured_content["restorable"] is True
+    followed = await call("sync_folders", **both, two_way=True, propagate_deletes=True)
+    assert followed["state"] == "completed" and followed["plan"]["folders_deleted_at_source"] == 1, followed
 
 
 # ---------------------------------------------- every tool, on each device
@@ -332,8 +430,29 @@ async def exercise_tools(client, device: str, used: dict[str, set[str]]) -> None
     assert deleted["trash_id"] in {i["trash_id"] for i in (await call("list_deleted"))["items"]}
     await call("restore_deleted", trash_id=deleted["trash_id"])
     assert "Status: done" in (await call("read_document", path="work/failover/memo.docx"))["content"]
+    # binary transfer: upload in chunks with a checksum, then download and verify
+    blob = bytes(range(256)) * 9
+    digest = hashlib.sha256(blob).hexdigest()
+    up = await call("upload_begin", path="work/failover/blob.bin", size=len(blob), sha256=digest)
+    for start in range(0, len(blob), 1000):
+        piece = blob[start:start + 1000]
+        await call("upload_chunk", transfer_id=up["transfer_id"], offset=start, data=base64.b64encode(piece).decode())
+    assert (await call("upload_status", transfer_id=up["transfer_id"]))["complete"] is True
+    assert (await call("upload_commit", transfer_id=up["transfer_id"]))["sha256"] == digest
+    assert (await call("file_checksum", path="work/failover/blob.bin"))["sha256"] == digest
+    got = await call("read_file_bytes", path="work/failover/blob.bin")
+    assert base64.b64decode(got["data"]) == blob and got["eof"] is True
+    dropped = await call("upload_begin", path="work/failover/dropped.bin", size=5)
+    assert (await call("upload_cancel", transfer_id=dropped["transfer_id"]))["cancelled"] is True
     # get_system_info: the device's policy
     assert (await call("get_system_info"))["policy"]["command_mode"] == "allowlist"
+    # hardware discovery: works without any file or command permission
+    assert "categories" in await call("list_hardware")
+    assert "volumes" in await call("list_volumes")
+    assert "drivers" in await call("list_drivers")
+    assert "modules" in await call("list_memory")
+    assert "gpus" in await call("list_gpus")
+    assert "disks" in await call("get_disk_health")
     # list_devices
     devices = (await client.call_tool("list_devices", {})).structured_content["devices"]
     seen.add("list_devices")
@@ -503,12 +622,29 @@ def test_failover(tmp_path, jail):
             async def every_tool(client):
                 for device in ("local", THANATOS):
                     await exercise_tools(client, device, used)
+                await exercise_copies(client, used)
 
             run_async(with_client, local_url, COMPUTER_TOKEN, every_tool)
             expected = SERVER_TOOLS - set(NOT_EXERCISED)
             for device in ("local", THANATOS):
                 assert expected <= used[device], (device, expected - used[device])
             assert (thanatos / "work" / "failover" / "log.txt").read_text() == "done\ndone\n"
+            blob = (friday / "work" / "failover" / "blob.bin").read_bytes()
+            assert (thanatos / "work" / "failover" / "from-local.bin").read_bytes() == blob
+            assert (friday / "work" / "failover" / "from-thanatos.bin").read_bytes() == blob
+            source_tree = {
+                p.relative_to(friday / "work" / "failover").as_posix(): p.read_bytes()
+                for p in (friday / "work" / "failover").rglob("*") if p.is_file()
+            }
+            copied_tree = {
+                p.relative_to(thanatos / "work" / "failover-from-local").as_posix(): p.read_bytes()
+                for p in (thanatos / "work" / "failover-from-local").rglob("*") if p.is_file()
+            }
+            assert copied_tree == source_tree and len(copied_tree) > 3
+            # The gateway kept who began each upload beside its device registry, and forgot each when it ended.
+            assert len(list((gateway_dir / "state" / "sync-state").glob("*.json"))) == 1  # one folder pair synced
+            owners_file = gateway_dir / "state" / "transfer-owners.json"
+            assert json.loads(owners_file.read_text(encoding="utf-8"))["owners"] == {}
 
             # A Claude/ChatGPT-style client, approved for reading on both machines.
             access = oauth_login(public, store, scopes=[SCOPE_READ], devices=["local", THANATOS])

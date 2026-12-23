@@ -8,4 +8,35 @@ SCOPE_EXECUTE = "computer:execute"
 SCOPE_PROCESS = "computer:process"
 SCOPE_DESKTOP_OBSERVE = "desktop:observe"
 SCOPE_MEDIA_DISCOVER = "media:discover"
-ALL_SCOPES = (SCOPE_READ, SCOPE_WRITE, SCOPE_EXECUTE, SCOPE_PROCESS, SCOPE_DESKTOP_OBSERVE, SCOPE_MEDIA_DISCOVER)
+# Phase 1 (docs/phase-1-system-admin-design.md). A scope is added here with the first tool that needs it.
+SCOPE_ADMIN_WRITE = "admin:write"
+SCOPE_LOGS_READ = "logs:read"
+SCOPE_LOGS_SECURITY = "logs:security"
+SCOPE_REGISTRY_READ = "registry:read"
+SCOPE_DIAGNOSTICS_CRASH = "diagnostics:crash"
+# Phase 2 (docs/phase-2-desktop-design.md): screen content at application level (milestone 2.3).
+SCOPE_DESKTOP_APP_CAPTURE = "desktop:app_capture"
+# Locking the screen changes the person's session, so it has a scope of its own rather than riding on
+# desktop:observe.
+SCOPE_DESKTOP_LOCK = "desktop:lock"
+# Native browser automation (disabled by default; never added to LEGACY_SCOPES).
+SCOPE_BROWSER_OBSERVE = "browser:observe"
+SCOPE_BROWSER_ACT = "browser:act"
+ALL_SCOPES = (
+    SCOPE_READ, SCOPE_WRITE, SCOPE_EXECUTE, SCOPE_PROCESS, SCOPE_DESKTOP_OBSERVE, SCOPE_MEDIA_DISCOVER,
+    SCOPE_ADMIN_WRITE, SCOPE_LOGS_READ, SCOPE_LOGS_SECURITY, SCOPE_REGISTRY_READ, SCOPE_DIAGNOSTICS_CRASH,
+    SCOPE_DESKTOP_LOCK, SCOPE_DESKTOP_APP_CAPTURE, SCOPE_BROWSER_OBSERVE, SCOPE_BROWSER_ACT,
+)
+
+# The scopes that existed before phase 1 (docs/phase-1-system-admin-design.md). Every default that once
+# meant "all scopes" uses this instead, so a scope added to ALL_SCOPES later is never granted to an
+# existing config, pairing or client without being asked for. It is a literal on purpose: it must not be
+# derived from ALL_SCOPES, and it never changes when scopes are added.
+LEGACY_SCOPES: tuple[str, ...] = (
+    "computer:read",
+    "computer:write",
+    "computer:execute",
+    "computer:process",
+    "desktop:observe",
+    "media:discover",
+)

@@ -9,10 +9,10 @@ Session::
 
     agent   → {"type": "hello", "version", "device_id"}
     gateway → {"type": "challenge", "nonce", "gateway_id"}
-    agent   → {"type": "auth", "signature", "capabilities": {"tools", "policy", "info", "federated"}}
+    agent   → {"type": "auth", "signature", "capabilities": {"tools", "policy", "info", "federated", "features"}}
     gateway → {"type": "welcome", "heartbeat_seconds", "features"}
 
-    gateway → {"type": "call", "seq", "request_id", "tool", "args"}
+    gateway → {"type": "call", "seq", "request_id", "tool", "args", "scopes"}
     agent   → {"type": "started", "request_id", "fields"}
     agent   → {"type": "result", "request_id", "ok", "result" | "error": {"kind", "message"}, "started"}
     agent   → {"type": "heartbeat"}
@@ -28,6 +28,18 @@ server that failed to start comes up, say), the agent sends it again in a
 this sends no ``features`` and would refuse an unknown message as a protocol
 error, which an agent treats as fatal, so an agent sends ``tools`` only to a
 gateway whose ``welcome`` lists ``tool_updates``.
+
+``scopes`` in a ``call`` lists the scopes the gateway authorized that call for. A gateway that sends
+them lists ``call_scopes`` in ``welcome``; an agent connected to such a gateway refuses a call without
+them. Either way the agent resolves the scopes the call needs itself and refuses it unless each is
+within the device's own ceiling (``scopes`` in ``agent.yaml``) and among ``scopes``. Without ``scopes``
+(a gateway that predates them) an agent runs only a tool that needs a single scope from
+``LEGACY_SCOPES`` and has no argument-dependent scope, within its ceiling.
+
+An agent that performs that check lists ``host_scopes`` in ``capabilities.features``. A gateway resolves
+each call's requirements itself and never sends one whose ``scopes`` would not cover them, nor one
+needing more than one scope, a scope outside ``LEGACY_SCOPES`` or governed by an argument rule to an
+agent that does not declare it; a missing or malformed ``features`` counts as none. An agent that predates this ignores ``scopes``.
 
 The signature is Ed25519 over :func:`auth_payload`, binding the device, this
 gateway, and a fresh 32-byte nonce. ``seq`` increases strictly per connection
@@ -50,7 +62,22 @@ AUTH_CONTEXT = b"contextbridge-agent-auth-v1"
 # retried with backoff.
 # Optional messages a gateway accepts, announced in "welcome".
 FEATURE_TOOL_UPDATES = "tool_updates"
-GATEWAY_FEATURES = (FEATURE_TOOL_UPDATES,)
+FEATURE_CALL_SCOPES = "call_scopes"
+FEATURE_TRANSFER_OWNER = "transfer_owner_v1"
+FEATURE_BROWSER_REVOKE = "browser_revoke_v1"
+GATEWAY_FEATURES = (FEATURE_TOOL_UPDATES, FEATURE_CALL_SCOPES, FEATURE_TRANSFER_OWNER, FEATURE_BROWSER_REVOKE)
+
+# Optional behaviour an agent declares in "auth" capabilities.
+FEATURE_HOST_SCOPES = "host_scopes"  # the agent checks every call's scopes itself (milestone 1.1b)
+AGENT_FEATURES = (FEATURE_HOST_SCOPES, FEATURE_TRANSFER_OWNER, FEATURE_BROWSER_REVOKE)
+_MAX_FEATURES = 32
+
+
+def features_from_wire(value: object) -> frozenset[str]:
+    """Feature names from a peer's declaration; anything malformed counts as declaring none."""
+    if not isinstance(value, list) or len(value) > _MAX_FEATURES or not all(isinstance(f, str) for f in value):
+        return frozenset()
+    return frozenset(value)
 
 FATAL_ERRORS = frozenset({"revoked", "unknown_device", "bad_signature", "bad_code", "protocol", "version"})
 

@@ -148,6 +148,55 @@ def test_list_processes_includes_self():
     assert any(row["pid"] == os.getpid() for row in result["processes"])
 
 
+class _FakeProc:
+    def __init__(self, pid: int, created: float | None, name: str = "worker"):
+        self.info = {
+            "pid": pid, "ppid": 1, "name": name, "username": "u", "status": "sleeping",
+            "create_time": created, "memory_info": None, "cmdline": [f"/usr/bin/{name}"],
+        }
+
+
+def test_list_processes_keeps_the_newest_processes_when_it_truncates(monkeypatch):
+    """On a busy machine (about 3,700 processes) the cap must drop the oldest, not a child just started.
+
+    psutil yields processes in pid order, so before this fix a new high-pid child fell outside the first
+    ``limit`` rows (test_computer_commands.py:420 and test_failover.py:406 failed that way).
+    """
+    now = time.time()
+    old = [_FakeProc(pid, now - 86_400 + pid) for pid in range(100, 3_800)]  # long-running services
+    fresh = _FakeProc(3_900, now)  # just started: the highest pid
+    wrapped = _FakeProc(50, now - 1)  # pids wrapped: new, but a low pid
+    unknown = _FakeProc(60, None)  # start time unreadable
+    rows = [p.info for p in (wrapped, unknown, *old, fresh)]
+    monkeypatch.setattr(commands, "_process_infos", lambda attrs: rows)
+    result = commands.list_processes(limit=1000)
+    pids = [row["pid"] for row in result["processes"]]
+    assert pids[:2] == [3_900, 50]  # newest first
+    assert len(pids) == 1000 and result["matched"] == 3_703 and result["truncated"]
+    assert 60 not in pids  # unknown start times sort last
+    every = commands.list_processes(limit=5000)["processes"]
+    assert every[-1]["pid"] == 60 and len(every) == 3_703
+
+
+def test_list_processes_shows_a_process_whose_pid_an_earlier_listing_saw_for_another():
+    """Windows reuses pids within seconds. psutil.process_iter caches each pid's Process object
+    across calls and, when the cached one turns out to be an older process with the same pid, leaves
+    the pid out of that listing, so a process just started was missing (test_failover.py:406 failed
+    that way on Windows). Here an earlier listing has cached this process's pid for an older one."""
+    me = os.getpid()
+    list(psutil.process_iter(["pid"]))
+    stale = psutil.Process(me)
+    stale._create_time = stale.create_time() - 100  # the same pid, an older process
+    stale._ident = (me, stale._create_time)
+    cache = getattr(psutil, "_pmap", None)
+    assert isinstance(cache, dict), "psutil no longer caches process_iter's Process objects here"
+    cache[me] = stale
+    try:
+        assert me in {row["pid"] for row in commands.list_processes(limit=100_000)["processes"]}
+    finally:
+        cache.pop(me, None)
+
+
 def test_kill_process_refuses_protected_pids():
     for pid in (1, os.getpid(), os.getppid()):
         with pytest.raises(PolicyViolation, match="protected"):
@@ -332,6 +381,26 @@ def test_a_finished_program_is_never_waiting(policy):
         time.sleep(0.05)
     final = sessions.read(sid)
     assert final["running"] is False and final["waiting_for_input"] is False
+
+
+def test_a_finished_session_stops_counting_its_runtime(policy):
+    # runtime_seconds was measured up to the moment of each read, so a session that ran for
+    # seconds was listed long afterwards with a runtime of hours.
+    sessions = SessionManager(policy)
+    sid = sessions.start(python_cmd("pass"), wait_seconds=0)["session_id"]
+    try:
+        deadline = time.monotonic() + 10
+        while sessions.read(sid)["running"] and time.monotonic() < deadline:
+            time.sleep(0.05)
+        first = sessions.read(sid)
+        assert first["running"] is False
+        time.sleep(0.5)
+        later = sessions.read(sid)
+        [listed] = sessions.list()
+        assert later["runtime_seconds"] == first["runtime_seconds"]
+        assert listed["runtime_seconds"] == first["runtime_seconds"]
+    finally:
+        sessions.shutdown()
 
 
 def test_session_lifetime_kills_grandchildren(policy):
