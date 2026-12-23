@@ -229,6 +229,7 @@ class ProcessTree:
         stdout: int | IO[Any] | None,
         stderr: int | IO[Any] | None,
         limits: Limits | None = None,
+        require_containment: bool = False,
     ) -> None:
         self._job: int | None = None
         # Windows: handles to the job's processes, opened before the job was terminated.
@@ -236,6 +237,7 @@ class ProcessTree:
         self._exiting_lock = threading.Lock()  # a session is killed on one thread and released on another
         self._group_ended = False
         self.contained = True
+        must_contain = limits is not None or require_containment
         common = {"cwd": cwd, "env": env, "stdin": stdin, "stdout": stdout, "stderr": stderr}
         if not IS_WINDOWS:
             preexec = limits.apply_posix if limits is not None else None
@@ -245,8 +247,8 @@ class ProcessTree:
         try:  # pragma: no cover - Windows
             job = _create_job(limits)
         except OSError as exc:
-            if limits is not None:
-                raise OSError(f"the process could not be limited, so it was not started: {exc}") from exc
+            if must_contain:
+                raise OSError(f"the process could not be contained, so it was not started: {exc}") from exc
             # No job object (e.g. a restricted parent job): fall back to psutil tree kills.
             print(f"[computer] process containment unavailable: {exc}", file=sys.stderr, flush=True)
             self.contained = False
@@ -260,9 +262,9 @@ class ProcessTree:
             self._job = job
         except OSError as exc:
             _kernel32.CloseHandle(job)
-            if limits is not None:
+            if must_contain:
                 self.proc.kill()
-                raise OSError(f"the process could not be limited, so it was not started: {exc}") from exc
+                raise OSError(f"the process could not be contained, so it was not started: {exc}") from exc
             print(f"[computer] process containment unavailable: {exc}", file=sys.stderr, flush=True)
             self.contained = False
         status = _ntdll.NtResumeProcess(handle)  # pragma: no cover - Windows

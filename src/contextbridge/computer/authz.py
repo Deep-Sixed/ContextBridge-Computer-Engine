@@ -22,6 +22,9 @@ from dataclasses import dataclass
 from typing import Any
 
 from .dispatch import (
+    BROWSER_ACT_TOOLS,
+    BROWSER_OBSERVE_TOOLS,
+    BROWSER_TABS_TOOL,
     COMMAND_TOOLS,
     DIRECT_READ_TOOLS,
     DIRECT_WRITE_TOOLS,
@@ -55,12 +58,15 @@ from .dispatch import (
     WAKE_RELAY_TOOL,
     WRITE_TOOLS,
 )
+from .browser import normalize_tab_action
 from .logs import normalize_log
 from .policy import PolicyError, PolicyViolation
 from .scopes import (
     ALL_SCOPES,
     LEGACY_SCOPES,
     SCOPE_ADMIN_WRITE,
+    SCOPE_BROWSER_ACT,
+    SCOPE_BROWSER_OBSERVE,
     SCOPE_DESKTOP_APP_CAPTURE,
     SCOPE_DESKTOP_LOCK,
     SCOPE_DESKTOP_OBSERVE,
@@ -98,6 +104,9 @@ _BASE_SCOPE: dict[str, str] = {
     CAPTURE_TOOL: SCOPE_DESKTOP_APP_CAPTURE,
     # Locking changes the person's session, so it needs its own scope, which no existing grant has.
     DESKTOP_LOCK_TOOL: SCOPE_DESKTOP_LOCK,
+    # Native Python Playwright browser scopes (independent of computer:execute; never in LEGACY_SCOPES).
+    **{name: SCOPE_BROWSER_OBSERVE for name in BROWSER_OBSERVE_TOOLS | {BROWSER_TABS_TOOL}},
+    **{name: SCOPE_BROWSER_ACT for name in BROWSER_ACT_TOOLS},
     **{name: SCOPE_MEDIA_DISCOVER for name in MEDIA_TOOLS},
     **{name: SCOPE_READ for name in HARDWARE_READ_TOOLS},
     # Enabling or disabling a device is what a command could already do, so it takes the same scope.
@@ -178,9 +187,17 @@ def _log_scopes(log: str) -> tuple[str, ...]:
     return (SCOPE_LOGS_SECURITY,) if log == "security" else ()
 
 
+def _tab_scopes(action: str) -> tuple[str, ...]:
+    return (SCOPE_BROWSER_ACT,) if action != "list" else ()
+
+
 ARGUMENT_SCOPES: dict[str, ArgumentRule] = {
     # Every spelling of "security" normalizes to it, so none reads the security log on logs:read alone.
     LOG_TOOL: ArgumentRule(field="log", normalize=normalize_log, scopes=_log_scopes, default="system"),
+    # browser_tabs list needs browser:observe; new/select/close also require browser:act.
+    BROWSER_TABS_TOOL: ArgumentRule(
+        field="action", normalize=normalize_tab_action, scopes=_tab_scopes, default="list"
+    ),
 }
 """Argument rules by tool. A tool is listed by its base scopes alone; a call that needs an argument
 scope the caller lacks is denied at the gateway before it reaches a device, and again by the device

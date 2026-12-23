@@ -92,11 +92,64 @@ def check_passphrase(passphrase: str, stored: str) -> bool:
     return hmac.compare_digest(actual, base64.b64decode(digest))
 
 
+class GrantWatcher:
+    """Reports grants that ended since the last :meth:`poll`, including through another process's change to
+    the state file (``contextbridge-admin``)."""
+
+    def __init__(self, store: OAuthStore, on_revoked: Callable[[list[tuple[str, str, int]]], None]) -> None:
+        self._store = store
+        self._on_revoked = on_revoked
+        self._stamp: tuple[int, int, int] | None = None
+        self._active: set[tuple[str, str, int]] = set()
+        with contextlib.suppress(OAuthStateError, OSError):
+            self._stamp = store._file_stamp()
+            self._active = store.active_grant_owners()
+
+    def poll(self) -> None:
+        stamp = self._store._file_stamp()
+        if stamp == self._stamp:
+            return
+        current = self._store.active_grant_owners()
+        # Only now: a read that failed is tried again on the next poll.
+        self._stamp = stamp
+        ended = sorted(self._active - current)
+        self._active = current
+        if ended:
+            self._on_revoked(ended)
+
+
 class OAuthStore:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self._state: dict[str, Any] | None = None
         self._stamp: tuple[int, int, int] | None = None
+        self._revoke_listeners: list[Callable[[list[tuple[str, str, int]]], None]] = []
+
+    @staticmethod
+    def grant_revision(grant: dict[str, Any]) -> int:
+        """Monotonic grant revision (0 for legacy grants without one); incremented on browser scope narrowing."""
+        raw = grant.get("revision", 0)
+        return raw if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0 else 0
+
+    def add_revoke_listener(self, listener: Callable[[list[tuple[str, str, int]]], None]) -> None:
+        """Called with ``[(client_id, grant_id, revision), ...]`` after grants are revoked or browser-narrowed."""
+        self._revoke_listeners.append(listener)
+
+    def _notify_revoked(self, triples: list[tuple[str, str, int]]) -> None:
+        if not triples:
+            return
+        for listener in list(self._revoke_listeners):
+            with contextlib.suppress(Exception):
+                listener(triples)
+
+    def active_grant_owners(self) -> set[tuple[str, str, int]]:
+        """All ``(client_id, grant_id, revision)`` triples currently holding an active, unrevoked grant."""
+        now = time.time()
+        return {
+            (str(g["client_id"]), str(gid), self.grant_revision(g))
+            for gid, g in self.state["grants"].items()
+            if g.get("revoked_at") is None and g.get("refresh_expires_at", 0) > now
+        }
 
     # -------------------------------------------------------------- storage
 
@@ -437,6 +490,7 @@ class OAuthStore:
                 raise OAuthStateError("changed since it was confirmed")
             now = time.time()
             revoked = []
+            revoked_triples: list[tuple[str, str, int]] = []
             for grant_id in chosen:
                 grant = state["grants"].get(grant_id)
                 if grant is None or grant["revoked_at"] is not None:
@@ -445,7 +499,9 @@ class OAuthStore:
                 if by:
                     grant["revoked_by"] = by
                 revoked.append((grant_id, grant["client_id"]))
-            return revoked
+                revoked_triples.append((str(grant["client_id"]), str(grant_id), self.grant_revision(grant)))
+        self._notify_revoked(revoked_triples)
+        return revoked
 
     # ---------------------------------------------------------------- codes
 
@@ -500,6 +556,7 @@ class OAuthStore:
             d: [s for s in scopes if s in (device_scopes.get(d, scopes) if device_scopes else scopes)]
             for d in devices
         }
+        superseded: list[tuple[str, str, int]] = []
         with self.update() as state:
             if state["codes"].pop(token_hash(code), None) is None:
                 raise OAuthStateError("authorization code already used or expired")
@@ -509,6 +566,7 @@ class OAuthStore:
             if old is not None and old["client_id"] == client_id and old["revoked_at"] is None:
                 old["revoked_at"] = now
                 old["superseded_by"] = grant_id
+                superseded.append((str(client_id), str(supersedes), self.grant_revision(old)))
                 history = list(old.get("history", []))
                 event = "Re-authorized"
             else:
@@ -526,8 +584,11 @@ class OAuthStore:
                 "used_refresh": [],
                 "access": {token_hash(access): now + access_seconds},
                 "revoked_at": None,
+                "revision": 0,
                 "history": history[:MAX_HISTORY],
             }
+        if superseded:
+            self._notify_revoked(superseded)
         return grant_id, access, refresh
 
     @staticmethod
@@ -547,17 +608,30 @@ class OAuthStore:
         (the owner asked for them) but are never enforced: the token scopes stay the ceiling.
         """
         now = time.time()
+        superseded_revision: list[tuple[str, str, int]] = []
         with self.update() as state:
             grant = state["grants"].get(grant_id)
             if grant is None or grant["revoked_at"] is not None:
                 raise OAuthStateError("that access was already revoked")
+            previous = self.device_scopes(grant)
             kept = {d: list(s) for d, s in device_scopes.items() if s}
+            # Bump grant revision and permanently fence the old revision if any device lost a browser scope.
+            for device, old_scopes in previous.items():
+                old_browser = {s for s in old_scopes if s.startswith("browser:")}
+                new_browser = {s for s in kept.get(device, ()) if s.startswith("browser:")}
+                if old_browser - new_browser:
+                    old_rev = self.grant_revision(grant)
+                    grant["revision"] = old_rev + 1
+                    superseded_revision = [(str(grant["client_id"]), str(grant_id), old_rev)]
+                    break
             grant["device_scopes"] = kept
             grant["devices"] = sorted(kept)
             history = grant.setdefault("history", [])
             for text in reversed(changes):
                 history.insert(0, {"at": now, "by": by, "text": text})
             del history[MAX_HISTORY:]
+        if superseded_revision:
+            self._notify_revoked(superseded_revision)
 
     def request_reauth(self, grant_id: str, scopes: list[str], wanted: dict[str, list[str]] | None = None) -> None:
         """Ask the client to authorize again for ``scopes``.
@@ -655,20 +729,26 @@ class OAuthStore:
 
     def revoke_grant(self, grant_id: str, *, by: str | None = None) -> None:
         """Revoke one grant. ``by`` (owner, client, ...) is kept for the dashboard's history only."""
+        revoked: list[tuple[str, str, int]] = []
         with self.update() as state:
             grant = state["grants"].get(grant_id)
             if grant is not None:
                 grant["revoked_at"] = time.time()
                 if by:
                     grant["revoked_by"] = by
+                revoked.append((str(grant["client_id"]), str(grant_id), self.grant_revision(grant)))
+        self._notify_revoked(revoked)
 
     def revoke_client(self, client_id: str) -> int:
         """Revoke every grant a client holds and forget the client. Returns the number of grants revoked."""
+        triples: list[tuple[str, str, int]] = []
         with self.update() as state:
             revoked = 0
-            for grant in state["grants"].values():
+            for gid, grant in state["grants"].items():
                 if grant["client_id"] == client_id and grant["revoked_at"] is None:
                     grant["revoked_at"] = time.time()
                     revoked += 1
+                    triples.append((str(client_id), str(gid), self.grant_revision(grant)))
             state["clients"].pop(client_id, None)
-            return revoked
+        self._notify_revoked(triples)
+        return revoked

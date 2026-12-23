@@ -15,7 +15,7 @@ from fastmcp.exceptions import ToolError
 from helpers import PY, assert_no_injection_text
 
 from contextbridge.computer.audit import AuditError, ComputerAuditLog
-from contextbridge.computer.dispatch import SERVICE_TOOLS
+from contextbridge.computer.dispatch import BROWSER_TOOLS, SERVICE_TOOLS
 from contextbridge.computer.policy import PolicyError, load_policy
 from contextbridge.computer.server import (
     ALL_SCOPES,
@@ -140,6 +140,7 @@ def test_full_policy_surface(make_policy, audit):
         | {"list_scheduled_tasks", "create_scheduled_task", "delete_scheduled_task"}
         | {"get_reboot_history", "list_system_crashes", "get_crash_details", "get_system_reliability",
            "analyze_crash_dump"}
+        | BROWSER_TOOLS
         == SERVER_TOOLS
     )
     assert DIRECT_TOOLS <= set(TOOL_SCOPES) and not DIRECT_TOOLS & SERVER_TOOLS

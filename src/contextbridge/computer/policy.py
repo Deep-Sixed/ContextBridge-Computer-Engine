@@ -365,6 +365,30 @@ class DesktopPolicy:
 
 
 @dataclass(frozen=True)
+class BrowserPolicy:
+    """Native Python Playwright browser settings (off by default).
+
+    Application-layer URL/host rules (``allowed_sites``, scheme checks, private-network blocking)
+    govern navigation and in-browser routing for trusted, single-owner workflows; they are NOT
+    an OS-level network containment boundary.
+    """
+
+    enabled: bool = False
+    allowed_sites: tuple[str, ...] = ()
+    allow_http: bool = False
+    allow_private_networks: bool = False
+    screenshots: bool = False
+    max_instances: int = 4
+    idle_seconds: float = 900.0
+    timeout_seconds: float = 30.0
+    max_snapshot_bytes: int = 512 * 1024
+    # Hosts unconditionally refused even when allow_private_networks is True (e.g. ContextBridge UI).
+    blocked_hosts: tuple[str, ...] = ()
+    # Test-only isolated loopback exception; never loadable from YAML configuration.
+    allow_loopback_for_testing: bool = False
+
+
+@dataclass(frozen=True)
 class ComputerPolicy:
     roots: tuple[Path, ...]
     writable_roots: tuple[Path, ...] = ()
@@ -398,6 +422,8 @@ class ComputerPolicy:
     desktop_observe: bool = False
     # desktop.capture, applications, sensitive_windows (phase 2, milestone 2.3); off unless configured.
     desktop: DesktopPolicy = DesktopPolicy()
+    # browser: native Python Playwright browser automation; off unless configured.
+    browser: BrowserPolicy = BrowserPolicy()
     media_discover: bool = False
     # Listing hardware, disks and volumes reveals what a machine has, never file contents.
     hardware_discover: bool = True
@@ -637,6 +663,9 @@ class ComputerPolicy:
             "desktop_observe": self.desktop_observe,
             "desktop_capture": self.desktop.capture,
             "desktop_applications": list(self.desktop.applications),
+            "browser_enabled": self.browser.enabled,
+            "browser_screenshots": self.browser.screenshots,
+            "browser_allowed_sites": list(self.browser.allowed_sites),
             "media_discover": self.media_discover,
             "hardware_discover": self.hardware_discover,
             "hardware_control": self.hardware_control,
@@ -908,6 +937,55 @@ def _load_services(admin: dict[str, Any], windows: bool) -> ServicePolicy:
     return services
 
 
+def _load_browser(cfg: dict[str, Any]) -> BrowserPolicy:
+    """``browser``: native Python Playwright settings (disabled by default)."""
+    section = cfg.get("browser") or {}
+    if not isinstance(section, dict):
+        raise PolicyError("browser must be a mapping")
+    allowed_keys = {
+        "enabled",
+        "allowed_sites",
+        "allow_http",
+        "allow_private_networks",
+        "screenshots",
+        "max_instances",
+        "idle_seconds",
+        "timeout_seconds",
+        "max_snapshot_bytes",
+        "blocked_hosts",
+    }
+    unknown = sorted(set(section) - allowed_keys)
+    if unknown:
+        raise PolicyError(f"browser: unknown setting(s) {', '.join(unknown)}")
+    for flag in ("enabled", "allow_http", "allow_private_networks", "screenshots"):
+        if flag in section and not isinstance(section[flag], bool):
+            raise PolicyError(f"browser.{flag} must be true or false")
+    max_instances = _positive(section, "max_instances", 4)
+    if max_instances > 16:
+        raise PolicyError("browser.max_instances must be at most 16")
+    idle_seconds = _positive(section, "idle_seconds", 900.0, kind=float)
+    if idle_seconds > 86_400.0:
+        raise PolicyError("browser.idle_seconds must be at most 86400")
+    timeout_seconds = _positive(section, "timeout_seconds", 30.0, kind=float)
+    if timeout_seconds > 300.0:
+        raise PolicyError("browser.timeout_seconds must be at most 300")
+    max_snapshot_bytes = _positive(section, "max_snapshot_bytes", 512 * 1024)
+    if not 4096 <= max_snapshot_bytes <= 4 * 1024 * 1024:
+        raise PolicyError("browser.max_snapshot_bytes must be between 4096 and 4194304")
+    return BrowserPolicy(
+        enabled=section.get("enabled", False) is True,
+        allowed_sites=_str_list(section, "allowed_sites"),
+        allow_http=section.get("allow_http", False) is True,
+        allow_private_networks=section.get("allow_private_networks", False) is True,
+        screenshots=section.get("screenshots", False) is True,
+        max_instances=max_instances,
+        idle_seconds=idle_seconds,
+        timeout_seconds=timeout_seconds,
+        max_snapshot_bytes=max_snapshot_bytes,
+        blocked_hosts=_str_list(section, "blocked_hosts"),
+    )
+
+
 def load_policy(
     cfg: dict[str, Any],
     *,
@@ -933,6 +1011,7 @@ def load_policy(
         raise PolicyError("filesystem, commands, processes, admin, direct_transfers, and wake must be mappings")
     services = _load_services(admin_cfg, windows)
     desktop_policy = _load_desktop(desktop_cfg, windows)
+    browser_policy = _load_browser(cfg)
     logs = _load_logs(admin_cfg)
     registry = _load_registry(admin_cfg)
     crash = _load_crash(cfg)
@@ -1036,6 +1115,7 @@ def load_policy(
         max_document_bytes=_positive(fs, "max_document_bytes", 20 * 1024 * 1024),
         desktop_observe=desktop_cfg.get("observe", False) is True,
         desktop=desktop_policy,
+        browser=browser_policy,
         media_discover=media_cfg.get("discover", False) is True,
         hardware_discover=hardware_cfg.get("discover", True) is not False,
         hardware_control=hardware_cfg.get("control", False) is True,
