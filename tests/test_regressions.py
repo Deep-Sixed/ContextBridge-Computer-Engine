@@ -9,6 +9,8 @@ start failing loudly once the defect is fixed and the mark should go.
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -17,7 +19,7 @@ import psutil
 import pytest
 from helpers import python_cmd, symlink_or_skip
 
-from contextbridge.computer import files
+from contextbridge.computer import files, proctree
 from contextbridge.computer.commands import SessionManager, run_command
 from contextbridge.computer.oscompat import windows_path_problem
 from contextbridge.computer.policy import PolicyViolation, load_policy
@@ -38,68 +40,37 @@ def fs_dirs(tmp_path: Path) -> dict[str, Path]:
     return {name: Path(os.path.realpath(path)) for name, path in paths.items()}
 
 
-# A child the spawner started: its pid and its start time. The pid alone is not enough: once the
-# child has been killed, Windows can give its pid to an unrelated process within moments, and that
-# process would read as the child still alive (and be the one _kill kills).
-Child = tuple[int, float]
-
-
-def _alive(child: Child) -> bool:
-    """Whether the child has not finished exiting. On Windows a pid stays listed after its process
-    has exited while anything holds a handle to it, which psutil reports as a running process; an
-    exited process's handle is signalled, so ask that."""
-    pid, created = child
+def _alive(pid: int) -> bool:
     try:
-        proc = psutil.Process(pid)
-        if proc.create_time() != created:
-            return False  # the pid now belongs to another process
-        if not IS_WINDOWS:
-            return proc.status() != psutil.STATUS_ZOMBIE
+        return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
     except psutil.NoSuchProcess:
         return False
-    import ctypes
 
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.OpenProcess.restype = ctypes.c_void_p
-    handle = kernel32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
-    if not handle:
-        return False  # gone since
+
+def _kill(pid: int) -> None:
     try:
-        return kernel32.WaitForSingleObject(ctypes.c_void_p(handle), 0) != 0  # not WAIT_OBJECT_0: still exiting
-    finally:
-        kernel32.CloseHandle(ctypes.c_void_p(handle))
-
-
-def _kill(child: Child) -> None:
-    pid, created = child
-    try:
-        proc = psutil.Process(pid)
-        if proc.create_time() == created:
-            proc.kill()
+        psutil.Process(pid).kill()
     except psutil.NoSuchProcess:
         pass
 
 
 def _spawner(pid_file: Path, *, then: str) -> str:
-    """Python code that starts a 60-second child, records its pid and start time, prints, then runs ``then``."""
+    """Python code that starts a 60-second child, records its PID, prints, then runs ``then``."""
     child = "import time; time.sleep(60)"
     return (
-        "import os, subprocess, sys, time, psutil\n"
+        "import subprocess, sys, time\n"
         f"child = subprocess.Popen([sys.executable, '-c', {child!r}])\n"
-        "record = f'{child.pid} {psutil.Process(child.pid).create_time()!r}'\n"
-        f"open({str(pid_file) + '.tmp'!r}, 'w').write(record)\n"
-        f"os.replace({str(pid_file) + '.tmp'!r}, {str(pid_file)!r})  # never seen half-written\n"
+        f"open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
         "print('started', flush=True)\n"
         f"{then}\n"
     )
 
 
-def _wait_for_pid(pid_file: Path) -> Child:
+def _wait_for_pid(pid_file: Path) -> int:
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
         if pid_file.exists() and pid_file.read_text().strip():
-            pid, created = pid_file.read_text().split()
-            return int(pid), float(created)
+            return int(pid_file.read_text())
         time.sleep(0.05)
     raise AssertionError("the child never recorded its PID")
 
@@ -313,6 +284,59 @@ def test_every_finished_command_has_ended_its_children_by_the_time_it_returns(po
             assert not _alive(child), f"attempt {attempt}: the command's child outlived it"
         finally:
             _kill(child)
+
+
+@windows_only
+@pytest.mark.parametrize("kill_first", [False, True], ids=["finished", "killed"])
+def test_release_returns_only_after_the_kernel_reports_the_child_exited(workspace, kill_first):
+    """The same promise, checked without a race: a job stops counting a process as active before
+    the process has exited, so ask the child's own handle, opened while it was running."""
+    import ctypes
+
+    kernel32 = proctree._kernel32
+    pid_file = workspace / "work" / "child.pid"
+    tree = proctree.ProcessTree(
+        [sys.executable, "-c", _spawner(pid_file, then="time.sleep(60)" if kill_first else "")],
+        cwd=workspace / "work",
+        env=dict(os.environ),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    child = _wait_for_pid(pid_file)
+    handle = kernel32.OpenProcess(proctree._SYNCHRONIZE, False, child)
+    try:
+        assert handle, ctypes.WinError(ctypes.get_last_error())
+        assert child in proctree._job_pids(tree._job), "the recorded child is not in the job"
+        if kill_first:
+            tree.kill()
+        tree.proc.wait(timeout=30)
+        tree.release()
+        assert proctree._wait_for_handles([handle], time.monotonic()), "the child had not exited"
+    finally:
+        if handle:
+            kernel32.CloseHandle(handle)
+        tree.kill()
+        tree.release()
+        _kill(child)
+
+
+@windows_only
+def test_a_failed_job_query_is_not_taken_as_an_empty_job(workspace, monkeypatch):
+    answers = [None, None]
+    real = proctree._active_processes
+    monkeypatch.setattr(proctree, "_active_processes", lambda job: answers.pop() if answers else real(job))
+    tree = proctree.ProcessTree(
+        [sys.executable, "-c", "pass"],
+        cwd=workspace / "work",
+        env=dict(os.environ),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    tree.proc.wait(timeout=30)
+    tree.release()
+    assert not answers, "release() stopped at a query that failed"
 
 
 # ------------------------------------------------------------------ Windows names

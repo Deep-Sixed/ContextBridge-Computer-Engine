@@ -209,9 +209,66 @@ def test_linux_disks_from_lsblk(policy, on_linux, monkeypatch):
     report = hardware.list_disks(policy)
     sda, sdb = report["disks"]
     assert (sda["model"], sda["media_type"], sda["partition_style"]) == ("WDC", "HDD", "GPT")
-    assert sda["partitions"][0]["mount"] == "/mnt/data"
+    assert sda["partitions"][0]["mount"] == "/mnt/data" and sda["virtual"] is False and "note" not in sda
     assert (sdb["media_type"], sdb["partition_style"]) == ("SSD", "RAW")
     assert report["disks_without_mounted_volume"] == ["sdb"]
+
+
+def test_linux_disks_list_every_mount_and_prefer_root(policy, on_linux, monkeypatch):
+    # A WSL root disk: mounted at / and again at /mnt/wslg/distro. MOUNTPOINT alone shows only one.
+    tree = {"blockdevices": [
+        {"name": "sde", "path": "/dev/sde", "type": "disk", "size": 1099511627776, "model": "Virtual Disk",
+         "rota": True, "rm": False, "ro": False, "pttype": None, "fstype": "ext4",
+         "mountpoints": ["/mnt/wslg/distro", "/"]},
+        {"name": "sdd", "path": "/dev/sdd", "type": "disk", "size": 1024, "model": "Virtual Disk",
+         "rota": True, "rm": False, "ro": False, "fstype": "ext4", "mountpoints": [None]},
+    ]}
+    calls = []
+    monkeypatch.setattr(hardware.shutil, "which", lambda name: "/usr/bin/" + name)
+
+    def run(args, **kwargs):
+        calls.append(args[-1])
+        return SimpleNamespace(returncode=0, stdout=json.dumps(tree), stderr="")
+
+    monkeypatch.setattr(hardware.subprocess, "run", run)
+    report = hardware.list_disks(policy)
+    sde, sdd = report["disks"]
+    assert calls[0].endswith(",MOUNTPOINTS")
+    assert sde["mount"] == "/" and sde["mounts"] == ["/mnt/wslg/distro", "/"]
+    assert sde["virtual"] is True and sde["media_type"] == "HDD" and "Virtual disk" in sde["note"]
+    assert sdd["mount"] is None and sdd["mounts"] == []
+    assert report["disks_without_mounted_volume"] == ["sdd"]
+
+
+def test_linux_disks_fall_back_to_mountpoint_on_old_lsblk(policy, on_linux, monkeypatch):
+    tree = {"blockdevices": [
+        {"name": "vda", "path": "/dev/vda", "type": "disk", "size": 64, "rota": "1", "children": [
+            {"name": "vda2", "type": "part", "size": 60, "fstype": "ext4", "mountpoint": "/"}]},
+    ]}
+    calls = []
+    monkeypatch.setattr(hardware.shutil, "which", lambda name: "/usr/bin/" + name)
+
+    def run(args, **kwargs):
+        calls.append(args[-1])
+        if args[-1].endswith("MOUNTPOINTS"):
+            return SimpleNamespace(returncode=1, stdout="", stderr="lsblk: unknown column: MOUNTPOINTS")
+        return SimpleNamespace(returncode=0, stdout=json.dumps(tree), stderr="")
+
+    monkeypatch.setattr(hardware.subprocess, "run", run)
+    (vda,) = hardware.list_disks(policy)["disks"]
+    assert [c.rsplit(",", 1)[1] for c in calls] == ["MOUNTPOINTS", "MOUNTPOINT"]
+    assert vda["partitions"][0]["mount"] == "/" and vda["partitions"][0]["mounts"] == ["/"]
+    assert vda["virtual"] is True
+
+
+def test_linux_disks_report_lsblk_failure(policy, on_linux, monkeypatch):
+    monkeypatch.setattr(hardware.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(
+        hardware.subprocess, "run",
+        lambda *a, **k: SimpleNamespace(returncode=1, stdout="", stderr="boom"),
+    )
+    with pytest.raises(HardwareError, match="boom"):
+        hardware.list_disks(policy)
 
 
 def test_linux_disks_need_lsblk(policy, on_linux, monkeypatch):
@@ -663,3 +720,13 @@ def test_windows_disk_health(policy, on_windows, monkeypatch):
     assert second["assessment"] == "failing" and second["reasons"] == ["predictive_failure", "os_reports_warning"]
     assert "administrator" in second["note"] and report["worst"] == "failing"
     assert hardware.get_disk_health(policy, disk="disk 1")["count"] == 1
+
+
+def test_windows_disk_health_treats_zero_temperature_as_unreported(policy, on_windows, monkeypatch):
+    fake_powershell(monkeypatch, [
+        {"number": "0", "model": "SAMSUNG MZ7TD512", "media_type": "SSD", "bus": "SATA", "health": "Healthy",
+         "status": ["OK"], "counters_unavailable": False, "temperature_c": 0, "wear_percent": 0,
+         "power_on_hours": 59210, "read_errors_uncorrected": 0, "write_errors_uncorrected": 0},
+    ])
+    (disk,) = hardware.get_disk_health(policy)["disks"]
+    assert disk["temperature_c"] is None and disk["assessment"] == "ok" and disk["power_on_hours"] == 59210
