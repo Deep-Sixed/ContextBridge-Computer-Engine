@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from datetime import date
 from pathlib import Path
 
@@ -133,6 +134,33 @@ def test_the_two_files_may_be_in_different_folders(tmp_path):
     upgrade = migrate_state(store, moved)
     assert [p.parent for p in upgrade.backups] == [store.path.parent, moved.parent]
     assert [g["devices"] for g in store.state["grants"].values()] == [[ids["hermes"]]]
+
+
+@pytest.mark.skipif(IS_WINDOWS, reason="state files are locked only where a gateway runs")
+def test_a_device_change_during_the_upgrade_waits_and_is_kept(tmp_path, monkeypatch):
+    store, registry, ids = old_state(tmp_path)
+    from contextbridge.oauth import migrate
+
+    upgrade_registry, waiting, done = migrate._upgrade_registry, threading.Event(), threading.Event()
+
+    def pair():
+        waiting.set()
+        DeviceRegistry(registry).register("tablet", public_key(), [SCOPE_READ])
+        done.set()
+
+    admin = threading.Thread(target=pair, daemon=True)
+
+    def while_upgrading(state):  # the registry has been read and is about to be replaced
+        admin.start()
+        assert waiting.wait(5) and not done.wait(0.5), "the registry changed under the upgrade"
+        return upgrade_registry(state)
+
+    monkeypatch.setattr(migrate, "_upgrade_registry", while_upgrading)
+    migrate_state(store, registry)
+    assert done.wait(5)
+    after = json.loads(registry.read_text())
+    assert after["version"] == 2
+    assert {d["name"] for d in after["devices"].values() if d["revoked_at"] is None} == {*ids, "tablet"}
 
 
 class Killed(BaseException):

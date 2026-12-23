@@ -244,7 +244,7 @@ class CallAudit:
 
     account: str | None = None
     """On the gateway, whose call this is (ownership.py): ``device`` is looked up among that account's devices
-    only. None means nobody said, and the gateway then refuses the call."""
+    only. None or empty means nobody said, and the gateway then refuses the call."""
 
     device_id: str | None = None
     """On the gateway, the permanent id of ``device``, filled in when the call is routed."""

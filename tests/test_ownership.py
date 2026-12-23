@@ -260,7 +260,7 @@ def test_two_devices_of_one_name_never_answer_for_each_other(tmp_path, workspace
     hers = tmp_path / "hers"
     (hers / "docs").mkdir(parents=True)
     (hers / "work").mkdir()
-    (hers / "docs" / "notes.md").write_text("raven's notes\n")
+    (hers / "docs" / "notes.md").write_text("raven's notes\n", newline="\n")
 
     async def scenario():
         async with (
@@ -390,13 +390,32 @@ def test_the_router_gives_other_accounts_nothing_of_the_gateways_own_computer(po
         router.check("local", "read_file", account=RAVEN)
     from contextbridge.computer.audit import bind_call, unbind_call
 
-    for account in (RAVEN, None):
+    for account in (RAVEN, None, ""):
         binding = bind_call(CallAudit(ComputerAuditLog(None, echo=False), "r", "read_file", "c", account=account))
         try:
             with pytest.raises(PolicyViolation, match="not this caller's"):
                 asyncio.run(router.call("local", "read_file", {"path": "docs/notes.md"}))
         finally:
             unbind_call(binding)
+
+
+@pytest.mark.parametrize("account", [None, ""])
+def test_a_call_that_names_no_account_never_reaches_the_admins_device(tmp_path, account):
+    from contextbridge.computer.audit import bind_call, unbind_call
+
+    audit = ComputerAuditLog(None, echo=False)
+    registry = DeviceRegistry(tmp_path / "devices.json")
+    registry.register(DEVICE, public_key(), [SCOPE_READ])
+    hub = AgentHub(registry, audit)
+    call = CallAudit(audit, "r", "read_file", "c", account=account, scopes=(SCOPE_READ,))
+    with pytest.raises(RemoteDenied, match="does not say whose"):
+        asyncio.run(hub.call(DEVICE, "read_file", {"path": "x"}, call))
+    binding = bind_call(call)
+    try:
+        with pytest.raises(PolicyViolation, match="not this caller's"):
+            asyncio.run(build_router(None, audit=audit, hub=hub).call(DEVICE, "read_file", {"path": "x"}))
+    finally:
+        unbind_call(binding)
 
 
 def test_only_the_admin_wakes_the_configured_targets(policy):

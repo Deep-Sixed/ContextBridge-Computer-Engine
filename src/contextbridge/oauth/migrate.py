@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from ..ownership import ADMIN, LOCAL
-from ..remote.registry import REGISTRY_VERSION
+from ..remote.registry import REGISTRY_VERSION, DeviceRegistry
 from .accounts import new_admin_account
 from .store import STATE_VERSION, OAuthStateError, OAuthStore
 
@@ -204,8 +204,9 @@ def migrate_state(store: OAuthStore, registry: Path | None = None) -> Upgrade | 
         if versions == targets:
             return None
     wrote = False
+    devices_lock = DeviceRegistry(registry).locked() if registry in targets else contextlib.nullcontext()
     try:
-        with store.locked():  # an admin command may be running beside us
+        with store.locked(), devices_lock:  # an admin command may be running beside us
             if not marker.exists():
                 stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + secrets.token_hex(3)
                 files = {}

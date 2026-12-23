@@ -468,7 +468,7 @@ class DeviceRouter:
         call = current_call()
         client = call.client if call is not None else None
         account = call.account if call is not None else ADMIN
-        if account is None or (device == LOCAL_DEVICE and account != ADMIN):
+        if not account or (device == LOCAL_DEVICE and account != ADMIN):
             raise PolicyViolation(f"'{tool}' on device '{device}' is not this caller's to run.")
         key = self.device_key(device, account)
         if call is not None:

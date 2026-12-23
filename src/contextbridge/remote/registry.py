@@ -154,20 +154,26 @@ class DeviceRegistry:
         return (st.st_ino, st.st_mtime_ns, st.st_size)
 
     @contextlib.contextmanager
-    def _locked(self) -> Iterator[dict[str, Any]]:
-        """Read-modify-write under an exclusive lock shared with other processes."""
+    def locked(self) -> Iterator[None]:
+        """Hold the file's lock, shared with other processes, without reading or writing it."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         lock_path = self.path.with_name(self.path.name + ".lock")
         with open(lock_path, "a") as lock:
             if fcntl is not None:
                 fcntl.flock(lock, fcntl.LOCK_EX)
             try:
-                state = self._read()
-                yield state
-                self._write(state)
+                yield
             finally:
                 if fcntl is not None:
                     fcntl.flock(lock, fcntl.LOCK_UN)
+
+    @contextlib.contextmanager
+    def _locked(self) -> Iterator[dict[str, Any]]:
+        """Read-modify-write under an exclusive lock shared with other processes."""
+        with self.locked():
+            state = self._read()
+            yield state
+            self._write(state)
 
     def refresh(self) -> bool:
         """Reload if the file changed on disk. Returns True when it did."""

@@ -367,9 +367,9 @@ class AgentHub:
     # --------------------------------------------------------------- calls
 
     async def call(self, name: str, tool: str, args: dict[str, Any], call: CallAudit | None) -> dict[str, Any]:
-        if call is not None and call.account is None:
+        if call is not None and not call.account:
             raise RemoteDenied(f"Call to '{tool}' on device '{name}' refused: it does not say whose it is.")
-        conn = self.connection(name, call.account if call is not None and call.account else ADMIN)
+        conn = self.connection(name, call.account if call is not None else ADMIN)
         if conn is None:
             raise DeviceUnavailable(f"Device '{name}' is offline.")
         if tool not in conn.tools and tool not in conn.federated:
