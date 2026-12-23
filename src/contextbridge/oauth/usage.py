@@ -3,6 +3,7 @@
 Every tool call, on any listener, starts with one ``requested`` event (see ``computer/audit.py``),
 so counting those per UTC day gives calls per day and per month. The log only grows, so the counter
 reads what was appended since its last look; if the file shrank or was replaced, it starts over.
+The events that follow an authorized call name the client that made it, which gives each client's last use.
 
 When old entries are deleted (``audit.retention_days``), :func:`archive_counts` first writes each day's
 count, and nothing else, beside the log. Days before the archive's ``before`` date come from the archive,
@@ -50,6 +51,22 @@ def _call_day(line: bytes) -> str | None:
     return None
 
 
+def _finished_call(line: bytes) -> tuple[str, dict[str, str]] | None:
+    """(client id, its call) of a tool call's ``completed`` event; None for any other line."""
+    if b'"completed"' not in line or b'"client"' not in line:
+        return None
+    try:
+        entry = json.loads(line)
+    except ValueError:
+        return None
+    if (
+        not isinstance(entry, dict) or entry.get("event") != "completed" or not entry.get("tool")
+        or not isinstance(entry.get("client"), str) or not isinstance(entry.get("ts"), str)
+    ):
+        return None
+    return entry["client"], {"at": entry["ts"], "tool": str(entry["tool"]), "device": str(entry.get("device") or "")}
+
+
 def archive_counts(log: Path, before: str) -> None:
     """Save the calls per day of every day before ``before`` (``YYYY-MM-DD``), keeping those saved earlier."""
     already, days = _read_archive(log)
@@ -82,6 +99,7 @@ class UsageCounter:
         self.path = Path(path) if path else None
         self._lock = threading.Lock()
         self._days: Counter[str] = Counter()  # "2026-11-19" -> calls
+        self._last: dict[str, dict[str, str]] = {}  # client id -> its latest call: at, tool, device
         self._offset = 0
         self._inode: int | None = None
 
@@ -94,6 +112,7 @@ class UsageCounter:
             return
         if st.st_ino != self._inode or st.st_size < self._offset:
             self._days.clear()
+            self._last.clear()
             self._offset, self._inode = 0, st.st_ino
         if st.st_size == self._offset:
             return
@@ -107,7 +126,15 @@ class UsageCounter:
         for line in chunk[:end].splitlines():
             if (day := _call_day(line)) is not None:
                 self._days[day] += 1
+            elif (done := _finished_call(line)) is not None:
+                self._last[done[0]] = done[1]
         self._offset += end
+
+    def last_calls(self) -> dict[str, dict[str, str]]:
+        """Each client's latest completed tool call (``at``, ``tool``, ``device``), by client id."""
+        with self._lock:
+            self._refresh()
+            return dict(self._last)
 
     def summary(self, today: date | None = None, months: int = 6) -> dict[str, object]:
         """This month's calls, the daily average so far, and the last ``months`` months' totals."""
