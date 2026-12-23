@@ -100,7 +100,10 @@ def test_dependency_spec_ignores_everything_but_what_pip_installs():
     assert dependency_spec(PYPROJECT.replace('"pyyaml"', '"pyyaml", "httpx"')) != base
     assert dependency_spec(PYPROJECT.replace(">=3.11", ">=3.12")) != base
     assert dependency_spec(PYPROJECT.replace("setuptools>=68", "setuptools>=70")) != base
-    assert dependency_spec(PYPROJECT + "[project.optional-dependencies]\ndev = [\"pytest\"]\n") != base
+    # The update installs no extras, so adding or changing one must not stop it at the Windows agents.
+    extra = PYPROJECT + '[project.optional-dependencies]\nbrowser = ["playwright>=1.50,<2"]\n'
+    assert dependency_spec(extra) == base
+    assert dependency_spec(extra.replace('"pyyaml"', '"pyyaml", "httpx"')) != base
     assert dependency_spec(None) != dependency_spec(None)  # missing on one side: a change
     assert dependency_spec("not = [toml") != base
 
