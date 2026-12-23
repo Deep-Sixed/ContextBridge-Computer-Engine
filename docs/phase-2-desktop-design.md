@@ -372,7 +372,10 @@ Both boxes must be ticked. "Accept and Enable" also asks for the authenticator c
 
 - **One PR per milestone,** each with its own approval, as in phase 1.
 - **2.2 is the safe first step.** It changes nothing on screen except a lock the caller asks for, and its readiness report also answers which Linux path Friday can use.
-- **Consent for viewing is still to be built.** Revision 5 meant the prompt to ship with the first capture, but `capture_screen` (2.3a) was merged first, so today it is controlled by scope and host policy alone, without the person's authorization. Consent for viewing should come next, before 2.3b adds more ways to read the screen, and `capture_screen` must then need a live authorization too.
+- **Consent for viewing is the next milestone, 2.3c, ahead of 2.3b** (owner's decision, December 2026). Revision 5 meant the prompt to ship with the first capture, but `capture_screen` (2.3a) was merged first, so today it is controlled by scope and host policy alone, without the person's authorization. 2.3b, which adds more ways to read the screen, waits for 2.3c.
+  - 2.3c covers `request_desktop_access` with `mode: view`, the AI-disclosure prompt, the banner with Stop, `end_desktop_access`, the prompt limits, and the `desktop:consent_request` scope. Windows comes first, because `capture_screen` is Windows-only.
+  - From 2.3c, `capture_screen` is refused with `consent_required` outside a live access session. This changes a shipped tool: a client that captures today will have to ask first.
+  - Control, per-action confirmation and Advanced Authorization stay in 2.4 and 2.5.
 - **Whole-desktop access comes last** (2.6), after confinement, interruption and consent are proven at application level.
 
 ### Milestone 2.2 implementation notes
@@ -401,7 +404,7 @@ Two findings from that run:
 - **The lock flag was read from the wrong offset** in 2.2. Every active session was reported as locked, which would have refused every capture. It is fixed in Deep-Sixed/ContextBridge-Computer-Engine#145.
 - **An elevated agent can't choose programs.** Thanatos's agent runs as an elevated administrator, and administrators can add files to `C:\Windows\System32` and Program Files, so the writability check refuses every program there. This works as designed: an agent that can replace a program can't promise to show only that program. Running application-level capture on such a machine needs either a non-elevated agent for the desktop, or an explicit owner opt-out. The opt-out is not built.
 
-Milestone 2.3 is split like 1.7. **2.3a** is `capture_screen` at application level, which the design fully decides. **2.3b** is `read_screen_text` and `get_ui_elements`, which wait on open question 3 (the UI Automation engine) and on a dependency for `Windows.Media.Ocr`.
+Milestone 2.3 is split like 1.7. **2.3a** is `capture_screen` at application level, which the design fully decides. **2.3b** is `read_screen_text` and `get_ui_elements`; their engines are decided (open question 3), and they wait for **2.3c**, consent for viewing, which comes first.
 
 - **Scope and policy.** Adds `desktop:app_capture` to `ALL_SCOPES` (never to `LEGACY_SCOPES`) and `desktop.capture: off | application`, `applications`, `sensitive_windows` and `max_capture_pixels`.
   - `capture: desktop` fails to load until 2.6. So do `act`, `approval`, `indicator`, `stop_hotkey` and `max_text_chars` set to anything but off, naming the milestone that brings each.
