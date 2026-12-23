@@ -149,6 +149,7 @@ class _Api:  # pragma: no cover - Windows
             and source.originId == IMO_HARDWARE
 
 
+WM_CHANGEUISTATE, UIS_CLEAR, UISF_HIDEFOCUS = 0x0127, 2, 1
 WS_POPUP, WS_CAPTION, WS_SYSMENU, WS_CHILD, WS_VISIBLE = 0x80000000, 0x00C00000, 0x00080000, 0x40000000, 0x10000000
 WS_TABSTOP, WS_BORDER = 0x00010000, 0x00800000
 WS_EX_TOPMOST, WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE = 0x8, 0x80, 0x08000000
@@ -195,7 +196,7 @@ class _Window:  # pragma: no cover - Windows
         cls.lpfnWndProc = self._procedure
         cls.hInstance = self.instance
         cls.hCursor = u.LoadCursorW(None, 32512)  # IDC_ARROW
-        cls.hbrBackground = 6  # COLOR_WINDOW + 1
+        cls.hbrBackground = 16  # COLOR_BTNFACE + 1, which the text controls also use
         cls.lpszClassName = self.class_name
         if not u.RegisterClassExW(api.ctypes.byref(cls)):
             raise DesktopUnavailable(f"cannot show a window (error {api.ctypes.get_last_error()})")
@@ -334,6 +335,7 @@ def _ask(api: _Api, prompt: Prompt, timeout: float, cancelled: Callable[[], bool
         window.place(width + 2 * margin, y + button_height + margin, top=False)
         u.SetForegroundWindow(window.hwnd)
         u.SetFocus(order[0])  # Deny
+        u.SendMessageW(window.hwnd, WM_CHANGEUISTATE, UIS_CLEAR | UISF_HIDEFOCUS << 16, 0)  # show where the focus is
 
         presses = ButtonPresses()
         message = api.w.MSG()
@@ -440,8 +442,7 @@ class WindowsBanner:  # pragma: no cover - Windows
             font = window.font(10)
             text = self._text()
             height = max(window.text_height(text, font, width), window.px(30))
-            # WS_DISABLED lets the pointer fall through the text to the banner, so it can be dragged by it.
-            label = window.child("STATIC", text, font, pad, pad, width, height, SS_NOPREFIX | 0x08000000)
+            label = window.child("STATIC", text, font, pad, pad, width, height, SS_NOPREFIX)
             window.child("BUTTON", "Stop", window.font(10, bold=True), pad + width + pad, pad, button_width,
                          window.px(30))
             if not api.wtsapi32.WTSRegisterSessionNotification(window.hwnd, 0):
