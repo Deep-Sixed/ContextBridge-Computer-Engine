@@ -28,7 +28,9 @@ from contextbridge.computer.desktop import (
 from contextbridge.computer.dispatch import Engine, available_tools
 from contextbridge.computer.policy import PolicyViolation
 from contextbridge.computer.scopes import (
+    ALL_SCOPES,
     LEGACY_SCOPES,
+    SCOPE_DESKTOP_LOCK,
     SCOPE_DESKTOP_OBSERVE,
     SCOPE_READ,
 )
@@ -49,19 +51,34 @@ def _windows(**changes):
 
 # ------------------------------------------------------------------------------------------- authorization
 
-def test_both_tools_need_desktop_observe_and_explicit_gateway_authorization():
-    for tool in ("get_desktop_session", "lock_screen"):
-        assert required_scopes(tool) == (SCOPE_DESKTOP_OBSERVE,)
-        assert needs_explicit_authorization(tool)
-        with pytest.raises(HostScopeDenied):
-            host_authorize(tool, {}, ceiling=LEGACY_SCOPES, authorized=None)
-        with pytest.raises(HostScopeDenied, match="desktop:observe"):
-            host_authorize(tool, {}, ceiling=LEGACY_SCOPES, authorized=[SCOPE_READ])
-        with pytest.raises(HostScopeDenied, match="desktop:observe"):
-            host_authorize(tool, {}, ceiling=[SCOPE_READ], authorized=[SCOPE_DESKTOP_OBSERVE])
-        assert host_authorize(tool, {}, ceiling=LEGACY_SCOPES, authorized=[SCOPE_DESKTOP_OBSERVE]) == {}
+def test_session_needs_desktop_observe_and_explicit_gateway_authorization():
+    tool = "get_desktop_session"
+    assert required_scopes(tool) == (SCOPE_DESKTOP_OBSERVE,)
+    assert needs_explicit_authorization(tool)
+    with pytest.raises(HostScopeDenied):
+        host_authorize(tool, {}, ceiling=LEGACY_SCOPES, authorized=None)
+    with pytest.raises(HostScopeDenied, match="desktop:observe"):
+        host_authorize(tool, {}, ceiling=LEGACY_SCOPES, authorized=[SCOPE_READ])
+    with pytest.raises(HostScopeDenied, match="desktop:observe"):
+        host_authorize(tool, {}, ceiling=[SCOPE_READ], authorized=[SCOPE_DESKTOP_OBSERVE])
+    assert host_authorize(tool, {}, ceiling=LEGACY_SCOPES, authorized=[SCOPE_DESKTOP_OBSERVE]) == {}
     # list_windows keeps its pre-phase-2 compatibility.
     assert not needs_explicit_authorization("list_windows")
+
+
+def test_lock_needs_its_own_scope_which_no_existing_grant_has():
+    assert SCOPE_DESKTOP_LOCK in ALL_SCOPES and SCOPE_DESKTOP_LOCK not in LEGACY_SCOPES
+    assert required_scopes("lock_screen") == (SCOPE_DESKTOP_LOCK,)
+    assert needs_explicit_authorization("lock_screen")
+    # A grant that can observe the desktop cannot lock it.
+    with pytest.raises(HostScopeDenied, match="desktop:lock"):
+        host_authorize("lock_screen", {}, ceiling=ALL_SCOPES, authorized=[SCOPE_DESKTOP_OBSERVE])
+    # Nor can a device whose own scope list (default: the legacy scopes) leaves it out.
+    with pytest.raises(HostScopeDenied, match="desktop:lock"):
+        host_authorize("lock_screen", {}, ceiling=LEGACY_SCOPES, authorized=[SCOPE_DESKTOP_LOCK])
+    with pytest.raises(HostScopeDenied):
+        host_authorize("lock_screen", {}, ceiling=ALL_SCOPES, authorized=None)
+    assert host_authorize("lock_screen", {}, ceiling=ALL_SCOPES, authorized=[SCOPE_DESKTOP_LOCK]) == {}
 
 
 def test_tools_need_the_host_policy(make_policy, monkeypatch):
@@ -175,6 +192,26 @@ def test_windows_lock_state():
     # Windows 7 reports the two values the other way round: not trusted.
     assert windows_lock_state(0, (6, 1)) is None
     assert windows_lock_state(1, (6, 1)) is None
+
+
+def _info_ex(*dwords):
+    return b"".join(int(v).to_bytes(4, "little", signed=True) for v in dwords) + bytes(212)
+
+
+def test_session_flags_follow_the_aligned_layout():
+    # Bytes read from Thanatos (Windows 10 19044), unlocked console session 1: Level, padding, SessionId,
+    # SessionState (0 = active), SessionFlags (1 = unlocked). Reading offset 12 took the state for the flags
+    # and reported every active session as locked.
+    unlocked = _info_ex(1, 0, 1, 0, 1, 7274563)
+    assert desktop.session_flags(unlocked, 1) == 1
+    assert windows_lock_state(desktop.session_flags(unlocked, 1), (10, 0)) is False
+    locked = _info_ex(1, 0, 1, 0, 0)
+    assert windows_lock_state(desktop.session_flags(locked, 1), (10, 0)) is True
+    # Another session's answer, another level, or a short buffer gives no answer rather than a guess.
+    assert desktop.session_flags(unlocked, 2) is None
+    assert desktop.session_flags(_info_ex(2, 0, 1, 0, 1), 1) is None
+    assert desktop.session_flags(unlocked[:16], 1) is None
+    assert desktop.session_flags(None, 1) is None
 
 
 def test_windows_lock_calls_lock_workstation_once(monkeypatch):

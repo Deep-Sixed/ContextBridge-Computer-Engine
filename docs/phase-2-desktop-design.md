@@ -1,6 +1,6 @@
 # Phase 2 — Desktop interaction (design)
 
-Status: **design for review, revision 5** (Windows capture decided: GDI `BitBlt`; two access levels with separate permissions; human authorization with AI disclosure, and owner-accepted Advanced Authorization modes; the limits of an on-screen prompt stated). This document sets the design and acceptance criteria only. Implementation, permission changes, agent upgrades and deployment each need separate approval. It expands [`phase-2-desktop-plan.md`](phase-2-desktop-plan.md), whose milestone 1 (`list_windows` under `desktop:observe`) is implemented.
+Status: **design for review, revision 5** (Windows capture decided: GDI `BitBlt`; two access levels with separate permissions; locking the screen has its own scope, `desktop:lock`; human authorization with AI disclosure, and owner-accepted Advanced Authorization modes; the limits of an on-screen prompt stated). This document sets the design and acceptance criteria only. Implementation, permission changes, agent upgrades and deployment each need separate approval. It expands [`phase-2-desktop-plan.md`](phase-2-desktop-plan.md), whose milestone 1 (`list_windows` under `desktop:observe`) is implemented.
 
 ## Goal
 
@@ -61,7 +61,7 @@ Six new scopes, added to `ALL_SCOPES` with their first tools, never to `LEGACY_S
 | `desktop:lock` | — | Lock the computer's screen |
 
 - **`desktop:consent_request`** lets the owner decide which AI clients may put a prompt on someone's screen at all, separately from what those clients could be granted.
-- **`desktop:lock`** replaces milestone 2.2's use of `desktop:observe` for `lock_screen`. Every existing grant holds `desktop:observe`, so under 2.2 any client the owner had approved before could lock the screen. That broke "nothing gained by default". Locking also needs the host's new `desktop.lock: true` (off by default). The change is a small follow-up to 2.2.
+- **`desktop:lock`** replaces milestone 2.2's use of `desktop:observe` for `lock_screen`. Every existing grant holds `desktop:observe`, so under 2.2 any client the owner had approved before could lock the screen. That broke "nothing gained by default". Locking also needs the host's `desktop.observe: true` and `desktop:lock` in the device's own `scopes`, which is never granted by default. Done in Deep-Sixed/ContextBridge-Computer-Engine#143.
 
 - **Whole-desktop access adds to application access; it doesn't replace it.** A whole-desktop call needs the application-level scope and the desktop scope, so every client using a desktop tool holds the application-level scope. The consent screen shows the whole desktop as an extra tick.
 - **Existing scopes.** `desktop:act` was already reserved by the phase 1 design (principle 4, scope table). The other three are new here, for the reason in principle 2. `desktop:observe` keeps its current meaning: window titles and ids only.
@@ -93,7 +93,7 @@ Every capture and input tool takes a `level` argument, `application` (the defaul
 | End an access session early | `end_desktop_access` | `desktop:observe` (no level) | — |
 
 - **Every capture and input call also needs a live authorization:** an access session granted through `request_desktop_access`, or a standing authorization the owner accepted (see "Consent from the person at the computer" and "Advanced Authorization"). Scopes are checked first, at the gateway and on the device; the session is checked on the device. A call outside a live session, or beyond what the session covers, is refused with `consent_required`.
-- **`lock_screen`** can only take access away, so it needs no consent session, but it needs its own scope and host switch (see the scope model). No tool unlocks a screen or types into a sign-in prompt.
+- **Why `lock_screen` has its own scope, `desktop:lock`:** it can only take access away, and locking is never paired with unlocking: no tool unlocks a screen or types into a sign-in prompt. But it interrupts the person at the computer, and a client allowed to read window titles could otherwise lock the screen repeatedly. So locking needs `desktop:lock`, which is not in `LEGACY_SCOPES` (changed after review of milestone 2.2). It needs no access session.
 - **Why input still needs `computer:execute` at application level:** many applications can run programs (a browser that opens downloads, an office suite with macros, a code editor), so confining input to them narrows where it reaches, not how powerful it can be.
 
 ## Host policy
@@ -102,13 +102,12 @@ Everything defaults to off. The section sits beside `admin:` in `agent.yaml` / `
 
 ```yaml
 desktop:
-  observe: true                 # existing: list_windows; also get_desktop_session, lock_screen
+  observe: true                 # existing: list_windows; also get_desktop_session, and lock_screen with desktop:lock
   capture: off                  # off | application | desktop: the highest level capture may use
   act: off                      # off | application | desktop: the highest level input may use
   applications:                 # the chosen applications, by full executable path
     - path: C:\Program Files\Microsoft Office\root\Office16\EXCEL.EXE
     - path: C:\Windows\System32\notepad.exe
-  lock: false                   # lock_screen (with the desktop:lock scope)
   consent:                      # how human authorization may be given on this device
     allowed_modes: [per_action, per_session]   # the device's own ceiling; add persistent / unrestricted to allow them
     prompt_timeout_seconds: 60  # an unanswered prompt is a refusal
@@ -373,19 +372,54 @@ Both boxes must be ticked. "Accept and Enable" also asks for the authenticator c
 
 - **One PR per milestone,** each with its own approval, as in phase 1.
 - **2.2 is the safe first step.** It changes nothing on screen except a lock the caller asks for, and its readiness report also answers which Linux path Friday can use.
-- **Consent ships with the first capture.** Nothing can be viewed before the consent prompt exists, so the prompt is part of 2.3, not a later milestone.
+- **Consent for viewing is still to be built.** Revision 5 meant the prompt to ship with the first capture, but `capture_screen` (2.3a) was merged first, so today it is controlled by scope and host policy alone, without the person's authorization. Consent for viewing should come next, before 2.3b adds more ways to read the screen, and `capture_screen` must then need a live authorization too.
 - **Whole-desktop access comes last** (2.6), after confinement, interruption and consent are proven at application level.
 
 ### Milestone 2.2 implementation notes
 
 Implemented for Thanatos (Windows) first; Linux reports its session but cannot lock yet.
 
-- **Tools.** `get_desktop_session` and `lock_screen` need `desktop:observe` and the host's `desktop.observe: true`, like `list_windows`. Both are new tools needing only a legacy scope, so a device runs them only for a gateway that sends the scopes it authorized (`EXPLICIT_LEGACY_SCOPE_TOOLS`). An existing grant holding `desktop:observe` gains them; the consent and dashboard descriptions now say so. **Revision 5 changes this for `lock_screen`:** it moves to the new `desktop:lock` scope and the host's `desktop.lock` switch, so an existing grant no longer gains it. This is a small follow-up to 2.2.
-- **Windows session state** comes from `ProcessIdToSessionId`, the window station's name (`WinSta0` and a session other than 0 means interactive), `WTSQuerySessionInformationW` (connection state, client protocol, and the lock flag from `WTSSessionInfoEx`, which is not trusted before Windows 8 because Windows 7 reports it reversed), and `OpenInputDesktop`: a desktop other than `Default`, or one the agent cannot open, means the lock screen or the secure desktop is showing. Monitors come from `EnumDisplayMonitors` and `GetDpiForMonitor`. The agent does not yet declare per-monitor DPI awareness (milestone 2.3), so `dpi_aware` reports what the process is, and monitor sizes are physical only when it is true.
+- **Tools.** Both need the host's `desktop.observe: true`. `get_desktop_session` needs `desktop:observe`, like `list_windows`; it is a new tool needing only a legacy scope, so a device runs it only for a gateway that sends the scopes it authorized (`EXPLICIT_LEGACY_SCOPE_TOOLS`). `lock_screen` needs `desktop:lock`, a scope of its own that no existing grant or device ceiling has (changed after review: it was first under `desktop:observe`).
+- **Windows session state** comes from `ProcessIdToSessionId`, the window station's name (`WinSta0` and a session other than 0 means interactive), `WTSQuerySessionInformationW` (connection state, client protocol, and the lock flag from `WTSSessionInfoEx`, which is not trusted before Windows 8 because Windows 7 reports it reversed), and `OpenInputDesktop`: a desktop other than `Default`, or one the agent cannot open, means the lock screen or the secure desktop is showing. Monitors come from `EnumDisplayMonitors` and `GetDpiForMonitor`, read with the thread made per-monitor DPI aware (V2) for the call (milestone 2.3), so sizes are physical pixels when `dpi_aware` is true. The awareness is set per thread and restored afterwards, never for the whole agent process.
 - **Linux session state** comes from the environment (`XDG_SESSION_TYPE`, `DISPLAY`, `WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP`) and `loginctl show-session` from a fixed path, with the session id from `XDG_SESSION_ID` only when it looks like one and cannot be read as an option.
 - **Backends** are reported, never enabled: capture (GDI; Xlib on X11), input (`SendInput`; XTest), OCR (`Windows.Media.Ocr` from Windows 10; Tesseract), accessibility (UI Automation through `comtypes`; AT-SPI through PyGObject). Wayland reports capture and input as waiting for open question 4.
 - **`lock_screen`** checks the session first: it refuses outside an interactive session, leaves a locked session alone, and otherwise records the call as started and calls `LockWorkStation`. No tool unlocks.
 - **`contextbridge-doctor desktop`** reports the session the doctor runs in, each backend, whether the agent's startup task or unit puts it in the user's session (a Windows task must use the Interactive logon type), and whether `desktop.observe` is on. It never captures, sends input, lists windows or locks.
+
+### Milestone 2.3a implementation notes (capture)
+
+**Checked on Thanatos** (Windows 10 19044, 1920×1080 at 96 DPI, console session 1, agent started at sign-in). The capture code ran as the agent's own user in its session. Notepad was the chosen program, and a red window from another program was placed over part of it. Seven pixel checks passed:
+- Notepad's visible area is shown.
+- The covering window is filled, and no red pixel survives anywhere.
+- The desktop and the taskbar are filled.
+- Everything outside Notepad is filled.
+- Notepad is listed in the result.
+
+200,298 of 2,073,600 pixels were shown: Notepad's frame minus the covering window. A Notepad window lying under maximized windows was correctly not shown.
+
+Two findings from that run:
+- **The lock flag was read from the wrong offset** in 2.2. Every active session was reported as locked, which would have refused every capture. It is fixed in Deep-Sixed/ContextBridge-Computer-Engine#145.
+- **An elevated agent can't choose programs.** Thanatos's agent runs as an elevated administrator, and administrators can add files to `C:\Windows\System32` and Program Files, so the writability check refuses every program there. This works as designed: an agent that can replace a program can't promise to show only that program. Running application-level capture on such a machine needs either a non-elevated agent for the desktop, or an explicit owner opt-out. The opt-out is not built.
+
+Milestone 2.3 is split like 1.7. **2.3a** is `capture_screen` at application level, which the design fully decides. **2.3b** is `read_screen_text` and `get_ui_elements`, which wait on open question 3 (the UI Automation engine) and on a dependency for `Windows.Media.Ocr`.
+
+- **Scope and policy.** Adds `desktop:app_capture` to `ALL_SCOPES` (never to `LEGACY_SCOPES`) and `desktop.capture: off | application`, `applications`, `sensitive_windows` and `max_capture_pixels`.
+  - `capture: desktop` fails to load until 2.6. So do `act`, `approval`, `indicator`, `stop_hotkey` and `max_text_chars` set to anything but off, naming the milestone that brings each.
+  - `level` is not an argument yet: every capture is application level, and 2.6 adds `level` with `application` as its default.
+- **Load-time checks on `applications`.**
+  - Paths must be absolute and are resolved through links.
+  - The built-in refusal list is checked against both the given and the resolved name.
+  - The program, its folder and every folder above it must not be changeable by the agent's account. On Windows this is checked by opening each one with `CreateFileW` for one kind of change at a time and closing it again: write, append, delete, `WRITE_DAC` and `WRITE_OWNER` on the file; adding a file, deleting a child, delete, `WRITE_DAC` and `WRITE_OWNER` on its folder; and deleting a child, delete, `WRITE_DAC` and `WRITE_OWNER` above it. A sharing violation counts as writable. Elsewhere the check uses `os.access`.
+- **Confinement.**
+  - `EnumWindows` gives the z-order. Each window's program comes from `GetWindowThreadProcessId` and `QueryFullProcessImageNameW`; a window whose program can't be read counts as another program's.
+  - Painting bottom to top, a chosen window adds its DWM extended frame bounds, and any other window removes its whole window rectangle. An error therefore hides more, never less.
+  - Cloaked and minimized windows are not drawn, so they are skipped.
+  - The result is a list of disjoint rectangles, and Pillow copies only those from the GDI capture into an image filled with dark grey.
+- **Race.** The window list is read before and after the pixels. If any window, rectangle, program or sensitive match changed in between, the capture is retried, up to three tries, and then refused. Confinement uses the list taken after the copy.
+- **DPI.** The capture thread is made per-monitor DPI aware (V2) for the call, so window rectangles and pixels are both physical. Before Windows 10 1703 capture is refused.
+- **Capture ids** (`cap_` and 16 random characters) are kept on the device for 30 seconds, at most 64 of them, with the area, scale and target window. 2.4 binds input to them.
+- **Encoding.** Images are scaled to `max_capture_pixels` with Lanczos. They are encoded as PNG, or JPEG (quality 85) when PNG exceeds 2 MB, and scaled down further if JPEG is still too big.
+- **Gateway.** The gateway returns the image as MCP image content, with the details as text and structured content. The audit records the target, `capture_id`, the chosen programs shown and the number of sensitive windows hidden. The gateway's audit never sees image data.
 
 ## Acceptance criteria
 
@@ -401,7 +435,7 @@ Implemented for Thanatos (Windows) first; Linux reports its session but cannot l
 10. Two concurrent desktop calls to one device are serialized; a call never holds the desktop lock past its deadline.
 11. `type_text` content never appears in either audit log; its length and hash do.
 12. Non-ASCII text typed by `type_text` arrives intact (tested with a non-Latin script).
-13. `lock_screen` needs `desktop:lock` and the host's `desktop.lock: true`; `desktop:observe` alone no longer locks. No tool unlocks a session or types into a sign-in prompt.
+13. `lock_screen` needs `desktop:lock`, and is denied with `desktop:observe` alone; no tool unlocks a session or types into a sign-in prompt.
 14. Capture and text sizes are bounded and marked when truncated.
 15. On Windows, a capture of a window covered by another window shows the covering window, not the hidden content; a capture while the session is locked returns `capture_unavailable`.
 16. Every capture and input tool is denied at `level: desktop` without the desktop scope (`desktop:capture` or `desktop:act`), and at any level without the application-level scope, at the gateway naming the missing scope and again by the device. Every spelling of `level` is normalized; any other value is denied.
@@ -431,7 +465,7 @@ Implemented for Thanatos (Windows) first; Linux reports its session but cannot l
 
 1. **Decided (revision 3):** two levels with separate permissions. `desktop:app_capture` and `desktop:app_act` cover the chosen applications; `desktop:capture` and `desktop:act` cover the whole desktop, in addition to them. `desktop:observe` is not reused for screen content.
 2. **Input needs `computer:execute` at both levels** (recommended, principle 1), or should application-level input (`desktop:app_act`) be allowed without it when the owner's application list contains no program that can run others? Recommended: keep it, because few everyday applications are truly unable to (browsers, office suites, editors all can).
-3. **Windows UI Automation:** `comtypes` as an optional extra (recommended: pure Python, maintained), a bundled .NET helper, or coordinates and OCR only at first?
+3. **Decided (after 2.3a):** Windows UI Automation through `comtypes`, as an optional extra (`pip install contextbridge[desktop]`). It is pure Python and maintained. Without it, `get_ui_elements` is not offered and `get_desktop_session` says why. On-screen text uses the built-in `Windows.Media.Ocr` through the `winrt-Windows.Media.Ocr` package family, in the same optional extra, so the base install gains no dependency. Both are for milestone 2.3b.
 4. **Linux engine:** bundle computer-use-linux behind ContextBridge's typed tools (recommended in its review for Wayland and compositor coverage), or native Python and X11 only at first? Milestone 2.2's readiness report on Friday should come first either way.
 5. **Decided (revision 5):** human authorization is mandatory, either per request on the computer or as an owner-accepted standing authorization (Advanced Authorization). Remaining choice: should `confirm_each_action` default to on for whole-desktop control sessions (recommended), and off at application level?
 6. **Programs that can't be listed at application level:** the built-in refusal list (desktop shell, command lines, terminals, system consoles) is recommended. Should browsers be on it too, since they can download and open files, or left to the owner with a warning (recommended)?

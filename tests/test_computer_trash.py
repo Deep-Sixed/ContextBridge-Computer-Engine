@@ -13,7 +13,7 @@ from helpers import symlink_or_skip
 from contextbridge.computer.dispatch import Engine, available_tools
 from contextbridge.computer.files import FileOperationError, read_file
 from contextbridge.computer.policy import TRASH_DIRNAME, PolicyViolation
-from contextbridge.computer.trash import delete_file, list_deleted, restore_deleted
+from contextbridge.computer.trash import delete_file, empty_trash, list_deleted, restore_deleted
 
 
 @pytest.fixture
@@ -191,3 +191,92 @@ def test_restore_ignores_a_name_planted_in_the_manifest(make_policy, work):
     restore_deleted(policy, result["trash_id"])
     assert (work / "notes.txt").read_bytes() == b"keep me\n"  # the trashed file came back, not .env
     assert (work / ".env").read_bytes() == b"SECRET=1\n"
+
+
+# ------------------------------------------------------------------ empty_trash
+
+
+def test_empty_trash_is_off_unless_the_owner_enables_it(make_policy, work):
+    policy = make_policy()
+    trash_id = delete_file(policy, "work/notes.txt")["trash_id"]
+    assert "empty_trash" not in available_tools(policy)
+    assert policy.summary()["empty_trash"] is False
+    with pytest.raises(PolicyViolation, match="filesystem.empty_trash"):
+        empty_trash(policy, trash_id=trash_id)
+    with pytest.raises(PolicyViolation, match="not enabled"):
+        Engine(policy).execute("empty_trash", {"trash_id": trash_id})
+    assert [i["trash_id"] for i in list_deleted(policy)["items"]] == [trash_id]  # still restorable
+
+    # Without a trash there is nothing to empty, whatever the setting says.
+    for mode in ("permanent", "disabled"):
+        other = make_policy(filesystem={"delete": mode, "empty_trash": True})
+        assert "empty_trash" not in available_tools(other) and other.summary()["empty_trash"] is False
+    read_only = make_policy(filesystem={"writable_roots": [], "empty_trash": True})
+    assert "empty_trash" not in available_tools(read_only)
+
+
+def test_empty_trash_must_be_a_boolean():
+    from contextbridge.computer.policy import PolicyError, load_policy
+
+    with pytest.raises(PolicyError, match="filesystem.empty_trash"):
+        load_policy({"filesystem": {"roots": ["."], "empty_trash": "yes"}})
+
+
+def test_empty_one_item_leaves_the_rest(make_policy, work):
+    policy = make_policy(filesystem={"empty_trash": True})
+    assert "empty_trash" in available_tools(policy) and policy.summary()["empty_trash"] is True
+    first = delete_file(policy, "work/notes.txt")
+    second = delete_file(policy, "work/project", recursive=True)
+    trash = work / TRASH_DIRNAME
+
+    result = Engine(policy).execute("empty_trash", {"trash_id": first["trash_id"]})
+    assert result == {"emptied": [first["trash_id"]], "failed": [], "bytes_freed": 8, "remaining": 1}
+    assert not (trash / first["trash_id"]).exists() and not (trash / f"{first['trash_id']}.json").exists()
+    assert [i["trash_id"] for i in list_deleted(policy)["items"]] == [second["trash_id"]]
+    with pytest.raises(FileNotFoundError):
+        restore_deleted(policy, first["trash_id"])
+    restore_deleted(policy, second["trash_id"])  # the other item is untouched
+    assert (work / "project" / "src" / "main.py").read_bytes() == b"print('hi')\n"
+
+
+def test_empty_all_items(make_policy, work):
+    policy = make_policy(filesystem={"empty_trash": True})
+    ids = {delete_file(policy, "work/notes.txt")["trash_id"], delete_file(policy, "work/project", recursive=True)["trash_id"]}
+    result = empty_trash(policy, all_items=True)
+    assert set(result["emptied"]) == ids and result["failed"] == [] and result["remaining"] == 0
+    assert list_deleted(policy)["items"] == []
+    assert list((work / TRASH_DIRNAME).iterdir()) == []
+    assert empty_trash(policy, all_items=True) == {"emptied": [], "failed": [], "bytes_freed": 0, "remaining": 0}
+
+
+def test_empty_trash_argument_checks(make_policy, work):
+    policy = make_policy(filesystem={"empty_trash": True})
+    trash_id = delete_file(policy, "work/notes.txt")["trash_id"]
+    with pytest.raises(FileOperationError, match="either trash_id"):
+        empty_trash(policy)  # neither: never empties everything by default
+    with pytest.raises(FileOperationError, match="either trash_id"):
+        empty_trash(policy, trash_id=trash_id, all_items=True)
+    with pytest.raises(FileOperationError, match="not a trash id"):
+        empty_trash(policy, trash_id="../../etc")
+    with pytest.raises(FileNotFoundError):
+        empty_trash(policy, trash_id="20000101T000000Z-00000000")
+    assert [i["trash_id"] for i in list_deleted(policy)["items"]] == [trash_id]
+
+
+def test_empty_trash_never_follows_a_link_in_place_of_an_entry(make_policy, work, workspace):
+    """A holder swapped for a link (outside ContextBridge) is refused, and its target survives."""
+    policy = make_policy(filesystem={"empty_trash": True})
+    trash_id = delete_file(policy, "work/notes.txt")["trash_id"]
+    holder = work / TRASH_DIRNAME / trash_id
+    victim = workspace / "victim"
+    (victim / "notes.txt").parent.mkdir()
+    (victim / "notes.txt").write_bytes(b"precious\n")
+    (holder / "notes.txt").unlink()
+    holder.rmdir()
+    symlink_or_skip(holder, victim)
+
+    with pytest.raises(FileOperationError, match="damaged"):
+        empty_trash(policy, trash_id=trash_id)
+    result = empty_trash(policy, all_items=True)
+    assert result["emptied"] == [] and [f["trash_id"] for f in result["failed"]] == [trash_id]
+    assert (victim / "notes.txt").read_bytes() == b"precious\n"

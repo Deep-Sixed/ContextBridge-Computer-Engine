@@ -389,13 +389,19 @@ def _linux_disks() -> list[dict[str, Any]]:
     exe = shutil.which("lsblk")
     if not exe:
         raise HardwareError("lsblk is not installed")
-    cols = "NAME,PATH,TYPE,SIZE,MODEL,TRAN,ROTA,RM,RO,PTTYPE,FSTYPE,LABEL,MOUNTPOINT"
-    try:
-        proc = subprocess.run([exe, "-J", "-b", "-o", cols], capture_output=True, text=True,
-                              timeout=QUERY_TIMEOUT_SECONDS, check=False)
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise HardwareError(f"lsblk failed: {exc}") from exc
-    if proc.returncode != 0:
+    cols = "NAME,PATH,TYPE,SIZE,MODEL,TRAN,ROTA,RM,RO,PTTYPE,FSTYPE,LABEL,"
+    # MOUNTPOINTS (util-linux 2.37+) lists every place a device is mounted; MOUNTPOINT shows only one,
+    # which hides "/" on a WSL root disk that is also mounted at /mnt/wslg/distro. Older lsblk refuses
+    # the column, so fall back to MOUNTPOINT there.
+    for mount_col in ("MOUNTPOINTS", "MOUNTPOINT"):
+        try:
+            proc = subprocess.run([exe, "-J", "-b", "-o", cols + mount_col], capture_output=True, text=True,
+                                  timeout=QUERY_TIMEOUT_SECONDS, check=False)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise HardwareError(f"lsblk failed: {exc}") from exc
+        if proc.returncode == 0:
+            break
+    else:
         raise HardwareError(f"lsblk failed: {proc.stderr.strip()[:300]}")
     try:
         tree = json.loads(proc.stdout).get("blockdevices") or []
@@ -408,23 +414,62 @@ def _flag(value: Any) -> bool:
     return value in (True, 1, "1", "true")
 
 
+def _mounts(d: dict[str, Any]) -> list[str]:
+    """Every mount point lsblk gave for one device, from MOUNTPOINTS or the older MOUNTPOINT."""
+    raw = d.get("mountpoints")
+    if raw is None:
+        raw = [d.get("mountpoint")]
+    found = []
+    for m in raw if isinstance(raw, list) else [raw]:
+        if isinstance(m, str) and m and m not in found:
+            found.append(m)
+    return found
+
+
+def _primary_mount(mounts: list[str]) -> str | None:
+    """The mount to show first: the root when the device holds it, else the first one listed."""
+    if "/" in mounts:
+        return "/"
+    return mounts[0] if mounts else None
+
+
+# Models and kernel names of disks a hypervisor provides. The kernel marks most of them rotational,
+# so media_type says HDD; the disk is flagged virtual so that is not read as a spinning drive.
+_VIRTUAL_MODELS = ("virtual disk", "qemu harddisk", "vbox harddisk", "vmware virtual", "virtual hd")
+_VIRTUAL_NAME_PREFIXES = ("vd", "xvd")
+
+
+def _is_virtual_disk(name: str | None, model: str | None) -> bool:
+    if (model or "").strip().lower().startswith(_VIRTUAL_MODELS):
+        return True
+    return bool(name) and name.startswith(_VIRTUAL_NAME_PREFIXES)
+
+
 def _linux_disk(d: dict[str, Any]) -> dict[str, Any]:
     parts = []
     for i, p in enumerate(d.get("children") or [], start=1):
-        mounts = [p.get("mountpoint")] + [c.get("mountpoint") for c in p.get("children") or []]
+        mounts = _mounts(p)
+        for child in p.get("children") or []:
+            mounts += [m for m in _mounts(child) if m not in mounts]
         parts.append({
-            "number": i, "name": p.get("name"), "mount": next((m for m in mounts if m), None),
+            "number": i, "name": p.get("name"), "mount": _primary_mount(mounts), "mounts": mounts,
             "type": p.get("type"), "filesystem": p.get("fstype"), "label": p.get("label"),
             "size_bytes": int(p.get("size") or 0),
         })
     rota = d.get("rota")
-    return {
-        "name": d.get("name"), "path": d.get("path"), "model": (d.get("model") or "").strip() or None,
+    model = (d.get("model") or "").strip() or None
+    mounts = _mounts(d)
+    disk = {
+        "name": d.get("name"), "path": d.get("path"), "model": model,
         "bus": (d.get("tran") or None), "media_type": None if rota is None else ("HDD" if _flag(rota) else "SSD"),
         "size_bytes": int(d.get("size") or 0), "partition_style": (d.get("pttype") or "RAW").upper(),
         "status": "Online", "health": None, "removable": _flag(d.get("rm")), "is_read_only": _flag(d.get("ro")),
-        "filesystem": d.get("fstype"), "mount": d.get("mountpoint"), "partitions": parts,
+        "filesystem": d.get("fstype"), "mount": _primary_mount(mounts), "mounts": mounts, "partitions": parts,
+        "virtual": _is_virtual_disk(d.get("name"), model),
     }
+    if disk["virtual"]:
+        disk["note"] = "Virtual disk: media_type is what the kernel reports, not the physical drive behind it."
+    return disk
 
 
 def list_disks(policy: ComputerPolicy) -> dict[str, Any]:
@@ -797,7 +842,8 @@ def windows_disk_health(row: dict[str, Any]) -> dict[str, Any]:
     result: dict[str, Any] = {
         "disk": f"Disk {row.get('number')}", "model": row.get("model") or None, "media_type": row.get("media_type") or None,
         "bus": row.get("bus") or None, "os_health": health or None,
-        "temperature_c": _int(row.get("temperature_c")), "wear_percent": wear,
+        # Windows gives 0 when a drive does not report its temperature; no running drive is at 0 °C.
+        "temperature_c": _int(row.get("temperature_c")) or None, "wear_percent": wear,
         "power_on_hours": _int(row.get("power_on_hours")),
         "uncorrected_errors": sum(_int(row.get(k)) or 0 for k in ("read_errors_uncorrected", "write_errors_uncorrected")),
     }

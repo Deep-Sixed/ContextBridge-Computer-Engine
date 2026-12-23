@@ -31,6 +31,7 @@ from ..computer.server import (
 from ..remote.registry import DeviceRegistry
 from .activation import ActivationBroker
 from .dashboard import OwnerDashboard
+from .gateways import DiscoveryChecker
 from .explorer import DeviceFiles
 from .provider import (
     SCOPE_DESCRIPTIONS,
@@ -38,7 +39,7 @@ from .provider import (
     RemoteSettings,
     _page,
 )
-from .store import OAuthStore
+from .store import GrantWatcher, OAuthStore
 
 
 def remote_authorizer(settings: RemoteSettings) -> Authorizer:
@@ -154,7 +155,22 @@ def create_remote_server(
     name: str = "ContextBridge Computer",
     registry: DeviceRegistry | None = None,
     agents_url: str | None = None,
+    gateway_checker: DiscoveryChecker | None = None,
 ) -> FastMCP:
+    from ..computer.audit import browser_owner_key
+
+    def _on_grants_revoked(triples: list[tuple[str, str, int]]) -> None:
+        for client_id, grant_id, rev in triples:
+            router.revoke_owner(browser_owner_key("remote", client_id, grant_id, rev))
+
+    store.add_revoke_listener(_on_grants_revoked)
+    if router.hub is not None:
+        router.hub.watch_oauth_store(store, _on_grants_revoked)
+    elif router.local is not None and router.local.browser is not None:
+        # Without a hub monitor, the local browser's own housekeeping thread looks for grants revoked by the
+        # command line. It reads through its own store, since this one belongs to the server's thread.
+        router.local.browser.on_reap.append(GrantWatcher(OAuthStore(store.path), _on_grants_revoked).poll)
+
     provider = ContextBridgeOAuthProvider(
         settings,
         store,
@@ -199,6 +215,8 @@ def create_remote_server(
             files=DeviceFiles(
                 router, audit, allow_scopes=settings.allow_scopes, device_allowed=settings.device_allowed,
             ),
+            allowed_redirect_hosts=settings.allowed_redirect_hosts,
+            gateway_checker=gateway_checker,
         )
         provider.extra_routes.extend(dashboard.routes())
     server.auth = provider

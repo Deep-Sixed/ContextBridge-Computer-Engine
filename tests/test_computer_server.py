@@ -15,7 +15,7 @@ from fastmcp.exceptions import ToolError
 from helpers import PY, assert_no_injection_text
 
 from contextbridge.computer.audit import AuditError, ComputerAuditLog
-from contextbridge.computer.dispatch import SERVICE_TOOLS
+from contextbridge.computer.dispatch import BROWSER_TOOLS, SERVICE_TOOLS
 from contextbridge.computer.policy import PolicyError, load_policy
 from contextbridge.computer.server import (
     ALL_SCOPES,
@@ -131,16 +131,20 @@ def test_full_policy_surface(make_policy, audit):
     from contextbridge.computer.direct import DIRECT_TOOLS
 
     assert (
-        set(TOOL_SCOPES) - DIRECT_TOOLS  # direct-transfer tools are device tools, never MCP tools
-        == expected | {"list_devices", "list_windows", "get_desktop_session", "lock_screen", "media_inventory"}
-        | HARDWARE_CONTROL_TOOLS | COPY_TOOLS
-        | SERVICE_TOOLS | {"read_logs", "read_registry", "write_registry"}
+        # direct-transfer tools and send_wake_packet are device tools only the gateway calls, never MCP tools
+        set(TOOL_SCOPES) - DIRECT_TOOLS - {"send_wake_packet"}
+        == expected | {"list_devices", "list_windows", "get_desktop_session", "lock_screen", "capture_screen",
+                       "media_inventory"}
+        | {"wake_device"} | HARDWARE_CONTROL_TOOLS | COPY_TOOLS
+        | SERVICE_TOOLS | {"read_logs", "read_registry", "write_registry", "empty_trash"}
         | {"list_scheduled_tasks", "create_scheduled_task", "delete_scheduled_task"}
         | {"get_reboot_history", "list_system_crashes", "get_crash_details", "get_system_reliability",
            "analyze_crash_dump"}
+        | BROWSER_TOOLS
         == SERVER_TOOLS
     )
     assert DIRECT_TOOLS <= set(TOOL_SCOPES) and not DIRECT_TOOLS & SERVER_TOOLS
+    assert "send_wake_packet" in TOOL_SCOPES and "send_wake_packet" not in SERVER_TOOLS
     server = create_computer_server(policy, audit=audit, authorize=allow_scopes(*ALL_SCOPES))
 
     async def listed(client):
@@ -151,7 +155,7 @@ def test_full_policy_surface(make_policy, audit):
 
 
 def test_every_tool_has_a_plain_description(make_policy, audit):
-    policy = make_policy(processes={"allow_kill": True})
+    policy = make_policy(processes={"allow_kill": True}, filesystem={"empty_trash": True})
 
     async def described(client):
         return {t.name: t.description or "" for t in await client.list_tools()}
@@ -177,8 +181,9 @@ _PLAIN_FIELDS = {
 
 def test_descriptions_name_only_real_parameters_tools_and_result_fields(make_policy, audit, workspace):
     """Every parameter, tool or result field a description names exists, the fields in real results."""
-    policy = make_policy(processes={"allow_kill": True})
+    policy = make_policy(processes={"allow_kill": True}, filesystem={"empty_trash": True})
     (workspace / "work" / "old.txt").write_text("x\n", encoding="utf-8")
+    (workspace / "work" / "gone.txt").write_text("x\n", encoding="utf-8")
 
     async def explore(client):
         tools = {t.name: t for t in await client.list_tools()}
@@ -223,6 +228,8 @@ def test_descriptions_name_only_real_parameters_tools_and_result_fields(make_pol
         results["sync_folders"] = synced
         hardware = await call("list_hardware", {})  # its description names a device field too
         results["list_hardware"] = {**hardware, **hardware["categories"][0]["devices"][0]}
+        gone = await call("delete_file", {"path": "work/gone.txt"})
+        results["empty_trash"] = await call("empty_trash", {"trash_id": gone["trash_id"]})
         results["list_deleted"] = (await call("list_deleted", {}))["items"][0]
         await call("force_terminate", {"session_id": session["session_id"]})
         return tools, results
@@ -234,6 +241,21 @@ def test_descriptions_name_only_real_parameters_tools_and_result_fields(make_pol
         named = set(_IDENTIFIER.findall(tool.description or "")) | _PLAIN_FIELDS.get(name, set())
         unknown = named - parameters - set(tools) - fields
         assert not unknown, f"{name}'s description names {sorted(unknown)}, which it neither takes nor returns"
+
+
+def test_long_commands_are_steered_to_sessions(policy, audit):
+    """A client stops waiting for a tool call long before run_command's own timeout: its result would be lost."""
+
+    async def guidance(client):
+        tools = {t.name: t.description or "" for t in await client.list_tools()}
+        return tools["run_command"], client.initialize_result.instructions or ""
+
+    described, instructions = run(
+        create_computer_server(policy, audit=audit, authorize=allow_scopes(*ALL_SCOPES)), guidance
+    )
+    for text in (described, instructions):
+        assert "start_process" in text and "read_process_output" in text and "45 seconds" in text
+    assert_no_injection_text("server instructions", instructions)
 
 
 def test_tool_annotations(policy, audit):
@@ -444,7 +466,8 @@ def test_scope_config_defaults_and_validation():
 
 def test_desktop_observe_requires_host_opt_in_and_explicit_client_scope(workspace, audit, monkeypatch):
     from contextbridge.computer import desktop
-    monkeypatch.setattr(desktop, "_linux_windows", lambda: [{"id": "0x1", "title": "Editor"}])
+    monkeypatch.setattr(desktop, "_linux_windows",
+                        lambda: ([{"id": "0x1", "title": "Editor"}], {"display": ":0", "source": "environment"}))
     # Swap only desktop's view of the OS: patching os.name itself breaks pathlib on Windows.
     monkeypatch.setattr(desktop, "os", SimpleNamespace(name="posix", environ=os.environ))
     policy = load_policy({"filesystem": {"roots": [str(workspace)]}, "desktop": {"observe": True}})

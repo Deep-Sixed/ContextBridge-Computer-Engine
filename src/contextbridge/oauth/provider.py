@@ -53,6 +53,8 @@ from ..computer.audit import AuditError, ComputerAuditLog
 from ..computer.server import (
     ALL_SCOPES,
     SCOPE_ADMIN_WRITE,
+    SCOPE_BROWSER_ACT,
+    SCOPE_BROWSER_OBSERVE,
     LEGACY_SCOPES,
     SCOPE_EXECUTE,
     SCOPE_LOGS_READ,
@@ -61,6 +63,8 @@ from ..computer.server import (
     SCOPE_READ,
     SCOPE_REGISTRY_READ,
     SCOPE_DIAGNOSTICS_CRASH,
+    SCOPE_DESKTOP_APP_CAPTURE,
+    SCOPE_DESKTOP_LOCK,
     SCOPE_DESKTOP_OBSERVE,
     SCOPE_MEDIA_DISCOVER,
     SCOPE_WRITE,
@@ -77,7 +81,13 @@ DEVICES_PARAMETER = "devices"
 MAX_REQUESTED_DEVICES = 32
 SCOPE_DESCRIPTIONS = {
     SCOPE_READ: "Read files and documents, search, see system info, processes, and devices",
-    SCOPE_DESKTOP_OBSERVE: "Observe window titles and IDs and the desktop session on authorized desktops, and lock their screens",
+    SCOPE_DESKTOP_OBSERVE: "Observe window titles and IDs and the desktop session on authorized desktops",
+    SCOPE_DESKTOP_LOCK: "Lock the screen of authorized desktops (nothing can unlock it remotely)",
+    SCOPE_DESKTOP_APP_CAPTURE: (
+        "See the windows of the applications this device's owner has chosen, and nothing else on the screen"
+    ),
+    SCOPE_BROWSER_OBSERVE: "Observe pages and tabs inside a managed headless browser on authorized devices",
+    SCOPE_BROWSER_ACT: "Navigate and interact with approved websites inside a managed headless browser on authorized devices",
     SCOPE_MEDIA_DISCOVER: "Inspect media-device availability without recording",
     SCOPE_WRITE: "Create, edit, move, and delete files and documents in writable folders",
     SCOPE_EXECUTE: "Run commands and interactive sessions",
@@ -217,6 +227,19 @@ class ContextBridgeOAuthProvider(OAuthProvider):
         except AuditError:
             pass  # the tool-call path is fail-closed; OAuth bookkeeping events are best effort
 
+    def _consent_in_progress(self) -> set[str]:
+        """Clients with an unexpired consent request: the ``protect`` set for every eviction (OAuthStore.eviction_reason)."""
+        now = time.time()
+        return {p.client_id for p in self._pending.values() if p.expires_at > now}
+
+    def _log_evicted(self, evicted: list[dict[str, Any]], *, for_client: str | None) -> None:
+        for record in evicted:
+            self._log(
+                "oauth_client_evicted", client=record["client_id"], client_name=record.get("client_name"),
+                reason=record["reason"], for_client=for_client,
+                ended_grants=[g.get("grant_id") for g in record.get("ended_grants", [])],
+            )
+
     def offered_devices(self) -> list[str]:
         return [d for d in self._offered_devices() if self.settings.device_allowed(d)]
 
@@ -257,9 +280,12 @@ class ContextBridgeOAuthProvider(OAuthProvider):
         for uri in client_info.redirect_uris or []:
             self._check_redirect(str(uri))
         try:
-            self.store.save_client(client_info.model_dump(mode="json", exclude_none=True))
+            evicted = self.store.save_client(
+                client_info.model_dump(mode="json", exclude_none=True), protect=self._consent_in_progress()
+            )
         except OAuthStateError as exc:
             raise RegistrationError("invalid_client_metadata", str(exc)) from None
+        self._log_evicted(evicted, for_client=client_info.client_id)
         self._log(
             "oauth_client_registered",
             client=client_info.client_id,
@@ -398,7 +424,7 @@ class ContextBridgeOAuthProvider(OAuthProvider):
         self, code: str, pending: _Pending, scopes: list[str], devices: list[str], *,
         device_scopes: dict[str, list[str]] | None = None, supersedes: str | None = None,
     ) -> None:
-        self.store.save_code(
+        evicted = self.store.save_code(
             code,
             {
                 "client_id": pending.client_id,
@@ -413,7 +439,9 @@ class ContextBridgeOAuthProvider(OAuthProvider):
                 "expires_at": time.time() + CODE_SECONDS,
             },
             client=pending.client,
+            protect=self._consent_in_progress(),
         )
+        self._log_evicted(evicted, for_client=pending.client_id)
 
     def _consent_devices(self, pending: _Pending) -> list[str]:
         """Devices the owner may approve: offered to remote clients and, when the client named
@@ -542,7 +570,7 @@ Only approve a request you started yourself.</p>
         grant_id, grant, reused = found
         if reused:
             # A rotated token came back: assume it leaked and cut off the whole grant.
-            self.store.revoke_grant(grant_id)
+            self.store.revoke_grant(grant_id, by="refresh_reuse")
             self._log("oauth_refresh_reuse_detected", client=grant["client_id"], grant=grant_id)
             return None
         if grant["client_id"] != client.client_id:
@@ -593,13 +621,18 @@ Only approve a request you started yourself.</p>
             scopes=self.store.access_scopes(grant, token),
             expires_at=int(expires_at),
             resource=grant.get("resource"),
-            claims={"devices": grant["devices"], "device_scopes": self.store.device_scopes(grant), "grant": grant_id},
+            claims={
+                "devices": grant["devices"],
+                "device_scopes": self.store.device_scopes(grant),
+                "grant": grant_id,
+                "grant_rev": int(grant.get("revision") or 0),
+            },
         )
 
     async def revoke_token(self, token: AccessToken | RefreshToken) -> None:
         found = self.store.find_access(token.token) or self.store.find_refresh(token.token)
         if found is not None:
-            self.store.revoke_grant(found[0])
+            self.store.revoke_grant(found[0], by="client")
             self._log("oauth_grant_revoked", client=found[1]["client_id"], grant=found[0], by="client")
 
 

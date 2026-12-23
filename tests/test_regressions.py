@@ -9,6 +9,8 @@ start failing loudly once the defect is fixed and the mark should go.
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -17,7 +19,7 @@ import psutil
 import pytest
 from helpers import python_cmd, symlink_or_skip
 
-from contextbridge.computer import files
+from contextbridge.computer import files, proctree
 from contextbridge.computer.commands import SessionManager, run_command
 from contextbridge.computer.oscompat import windows_path_problem
 from contextbridge.computer.policy import PolicyViolation, load_policy
@@ -282,6 +284,59 @@ def test_every_finished_command_has_ended_its_children_by_the_time_it_returns(po
             assert not _alive(child), f"attempt {attempt}: the command's child outlived it"
         finally:
             _kill(child)
+
+
+@windows_only
+@pytest.mark.parametrize("kill_first", [False, True], ids=["finished", "killed"])
+def test_release_returns_only_after_the_kernel_reports_the_child_exited(workspace, kill_first):
+    """The same promise, checked without a race: a job stops counting a process as active before
+    the process has exited, so ask the child's own handle, opened while it was running."""
+    import ctypes
+
+    kernel32 = proctree._kernel32
+    pid_file = workspace / "work" / "child.pid"
+    tree = proctree.ProcessTree(
+        [sys.executable, "-c", _spawner(pid_file, then="time.sleep(60)" if kill_first else "")],
+        cwd=workspace / "work",
+        env=dict(os.environ),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    child = _wait_for_pid(pid_file)
+    handle = kernel32.OpenProcess(proctree._SYNCHRONIZE, False, child)
+    try:
+        assert handle, ctypes.WinError(ctypes.get_last_error())
+        assert child in proctree._job_pids(tree._job), "the recorded child is not in the job"
+        if kill_first:
+            tree.kill()
+        tree.proc.wait(timeout=30)
+        tree.release()
+        assert proctree._wait_for_handles([handle], time.monotonic()), "the child had not exited"
+    finally:
+        if handle:
+            kernel32.CloseHandle(handle)
+        tree.kill()
+        tree.release()
+        _kill(child)
+
+
+@windows_only
+def test_a_failed_job_query_is_not_taken_as_an_empty_job(workspace, monkeypatch):
+    answers = [None, None]
+    real = proctree._active_processes
+    monkeypatch.setattr(proctree, "_active_processes", lambda job: answers.pop() if answers else real(job))
+    tree = proctree.ProcessTree(
+        [sys.executable, "-c", "pass"],
+        cwd=workspace / "work",
+        env=dict(os.environ),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    tree.proc.wait(timeout=30)
+    tree.release()
+    assert not answers, "release() stopped at a query that failed"
 
 
 # ------------------------------------------------------------------ Windows names

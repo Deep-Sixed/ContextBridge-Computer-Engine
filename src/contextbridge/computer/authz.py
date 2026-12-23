@@ -22,10 +22,15 @@ from dataclasses import dataclass
 from typing import Any
 
 from .dispatch import (
+    BROWSER_ACT_TOOLS,
+    BROWSER_OBSERVE_TOOLS,
+    BROWSER_TABS_TOOL,
     COMMAND_TOOLS,
     DIRECT_READ_TOOLS,
     DIRECT_WRITE_TOOLS,
     DELETE_TOOL,
+    CAPTURE_TOOL,
+    DESKTOP_LOCK_TOOL,
     DESKTOP_TOOLS,
     DOCUMENT_READ_TOOLS,
     DOCUMENT_WRITE_TOOLS,
@@ -48,15 +53,22 @@ from .dispatch import (
     SERVICE_START_TOOLS,
     SERVICE_STOP_TOOL,
     TRASH_READ_TOOL,
+    TRASH_EMPTY_TOOL,
     TRASH_RESTORE_TOOL,
+    WAKE_RELAY_TOOL,
     WRITE_TOOLS,
 )
+from .browser import normalize_tab_action
 from .logs import normalize_log
 from .policy import PolicyError, PolicyViolation
 from .scopes import (
     ALL_SCOPES,
     LEGACY_SCOPES,
     SCOPE_ADMIN_WRITE,
+    SCOPE_BROWSER_ACT,
+    SCOPE_BROWSER_OBSERVE,
+    SCOPE_DESKTOP_APP_CAPTURE,
+    SCOPE_DESKTOP_LOCK,
     SCOPE_DESKTOP_OBSERVE,
     SCOPE_LOGS_READ,
     SCOPE_LOGS_SECURITY,
@@ -79,21 +91,37 @@ COPY_TOOL_SCOPES: dict[str, tuple[str, ...]] = {
     "copy_cancel": ("computer:write",),
     "copy_resume": ("computer:read", "computer:write"),
 }
-GATEWAY_TOOLS = frozenset({LIST_DEVICES_TOOL, *COPY_TOOL_SCOPES})
+# The gateway tool that wakes an offline computer through a relay on its LAN (computer/wake.py). Like the copy
+# tools it names no device it runs on: the caller needs computer:execute on the computer being woken.
+WAKE_TOOL = "wake_device"
+GATEWAY_TOOLS = frozenset({LIST_DEVICES_TOOL, WAKE_TOOL, *COPY_TOOL_SCOPES})
 
 _BASE_SCOPE: dict[str, str] = {
     **{name: SCOPE_READ for name in READ_TOOLS | DOCUMENT_READ_TOOLS},
     PROCESS_LIST_TOOL: SCOPE_READ,
     **{name: SCOPE_DESKTOP_OBSERVE for name in DESKTOP_TOOLS},
+    # Screen content needs its own scope, which no existing grant has (phase 2, milestone 2.3).
+    CAPTURE_TOOL: SCOPE_DESKTOP_APP_CAPTURE,
+    # Locking changes the person's session, so it needs its own scope, which no existing grant has.
+    DESKTOP_LOCK_TOOL: SCOPE_DESKTOP_LOCK,
+    # Native Python Playwright browser scopes (independent of computer:execute; never in LEGACY_SCOPES).
+    **{name: SCOPE_BROWSER_OBSERVE for name in BROWSER_OBSERVE_TOOLS | {BROWSER_TABS_TOOL}},
+    **{name: SCOPE_BROWSER_ACT for name in BROWSER_ACT_TOOLS},
     **{name: SCOPE_MEDIA_DISCOVER for name in MEDIA_TOOLS},
     **{name: SCOPE_READ for name in HARDWARE_READ_TOOLS},
     # Enabling or disabling a device is what a command could already do, so it takes the same scope.
     **{name: SCOPE_EXECUTE for name in HARDWARE_CONTROL_TOOLS},
+    # Waking a computer needs what shutting it down or restarting it already needs. The relay's packet is
+    # sent on the gateway's authority, but only to a device whose registry record and ceiling allow execute.
+    WAKE_TOOL: SCOPE_EXECUTE,
+    WAKE_RELAY_TOOL: SCOPE_EXECUTE,
     LIST_DEVICES_TOOL: SCOPE_READ,
     TRASH_READ_TOOL: SCOPE_READ,
     **{name: SCOPE_WRITE for name in WRITE_TOOLS | DOCUMENT_WRITE_TOOLS},
     DELETE_TOOL: SCOPE_WRITE,
     TRASH_RESTORE_TOOL: SCOPE_WRITE,
+    # Permanent, but only where the device's owner set filesystem.empty_trash: true.
+    TRASH_EMPTY_TOOL: SCOPE_WRITE,
     **{name: SCOPE_EXECUTE for name in COMMAND_TOOLS},
     PROCESS_KILL_TOOL: SCOPE_PROCESS,
     **{name: SCOPE_READ for name in SERVICE_READ_TOOLS},
@@ -159,9 +187,17 @@ def _log_scopes(log: str) -> tuple[str, ...]:
     return (SCOPE_LOGS_SECURITY,) if log == "security" else ()
 
 
+def _tab_scopes(action: str) -> tuple[str, ...]:
+    return (SCOPE_BROWSER_ACT,) if action != "list" else ()
+
+
 ARGUMENT_SCOPES: dict[str, ArgumentRule] = {
     # Every spelling of "security" normalizes to it, so none reads the security log on logs:read alone.
     LOG_TOOL: ArgumentRule(field="log", normalize=normalize_log, scopes=_log_scopes, default="system"),
+    # browser_tabs list needs browser:observe; new/select/close also require browser:act.
+    BROWSER_TABS_TOOL: ArgumentRule(
+        field="action", normalize=normalize_tab_action, scopes=_tab_scopes, default="list"
+    ),
 }
 """Argument rules by tool. A tool is listed by its base scopes alone; a call that needs an argument
 scope the caller lacks is denied at the gateway before it reaches a device, and again by the device
@@ -247,7 +283,7 @@ def host_allows(scopes: Iterable[str], ceiling: Collection[str]) -> bool:
 
 # Tools added after devices began checking scopes themselves that need only a legacy scope: no gateway that
 # sends no authorized scopes ever offered them, so a device never runs them for one.
-EXPLICIT_LEGACY_SCOPE_TOOLS = frozenset({"get_desktop_session", "lock_screen"})
+EXPLICIT_LEGACY_SCOPE_TOOLS = frozenset({"get_desktop_session"})
 
 
 def needs_explicit_authorization(tool: str, needs: tuple[str, ...] | None = None) -> bool:

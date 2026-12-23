@@ -22,7 +22,7 @@ import json
 import os
 import secrets
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +42,11 @@ UNUSED_CLIENT_SECONDS = 24 * 3600
 MAX_LOCKOUT_ADDRESSES = 1000
 MAX_CLIENTS = 50
 MAX_HISTORY = 50  # change-history entries kept per grant
+MAX_ENDED_GRANTS = 5  # ended-grant records kept per client, for the dashboard only
+ENDED_HISTORY = 10  # history entries kept in each ended-grant record
+MAX_EVICTED = 20  # records kept of approved clients evicted to make room
+# What an eviction record keeps of a client's registration: descriptive metadata, never client_secret.
+EVICTED_METADATA = ("redirect_uris", "software_id", "software_version", "client_uri")
 _SCRYPT = {"n": 2**14, "r": 8, "p": 1}
 
 
@@ -87,11 +92,64 @@ def check_passphrase(passphrase: str, stored: str) -> bool:
     return hmac.compare_digest(actual, base64.b64decode(digest))
 
 
+class GrantWatcher:
+    """Reports grants that ended since the last :meth:`poll`, including through another process's change to
+    the state file (``contextbridge-admin``)."""
+
+    def __init__(self, store: OAuthStore, on_revoked: Callable[[list[tuple[str, str, int]]], None]) -> None:
+        self._store = store
+        self._on_revoked = on_revoked
+        self._stamp: tuple[int, int, int] | None = None
+        self._active: set[tuple[str, str, int]] = set()
+        with contextlib.suppress(OAuthStateError, OSError):
+            self._stamp = store._file_stamp()
+            self._active = store.active_grant_owners()
+
+    def poll(self) -> None:
+        stamp = self._store._file_stamp()
+        if stamp == self._stamp:
+            return
+        current = self._store.active_grant_owners()
+        # Only now: a read that failed is tried again on the next poll.
+        self._stamp = stamp
+        ended = sorted(self._active - current)
+        self._active = current
+        if ended:
+            self._on_revoked(ended)
+
+
 class OAuthStore:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self._state: dict[str, Any] | None = None
         self._stamp: tuple[int, int, int] | None = None
+        self._revoke_listeners: list[Callable[[list[tuple[str, str, int]]], None]] = []
+
+    @staticmethod
+    def grant_revision(grant: dict[str, Any]) -> int:
+        """Monotonic grant revision (0 for legacy grants without one); incremented on browser scope narrowing."""
+        raw = grant.get("revision", 0)
+        return raw if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0 else 0
+
+    def add_revoke_listener(self, listener: Callable[[list[tuple[str, str, int]]], None]) -> None:
+        """Called with ``[(client_id, grant_id, revision), ...]`` after grants are revoked or browser-narrowed."""
+        self._revoke_listeners.append(listener)
+
+    def _notify_revoked(self, triples: list[tuple[str, str, int]]) -> None:
+        if not triples:
+            return
+        for listener in list(self._revoke_listeners):
+            with contextlib.suppress(Exception):
+                listener(triples)
+
+    def active_grant_owners(self) -> set[tuple[str, str, int]]:
+        """All ``(client_id, grant_id, revision)`` triples currently holding an active, unrevoked grant."""
+        now = time.time()
+        return {
+            (str(g["client_id"]), str(gid), self.grant_revision(g))
+            for gid, g in self.state["grants"].items()
+            if g.get("revoked_at") is None and g.get("refresh_expires_at", 0) > now
+        }
 
     # -------------------------------------------------------------- storage
 
@@ -183,11 +241,12 @@ class OAuthStore:
             grant["access"] = {k: exp for k, exp in grant["access"].items() if exp > now}
             if "access_scopes" in grant:
                 grant["access_scopes"] = {k: v for k, v in grant["access_scopes"].items() if k in grant["access"]}
-        state["grants"] = {
-            gid: g
-            for gid, g in state["grants"].items()
-            if g["revoked_at"] is None and g["refresh_expires_at"] > now
+        ended = {
+            gid: g for gid, g in state["grants"].items() if g["revoked_at"] is not None or g["refresh_expires_at"] <= now
         }
+        for gid, grant in ended.items():
+            OAuthStore._keep_ended(state["clients"].get(grant["client_id"]), gid, grant, now)
+        state["grants"] = {gid: g for gid, g in state["grants"].items() if gid not in ended}
         # Per-address lockouts: forget an address once its lock and its counted failures have lapsed.
         lockouts = {
             address: lock
@@ -203,6 +262,43 @@ class OAuthStore:
             for cid, c in state["clients"].items()
             if cid in authorized or c.get("authorized") or now - c["registered_at"] < UNUSED_CLIENT_SECONDS
         }
+
+    @staticmethod
+    def _keep_ended(client: dict[str, Any] | None, grant_id: str, grant: dict[str, Any], now: float) -> None:
+        """Remember a grant that is being dropped, on its client, so the dashboard can still show it.
+
+        Informational only: nothing on the authorization path reads these records, and they hold no
+        token or token hash -- just when, why, by whom, devices, scopes and recent history.
+        """
+        if client is None:
+            return
+        if grant.get("superseded_by") or grant.get("replaced"):  # "replaced": a reconnect replaced it (PR #91)
+            reason = "superseded"
+        elif grant["revoked_at"] is not None:
+            reason = "revoked"
+        else:
+            reason = "expired"
+        ended_at = grant["revoked_at"] if grant["revoked_at"] is not None else grant["refresh_expires_at"]
+        history = [dict(h) for h in grant.get("history", [])[:ENDED_HISTORY]]
+        if reason != "expired":
+            text = "Replaced by a re-authorization" if reason == "superseded" else "Revoked"
+            history.insert(0, {"at": ended_at, "by": grant.get("revoked_by") or "", "text": text})
+        record = {
+            "grant_id": grant_id,
+            "created_at": grant.get("created_at"),
+            "ended_at": ended_at,
+            "reason": reason,
+            "by": grant.get("revoked_by"),
+            "superseded_by": grant.get("superseded_by"),
+            "scopes": list(grant.get("scopes", [])),
+            "devices": list(grant.get("devices", [])),
+            "device_scopes": OAuthStore.device_scopes(grant),
+            "history": history[:ENDED_HISTORY],
+        }
+        kept = [r for r in client.get("ended_grants", []) if r.get("grant_id") != grant_id]
+        client["ended_grants"] = sorted(kept + [record], key=lambda r: r.get("ended_at") or 0, reverse=True)[
+            :MAX_ENDED_GRANTS
+        ]
 
     # ---------------------------------------------------------------- owner
 
@@ -281,45 +377,159 @@ class OAuthStore:
     def get_client(self, client_id: str) -> dict[str, Any] | None:
         return self.state["clients"].get(client_id)
 
-    def save_client(self, client: dict[str, Any]) -> None:
-        """Store a newly registered client. When full, the oldest never-approved client makes room."""
+    def save_client(self, client: dict[str, Any], *, protect: Iterable[str] = ()) -> list[dict[str, Any]]:
+        """Store a newly registered client, making room when the table is full (see :meth:`_make_room`).
+
+        ``protect`` names the clients with a consent request in progress (see :meth:`eviction_reason`).
+        Returns the clients evicted to make room (``evicted_at``, ``reason`` added), for the audit log.
+        """
         with self.update() as state:
-            self._make_room(state["clients"], client["client_id"])
+            evicted = self._make_room(state, client["client_id"], protect=protect)
             state["clients"][client["client_id"]] = {**client, "registered_at": time.time(), "authorized": False}
+        return evicted
 
     @staticmethod
-    def _make_room(clients: dict[str, Any], client_id: str) -> None:
-        if client_id not in clients and len(clients) >= MAX_CLIENTS:
-            unapproved = sorted((c["registered_at"], cid) for cid, c in clients.items() if not c.get("authorized"))
-            if not unapproved:
-                raise OAuthStateError(f"too many registered clients (limit {MAX_CLIENTS}); revoke some first")
-            del clients[unapproved[0][1]]
+    def eviction_reason(
+        state: dict[str, Any], client: dict[str, Any], now: float, *, protect: Iterable[str] = ()
+    ) -> str | None:
+        """The one eviction policy: why ``client`` may give up its slot, or None if it may not.
+
+        Every path that makes room (a registration, an approval that puts a pushed-out client back) asks
+        this, with the same ``protect`` set, inside the state lock. It reads stored facts only: names,
+        claimed metadata and gateway grouping play no part.
+
+        Never evicted, approved or not:
+        * a client holding a usable grant (not revoked, refresh token not expired);
+        * a client with an issued, unexchanged authorization code. Codes exist only after the owner
+          approved with passphrase and authenticator code, so a stranger cannot create one.
+
+        Never evicted if the owner approved it before: a client with a consent request in progress
+        (``protect``). A never-approved client is *not* protected by an open consent request: opening one
+        needs no credentials, so that protection would let anyone hold every slot (review finding CB-01).
+        If such a client is pushed out, the owner's approval puts it back.
+        """
+        cid = client.get("client_id")
+        for grant in state["grants"].values():
+            if grant["client_id"] == cid and grant["revoked_at"] is None and grant["refresh_expires_at"] > now:
+                return None
+        if any(code.get("client_id") == cid and code.get("expires_at", 0) > now for code in state["codes"].values()):
+            return None
+        if not client.get("authorized"):
+            return "never_approved"
+        if cid in set(protect):
+            return None
+        ended = client.get("ended_grants") or []
+        if ended and ended[0].get("reason") == "superseded":
+            return "superseded"
+        return "all_grants_ended"
+
+    @classmethod
+    def _make_room(cls, state: dict[str, Any], client_id: str, *, protect: Iterable[str] = ()) -> list[dict[str, Any]]:
+        """Free one slot for ``client_id`` if the table is full, else raise. Returns what was evicted.
+
+        Candidates are the clients :meth:`eviction_reason` allows, in this order and oldest registration first
+        within each: (1) never approved; (2) approved, whose newest ended grant was superseded (re-authorized
+        or replaced); (3) any other approved client with nothing usable. The order only ranks eligible
+        clients; it grants nothing. Runs under the store lock, so a concurrent approval, code exchange,
+        refresh or revocation is seen as it is now.
+        """
+        clients = state["clients"]
+        if client_id in clients or len(clients) < MAX_CLIENTS:
+            return []
+        now = time.time()
+        protected = frozenset(protect)
+        order = {"never_approved": 0, "superseded": 1, "all_grants_ended": 2}
+        candidates = []
+        for cid, client in clients.items():
+            reason = cls.eviction_reason(state, client, now, protect=protected)
+            if reason is not None:
+                candidates.append((order[reason], client.get("registered_at", 0), cid, reason))
+        if not candidates:
+            raise OAuthStateError(f"too many registered clients (limit {MAX_CLIENTS}); revoke some first")
+        _, _, cid, reason = min(candidates)
+        client = clients.pop(cid)
+        evicted = {
+            "client_id": cid, "client_name": client.get("client_name"), "reason": reason, "evicted_at": now,
+            "registered_at": client.get("registered_at"), "authorized": bool(client.get("authorized")),
+            # Registration metadata for the dashboard's record, never a secret.
+            **{k: client[k] for k in EVICTED_METADATA if k in client},
+            "ended_grants": list(client.get("ended_grants") or []),
+        }
+        if reason != "never_approved":  # never-approved clients never held access: nothing to remember
+            kept = state.setdefault("evicted_clients", [])
+            kept.insert(0, evicted)
+            del kept[MAX_EVICTED:]
+        return [evicted]
 
     def clients(self) -> list[dict[str, Any]]:
-        grants = self.state["grants"]
+        return self._clients_view(self.state)
+
+    @staticmethod
+    def _clients_view(state: dict[str, Any]) -> list[dict[str, Any]]:
+        """Each client with its grants (copies), as :meth:`clients` returns them."""
+        grants = state["grants"]
         rows = []
-        for client in self.state["clients"].values():
+        for client in state["clients"].values():
             mine = [{"grant_id": gid, **g} for gid, g in grants.items() if g["client_id"] == client["client_id"]]
             rows.append({**client, "grants": mine})
         return rows
 
+    def revoke_selected(
+        self, select: Callable[[list[dict[str, Any]]], list[str] | None], *, by: str | None = None
+    ) -> list[tuple[str, str]]:
+        """Revoke a set of grants in one transaction, or none.
+
+        ``select`` sees the clients (as :meth:`clients` returns them) inside the state lock and returns the
+        grant ids to revoke, or None to refuse, for example because the set is no longer the one the owner
+        confirmed. Nothing can change between that decision and the revocations. Returns (grant id, client id)
+        for each grant revoked; raises :class:`OAuthStateError` if ``select`` refused.
+        """
+        with self.update() as state:
+            chosen = select(self._clients_view(state))
+            if chosen is None:
+                raise OAuthStateError("changed since it was confirmed")
+            now = time.time()
+            revoked = []
+            revoked_triples: list[tuple[str, str, int]] = []
+            for grant_id in chosen:
+                grant = state["grants"].get(grant_id)
+                if grant is None or grant["revoked_at"] is not None:
+                    raise OAuthStateError("changed since it was confirmed")
+                grant["revoked_at"] = now
+                if by:
+                    grant["revoked_by"] = by
+                revoked.append((grant_id, grant["client_id"]))
+                revoked_triples.append((str(grant["client_id"]), str(grant_id), self.grant_revision(grant)))
+        self._notify_revoked(revoked_triples)
+        return revoked
+
     # ---------------------------------------------------------------- codes
 
-    def save_code(self, code: str, record: dict[str, Any], *, client: dict[str, Any] | None = None) -> None:
+    def save_code(
+        self, code: str, record: dict[str, Any], *, client: dict[str, Any] | None = None, protect: Iterable[str] = (),
+    ) -> list[dict[str, Any]]:
         """Store an authorization code the owner just approved, and mark its client approved.
 
         ``client`` is the client as it was registered. Anyone can register clients, and a full
         table drops its oldest never-approved one, so the client being approved may be gone by
-        now; the owner's approval puts it back, at the expense of another never-approved client.
+        now; the owner's approval puts it back, at the expense of another client :meth:`_make_room`
+        may evict under the same rule as registration (``protect``: clients with a consent request in
+        progress). Returns the clients evicted for it.
         """
+        evicted: list[dict[str, Any]] = []
         with self.update() as state:
             stored = state["clients"].get(record["client_id"])
             if stored is None and client and client.get("client_id") == record["client_id"]:
-                self._make_room(state["clients"], record["client_id"])
+                evicted = self._make_room(state, record["client_id"], protect=protect)
                 stored = state["clients"][record["client_id"]] = {**client, "registered_at": time.time()}
             state["codes"][token_hash(code)] = record
             if stored is not None:
                 stored["authorized"] = True
+        return evicted
+
+    def evicted_clients(self) -> list[dict[str, Any]]:
+        """Approved clients evicted to make room, newest first: what they were and how their grants ended."""
+        return list(self.state.get("evicted_clients", []))
 
     def get_code(self, code: str) -> dict[str, Any] | None:
         record = self.state["codes"].get(token_hash(code))
@@ -346,6 +556,7 @@ class OAuthStore:
             d: [s for s in scopes if s in (device_scopes.get(d, scopes) if device_scopes else scopes)]
             for d in devices
         }
+        superseded: list[tuple[str, str, int]] = []
         with self.update() as state:
             if state["codes"].pop(token_hash(code), None) is None:
                 raise OAuthStateError("authorization code already used or expired")
@@ -354,6 +565,8 @@ class OAuthStore:
             old = state["grants"].get(supersedes) if supersedes else None
             if old is not None and old["client_id"] == client_id and old["revoked_at"] is None:
                 old["revoked_at"] = now
+                old["superseded_by"] = grant_id
+                superseded.append((str(client_id), str(supersedes), self.grant_revision(old)))
                 history = list(old.get("history", []))
                 event = "Re-authorized"
             else:
@@ -371,8 +584,11 @@ class OAuthStore:
                 "used_refresh": [],
                 "access": {token_hash(access): now + access_seconds},
                 "revoked_at": None,
+                "revision": 0,
                 "history": history[:MAX_HISTORY],
             }
+        if superseded:
+            self._notify_revoked(superseded)
         return grant_id, access, refresh
 
     @staticmethod
@@ -392,17 +608,30 @@ class OAuthStore:
         (the owner asked for them) but are never enforced: the token scopes stay the ceiling.
         """
         now = time.time()
+        superseded_revision: list[tuple[str, str, int]] = []
         with self.update() as state:
             grant = state["grants"].get(grant_id)
             if grant is None or grant["revoked_at"] is not None:
                 raise OAuthStateError("that access was already revoked")
+            previous = self.device_scopes(grant)
             kept = {d: list(s) for d, s in device_scopes.items() if s}
+            # Bump grant revision and permanently fence the old revision if any device lost a browser scope.
+            for device, old_scopes in previous.items():
+                old_browser = {s for s in old_scopes if s.startswith("browser:")}
+                new_browser = {s for s in kept.get(device, ()) if s.startswith("browser:")}
+                if old_browser - new_browser:
+                    old_rev = self.grant_revision(grant)
+                    grant["revision"] = old_rev + 1
+                    superseded_revision = [(str(grant["client_id"]), str(grant_id), old_rev)]
+                    break
             grant["device_scopes"] = kept
             grant["devices"] = sorted(kept)
             history = grant.setdefault("history", [])
             for text in reversed(changes):
                 history.insert(0, {"at": now, "by": by, "text": text})
             del history[MAX_HISTORY:]
+        if superseded_revision:
+            self._notify_revoked(superseded_revision)
 
     def request_reauth(self, grant_id: str, scopes: list[str], wanted: dict[str, list[str]] | None = None) -> None:
         """Ask the client to authorize again for ``scopes``.
@@ -498,19 +727,28 @@ class OAuthStore:
                 grant.setdefault("access_scopes", {})[token_hash(access)] = narrowed
         return access, refresh
 
-    def revoke_grant(self, grant_id: str) -> None:
+    def revoke_grant(self, grant_id: str, *, by: str | None = None) -> None:
+        """Revoke one grant. ``by`` (owner, client, ...) is kept for the dashboard's history only."""
+        revoked: list[tuple[str, str, int]] = []
         with self.update() as state:
             grant = state["grants"].get(grant_id)
             if grant is not None:
                 grant["revoked_at"] = time.time()
+                if by:
+                    grant["revoked_by"] = by
+                revoked.append((str(grant["client_id"]), str(grant_id), self.grant_revision(grant)))
+        self._notify_revoked(revoked)
 
     def revoke_client(self, client_id: str) -> int:
         """Revoke every grant a client holds and forget the client. Returns the number of grants revoked."""
+        triples: list[tuple[str, str, int]] = []
         with self.update() as state:
             revoked = 0
-            for grant in state["grants"].values():
+            for gid, grant in state["grants"].items():
                 if grant["client_id"] == client_id and grant["revoked_at"] is None:
                     grant["revoked_at"] = time.time()
                     revoked += 1
+                    triples.append((str(client_id), str(gid), self.grant_revision(grant)))
             state["clients"].pop(client_id, None)
-            return revoked
+        self._notify_revoked(triples)
+        return revoked

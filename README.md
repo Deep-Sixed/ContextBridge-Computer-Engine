@@ -108,16 +108,20 @@ The computer route serves files, search, commands, processes, and documents on t
 | `copy_file`, `sync_folders`, `copy_status`, `copy_cancel`, `copy_resume` | Gateway tools: copy a file, or a folder with `recursive=true`, between devices (or within one) in the background, or keep folders in sync, one way or both ways (incremental, with conflict handling and a dry-run preview), needing read on the source and write on the destination (see [Device-to-device copies](docs/binary-transfer.md#device-to-device-copies)) |
 | `delete_file` | writable roots, and `filesystem.delete` is `trash` (default) or `permanent` |
 | `list_deleted`, `restore_deleted` | writable roots, and `filesystem.delete: trash` |
+| `empty_trash` | writable roots, `filesystem.delete: trash`, and `filesystem.empty_trash: true` (off by default): permanently removes one trash item, or all of them |
 | `read_document` | always (read-only) |
 | `write_document`, `edit_document`, `write_spreadsheet`, `edit_pdf` | `filesystem.writable_roots` is non-empty |
 | `run_command`, `start_process`, `read_process_output`, `interact_with_process`, `force_terminate`, `list_sessions` | `commands.mode` is not `disabled` |
 | `list_processes` | `processes.list: true`. It shows each process's program, not its arguments, unless `processes.command_lines: true`: arguments often carry tokens or passwords, and this tool needs only read access |
 | `kill_process` | `processes.allow_kill: true` |
 | `list_windows`, `get_desktop_session` | `desktop.observe: true` (see [Desktop and media inventory](#desktop-and-media-inventory)) |
-| `lock_screen` | `desktop.observe: true`, on Windows |
+| `lock_screen` | `desktop.observe: true`, on Windows, and `desktop:lock` in the device's `scopes` |
+| `capture_screen` | `desktop.capture: application`, on Windows (see [Screen capture](#screen-capture)) |
 | `media_inventory` | `media.discover: true` |
 | `list_hardware`, `list_disks`, `list_volumes` | `hardware.discover` is not `false` (on by default; read-only) |
 | `enable_device`, `disable_device` | `hardware.control: true`, on Windows or Linux (see [Hardware and storage discovery](#hardware-and-storage-discovery)) |
+| `wake_device` | Gateway tool: wakes an offline computer listed under `wake.targets` in the gateway's config, through a relay device on its network that set `wake.relay: true` (see [Wake-on-LAN](#wake-on-lan)) |
+| `browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_press_key`, `browser_tabs`, `browser_take_screenshot`, `browser_close` | `browser.enabled: true` (off by default) with `playwright` installed (`pip install 'contextbridge[browser]'`) and explicit `browser.allowed_sites` (see [Managed browser](#managed-browser)). `browser_take_screenshot` also requires `browser.screenshots: true`. |
 | `list_devices` | always |
 
 ### Running it
@@ -144,7 +148,7 @@ There is no unauthenticated mode. Every MCP request is checked against the token
 
 These checks run on **every tool call**, at the moment it executes:
 
-1. **Token scope.** The bearer token must carry the tool's scope: `computer:read` (file reading, search, system info, hardware and storage discovery, process listing, `list_devices`), `computer:write` (file changes), `computer:execute` (commands and sessions, and `enable_device`/`disable_device`), `computer:process` (`kill_process`), `desktop:observe` (`list_windows`, `get_desktop_session`, `lock_screen`), `media:discover` (`media_inventory`), `admin:write` (`stop_service`; starting, restarting and reconfiguring services also need `computer:execute`; see [Services](#services)), `logs:read` (`read_logs`), `logs:security` (with `logs:read`, the security log; see [Logs](#logs)), or `registry:read` (`read_registry`; `write_registry` needs `admin:write` and `computer:execute`; see [Registry](#registry)). `auth.scopes` in the config sets what the token carries; without it the token carries the first six (the fixed `LEGACY_SCOPES` set: a scope added in a later release is never granted by default and must be listed), but the shipped `configs/computer.yaml` grants only the four `computer:*` scopes. When a tool needs more than one scope, the token must carry all of them. Tools outside those scopes are hidden from the tool list and refused if called anyway.
+1. **Token scope.** The bearer token must carry the tool's scope: `computer:read` (file reading, search, system info, hardware and storage discovery, process listing, `list_devices`), `computer:write` (file changes), `computer:execute` (commands and sessions, and `enable_device`/`disable_device`), `computer:process` (`kill_process`), `desktop:observe` (`list_windows`, `get_desktop_session`), `desktop:lock` (`lock_screen`), `desktop:app_capture` (`capture_screen`), `media:discover` (`media_inventory`), `admin:write` (`stop_service`; starting, restarting and reconfiguring services also need `computer:execute`; see [Services](#services)), `logs:read` (`read_logs`), `logs:security` (with `logs:read`, the security log; see [Logs](#logs)), `registry:read` (`read_registry`; `write_registry` needs `admin:write` and `computer:execute`; see [Registry](#registry)), `browser:observe` (`browser_snapshot`, `browser_take_screenshot`, `browser_tabs` with `action: "list"`), or `browser:act` (`browser_navigate`, `browser_click`, `browser_type`, `browser_press_key`, `browser_close`, and `browser_tabs` with `new`/`select`/`close`; see [Managed browser](#managed-browser)). `auth.scopes` in the config sets what the token carries; without it the token carries the first six (the fixed `LEGACY_SCOPES` set: a scope added in a later release is never granted by default and must be listed), but the shipped `configs/computer.yaml` grants only the four `computer:*` scopes. When a tool needs more than one scope, the token must carry all of them. Tools outside those scopes are hidden from the tool list and refused if called anyway.
 2. **Device.** A remote (OAuth) client may only use the devices its grant names. The local token reaches every device. The device must exist and be online. Its policy must enable the tool. A remote device must also have been granted the tool's scope when it was paired.
 3. **Device's own scope check.** A remote device's agent checks every call's scopes again itself, independently of the gateway. It works out what the call needs from the tool and its arguments, and refuses it unless every scope is within the device's own `scopes` list in `agent.yaml` and was authorized by the gateway for that call. `scopes` is set only by the device's owner, never by the gateway; without it the device allows the six scopes above, and a scope added in a later release must be listed there. Tools needing a scope outside it are not offered. A gateway that skips a check, disagrees about what a call needs, or is compromised therefore cannot get more on a device than that device's owner allows. What the device does *not* do is authenticate the AI client or check its OAuth grant: it trusts the gateway's statement of which scopes it authorized, so a compromised gateway could claim any scope within the device's list. Keep each device's `scopes` as narrow as its use allows, and treat `computer:execute` as administrative access: commands can do much of what narrower tools do. Details: [trust boundary](docs/phase-1-system-admin-design.md#trust-boundary).
 4. **Policy checks.** The device's engine re-validates every path, command, working directory, and limit before acting. For a remote device, that's the agent on that machine, under its own policy.
@@ -155,11 +159,12 @@ These checks run on **every tool call**, at the moment it executes:
 - **Limits.** Reads, writes, search results, and search time all have caps. A `search_code` regular expression is matched in a separate worker process that is killed when `max_search_seconds` runs out, so a slow pattern cannot stall the gateway or an agent. Rewrites are atomic and preserve file mode. `edit_block` fails unless the match count is exactly what the caller expected; when `old_string` is not found, the error shows the closest text, as on the filesystem route (**Near misses** above).
 - **Commands.** `allowlist` mode runs one program per call without a shell. The program must be on the allowlist, and pipes, redirects, `;` and `&&` are refused before anything runs. `unrestricted` mode runs through a shell: `bash -c` by default (PowerShell on Windows), or whatever `commands.shell` names (`bash`, `sh`, `powershell`, `pwsh`, `cmd`, or an argv list). The working directory must be inside a readable root. Every command has a hard timeout (`max_timeout_seconds` caps whatever the caller asks for), and a timed-out command is killed along with every process it started. Output is capped in memory, keeping the head and the tail. Variables that look like credentials (`*TOKEN*`, `*SECRET*`, `*PASSWORD*`, …) are removed from the child's environment, and both route tokens (`CONTEXTBRIDGE_FS_AUTH_TOKEN`, `CONTEXTBRIDGE_COMPUTER_TOKEN`) are always removed, whatever `env_strip` says, as is the retired `MCP_AUTH_TOKEN`. On Linux every ContextBridge server also marks itself non-dumpable at startup, so a command cannot read the tokens back out of the server's own `/proc/<pid>/environ` (`ps e` shows exactly that); as a side effect the servers write no core dumps and attaching a debugger to one needs root.
 - **Sessions.** `start_process` runs long or interactive programs in the background. Concurrent sessions are capped (`max_sessions`) and each is killed when it reaches `max_session_seconds`.
+  - **Long commands.** A `run_command` call returns only when the command ends, and MCP clients often stop waiting for a tool call after about a minute (Claude's does, for one). The command then keeps running to its own `timeout_seconds`, but its result is lost. So `run_command`'s description and the server's instructions tell clients to use `start_process` for anything that may take longer than about 45 seconds, then poll `read_process_output` (up to 30 s per call) until `running` is false.
   - **Background programs.** When a command or session's program exits, anything it left running in the background ends with it, so it neither lingers nor holds up the result. On Windows that is everything the program started. On Linux and macOS it is everything still in the program's process group; a program that detaches into a session of its own (`setsid`, a daemon) keeps running. To keep a server running, make it the session's own program with `start_process` (not `server &` in a shell that then exits) and leave the session open.
   - **Waiting for input.** Session results report `waiting_for_input` and the `prompt` shown. A program waiting for input leaves its last line unfinished, so only that line is examined. It counts as a prompt when it is an interpreter's prompt marks (`>>> `, `> `, `... `), a named prompt (`julia> `, `PS C:\Users\me> `), a shell prompt ending in `$ `, `# ` or `% ` after a name, path, shell version or `user@host` (not after a number, so `45 % ` and `30$ ` in progress output don't count), or a cmd.exe path ending in `>`. A line ending in a question or field label (`Password: `, `Continue? [y/N] `) counts once the output has paused for 0.3 s, since programs print such text while working too.
   - **When calls return.** `start_process` and `interact_with_process` return as soon as the program waits for input, or once its output pauses for 0.3 s, instead of at the first chunk of output. Input sent in several lines waits for the pause, since the program prompts after each line. Programs that print no prompt on a pipe (Ruby's `irb`, bash's `read -p`) are not detected; their calls return when the output pauses.
 - **Deletes.** `delete_file` works only inside writable roots. It never deletes a root, a protected or hidden path, or a folder holding anything the file tools may not see (a `.ssh` or `.env` inside, say). A non-empty folder needs `recursive: true` and is capped at `max_delete_entries` (10,000).
-  - **`delete: trash` (default):** the item moves to `.contextbridge-trash/<trash_id>/` in its writable root, beside a `<trash_id>.json` record of where it came from. `list_deleted` shows the trash and `restore_deleted` puts an item back, but no file tool can read, change, or empty the trash, so a client cannot make its own deletions permanent. Empty it on the host. The layout is the [filesystem route](#filesystem-route)'s, so a folder both routes serve has one trash.
+  - **`delete: trash` (default):** the item moves to `.contextbridge-trash/<trash_id>/` in its writable root, beside a `<trash_id>.json` record of where it came from. `list_deleted` shows the trash and `restore_deleted` puts an item back, but no file tool can read or change the trash, so a client cannot make its own deletions permanent. Empty it on the host, or set `filesystem.empty_trash: true` to offer `empty_trash`, which permanently removes one item (`trash_id`) or every item (`all_items: true`) and reports `bytes_freed`. It needs `computer:write`, and only removes entries `list_deleted` shows, never following a link put in an entry's place. The layout is the [filesystem route](#filesystem-route)'s, so a folder both routes serve has one trash.
   - **`delete: permanent`:** removes the item outright.
   - **`delete: disabled`:** removes the tool.
 
@@ -179,7 +184,7 @@ Writing needs a writable root:
 
 Documents go through the same path policy as every file tool. Files over `max_document_bytes` (20 MiB) are not opened. Word and Excel files are checked for zip bombs before parsing, and XML is parsed without entity expansion. The libraries (pypdf, python-docx, openpyxl, reportlab, defusedxml) are dependencies. A device without them doesn't offer the document tools.
 
-**Know the boundary.** The command allowlist controls *which programs* run, not *what they touch*. `git diff --no-index` can read any file the OS user can, for example. Allowing a program that can run other programs makes allowlist mode equivalent to unrestricted: a shell, an interpreter, or git, whose `-c` options and aliases run any command, so the example configs leave git out. They also leave out `ps`: `ps e` prints the environment of every process the OS user runs, and that is where other programs keep their tokens and API keys (`list_processes` shows processes without their environment). At startup the servers warn about any allowlisted program that reaches past the allowlist: one that runs other programs (a shell, an interpreter, `env`, `xargs`, `find`, `git`, `ssh`, a coding agent such as `claude` or `codex`, ...), one that runs programs as another user (`sudo`, `su`, `doas`, `runas`, ...), one that changes the machine itself (disks, power, services, users, firewall, boot or scheduled tasks: `dd`, `mkfs`, `systemctl`, `reg`, `schtasks`, ...), and `ps`. A coding agent's caller writes its command line, so it also picks the agent's tools and permission mode: `claude --dangerously-skip-permissions` or `codex --dangerously-bypass-approvals-and-sandbox` runs anything. The warning only reports this; it does not restrict the agent. The filesystem deny list applies to the file tools, not to commands. For a hard boundary, run the computer route as a dedicated OS user that can only reach what you intend to share.
+**Know the boundary.** The command allowlist controls *which programs* run, not *what they touch*. `git diff --no-index` can read any file the OS user can, for example. Allowing a program that can run other programs makes allowlist mode equivalent to unrestricted: a shell, an interpreter, or git, whose `-c` options and aliases run any command, so the example configs leave git out. They also leave out `ps`: `ps e` prints the environment of every process the OS user runs, and that is where other programs keep their tokens and API keys (`list_processes` shows processes without their environment). At startup the servers warn about any allowlisted program that reaches past the allowlist: one that runs other programs (a shell, an interpreter, `env`, `xargs`, `find`, `git`, `ssh`, ...), a coding agent (`claude`, `codex`), one that runs programs as another user (`sudo`, `su`, `doas`, `runas`, ...), one that changes the machine itself (disks, power, services, users, firewall, boot or scheduled tasks: `dd`, `mkfs`, `systemctl`, `reg`, `schtasks`, ...), and `ps`. A coding agent's caller writes its command line, so it also picks the agent's tools and permission mode: `claude --dangerously-skip-permissions` or `codex --dangerously-bypass-approvals-and-sandbox` runs anything. The warning only reports this; it does not restrict the agent. The filesystem deny list applies to the file tools, not to commands. For a hard boundary, run the computer route as a dedicated OS user that can only reach what you intend to share.
 
 ### Desktop and media inventory
 
@@ -190,19 +195,43 @@ These tools are off by default. None of them captures the screen, sends input, r
   - on Windows: the session number, whether it is interactive (not session 0), console or remote desktop, connected or disconnected, locked, and whether the secure desktop (sign-in, Ctrl+Alt+Del or a UAC prompt) is showing, plus the monitors' sizes, positions and DPI;
   - on Linux: X11 or Wayland, the desktop environment, and from `loginctl` whether the session is active, remote or locked;
   - `usable`, with a `reason` when it is false, and `backends`: whether screen capture, input, text recognition (OCR) and accessibility could work there. None of them is enabled yet (`enabled: false`); they come with the later phase 2 milestones.
-- **`lock_screen`** (`desktop.observe: true`, scope `desktop:observe`, Windows only for now) locks the agent's session, as Windows+L does. Nothing in ContextBridge unlocks a session or types into the sign-in screen. A session that is already locked is left alone (`already_locked: true`). Locking is asynchronous: the lock screen appears a moment after the call returns. A device runs these two tools only for a gateway that sends the scopes it authorized for each call.
+- **`lock_screen`** (`desktop.observe: true`, scope `desktop:lock`, Windows only for now) locks the agent's session, as Windows+L does. Nothing in ContextBridge unlocks a session or types into the sign-in screen. A session that is already locked is left alone (`already_locked: true`). Locking is asynchronous: the lock screen appears a moment after the call returns. `desktop:lock` is separate from `desktop:observe` because locking interrupts the person at the computer: a client that can see window titles cannot lock the screen. No existing grant or device has it, so the device's `scopes` list in its agent config and the client's grant must both name it. A device runs these two tools only for a gateway that sends the scopes it authorized for each call.
 - **`media_inventory`** (`media.discover: true`, scope `media:discover`) returns device-count hints, never opening a device: on Linux the number of `/dev/video*` nodes, on Windows the number of audio input and output devices. Counts it cannot get are `null`, and a count is not proof that a device works.
 
 **Desktop readiness.** `contextbridge-doctor desktop` reports, changing nothing, whether desktop tools could work on a machine: the session (as `get_desktop_session` sees it), each backend, whether the agent's scheduled task or systemd unit puts it in the signed-in user's session (a Windows task must run with the Interactive logon type, as `install-agent.ps1 -AtLogOn` registers it), and whether `desktop.observe` is on. It describes the session it runs in, so run it in the desktop session the agent uses, as that user. `--config` and `--json` work as for the agent checks.
 
-`docs/phase-2-desktop-design.md` describes the next steps (screen capture, input, approval prompts), none of which exist yet.
+### Screen capture
+
+`capture_screen` (Windows only for now) takes a screenshot that shows only the programs the device's owner chose. It is off unless the agent config turns it on, and it needs the `desktop:app_capture` scope, which no existing grant has: a client that can list windows (`desktop:observe`) still cannot see the screen.
+
+```yaml
+desktop:
+  capture: application        # off (default) | application. The whole screen is not available yet.
+  applications:               # the chosen programs, by full path
+    - path: C:\Program Files\Microsoft Office\root\Office16\EXCEL.EXE
+  sensitive_windows:          # never shown, even in a chosen program; adds to the built-in list
+    - process: KeePassXC
+    - title_contains: Online Banking
+  max_capture_pixels: 3686400 # larger captures are scaled down (2560x1440 by default)
+```
+
+- **What is shown.** Only the visible parts of the chosen programs' windows. The device fills everything else before the image is encoded and before it leaves the device: the desktop, the taskbar, every other program's windows, and any window lying on top of a chosen one. Which program owns a window comes from Windows itself, not from the caller.
+- **Sensitive windows** are blanked even in a chosen program: those matching `sensitive_windows`, plus a built-in list that settings can't remove: UAC prompts, Windows credential prompts, the sign-in and lock screens, and any window whose title contains "ContextBridge" (the dashboard and consent pages).
+- **Programs that can't be chosen.** The desktop shell (`explorer.exe`), command lines and terminals (`cmd`, `powershell`, `pwsh`, Windows Terminal, `conhost`), `mmc`, `regedit`, Task Manager, Control Panel, `rundll32` and the script hosts are refused, because choosing them would amount to whole-desktop control or a command line. So is any program in a folder the agent's account can write to: a client with `computer:write` could otherwise replace it. Both are configuration errors, so the agent does not start with them. An agent running with administrator rights can write to Program Files, so it can't choose programs there.
+- **Arguments.** `monitor` is an index from `get_desktop_session`'s monitor list (default: the primary monitor). `window` is an id from `list_windows` and must belong to a chosen program.
+- **Result.** The image (PNG, or JPEG if PNG would exceed 2 MB), plus a `capture_id` that is valid for 30 seconds, and `origin` and `scale`: a point in the image is at screen position `origin + point / scale`, in physical pixels. It also lists the chosen windows in view and how many sensitive windows were hidden.
+- **When it refuses.** A capture is refused with `capture_unavailable` while the session is locked or the secure desktop is showing, when no chosen program is visible, when the result is entirely black (protected video, say), and when windows keep moving while the capture is taken (it retries twice first).
+- **Audit.** The audit log records the target, the chosen programs shown and the number of sensitive windows hidden, never the image.
+- **Known limits.** Windows that DWM doesn't draw (on another virtual desktop, or a suspended app) are ignored. A pop-up that appears in the instant between the window check and the pixel copy is caught by re-checking after the copy, and the capture is retried.
+
+Reading on-screen text (`read_screen_text`) and accessibility trees (`get_ui_elements`) come next (milestone 2.3b), and input after that. `docs/phase-2-desktop-design.md` describes them.
 
 ### Hardware and storage discovery
 
 Seeing what a machine has is separate from reading its files. These tools report hardware the way Device Manager and Disk Management do, and never open a file, so a drive outside `filesystem.roots` still shows up. Whether its files can be read is still up to the roots.
 
 - **`list_hardware`** lists every device the OS knows, grouped into Device Manager's categories (Disk drives, Network adapters, Display adapters, Processors, Universal Serial Bus controllers, ...), with each device's status, problem (`CM_PROB_DISABLED` for a disabled device, say) and `instance_id`. `category` narrows to one group by name or class (`Net`, `DiskDrive`), `problems_only` keeps only devices with a problem, and `include_absent` adds installed devices that are not connected. Windows reads `Get-PnpDevice`. Linux reads sysfs (PCI, USB, block devices, virtual network interfaces, CPUs) and uses `lspci` for names when it is installed; a PCI storage, network, display, sound or USB controller with no driver is reported as a problem.
-- **`list_disks`** lists physical disks (model, bus, SSD or HDD, size, partition style, health) with their partitions, and names the disks that have no mounted volume, such as a blank (`RAW`) disk. Windows reads `Get-Disk`, `Get-Partition` and `Get-PhysicalDisk`; Linux needs `lsblk`.
+- **`list_disks`** lists physical disks (model, bus, SSD or HDD, size, partition style, health) with their partitions, and names the disks that have no mounted volume, such as a blank (`RAW`) disk. Windows reads `Get-Disk`, `Get-Partition` and `Get-PhysicalDisk`; Linux needs `lsblk`. On Linux each disk and partition lists every mount point in `mounts` (a WSL root disk is mounted at `/` and at `/mnt/wslg/distro`), with `mount` showing `/` when the device holds it; disks a hypervisor provides are marked `virtual`, since the kernel calls most of them rotational (HDD).
 - **`list_volumes`** lists mounted volumes with label, file system, size, free space and health. `readable` says whether the file tools may read anything on a volume and `readable_roots` names the allowed folders there.
 - **`get_system_info`** now lists every mounted volume under `disks`, each with `readable`, instead of only the volumes that hold a readable root.
 
@@ -210,13 +239,43 @@ Seeing what a machine has is separate from reading its files. These tools report
 - **`list_memory`** lists installed memory: total, slots, and each module's slot, bank, size, type (DDR4, DDR5...), form factor, speed, manufacturer and part number, from SMBIOS (`Win32_PhysicalMemory` on Windows; `/sys/firmware/dmi` on Linux, which only root can read on most systems, else EDAC, else the total alone, with a note saying so).
 - **`list_gpus`** lists graphics adapters: name, vendor, driver and its version, memory, current resolution (Windows) or connected displays (Linux), and any problem such as no driver bound. Windows reports adapter memory as a 32-bit value; `memory_at_least: true` marks a 4 GB or larger card read as 4 GB.
 
-- **`get_disk_health`** gives each physical disk's health (SMART): an `assessment` of `ok`, `warning`, `failing` or `unknown` with `reasons` from a fixed list (for example `reallocated_sectors`, `pending_sectors`, `nvme_critical_warning`, `spare_below_threshold`, `worn_out`, `predictive_failure`), plus temperature, wear, power-on hours and error counts, and the `worst` assessment across disks. `disk` limits it to one disk. Linux runs `smartctl -j -a` (smartmontools, from `/usr/sbin`, `/usr/bin` or `/sbin`, never `PATH`) on `sd*`, `nvme*`, `vd*`, `hd*` and `mmcblk*` disks; reading SMART usually needs root, so without it the disk is `unknown` with a note (an NVMe drive still reports its temperature from sysfs). Windows reads `Get-PhysicalDisk` and `Get-StorageReliabilityCounter`; the counters usually need administrator rights, and the OS health status is reported either way. No self-test is ever started.
+- **`get_disk_health`** gives each physical disk's health (SMART): an `assessment` of `ok`, `warning`, `failing` or `unknown` with `reasons` from a fixed list (for example `reallocated_sectors`, `pending_sectors`, `nvme_critical_warning`, `spare_below_threshold`, `worn_out`, `predictive_failure`), plus temperature, wear, power-on hours and error counts, and the `worst` assessment across disks. `disk` limits it to one disk. Linux runs `smartctl -j -a` (smartmontools, from `/usr/sbin`, `/usr/bin` or `/sbin`, never `PATH`) on `sd*`, `nvme*`, `vd*`, `hd*` and `mmcblk*` disks; reading SMART usually needs root, so without it the disk is `unknown` with a note (an NVMe drive still reports its temperature from sysfs). Windows reads `Get-PhysicalDisk` and `Get-StorageReliabilityCounter`; the counters usually need administrator rights, and the OS health status is reported either way. A drive that reports no temperature (Windows gives 0) has `temperature_c` null. No self-test is ever started.
 
 These need `computer:read` and are on by default; `hardware.discover: false` removes them. Serial numbers are not reported.
 
 **Device control** is off by default. With `hardware.control: true` on a Windows device, **`enable_device`** and **`disable_device`** change one device, named by the exact `instance_id` from `list_hardware` (wildcards are refused), and return its status before and after. They take the `computer:execute` scope because a client that can run commands can already do this with PowerShell; the tools add a structured, audited way to do it, not a new power. Processors, system devices and volumes are refused. Disabling the network adapter the agent connects through takes the device offline. Changing a device needs administrator rights, so the agent must run elevated. The instance ID reaches PowerShell through an environment variable, never as script text.
 
 **On Linux**, the same tools change a PCI device (`pci/<slot>`, by detaching its driver and, to enable it, asking the kernel to bind one again through `drivers_probe`) or a USB device (`usb/<port>`, through its `authorized` flag). Storage, memory and system controllers, bridges, processors, USB hubs, and any network adapter carrying the default route (it would cut the agent off) are refused, as are disks, network interfaces and processors listed by other means. The sysfs writes need root; the agent does not elevate, so otherwise the result is "Denied by the operating system". Nothing is run: the agent writes the one value to the one sysfs file.
+
+### Wake-on-LAN
+
+A computer that is asleep or powered off runs no agent, so the gateway cannot reach it. **`wake_device`** wakes it with Wake-on-LAN: the gateway asks another device on the same network, a *relay*, to broadcast the magic packet for it. It returns `state`: `already_online` (nothing was sent), `sent`, or `online` when the computer's agent connected within `wait_seconds` (at most 120), with which relays sent the packet. `list_devices` marks each computer that can be woken with `wakeable: true`.
+
+It is off until two owners opt in. The gateway's config names each computer that may be woken, its adapter's MAC address, the broadcast address to send to, and the devices allowed to relay for it, in order:
+
+```yaml
+# computer.yaml (the gateway)
+wake:
+  targets:
+    friday:
+      mac: e0:3f:49:7a:ad:e6     # the wired adapter of the computer to wake
+      broadcast: 10.0.0.255      # its subnet's broadcast address (default 255.255.255.255)
+      port: 9                    # 7 or 9 (default 9)
+      relays: [thanatos, p70]    # devices on the same LAN; "local" is the gateway's own computer
+```
+
+Each relay opts in in its own `agent.yaml` with `wake: {relay: true}`, which adds the `send_wake_packet` tool. That tool is never offered to MCP clients: only the gateway calls it, with a target's configured values, and the relay checks them itself (an adapter's MAC address, `255.255.255.255` or an address on a private network, port 7 or 9, at most 5 packets), so a gateway cannot use it to send anything else. The packet is built in Python and sent from a UDP socket; nothing is run. A relay needs an agent with this change.
+
+**Who may wake what.** A caller needs `computer:execute` on the computer being woken, the scope that already lets it shut that computer down or restart it, and that computer's registry record must hold it too. The caller names only the device; the address and relays always come from the gateway's config, and an unauthorized caller is not told whether a device is set up. The relay call is made on the gateway's authority, because the gateway's owner and the relay's owner both chose that relay; it still needs `computer:execute` in the relay's registry record and in its own scope ceiling. Each target can be sent at most 6 wake requests per 10 minutes. The gateway audits `wake_device` under the caller, and each relay call as `client: "gateway"` with `on_behalf_of` (the caller) and `target`; the relay's own log records the MAC address and address it sent to.
+
+**Before relying on it**, enable Wake-on-LAN on the computer to be woken, and test it once while you can still reach the machine:
+
+- **Firmware:** turn on "Wake on LAN" or "Power on by PCI-E" in the BIOS/UEFI setup, and turn off deep-sleep or ErP modes that cut power to the network adapter.
+- **Linux:** `sudo ethtool <adapter>` shows `Wake-on: g` when it is armed; `d` means disabled. `sudo ethtool -s <adapter> wol g` arms it until the next restart. Make it persistent with NetworkManager (`nmcli connection modify <connection> 802-3-ethernet.wake-on-lan magic`) or netplan (`wakeonlan: true`).
+- **Windows:** in Device Manager, the adapter's Advanced tab ("Wake on Magic Packet": Enabled) and Power Management tab ("Only allow a magic packet to wake the computer"), and turn off Fast Startup.
+- **Network:** use the wired adapter's MAC address; most Wi-Fi adapters cannot be woken. The packet is a LAN broadcast: it does not cross routers or VPN overlays such as Tailscale, so each relay must be on the target's network, and a subnet broadcast address (`10.0.0.255`) is more reliable than `255.255.255.255` on a relay with several adapters.
+
+Wake-on-LAN wakes a computer from sleep, hibernation or soft-off. It cannot recover one that has frozen, crashed without restarting, or lost power; those need someone at the machine, a hardware watchdog, or a remote power switch.
 
 ### Services
 
@@ -331,9 +390,39 @@ Off until the device's owner sets `diagnostics.crash.enabled: true` (in `agent.y
 - **Findings** are `suspected` or `insufficient_evidence`; records alone never make a cause `confirmed`.
 - **Dump analysis.** `analyze_crash_dump` needs `diagnostics:crash` *and* `logs:read`, and `dump_analysis: true` (plus `allow_full_memory_dumps: true` for anything but a Windows small dump; a kdump is always full). It runs the local debugger (`cdb.exe` from the Windows Kits, or `crash`) on a verified private copy of a dump named by its id, with **local symbols only** (`symbol_sources` may list local folders; no symbol servers), CPU and memory limits and a deadline, and returns only parsed fields. The dump never leaves the machine; nothing is uploaded (`allow_external_upload` may only be `false`). Application (user-mode) dumps are refused. `diagnostics:crash` is new: grant it as access to memory contents. `schtasks.exe` is run from `%SystemRoot%\System32` with an argument list, never `/RU` or `/RP`.
 
+### Managed browser
+
+A device can optionally expose a lightweight, native Python Playwright browser (`pip install 'contextbridge[browser]' && playwright install chromium`). It is **disabled by default** (`browser.enabled: false`), requires an OAuth grant (static tokens on the local listener are refused), and uses two dedicated scopes (`browser:observe` and `browser:act`) that are never in `LEGACY_SCOPES`.
+
+```yaml
+browser:
+  enabled: true
+  allowed_sites: ["example.com", "*.docs.example.com"]   # required; empty list fails closed
+  blocked_hosts: []
+  allow_private_networks: false
+  screenshots: false                                     # off by default
+  max_instances: 2
+  idle_seconds: 300
+  timeout_seconds: 30
+```
+
+| Tool | Needs |
+|---|---|
+| `browser_snapshot` | `browser:observe` |
+| `browser_take_screenshot` | `browser:observe` and `browser.screenshots: true` |
+| `browser_tabs` (`action: "list"`) | `browser:observe` |
+| `browser_tabs` (`new`, `select`, `close`) | `browser:observe` and `browser:act` |
+| `browser_navigate`, `browser_click`, `browser_type`, `browser_press_key`, `browser_close` | `browser:act` |
+
+- **Per-grant isolation and mandatory revocation teardown.** Each `(principal, grant)` gets its own headless Chromium worker subprocess inside a dedicated temporary profile directory (`0700`) under the engine's private state folder, contained by `ProcessTree(require_containment=True)`. Revoking or narrowing an OAuth grant (via the dashboard, RFC 7009, refresh-token reuse, or `contextbridge-admin`) immediately sends a `revoke_owner` frame to devices and tears down the worker and its profile directory. On a gateway without a device listener, a `contextbridge-admin` change closes the local browser within about 15 seconds. Disconnecting from the gateway also tears down workers.
+- **Input and output hygiene.** `browser_snapshot` omits form-field values. `browser_type` and `browser_press_key` refuse password fields, `browser_press_key` admits only a fixed allowlist of navigation/editing keys (no modifier chords or function keys), typed text is never echoed in results or written to audit logs, and audited URLs record scheme and host only. A snapshot that had to leave content out says `truncated: true`. Downloads and service workers are disabled, camera, microphone, location, clipboard and similar permissions are denied, and Chromium's sandbox remains enabled.
+- **Explicit v1 security boundaries (read before enabling).**
+  - **Site rules are enforced per connection, but not by the operating system.** `browser.allowed_sites` and the private-network checks apply before navigation and again, in a small proxy inside the worker, to every connection the browser opens: redirects, page resources and WebSockets included. The proxy connects only to the address it checked, so a changed DNS answer is not used. List every host a page needs, such as its CDN, or those parts will not load. There is no OS firewall or network namespace: WebRTC over UDP does not use the proxy, and a compromised browser process could bypass it. List only sites you trust.
+  - **Shared OS account.** Workers run under the agent's OS user account; per-grant subprocesses isolate browser state (cookies, storage, tabs, temp files) and process lifetimes, not hostile OS-level tenants.
+
 ### MCP servers on a device (federation)
 
-A device can also run other MCP servers, such as agent-desktop for desktop automation or Playwright MCP for a browser, and offer their tools through the same ContextBridge connection. ChatGPT or Claude then needs one connector, not one per server per machine.
+A device can also run other MCP servers, such as agent-desktop for desktop automation or external MCP servers, and offer their tools through the same ContextBridge connection. ChatGPT or Claude then needs one connector, not one per server per machine.
 
 List the servers in that machine's own config (`agent.yaml` on a device, `computer.yaml` for `local`):
 
@@ -349,7 +438,7 @@ mcp_servers:
     # tools: [desktop_snapshot, desktop_click]   # optional allowlist of the server's own tool names
     # env: {NAME: value}                         # added to the credential-stripped environment
     # timeout_seconds: 120                       # per call, at most 600
-  browser:
+  playwright:                    # use a name other than 'browser' so tools do not collide with built-in browser_*
     command: npx
     args: ["-y", "@playwright/mcp@<exact version>"]   # pin a version; never @latest
 ```
@@ -730,7 +819,7 @@ No process is killed, and the only file deleted is the drill's own. The exit sta
 
 Then the test checks each of these:
 - **Drill:** passes on both devices, including `--write`.
-- **Every tool:** every computer tool works on both devices, apart from `list_windows`, `get_desktop_session`, `lock_screen` and `media_inventory`, which the test's device policies leave off.
+- **Every tool:** every computer tool works on both devices, apart from `list_windows`, `get_desktop_session`, `lock_screen`, `capture_screen` and `media_inventory`, which the test's device policies leave off.
 - **Remote client:** a Claude/ChatGPT-style OAuth client reads from both devices and is refused anything it wasn't granted.
 - **Restart:** after a gateway restart, the agent reconnects on its own and the OAuth token still works.
 - **Audit:** both machines' audit logs show the same requests.
@@ -782,7 +871,7 @@ Do not forward ports 8791, 8792, or 8794 to the internet. Publish 8793 only thro
 
 The files in `docs/` are planning documents. The filesystem and computer routes implement the roadmap's filesystem operations; the filesystem route now also offers asynchronous file and content search. The computer route covers search, commands, processes, remote devices, documents (PDF, Word, Excel) and native recoverable delete. Synchronization remains unimplemented. The documents refer to Friday (Linux) and Thanatos (Windows).
 
-- `docs/phase-2-desktop-plan.md` plans desktop interaction. Its first step, `list_windows`, is implemented, and so is milestone 2.2 of `docs/phase-2-desktop-design.md` (`get_desktop_session`, `lock_screen` and `contextbridge-doctor desktop`; see [Desktop and media inventory](#desktop-and-media-inventory)); the rest is not. Its phase numbers are its own and don't match the [Roadmap](#roadmap) above.
+- `docs/phase-2-desktop-plan.md` plans desktop interaction. Its first step, `list_windows`, is implemented, and so are milestone 2.2 of `docs/phase-2-desktop-design.md` (`get_desktop_session`, `lock_screen` and `contextbridge-doctor desktop`; see [Desktop and media inventory](#desktop-and-media-inventory)) and the capture part of 2.3 (`capture_screen`; see [Screen capture](#screen-capture)); the rest is not. Its phase numbers are its own and don't match the [Roadmap](#roadmap) above.
 - `docs/capability-roadmap.pdf` lists the capabilities ContextBridge targets, with an implementation checklist. The checklist is a blank tracker, not a status report. It is generated by `scripts/build-roadmap-pdf.py`.
 - `docs/vps-gateway.md` runs the gateway on a Linux VPS behind Cloudflare Tunnel, with agents connecting from any network without Tailscale, and migrates an existing gateway's devices and client approvals to it.
 - `docs/local-health-check.md` is the on-host checklist for Friday and Thanatos: deployed revision, service and enrollment state, exposure, and crash, restart, reboot and half-open recovery tests. Its scripts are in `scripts/healthcheck/`.

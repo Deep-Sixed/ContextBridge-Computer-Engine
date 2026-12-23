@@ -11,7 +11,8 @@ still helps when the agent is offline, which is when it is needed most:
 
 It checks, in order: this Python and package; the startup definition (Windows scheduled task or systemd unit)
 and the config it starts the agent with; the config itself; the enrollment identity; whether an agent is
-running; what the agent's audit log says about its connection; and DNS, TCP, TLS and the clock against the
+running; what the agent's audit log says about its connection; on Linux with desktop.observe on, whether list_windows can find
+an X11 desktop session for this user; and DNS, TCP, TLS and the clock against the
 gateway. Each finding says what is wrong and what fixes it.
 
 It only reads. The single exception: to see whether an agent is running it briefly tries the agent's own
@@ -31,6 +32,7 @@ import os
 import platform
 import re
 import shlex
+import shutil
 import socket
 import ssl
 import subprocess
@@ -261,6 +263,45 @@ def unit_findings(unit: Startup, config_path: Path | None, run: Runner = subproc
     return out
 
 
+DisplayProbe = Callable[[], "tuple[dict[str, Any] | None, set[str]]"]
+
+
+def list_windows_findings(found: dict[str, Any] | None, kinds: set[str], *, severity: str = WARN,
+                          which: Callable[..., str | None] | None = None,
+                          environ: Any = None) -> list[Finding]:
+    """Whether list_windows can work for an agent of this user on Linux.
+
+    The agent uses its own DISPLAY when it has one, and otherwise the user's X11 session from logind. The
+    agent's environment cannot be read from outside (it marks itself non-dumpable, which also hides
+    /proc/PID/environ), so when logind lists no X11 session the doctor cannot rule out an X server logind does
+    not record (startx from a tty, Xvfb, ssh -X): that is reported as unconfirmed, at most a warning, and only a
+    missing wmctrl or a Wayland-only desktop is ``severity``. ``environ`` is the doctor's own environment."""
+    from .computer.desktop import plan_linux_windows
+
+    environ = os.environ if environ is None else environ
+    plan, problem = plan_linux_windows({}, found, kinds, (which or shutil.which)("wmctrl"))
+    if problem is None:
+        target = plan[0]
+        how = ", ".join(x for x in (target.get("service"), "remote" if target.get("remote") else None) if x)
+        return [Finding("desktop", OK, f"list_windows will use display {target['display']} of {target['source']}"
+                        + (f" ({how})" if how else "") + ", even for an agent started before sign-in")]
+    if problem.startswith("wmctrl"):
+        return [Finding("desktop", severity, f"desktop.observe is on but list_windows cannot work: {problem}",
+                        "install wmctrl (Debian/Ubuntu: sudo apt install wmctrl)")]
+    display = str(environ.get("DISPLAY") or "")[:32]
+    if display:
+        return [Finding("desktop", INFO, "logind lists no X11 desktop session for this user, so list_windows works "
+                        f"only for an agent started with a DISPLAY of its own, as this doctor was (DISPLAY={display}: "
+                        "startx, Xvfb or ssh -X, say); an agent started at boot would not find it")]
+    if "Wayland" in problem:
+        return [Finding("desktop", severity, f"desktop.observe is on but list_windows cannot work now: {problem}",
+                        "sign in to an X11 session (\"on Xorg\" at the login screen) or use a remote desktop such as xrdp")]
+    return [Finding("desktop", WARN, "list_windows is unconfirmed: logind lists no X11 desktop session for this user, "
+                    "so it works only if the agent was started with a DISPLAY of its own (startx or Xvfb, say)",
+                    "sign in to the desktop as this user, locally or by remote desktop, or run this doctor inside "
+                    "the X session the agent uses")]
+
+
 def agent_running(identity_path: Path) -> bool | None:
     """True if an agent holds its single-instance lock, False if not, None if it cannot tell."""
     from .remote.agent import FatalAgentError, single_agent_instance
@@ -397,8 +438,10 @@ def clock_finding(server_time: datetime | None, local: datetime) -> Finding:
 
 class Doctor:
     def __init__(self, config: str | None, *, offline: bool = False, run: Runner = subprocess.run,
-                 startups: list[Startup] | None = None, now: Callable[[], datetime] | None = None) -> None:
+                 startups: list[Startup] | None = None, now: Callable[[], datetime] | None = None,
+                 display_probe: DisplayProbe | None = None) -> None:
         self.config_arg = config
+        self.display_probe = display_probe
         self.offline = offline
         self.run = run
         self.startups = startups
@@ -467,6 +510,8 @@ class Doctor:
             self.add(*self._last_stop(startups))
         else:
             self.add(Finding("process", INFO, "could not tell whether an agent is running"))
+        if config.policy.desktop_observe and sys.platform.startswith("linux"):
+            self.add(*list_windows_findings(*self._probe_display()))
 
         self.add(*connection_findings(read_audit(config.audit_path, self.now() - WINDOW), running, self.now()))
 
@@ -480,6 +525,13 @@ class Doctor:
             else:
                 self.add(*network_findings(config.gateway_url, context, self.now))
         return self.findings
+
+    def _probe_display(self) -> tuple[dict[str, Any] | None, set[str]]:
+        if self.display_probe is not None:
+            return self.display_probe()
+        from .computer.desktop import find_session_display
+
+        return find_session_display()
 
     def _last_stop(self, startups: list[Startup]) -> Iterator[Finding]:
         for startup in startups:
@@ -524,8 +576,8 @@ def desktop_startup_findings(startups: list[Startup]) -> list[Finding]:
             out.append(Finding("startup", FAIL, f"unit {name} is a system unit, which runs outside any desktop session",
                                "run the agent from a systemd user unit (systemctl --user) in the signed-in user's session"))
         elif startup.kind == "systemd-user":
-            out.append(Finding("startup", INFO, f"unit {name} is a user unit; it sees the desktop only if DISPLAY or "
-                               "WAYLAND_DISPLAY is in the user manager's environment (systemctl --user show-environment)"))
+            out.append(Finding("startup", INFO, f"unit {name} is a user unit; started at boot it has no DISPLAY, so "
+                               "list_windows finds the user's X11 desktop session through logind"))
     return out
 
 
@@ -554,8 +606,11 @@ def desktop_session_findings(session: dict[str, Any]) -> list[Finding]:
         kind = session.get("session_type") or "no graphical session"
         detail = f"{kind}{', ' + session['desktop'] if session.get('desktop') else ''}"
         if not session.get("graphical"):
-            out.append(Finding("session", FAIL, f"{detail}: {reason}",
-                               "run this doctor, and the agent, inside the signed-in user's graphical session"))
+            # Only this doctor's own session: the agent finds the user's desktop through logind, so whether
+            # list_windows works is the desktop finding's verdict, not this one's.
+            out.append(Finding("session", WARN, f"{detail}: {reason} (this doctor's own session; see the desktop "
+                               "finding for what list_windows will use)",
+                               "run this doctor inside the signed-in user's graphical session to describe that session"))
         elif session.get("usable"):
             out.append(Finding("session", OK if kind == "x11" else WARN, f"{detail}: graphical and unlocked"
                                + ("" if kind == "x11" else "; Wayland needs an engine decision before capture or input"),
@@ -617,10 +672,21 @@ class DesktopDoctor(Doctor):
             return self.findings
         self.device = config.name
         if config.policy.desktop_observe:
-            self.add(Finding("policy", OK, f"{config_path}: desktop.observe is on (list_windows, get_desktop_session, lock_screen)"))
+            self.add(Finding("policy", OK, f"{config_path}: desktop.observe is on (list_windows, get_desktop_session; lock_screen also needs desktop:lock in scopes)"))
+            if sys.platform.startswith("linux") and (session or {}).get("platform", "linux") == "linux":
+                # This report describes the doctor's own session; the agent finds the desktop through logind.
+                self.add(*list_windows_findings(*self._probe_display(), severity=FAIL))
         else:
-            self.add(Finding("policy", INFO, f"{config_path}: desktop.observe is off, so no desktop tool is offered",
-                             "set desktop: {observe: true} in the agent config to offer them"))
+            self.add(Finding("policy", INFO, f"{config_path}: desktop.observe is off, so list_windows, get_desktop_session "
+                             "and lock_screen are not offered", "set desktop: {observe: true} in the agent config to offer them"))
+        chosen = config.policy.desktop.applications
+        if config.policy.desktop.capture == "application":
+            self.add(Finding("policy", OK if chosen else WARN,
+                             f"desktop.capture is application, for {len(chosen)} chosen program(s)" + (
+                                 f": {', '.join(chosen)}" if chosen else ""),
+                             None if chosen else "list the programs under desktop.applications; with none, every capture is refused"))
+        else:
+            self.add(Finding("policy", INFO, "desktop.capture is off, so capture_screen is not offered"))
         return self.findings
 
 

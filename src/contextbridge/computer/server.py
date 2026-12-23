@@ -27,6 +27,7 @@ import asyncio
 import contextlib
 import copy
 import functools
+import json
 import os
 import platform
 import socket
@@ -47,7 +48,7 @@ from fastmcp.exceptions import ToolError
 from fastmcp.server.auth import StaticTokenVerifier
 from fastmcp.server.middleware import Middleware, MiddlewareContext
 from fastmcp.tools.tool import Tool, ToolResult
-from mcp.types import ContentBlock, ToolAnnotations
+from mcp.types import ContentBlock, ImageContent, TextContent, ToolAnnotations
 from pydantic import TypeAdapter, ValidationError
 from starlette.middleware import Middleware as ASGIMiddleware
 
@@ -60,6 +61,7 @@ from .audit import (
     CallAudit,
     ComputerAuditLog,
     bind_call,
+    browser_owner_key,
     current_call,
     digest_args,
     mark_started,
@@ -75,6 +77,7 @@ from .authz import (
     HOST_SCOPE_ENFORCEMENT,
     LIST_DEVICES_TOOL,
     TOOL_SCOPES,
+    WAKE_TOOL,
     ArgumentRule,
     ScopeSpec,
     as_scopes,
@@ -82,10 +85,12 @@ from .authz import (
     resolve_call,
     tool_scopes,
 )
+from .browser import BrowserError
 from .commands import CommandError
 from .copyjobs import Caller, CallerSource, CopyError, CopyJobs
 from .direct import DIRECT_TOOLS
 from .dispatch import (
+    BROWSER_TOOLS,
     COMMAND_TOOLS,
     DELETE_TOOL,
     DESKTOP_TOOLS,
@@ -100,6 +105,7 @@ from .dispatch import (
     READ_TOOLS,
     TRASH_READ_TOOL,
     TRASH_RESTORE_TOOL,
+    WAKE_RELAY_TOOL,
     WRITE_TOOLS,
     Engine,
     InvalidArguments,
@@ -121,6 +127,7 @@ from .logs import LogError
 from .registry import RegistryError
 from .tasks import TaskError
 from .crash import CrashError
+from .capture import CaptureError
 from .desktop import DesktopUnavailable
 from .services import ServiceError
 from .policy import ComputerPolicy, PolicyError, PolicyViolation, load_policy
@@ -128,6 +135,10 @@ from .scopes import (
     ALL_SCOPES,
     LEGACY_SCOPES,
     SCOPE_ADMIN_WRITE,
+    SCOPE_BROWSER_ACT,
+    SCOPE_BROWSER_OBSERVE,
+    SCOPE_DESKTOP_APP_CAPTURE,
+    SCOPE_DESKTOP_LOCK,
     SCOPE_DESKTOP_OBSERVE,
     SCOPE_EXECUTE,
     SCOPE_LOGS_READ,
@@ -141,6 +152,7 @@ from .scopes import (
 )
 from .sync_state import SyncStates
 from .transfer_owners import TransferOwners
+from .wake import WakeError, Waker, WakeTarget, load_wake_targets
 
 TOKEN_ENV = "CONTEXTBRIDGE_COMPUTER_TOKEN"
 FS_TOKEN_ENV = "CONTEXTBRIDGE_FS_AUTH_TOKEN"
@@ -150,9 +162,10 @@ LOCAL_DEVICE = "local"
 DEFAULT_REDIRECT_HOSTS = ("claude.ai", "claude.com", "chatgpt.com")
 
 
-# The tools MCP clients can call. The direct-transfer tools are device tools the gateway's copy jobs use
-# between devices; they are never offered to, or callable by, MCP clients.
-SERVER_TOOLS = (ENGINE_TOOLS - DIRECT_TOOLS) | GATEWAY_TOOLS
+# The tools MCP clients can call. The direct-transfer tools (used by the gateway's copy jobs between devices)
+# and send_wake_packet (used by wake_device) are device tools only the gateway calls; they are never offered
+# to, or callable by, MCP clients.
+SERVER_TOOLS = (ENGINE_TOOLS - DIRECT_TOOLS - {WAKE_RELAY_TOOL}) | GATEWAY_TOOLS
 
 
 def _missing(needs: tuple[str, ...], held: Any) -> list[str]:
@@ -164,6 +177,7 @@ _WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint
 _ADDITIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 _EXECUTE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
 _RESTORE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
+_WAKE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True)
 _DEVICE_DOC = " device: 'local' (default) or a name from list_devices."
 
 
@@ -313,6 +327,7 @@ class DeviceRouter:
         # Who started each upload session; only they may continue, finish or cancel it (transfer_owners.py).
         self.owners = owners if owners is not None else TransferOwners()
         self.copies: CopyJobs | None = None  # set by build_router
+        self.waker: Waker | None = None  # set by build_router when the config lists wake targets
         self.notifier = ToolListNotifier()
         if hub is not None:
             hub.add_tools_listener(self.notifier.changed)
@@ -361,6 +376,12 @@ class DeviceRouter:
             return self.local is not None and tool in self.local.tools
         conn = self.hub.connection(device) if self.hub is not None else None
         return conn is not None and tool in conn.tools
+
+    def connected(self, device: str) -> bool:
+        """Whether ``device`` is reachable now (``local``: whenever this gateway has one)."""
+        if device == LOCAL_DEVICE:
+            return self.local is not None
+        return self.hub is not None and self.hub.connection(device) is not None
 
     def offline(self, device: str) -> bool:
         """Whether ``device`` is an enrolled remote device that is not connected."""
@@ -441,7 +462,18 @@ class DeviceRouter:
                 rows[-1]["mcp_tools"] = sorted(self.local.federated)
         if self.hub is not None:
             rows.extend(self.hub.describe())
+        if self.waker is not None:
+            for row in rows:
+                if row["device"] in self.waker.targets:
+                    row["wakeable"] = True  # wake_device can wake it when it is offline
         return [row for row in rows if devices is None or row["device"] in devices]
+
+    def revoke_owner(self, owner_key: str) -> None:
+        """Tear down and permanently fence managed browser state owned by ``owner_key`` on local and remote devices."""
+        if self.local is not None:
+            self.local.revoke_owner(owner_key)
+        if self.hub is not None:
+            self.hub.revoke_owner(owner_key)
 
 
 def _device_errors() -> tuple[type[Exception], ...]:
@@ -462,13 +494,28 @@ async def _invoke(router: DeviceRouter, device: str, tool: str, args: dict[str, 
         raise ToolError(f"Audit log unavailable; operation refused: {exc}") from exc
     except (
         FileNotFoundError, FileOperationError, CommandError, UnicodeDecodeError, InvalidArguments, FederationError,
-        HardwareError, ServiceError, LogError, RegistryError, TaskError, CrashError, DesktopUnavailable,
+        HardwareError, ServiceError, LogError, RegistryError, TaskError, CrashError, DesktopUnavailable, WakeError,
+        BrowserError,
     ) as exc:
         raise ToolError(str(exc)) from exc
     except _device_errors() as exc:
         raise ToolError(str(exc)) from exc
     except OSError as exc:
         raise ToolError(f"{type(exc).__name__}: {exc.strerror or exc}") from exc
+
+
+def capture_result(result: dict[str, Any]) -> ToolResult:
+    """capture_screen / browser_take_screenshot result as MCP content: image, then details."""
+    details = {k: v for k, v in result.items() if k != "image"}
+    image = result.get("image") or {}
+    data, mime = image.get("data"), image.get("mime_type")
+    if not isinstance(data, str) or mime not in ("image/png", "image/jpeg"):
+        raise ToolError("screenshot returned no image")
+    return ToolResult(
+        content=[ImageContent(type="image", data=data, mimeType=mime),
+                 TextContent(type="text", text=json.dumps(details))],
+        structured_content=details,
+    )
 
 
 def _elapsed_ms(started: float) -> int:
@@ -619,6 +666,41 @@ class ComputerPolicyMiddleware(Middleware):
         self._router.check(device, name, tool.scope)
         return client, tool
 
+    def _current_token(self) -> Any:
+        try:
+            from fastmcp.server.dependencies import get_access_token
+
+            return get_access_token()
+        except Exception:
+            return None
+
+    def _has_browser_grant(self) -> bool:
+        """True when the caller has an OAuth grant claim (or uses an in-process test authorizer)."""
+        token = self._current_token()
+        if token is not None:
+            claims = getattr(token, "claims", None) or {}
+            grant_id = claims.get("grant")
+            return isinstance(grant_id, str) and bool(grant_id)
+        return self._authorize is not token_authorizer
+
+    def _browser_owner(self, client: str) -> str:
+        """Per-(listener, client, grant, revision) owner key for managed browser isolation and revocation."""
+        token = self._current_token()
+        if token is not None:
+            claims = getattr(token, "claims", None) or {}
+            grant_id = claims.get("grant")
+            if not isinstance(grant_id, str) or not grant_id:
+                raise AuthorizationError(
+                    "Managed browser tools require an OAuth grant (not a static token)."
+                )
+            rev = claims.get("grant_rev", 0)
+            if isinstance(rev, bool) or not isinstance(rev, int) or rev < 0:
+                raise AuthorizationError("Invalid OAuth grant revision claim.")
+            return browser_owner_key(self._listener, client, grant_id, rev)
+        if self._authorize is token_authorizer:
+            raise AuthorizationError("Authentication required.")
+        return browser_owner_key(self._listener, client, f"direct:{client}")
+
     async def on_list_tools(self, context: MiddlewareContext[Any], call_next: Any) -> Sequence[Tool]:
         if context.fastmcp_context is not None:
             with contextlib.suppress(RuntimeError):  # no session (direct, in-process listing)
@@ -643,7 +725,14 @@ class ComputerPolicyMiddleware(Middleware):
                             can_copy = False
                 if not can_copy:
                     continue
+            elif tool.name == WAKE_TOOL:
+                # Listed when some computer the caller may wake (execute there) is set up to be woken.
+                waker = getattr(self._router, "waker", None)
+                if waker is None or not waker.wakeable(self._devices_holding(tool_scopes(WAKE_TOOL))):
+                    continue
             elif tool.name not in GATEWAY_TOOLS:
+                if tool.name in BROWSER_TOOLS and not self._has_browser_grant():
+                    continue
                 scopes = tool_scopes(tool.name)
                 if not scopes:
                     continue
@@ -681,6 +770,11 @@ class ComputerPolicyMiddleware(Middleware):
 
         try:
             client, updates, authorized = self._check(name, device, arguments)
+            owner = (
+                self._browser_owner(client)
+                if name in BROWSER_TOOLS
+                else transfer_owner_key(self._listener, client)
+            )
             if updates:
                 # Run with exactly the values that were authorized (see ArgumentRule).
                 message_args = getattr(context.message, "arguments", None)
@@ -696,7 +790,7 @@ class ComputerPolicyMiddleware(Middleware):
             raise ToolError(str(exc)) from exc
 
         call = CallAudit(self._audit, request_id, name, client, device=device, scopes=authorized,
-                         transfer_owner=transfer_owner_key(self._listener, client))
+                         transfer_owner=owner)
         binding = bind_call(call)
         try:
             result = await call_next(context)
@@ -813,6 +907,10 @@ def _instructions(policy: ComputerPolicy | None, remote: bool) -> str:
         parts.append("This gateway has no local device.")
     if remote:
         parts.append("Call list_devices to see remote computers, whether they are online, and their policies.")
+    parts.append(
+        "For a command that may run longer than about 45 seconds, use start_process and poll "
+        "read_process_output, not run_command: clients often stop waiting for a tool call after about a minute."
+    )
     parts.append("Requests outside a device's policy are refused.")
     return " ".join(parts)
 
@@ -825,10 +923,12 @@ def build_router(
     federation: Federation | None = None,
     transfer_owners: str | Path | None = None,
     sync_state: str | Path | None = None,
+    wake_targets: dict[str, WakeTarget] | None = None,
 ) -> DeviceRouter:
     """The devices one or more MCP servers share: ``local`` under ``policy`` (if any) plus the hub's agents.
 
     ``federation`` adds the MCP servers the gateway's own config runs to the ``local`` device.
+    ``wake_targets`` (``wake.targets`` in the config) are the computers ``wake_device`` may wake.
     """
 
     def report_exit(status: dict[str, Any]) -> None:
@@ -843,6 +943,8 @@ def build_router(
     local = Engine(policy, on_exit=report_exit, federation=federation) if policy is not None else None
     router = DeviceRouter(local, hub, TransferOwners(transfer_owners))
     router.copies = CopyJobs(router, audit, SyncStates(sync_state))
+    if wake_targets:
+        router.waker = Waker(router, audit, wake_targets)
     return router
 
 
@@ -1006,6 +1108,26 @@ def create_computer_server(
             raise ToolError(str(exc)) from exc
         return (await copies.wait(job, wait_seconds)).public()
 
+    @server.tool(annotations=_WAKE)
+    async def wake_device(device: str, wait_seconds: float = 0) -> dict[str, Any]:
+        """Wake a computer that is asleep or powered off, with Wake-on-LAN: another online device on
+        its network (a relay the owner chose) sends the wake packet. Works only for devices the owner
+        set up for waking; list_devices marks them wakeable. Returns state: already_online (nothing
+        was sent), sent, or online (it connected within wait_seconds, at most 120), and which relays
+        sent the packet. Starting up can take a few minutes. Needs computer:execute on the device. A
+        computer that froze or lost power cannot be woken this way."""
+        current, _ = copy_caller()
+        try:
+            if router.waker is None:
+                raise WakeError("No computers are set up to be woken on this gateway (wake.targets).")
+            return await router.waker.wake(current, device, wait_seconds=wait_seconds)
+        except PolicyViolation as exc:
+            raise ToolError(f"Denied by policy: {exc}") from exc
+        except AuditError as exc:
+            raise ToolError(f"Audit log unavailable; operation refused: {exc}") from exc
+        except WakeError as exc:
+            raise ToolError(str(exc)) from exc
+
     @server.tool(annotations=_READ_ONLY)
     async def list_directory(path: str, depth: int = 1, device: str = LOCAL_DEVICE) -> dict[str, Any]:
         """List a directory's entries with their type, size, and modified time. depth (1-5, default
@@ -1112,10 +1234,28 @@ def create_computer_server(
         them is enabled yet). Reads session state only, never the screen. Needs desktop:observe."""
         return await run(device, "get_desktop_session", {})
 
+    @server.tool(annotations=_READ_ONLY)
+    async def capture_screen(
+        monitor: int | None = None, window: str | None = None, device: str = LOCAL_DEVICE
+    ) -> ToolResult:
+        """Take a screenshot that shows only the applications the device's owner chose (desktop.applications);
+        everything else, and any sensitive window (a password manager, a sign-in prompt), is blanked on the
+        device before the image leaves it. monitor is an index from get_desktop_session (default: the primary
+        monitor); window is an id from list_windows and must belong to a chosen application. Returns the image
+        plus capture_id, origin and scale: a screen point is origin + image point / scale. Windows only. Needs
+        desktop.capture: application and the desktop:app_capture scope."""
+        args: dict[str, Any] = {}
+        if monitor is not None:
+            args["monitor"] = monitor
+        if window is not None:
+            args["window"] = window
+        return capture_result(await run(device, "capture_screen", args))
+
     @server.tool(annotations=_ADDITIVE)
     async def lock_screen(device: str = LOCAL_DEVICE) -> dict[str, Any]:
         """Lock the device's desktop session, as Windows+L does (Windows only for now). It can only take access
-        away: no tool unlocks a session or types into the sign-in screen. Needs desktop:observe."""
+        away: no tool unlocks a session or types into the sign-in screen. Needs desktop.observe on the device and
+        the desktop:lock scope."""
         return await run(device, "lock_screen", {})
 
     @server.tool(annotations=_READ_ONLY)
@@ -1490,6 +1630,16 @@ def create_computer_server(
         """Put a deleted item back at its original path. Fails if something now exists there."""
         return await run(device, "restore_deleted", {"trash_id": trash_id})
 
+    @server.tool(annotations=_WRITE)
+    async def empty_trash(
+        trash_id: str | None = None, all_items: bool = False, device: str = LOCAL_DEVICE
+    ) -> dict[str, Any]:
+        """Permanently remove items from a device's trash: one item by trash_id (from list_deleted), or
+        everything with all_items=true. This cannot be undone with restore_deleted. Offered only where
+        the device's owner allows it. Returns the emptied trash ids, any that failed, bytes_freed, and
+        how many items are remaining."""
+        return await run(device, "empty_trash", {"trash_id": trash_id, "all_items": all_items})
+
     # -------------------------------------------------------- document tools
 
     @server.tool(annotations=_READ_ONLY)
@@ -1583,12 +1733,16 @@ def create_computer_server(
     async def run_command(
         command: str, cwd: str | None = None, timeout_seconds: float | None = None, device: str = LOCAL_DEVICE
     ) -> dict[str, Any]:
-        """Run a command to completion and return its exit code, stdout, and stderr. Use it for
-        commands that finish on their own; use start_process for servers, watchers, and interactive
-        programs, because run_command gives the command no input. It is killed with its child
-        processes after timeout_seconds (the device's default if omitted). In allowlist mode only
-        listed programs run, without a shell, so pipes, redirects, ; and && are refused. Credentials
-        are removed from its environment. Long output keeps its start and end."""
+        """Run a short command to completion and return its exit code, stdout, and stderr. The call
+        returns only when the command ends, and clients often stop waiting for a tool call after
+        about a minute: the command then keeps running, but its result is lost. For anything that may
+        take longer than about 45 seconds, such as builds, installs, test suites and batch jobs, use
+        start_process and poll read_process_output until the program ends. Use start_process too for
+        servers, watchers, and interactive programs, because run_command gives the command no input.
+        timeout_seconds sets when the command is killed with its child processes (the device's
+        default if omitted), not how long a client waits. In allowlist mode only listed programs run,
+        without a shell, so pipes, redirects, ; and && are refused. Credentials are removed from its
+        environment. Long output keeps its start and end."""
         return await run(device, "run_command", {"command": command, "cwd": cwd, "timeout_seconds": timeout_seconds})
 
     @server.tool(annotations=_EXECUTE)
@@ -1653,9 +1807,10 @@ def create_computer_server(
     async def list_processes(
         name_filter: str | None = None, limit: int = 200, device: str = LOCAL_DEVICE
     ) -> dict[str, Any]:
-        """List running processes with PID, parent, name, user, memory, and program, optionally
-        filtered by a substring of the name or program. Arguments appear only where the device's
-        policy allows them. Use it to find a PID for kill_process."""
+        """List running processes, newest first, with PID, parent, name, user, memory, and program,
+        optionally filtered by a substring of the name or program. Past the limit the oldest are left
+        out. Arguments appear only where the device's policy allows them. Use it to find a PID for
+        kill_process."""
         return await run(device, "list_processes", {"name_filter": name_filter, "limit": limit})
 
     @server.tool(annotations=_WRITE)
@@ -1665,8 +1820,94 @@ def create_computer_server(
         instead. System processes and the gateway itself are protected."""
         return await run(device, "kill_process", {"pid": pid, "force": force})
 
+    # ------------------------------------------------------- browser tools
+
+    @server.tool(annotations=_EXECUTE)
+    async def browser_navigate(url: str, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """Navigate the caller's isolated managed Chromium instance to an allowed http/https URL
+        and return its final scheme and host, title, HTTP status, and tab_id. Each OAuth grant gets its
+        own subprocess and temporary profile; disabled by default and restricted to browser.allowed_sites.
+        Needs browser:act."""
+        return await run(device, "browser_navigate", {"url": url})
+
+    @server.tool(annotations=_READ_ONLY)
+    async def browser_snapshot(
+        max_depth: int | None = None, device: str = LOCAL_DEVICE
+    ) -> dict[str, Any]:
+        """Return a structured accessibility snapshot of the active page with interactive element
+        refs (valid until the next navigation) for browser_click and browser_type. Form-field values
+        are omitted; truncated is true when max_depth (1-20, default 12) or the size limit left content
+        out. Needs browser:observe."""
+        return await run(device, "browser_snapshot", {"max_depth": max_depth})
+
+    @server.tool(annotations=_EXECUTE)
+    async def browser_click(ref: str, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """Click an interactive element identified by a ref from the latest browser_snapshot.
+        Needs browser:act."""
+        return await run(device, "browser_click", {"ref": ref})
+
+    @server.tool(annotations=_EXECUTE)
+    async def browser_type(
+        ref: str, text: str, clear: bool = False, device: str = LOCAL_DEVICE
+    ) -> dict[str, Any]:
+        """Type text into an input element identified by a ref from the latest browser_snapshot.
+        Set clear=true to replace existing content. Refuses password fields. Typed text is never
+        echoed in the result or written to audit logs. Needs browser:act."""
+        return await run(device, "browser_type", {"ref": ref, "text": text, "clear": clear})
+
+    @server.tool(annotations=_EXECUTE)
+    async def browser_press_key(key: str, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """Press a single allowed navigation or editing key (Enter, Tab, Escape, Space, Backspace,
+        Delete, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Home, End, PageUp, PageDown) on the
+        focused element. Modifier chords and function keys are refused; refused when a password
+        field is focused. Needs browser:act."""
+        return await run(device, "browser_press_key", {"key": key})
+
+    @server.tool(annotations=_EXECUTE)
+    async def browser_tabs(
+        action: str = "list",
+        url: str | None = None,
+        tab_id: str | None = None,
+        device: str = LOCAL_DEVICE,
+    ) -> dict[str, Any]:
+        """Manage tabs in the caller's managed browser: action='list' (needs browser:observe), or
+        'new' (optional url), 'select' (tab_id), 'close' (optional tab_id) (also needs browser:act)."""
+        return await run(device, "browser_tabs", {"action": action, "url": url, "tab_id": tab_id})
+
+    @server.tool(annotations=_READ_ONLY)
+    async def browser_take_screenshot(
+        full_page: bool = False, device: str = LOCAL_DEVICE
+    ) -> ToolResult:
+        """Capture a PNG screenshot of the active page in the caller's managed browser. Disabled by
+        default (requires browser.screenshots: true on the device). Needs browser:observe."""
+        return capture_result(await run(device, "browser_take_screenshot", {"full_page": full_page}))
+
+    @server.tool(annotations=_WRITE)
+    async def browser_close(device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """Terminate the caller's managed browser subprocess and remove its temporary profile
+        directory. Needs browser:act."""
+        return await run(device, "browser_close", {})
+
     server.add_middleware(ComputerPolicyMiddleware(router, audit, authorize, devices, listener))
     return server
+
+
+def wake_warnings(targets: dict[str, WakeTarget], policy: ComputerPolicy | None, registry: Any) -> list[str]:
+    """Problems in ``wake.targets`` that leave a target impossible to wake, for the startup log."""
+    warnings: list[str] = []
+    for target in targets.values():
+        if registry is not None and registry.by_name(target.device) is None:
+            warnings.append(f"wake.targets.{target.device}: no enrolled device has that name.")
+        for relay in target.relays:
+            if relay == LOCAL_DEVICE:
+                if policy is None or not policy.wake_relay:
+                    warnings.append(
+                        f"wake.targets.{target.device}: relay 'local' needs wake.relay: true (and filesystem) "
+                        "in this config."
+                    )
+            elif registry is not None and registry.by_name(relay) is None:
+                warnings.append(f"wake.targets.{target.device}: relay '{relay}' is not an enrolled device.")
+    return warnings
 
 
 def advertised_tool_names(server: FastMCP) -> set[str]:
@@ -1807,8 +2048,10 @@ class AgentListenerConfig:
             raise SystemExit(f"{where}: agents.tls_cert/tls_key are required when agents.host is not loopback.")
         if self.registry is None:
             raise SystemExit(f"{where}: agents.registry is required.")
-        if not 1 <= self.heartbeat_seconds <= 300 or self.call_timeout_seconds <= 0:
-            raise SystemExit(f"{where}: agents.heartbeat_seconds must be 1-300 and call_timeout_seconds positive.")
+        if not (1 <= self.heartbeat_seconds <= 300) or not (0 < self.call_timeout_seconds <= 86400):
+            raise SystemExit(
+                f"{where}: agents.heartbeat_seconds must be 1-300 and call_timeout_seconds must be >0 and <=86400."
+            )
 
     def ssl_context(self):
         if self.tls_cert is None or self.tls_key is None:
@@ -1964,8 +2207,11 @@ def main(argv: list[str] | None = None) -> None:
             load_policy(cfg, protected=tuple(protected), hidden=tuple(hidden)) if "filesystem" in cfg else None
         )
         mcp_servers = load_mcp_servers(cfg, base=base)
+        wake_targets = load_wake_targets(cfg)
     except PolicyError as exc:
         raise SystemExit(f"{config_path}: {exc}") from None
+    if wake_targets and listener is None:
+        raise SystemExit(f"{config_path}: wake.targets name enrolled devices; enable agents too.")
     if mcp_servers and policy is None:
         raise SystemExit(f"{config_path}: mcp_servers run on the local device; configure filesystem too.")
     if policy is None and listener is None:
@@ -2027,7 +2273,10 @@ def main(argv: list[str] | None = None) -> None:
         policy, audit=audit, hub=hub, federation=federation,
         transfer_owners=state_home / "transfer-owners.json" if state_home is not None else None,
         sync_state=state_home / "sync-state" if state_home is not None else None,
+        wake_targets=wake_targets,
     )
+    for warning in wake_warnings(wake_targets, policy, hub.registry if hub is not None else None):
+        print(f"[computer] WARNING: {warning}", file=sys.stderr, flush=True)
     server = create_computer_server(None, audit=audit, router=router, name=name)
     remote_server = None
     if remote is not None:

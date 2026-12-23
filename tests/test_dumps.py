@@ -285,10 +285,18 @@ def test_a_debugger_past_its_deadline_is_ended_with_its_tree(win, monkeypatch):
     result = dumps.analyze_crash_dump(p, dump_id(p))
     assert result["outcome"] == "cancelled" and "findings" not in result
     parent, child = (int(x) for x in debugger.pidfile.read_text().split())
+
+    def running(pid):
+        # A process can exit between any two psutil calls, so "gone" is any NoSuchProcess.
+        try:
+            return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+        except psutil.NoSuchProcess:
+            return False
+
     end = time.monotonic() + 5
-    while time.monotonic() < end and any(psutil.pid_exists(x) and psutil.Process(x).status() != "zombie" for x in (parent, child)):
+    while time.monotonic() < end and any(running(x) for x in (parent, child)):
         time.sleep(0.05)
-    assert not any(psutil.pid_exists(x) and psutil.Process(x).status() != "zombie" for x in (parent, child))
+    assert not any(running(x) for x in (parent, child))
 
 
 def test_one_analysis_at_a_time(win):

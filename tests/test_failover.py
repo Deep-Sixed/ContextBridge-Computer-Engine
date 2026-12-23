@@ -74,10 +74,13 @@ NOT_EXERCISED = {
     "list_windows": "needs a graphical session; the device policies leave desktop observation off",
     "get_desktop_session": "the device policies leave desktop observation off",
     "lock_screen": "locks the desktop; Windows only, and the device policies leave desktop observation off",
+    "capture_screen": "needs an interactive Windows desktop; the device policies leave desktop capture off",
     "media_inventory": "the device policies leave media discovery off",
+    "empty_trash": "permanent; the device policies leave filesystem.empty_trash off",
     "list_disks": "needs lsblk and real block devices, which the jail does not provide",
     "enable_device": "changes real hardware; the device policies leave hardware control off",
     "disable_device": "changes real hardware; the device policies leave hardware control off",
+    "wake_device": "broadcasts on a real network; the deployment configures no wake.targets (tests/test_wake.py)",
     **{
         name: "changes or reads system services; the device policies leave admin.services off"
         for name in ("list_services", "get_service", "start_service", "stop_service", "restart_service",
@@ -92,6 +95,9 @@ NOT_EXERCISED = {
     **{name: "reads crash records; the device policies leave diagnostics.crash off"
        for name in ("get_reboot_history", "list_system_crashes", "get_crash_details", "get_system_reliability",
                     "analyze_crash_dump")},
+    **{name: "optional Playwright browser; the device policies leave browser off"
+       for name in ("browser_navigate", "browser_snapshot", "browser_click", "browser_type",
+                    "browser_press_key", "browser_tabs", "browser_take_screenshot", "browser_close")},
 }
 
 

@@ -320,6 +320,33 @@ def test_unknown_and_offline_devices(tmp_path, workspace):
     assert outcomes[:6] == ["requested", "denied", "requested", "failed", "requested", "denied"]
 
 
+
+def test_a_device_side_list_windows_failure_reaches_the_caller_with_its_reason(tmp_path, workspace, monkeypatch):
+    """A desktop failure on the device must arrive as its reason, not as a bare tool error (seen on Friday)."""
+    from contextbridge.computer import desktop
+
+    reason = "no graphical desktop session: DISPLAY and WAYLAND_DISPLAY are unset in the agent's environment"
+
+    def headless():
+        raise desktop.DesktopUnavailable(reason)
+
+    monkeypatch.setattr(desktop, "_linux_windows", headless)
+    monkeypatch.setattr(desktop, "_windows_windows", headless)
+    monkeypatch.setattr(desktop.sys, "platform", "linux")
+
+    async def scenario():
+        async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw, desktop={"observe": True}):
+            async with mcp(gw) as client:
+                with pytest.raises(ToolError) as raised:
+                    await client.call_tool("list_windows", {"device": DEVICE})
+            return str(raised.value)
+
+    message = asyncio.run(scenario())
+    assert message == f"Device '{DEVICE}': {reason}"
+    failed = [e for e in events(tmp_path / "agent-audit.jsonl") if e.get("tool") == "list_windows" and e["event"] == "failed"]
+    assert failed and failed[0]["reason"] == reason and failed[0]["detail"] == "DesktopUnavailable"
+
+
 # ---------------------------------------------------------- authentication
 
 
@@ -928,3 +955,72 @@ def test_remote_upload_ownership_is_enforced_on_agent(tmp_path, workspace):
             assert (await call("alice", "upload_cancel", {"transfer_id": tid}))["cancelled"]
 
     asyncio.run(scenario())
+
+
+# ------------------------------------------------------------------ Wake-on-LAN through a relay agent
+
+
+def _offline_target(gw, name: str = "friday", scopes=ALL_SCOPES) -> None:
+    """Enroll ``name`` without connecting it, as a computer that is asleep would be."""
+    import base64
+
+    from cryptography.hazmat.primitives import serialization
+
+    key = Ed25519PrivateKey.generate().public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw
+    )
+    gw.registry.register(name, base64.b64encode(key).decode(), list(scopes))
+
+
+@pytest.mark.parametrize("ceiling, sends", [(None, True), (["computer:read"], False)])
+def test_wake_device_reaches_a_relay_agent_only_within_its_own_ceiling(tmp_path, workspace, monkeypatch, ceiling, sends):
+    # A relay whose own ceiling lacks computer:execute does not offer send_wake_packet at all, so the
+    # gateway never sends it the call (the agent's check of a call that did arrive: tests/test_wake.py).
+    from contextbridge.computer import wake
+    from contextbridge.computer.server import build_router
+    from contextbridge.computer.wake import WakeTarget, magic_packet
+
+    packets: list = []
+
+    class Sock:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def setsockopt(self, *args):
+            pass
+
+        def sendto(self, data, address):
+            packets.append((bytes(data), address))
+
+    monkeypatch.setattr(wake, "_udp_socket", Sock)
+    monkeypatch.setattr(wake, "PACKET_INTERVAL_SECONDS", 0)
+    mac = "e0:3f:49:7a:ad:e6"
+
+    async def scenario():
+        async with gateway(tmp_path) as gw, connected_agent(
+            tmp_path, workspace, gw, host_scopes=ceiling, wake={"relay": True}
+        ):
+            _offline_target(gw)
+            audit = ComputerAuditLog(gw.audit_path, echo=False)
+            router = build_router(None, audit=audit, hub=gw.hub,
+                                  wake_targets={"friday": WakeTarget("friday", mac, (DEVICE,), "10.0.0.255", 9)})
+            server = create_computer_server(None, audit=audit, router=router, authorize=allow_scopes(*ALL_SCOPES))
+            async with Client(server) as client:
+                if not sends:
+                    with pytest.raises(ToolError, match="'send_wake_packet' is not enabled on device 'thanatos'"):
+                        await client.call_tool("wake_device", {"device": "friday"})
+                    return None
+                return (await client.call_tool("wake_device", {"device": "friday"})).structured_content
+
+    result = asyncio.run(scenario())
+    agent_log = [e for e in events(tmp_path / "agent-audit.jsonl") if e.get("tool") == "send_wake_packet"]
+    if not sends:
+        assert packets == [] and agent_log == []
+        return
+    assert result["state"] == "sent" and result["relays"] == [{"relay": DEVICE, "sent": True, "packets_sent": 3}]
+    assert packets == [(magic_packet(mac), ("10.0.0.255", 9))] * 3
+    assert [e["event"] for e in agent_log] == ["requested", "started", "completed"]
+    assert agent_log[1]["mac"] == mac
