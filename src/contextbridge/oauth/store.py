@@ -92,6 +92,32 @@ def check_passphrase(passphrase: str, stored: str) -> bool:
     return hmac.compare_digest(actual, base64.b64decode(digest))
 
 
+class GrantWatcher:
+    """Reports grants that ended since the last :meth:`poll`, including through another process's change to
+    the state file (``contextbridge-admin``)."""
+
+    def __init__(self, store: OAuthStore, on_revoked: Callable[[list[tuple[str, str, int]]], None]) -> None:
+        self._store = store
+        self._on_revoked = on_revoked
+        self._stamp: tuple[int, int, int] | None = None
+        self._active: set[tuple[str, str, int]] = set()
+        with contextlib.suppress(OAuthStateError, OSError):
+            self._stamp = store._file_stamp()
+            self._active = store.active_grant_owners()
+
+    def poll(self) -> None:
+        stamp = self._store._file_stamp()
+        if stamp == self._stamp:
+            return
+        current = self._store.active_grant_owners()
+        # Only now: a read that failed is tried again on the next poll.
+        self._stamp = stamp
+        ended = sorted(self._active - current)
+        self._active = current
+        if ended:
+            self._on_revoked(ended)
+
+
 class OAuthStore:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)

@@ -19,41 +19,30 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from .browser import ALLOWED_KEYS, MAX_SCREENSHOT_BYTES, validate_key, validate_url
+from .browser import MAX_SCREENSHOT_BYTES, validate_key, validate_url
+from .browser_proxy import BrowserProxy
 from .policy import BrowserPolicy, PolicyViolation
 
-# Permission names queried/denied via CDP Browser.setPermission at context creation.
-_CDP_PERMISSIONS = (
-    "geolocation",
-    "notifications",
-    "audioCapture",
-    "videoCapture",
-    "clipboardReadWrite",
-    "clipboardSanitizedWrite",
-    "midi",
-    "midiSysex",
-    "durableStorage",
-    "backgroundSync",
-    "backgroundFetch",
-    "periodicBackgroundSync",
-    "paymentHandler",
-    "idleDetection",
-    "localFonts",
-    "windowManagement",
-    "wakeLockScreen",
-    "sensors",
-    "displayCapture",
-    "capturedSurfaceControl",
+# Permissions denied for the browser context. A build that no longer knows a required name must not be served.
+_REQUIRED_DENIALS = (
+    "geolocation", "notifications", "camera", "microphone", "clipboard-read", "clipboard-write",
+    "display-capture", "local-fonts", "idle-detection", "window-management",
+)
+_OPTIONAL_DENIALS = (
+    "midi", "persistent-storage", "storage-access", "background-sync", "background-fetch", "periodic-background-sync",
+    "payment-handler", "screen-wake-lock", "accelerometer", "gyroscope", "magnetometer", "ambient-light-sensor",
+    "keyboard-lock", "pointer-lock", "captured-surface-control", "speaker-selection", "system-wake-lock", "nfc",
+    "local-network-access", "web-app-installation",
 )
 
 # Collects compact DOM structure + element refs WITHOUT reading any form-field values.
 _SNAPSHOT_JS = """(args) => {
   const maxDepth = args.maxDepth || 12;
   const epoch = args.epoch;
-  const maxNodes = 600;
+  const maxNodes = 2000;
+  let truncated = false;
   let count = 0;
   let refSeq = 0;
-  const refs = {};
   const INTERACTIVE = new Set(['A','BUTTON','INPUT','SELECT','TEXTAREA','SUMMARY','OPTION']);
   const SKIP = new Set(['SCRIPT','STYLE','NOSCRIPT','TEMPLATE','META','LINK','SVG','PATH']);
 
@@ -116,41 +105,41 @@ _SNAPSHOT_JS = """(args) => {
     return direct.replace(/\\s+/g, ' ').trim().slice(0, 160);
   }
 
+  // Returns the nodes for el: one, or its children's when el is only an unnamed layout wrapper. Wrappers use
+  // neither depth nor node budget; anything left out because a limit was reached sets truncated.
   function walk(el, depth) {
-    if (!el || count >= maxNodes || depth > maxDepth) return null;
-    if (SKIP.has(el.tagName)) return null;
-    if (el.tagName === 'INPUT' && (el.getAttribute('type') || '').toLowerCase() === 'hidden') return null;
-    count++;
+    if (SKIP.has(el.tagName)) return [];
+    if (el.tagName === 'INPUT' && (el.getAttribute('type') || '').toLowerCase() === 'hidden') return [];
     const interactive = INTERACTIVE.has(el.tagName) || el.hasAttribute('role') || el.tabIndex >= 0;
-    const node = {role: roleOf(el)};
     const name = labelOf(el);
+    const hasRef = interactive && el.tagName !== 'BODY' && el.tagName !== 'HTML';
+    const wrapper = !name && !hasRef && el !== root;
+    if (!wrapper && (count >= maxNodes || depth > maxDepth)) { truncated = true; return []; }
+    const node = {role: roleOf(el)};
+    if (!wrapper) count++;
     if (name) node.name = name;
     if (isPassword(el)) node.sensitive = 'password';
     if (el.disabled) node.disabled = true;
     if (el.tagName === 'INPUT' && ((el.type === 'checkbox') || (el.type === 'radio'))) {
       node.checked = Boolean(el.checked);
     }
-    if (interactive && el.tagName !== 'BODY' && el.tagName !== 'HTML') {
+    if (hasRef) {
       const ref = `e${epoch}_${++refSeq}`;
       el.setAttribute('data-cb-ref', ref);
       node.ref = ref;
-      refs[ref] = true;
     }
+    const kids = [];
     if (!el.isContentEditable && el.tagName !== 'TEXTAREA' && el.tagName !== 'SELECT') {
-      const kids = [];
-      for (const child of el.children) {
-        const sub = walk(child, depth + 1);
-        if (sub) kids.push(sub);
-      }
-      if (kids.length) node.children = kids;
+      for (const child of el.children) kids.push(...walk(child, wrapper ? depth : depth + 1));
     }
-    if (!node.name && !node.ref && (!node.children || node.children.length === 0)) return null;
-    return node;
+    if (wrapper) return kids;
+    if (kids.length) node.children = kids;
+    return [node];
   }
 
   const root = document.body || document.documentElement;
-  const tree = walk(root, 1);
-  return {title: (document.title || '').slice(0, 200), tree, ref_count: refSeq};
+  const tree = walk(root, 1)[0] || null;
+  return {title: (document.title || '').slice(0, 200), tree, ref_count: refSeq, truncated};
 }"""
 
 _CHECK_PASSWORD_JS = """(el) => {
@@ -217,7 +206,9 @@ class _Worker:
         self.policy: BrowserPolicy | None = None
         self._pw_cm: Any = None
         self._pw: Any = None
+        self._proxy: BrowserProxy | None = None
         self._browser: Any = None
+        self._cdp: Any = None
         self._context: Any = None
         self._pages: dict[str, Any] = {}
         self._tab_seq = 0
@@ -257,17 +248,16 @@ class _Worker:
         if page is not None and frame == page.main_frame:
             self._ref_epoch_by_tab.pop(tid, None)
 
-    def _route_handler(self, route: Any) -> None:
+    def _check_page(self, page: Any) -> None:
+        """Refuse to act on a page that a redirect, link or script moved off the allowed sites."""
         assert self.policy is not None
-        url = route.request.url
-        try:
-            validate_url(self.policy, url, allow_blank=True, resolve_dns=True)
-        except PolicyViolation:
-            with contextlib.suppress(Exception):
-                route.abort("blockedbyclient")
+        if page.url.startswith("chrome-error:"):  # the browser's own page for a connection that failed
             return
-        with contextlib.suppress(Exception):
-            route.continue_()
+        try:
+            validate_url(self.policy, page.url, allow_blank=True, resolve_dns=False)
+        except PolicyViolation:
+            page.goto("about:blank", timeout=self._timeout_ms())
+            raise
 
     def _current_page(self) -> tuple[str, Any]:
         if self._active_tab is None or self._active_tab not in self._pages:
@@ -276,18 +266,21 @@ class _Worker:
             self._active_tab = tid
         return self._active_tab, self._pages[self._active_tab]
 
-    def _deny_permissions(self, page: Any) -> None:
-        try:
-            cdp = self._context.new_cdp_session(page)
-        except Exception:  # noqa: BLE001
-            return
-        try:
-            for perm in _CDP_PERMISSIONS:
-                with contextlib.suppress(Exception):
-                    cdp.send("Browser.setPermission", {"permission": {"name": perm}, "setting": "denied"})
-        finally:
-            with contextlib.suppress(Exception):
-                cdp.detach()
+    def _new_context(self) -> Any:
+        """A browser context with every permission denied; fails if a required one cannot be."""
+        # Kept open for the browser's lifetime: Chromium drops the overrides when their session ends.
+        self._cdp = cdp = self._browser.new_browser_cdp_session()
+        before = set(cdp.send("Target.getBrowserContexts")["browserContextIds"])
+        context = self._browser.new_context(accept_downloads=False, service_workers="block")
+        (context_id,) = set(cdp.send("Target.getBrowserContexts")["browserContextIds"]) - before
+        for name in _REQUIRED_DENIALS + _OPTIONAL_DENIALS:
+            params = {"permission": {"name": name}, "setting": "denied", "browserContextId": context_id}
+            try:
+                cdp.send("Browser.setPermission", params)
+            except Exception as exc:
+                if name in _REQUIRED_DENIALS:
+                    raise RuntimeError(f"Could not deny the '{name}' permission; refusing to serve.") from exc
+        return context
 
     def handle_init(self, policy_dict: dict[str, Any]) -> dict[str, Any]:
         from playwright.sync_api import sync_playwright
@@ -307,7 +300,10 @@ class _Worker:
         )
         self._pw_cm = sync_playwright()
         self._pw = self._pw_cm.start()
+        self._proxy = BrowserProxy(self.policy)
         self._browser = self._pw.chromium.launch(
+            # "<-loopback>" sends loopback addresses through the proxy too; Chromium skips it for them by default.
+            proxy={"server": self._proxy.url, "bypass": "<-loopback>"},
             headless=True,
             chromium_sandbox=True,
             ignore_default_args=["--disable-popup-blocking"],
@@ -316,16 +312,11 @@ class _Worker:
             if "--no-sandbox" in argv:
                 self.close()
                 raise RuntimeError("Chromium launched with --no-sandbox; refusing to serve.")
-        self._context = self._browser.new_context(
-            accept_downloads=False,
-            service_workers="block",
-        )
+        self._context = self._new_context()
         self._context.on("page", lambda p: self._attach_page(p))
-        self._context.route("**/*", self._route_handler)
         page = self._context.new_page()
         tid = self._attach_page(page)
         self._active_tab = tid
-        self._deny_permissions(page)
         page.goto("about:blank", timeout=self._timeout_ms())
         if page.evaluate("navigator.webdriver") is not True:
             self.close()
@@ -353,15 +344,26 @@ class _Worker:
         tid, page = self._current_page()
         timeout_ms = self._timeout_ms()
         try:
+            if op not in ("navigate", "tabs"):
+                self._check_page(page)
             if op == "navigate":
                 url = str(params["url"])
                 validate_url(self.policy, url)
-                page.goto(url, timeout=timeout_ms, wait_until="domcontentloaded")
-                # Re-verify committed URL after any server redirect.
-                scheme, host = _scheme_host(page.url)
-                validate_url(self.policy, page.url, allow_blank=True)
+                response = page.goto(url, timeout=timeout_ms, wait_until="domcontentloaded")
                 self._ref_epoch_by_tab.pop(tid, None)
-                return {"ok": True, "result": {"status": "done", "scheme": scheme, "host": host}}
+                self._check_page(page)  # the committed URL, after any redirect
+                scheme, host = _scheme_host(page.url)
+                return {
+                    "ok": True,
+                    "result": {
+                        "status": "done",
+                        "tab_id": tid,
+                        "scheme": scheme,
+                        "host": host,
+                        "title": (page.title() or "")[:200],
+                        "http_status": response.status if response is not None else None,
+                    },
+                }
 
             if op == "snapshot":
                 self._epoch += 1
@@ -376,6 +378,7 @@ class _Worker:
                     "title": snap.get("title", ""),
                     "tree": snap.get("tree"),
                     "ref_count": snap.get("ref_count", 0),
+                    "truncated": bool(snap.get("truncated")),
                     "untrusted_content": True,
                 }
                 encoded_len = len(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
@@ -429,7 +432,7 @@ class _Worker:
                     self._active_tab = new_tid
                     if target != "about:blank":
                         new_page.goto(target, timeout=timeout_ms, wait_until="domcontentloaded")
-                        validate_url(self.policy, new_page.url, allow_blank=True)
+                        self._check_page(new_page)
                     sc, ho = _scheme_host(new_page.url)
                     return {"ok": True, "result": {"status": "done", "tab_id": new_tid, "scheme": sc, "host": ho}}
                 if action == "select":
@@ -486,7 +489,10 @@ class _Worker:
         with contextlib.suppress(Exception):
             if self._pw is not None:
                 self._pw.stop()
-        self._context = self._browser = self._pw = self._pw_cm = None
+        with contextlib.suppress(Exception):
+            if self._proxy is not None:
+                self._proxy.close()
+        self._context = self._browser = self._pw = self._pw_cm = self._proxy = None
 
 
 def main() -> None:

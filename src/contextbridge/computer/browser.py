@@ -10,14 +10,14 @@ Security boundaries (explicitly stated for v1):
   worker subprocesses and ephemeral namespaces keep callers' cookies, storage,
   and tabs apart, but do NOT form an OS security boundary against a compromised
   renderer or a caller holding ``computer:execute`` on the same device.
-- **Application-layer URL/host governance only (NOT SSRF-proof):**
-  ``validate_url`` and the worker's in-browser ``context.route`` enforce
-  ``http(s)`` schemes, ``allowed_sites`` (fail closed when empty), and
-  private/loopback/metadata refusal at validation time. Chromium resolves DNS
-  independently when opening sockets, so DNS answers may change between
-  validation and connection (DNS rebinding). This is NOT an OS-level network
-  containment boundary (N2) and ``allowed_sites`` must NOT be treated as
-  SSRF-proof enforcement against untrusted or attacker-controlled domains.
+- **Application-layer URL/host governance, not OS-level containment:**
+  ``validate_url`` checks a URL before navigation, and :mod:`.browser_proxy`
+  applies the same rules (``http(s)`` schemes, ``allowed_sites``, which fails
+  closed when empty, and private/loopback/metadata refusal) to every connection
+  Chromium makes, including redirects, subresources and WebSockets, connecting
+  only to the address it checked. Traffic that does not use the proxy (WebRTC
+  over UDP) and a compromised renderer are not contained: there is no OS
+  firewall or network namespace.
 """
 
 from __future__ import annotations
@@ -141,6 +141,7 @@ def _host_matches(host: str, port: int | None, pattern: str) -> bool:
 
 
 def _check_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, policy: BrowserPolicy) -> None:
+    ip = getattr(ip, "ipv4_mapped", None) or ip
     text = str(ip).lower()
     if text in _METADATA_HOSTS:
         raise PolicyViolation("Navigation to cloud metadata addresses is always refused.")
@@ -148,10 +149,19 @@ def _check_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, policy: Browser
         if policy.allow_loopback_for_testing or policy.allow_private_networks:
             return
         raise PolicyViolation("Navigation to loopback addresses is refused by browser policy.")
-    if ip.is_private or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+    if not ip.is_global or ip.is_reserved or ip.is_multicast:  # includes shared space such as 100.64.0.0/10
         if policy.allow_private_networks:
             return
         raise PolicyViolation("Navigation to private or special-purpose addresses is refused by browser policy.")
+
+
+def resolve_addresses(policy: BrowserPolicy, host: str, port: int) -> list[str]:
+    """The addresses of ``host``, refused if any of them is not allowed. Raises OSError if it does not resolve."""
+    addresses: list[str] = []
+    for *_, sockaddr in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM):
+        _check_ip(ipaddress.ip_address(sockaddr[0].split("%", 1)[0]), policy)
+        addresses.append(sockaddr[0])
+    return addresses
 
 
 def validate_url(
@@ -213,15 +223,11 @@ def validate_url(
                 raise PolicyViolation("Navigation to localhost is refused by browser policy.")
         elif resolve_dns:
             try:
-                infos = socket.getaddrinfo(host, port or (443 if scheme == "https" else 80), type=socket.SOCK_STREAM)
+                resolve_addresses(policy, host, port or (443 if scheme == "https" else 80))
+            except PolicyViolation:  # itself an OSError
+                raise
             except OSError:
-                infos = []
-            for _, _, _, _, sockaddr in infos:
-                try:
-                    resolved = ipaddress.ip_address(sockaddr[0].split("%", 1)[0])
-                except ValueError:
-                    continue
-                _check_ip(resolved, policy)
+                pass  # does not resolve; the connection will fail
     return scheme, host, port
 
 
@@ -346,6 +352,8 @@ class BrowserManager:
         self._revoked_owners: OrderedDict[str, float] = OrderedDict()
         self._fence_saturated_until: float = 0.0
         self._disconnect_gen = 0
+        # Called on every reaper pass, such as a check for grants revoked by another process.
+        self.on_reap: list[Callable[[], None]] = []
         self._stop_reaper = threading.Event()
         self._reaper = threading.Thread(
             target=self._reap_loop, args=(reaper_interval,), name="contextbridge-browser-reaper", daemon=True
@@ -361,6 +369,9 @@ class BrowserManager:
 
     def _reap_loop(self, interval: float) -> None:
         while not self._stop_reaper.wait(interval):
+            for hook in list(self.on_reap):
+                with contextlib.suppress(Exception):  # one bad pass must not end the reaper
+                    hook()
             self.reap_idle()
 
     def reap_idle(self) -> int:
@@ -794,8 +805,8 @@ class BrowserManager:
             scheme, host, _ = validate_url(self.policy, target, allow_blank=True)
             mark_started(action=act, url_scheme=scheme, url_host=host)
             return self._invoke(who, "tabs", {"action": act, "url": target})
-        if act in ("select", "close") and (not isinstance(tab_id, str) or not tab_id):
-            raise ValueError(f"tab_id is required for browser_tabs action '{act}'")
+        if act == "select" and (not isinstance(tab_id, str) or not tab_id):
+            raise ValueError("tab_id is required for browser_tabs action 'select'")
         mark_started(action=act, tab_id=tab_id)
         return self._invoke(who, "tabs", {"action": act, "tab_id": tab_id})
 

@@ -39,7 +39,7 @@ from .provider import (
     RemoteSettings,
     _page,
 )
-from .store import OAuthStore
+from .store import GrantWatcher, OAuthStore
 
 
 def remote_authorizer(settings: RemoteSettings) -> Authorizer:
@@ -166,6 +166,10 @@ def create_remote_server(
     store.add_revoke_listener(_on_grants_revoked)
     if router.hub is not None:
         router.hub.watch_oauth_store(store, _on_grants_revoked)
+    elif router.local is not None and router.local.browser is not None:
+        # Without a hub monitor, the local browser's own housekeeping thread looks for grants revoked by the
+        # command line. It reads through its own store, since this one belongs to the server's thread.
+        router.local.browser.on_reap.append(GrantWatcher(OAuthStore(store.path), _on_grants_revoked).poll)
 
     provider = ContextBridgeOAuthProvider(
         settings,

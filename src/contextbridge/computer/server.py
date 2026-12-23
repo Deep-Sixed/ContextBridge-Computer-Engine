@@ -1825,7 +1825,7 @@ def create_computer_server(
     @server.tool(annotations=_EXECUTE)
     async def browser_navigate(url: str, device: str = LOCAL_DEVICE) -> dict[str, Any]:
         """Navigate the caller's isolated managed Chromium instance to an allowed http/https URL
-        and return the final URL, title, HTTP status, and active tab_id. Each OAuth grant gets its
+        and return its final scheme and host, title, HTTP status, and tab_id. Each OAuth grant gets its
         own subprocess and temporary profile; disabled by default and restricted to browser.allowed_sites.
         Needs browser:act."""
         return await run(device, "browser_navigate", {"url": url})
@@ -1836,7 +1836,8 @@ def create_computer_server(
     ) -> dict[str, Any]:
         """Return a structured accessibility snapshot of the active page with interactive element
         refs (valid until the next navigation) for browser_click and browser_type. Form-field values
-        are omitted. Needs browser:observe."""
+        are omitted; truncated is true when max_depth (1-20, default 12) or the size limit left content
+        out. Needs browser:observe."""
         return await run(device, "browser_snapshot", {"max_depth": max_depth})
 
     @server.tool(annotations=_EXECUTE)

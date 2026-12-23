@@ -402,8 +402,8 @@ browser:
   allow_private_networks: false
   screenshots: false                                     # off by default
   max_instances: 2
-  idle_timeout_seconds: 300
-  action_timeout_seconds: 30
+  idle_seconds: 300
+  timeout_seconds: 30
 ```
 
 | Tool | Needs |
@@ -414,10 +414,10 @@ browser:
 | `browser_tabs` (`new`, `select`, `close`) | `browser:observe` and `browser:act` |
 | `browser_navigate`, `browser_click`, `browser_type`, `browser_press_key`, `browser_close` | `browser:act` |
 
-- **Per-grant isolation and mandatory revocation teardown.** Each `(principal, grant)` gets its own headless Chromium worker subprocess inside a dedicated temporary profile directory (`0700`) under the engine's private state folder, contained by `ProcessTree(require_containment=True)`. Revoking or narrowing an OAuth grant (via the dashboard, RFC 7009, refresh-token reuse, or `contextbridge-admin`) immediately sends a `revoke_owner` frame to devices and tears down the worker and its profile directory. Disconnecting from the gateway also tears down workers.
-- **Input and output hygiene.** `browser_snapshot` omits form-field values. `browser_type` and `browser_press_key` refuse password fields, `browser_press_key` admits only a fixed allowlist of navigation/editing keys (no modifier chords or function keys), typed text is never echoed in results or written to audit logs, and audited URLs record scheme and host only. Downloads and service workers are disabled, permissions are denied via CDP, and Chromium's sandbox remains enabled.
+- **Per-grant isolation and mandatory revocation teardown.** Each `(principal, grant)` gets its own headless Chromium worker subprocess inside a dedicated temporary profile directory (`0700`) under the engine's private state folder, contained by `ProcessTree(require_containment=True)`. Revoking or narrowing an OAuth grant (via the dashboard, RFC 7009, refresh-token reuse, or `contextbridge-admin`) immediately sends a `revoke_owner` frame to devices and tears down the worker and its profile directory. On a gateway without a device listener, a `contextbridge-admin` change closes the local browser within about 15 seconds. Disconnecting from the gateway also tears down workers.
+- **Input and output hygiene.** `browser_snapshot` omits form-field values. `browser_type` and `browser_press_key` refuse password fields, `browser_press_key` admits only a fixed allowlist of navigation/editing keys (no modifier chords or function keys), typed text is never echoed in results or written to audit logs, and audited URLs record scheme and host only. A snapshot that had to leave content out says `truncated: true`. Downloads and service workers are disabled, camera, microphone, location, clipboard and similar permissions are denied, and Chromium's sandbox remains enabled.
 - **Explicit v1 security boundaries (read before enabling).**
-  - **Application-layer URL governance is not OS-level network containment and is NOT SSRF-proof.** `browser.allowed_sites` and private-network checks are enforced in Python before navigation and in Playwright's `context.route` handler; there is no OS firewall, network namespace, or egress proxy in v1. Because Chromium resolves DNS independently when opening sockets, DNS answers can change between validation and connection (DNS rebinding), and non-HTTP protocols (such as WebRTC/UDP) or a compromised renderer can bypass application-layer checks. **Do not treat `browser.allowed_sites` as SSRF-proof enforcement**; list only explicitly approved, trusted domains during qualification and initial use.
+  - **Site rules are enforced per connection, but not by the operating system.** `browser.allowed_sites` and the private-network checks apply before navigation and again, in a small proxy inside the worker, to every connection the browser opens: redirects, page resources and WebSockets included. The proxy connects only to the address it checked, so a changed DNS answer is not used. List every host a page needs, such as its CDN, or those parts will not load. There is no OS firewall or network namespace: WebRTC over UDP does not use the proxy, and a compromised browser process could bypass it. List only sites you trust.
   - **Shared OS account.** Workers run under the agent's OS user account; per-grant subprocesses isolate browser state (cookies, storage, tabs, temp files) and process lifetimes, not hostile OS-level tenants.
 
 ### MCP servers on a device (federation)

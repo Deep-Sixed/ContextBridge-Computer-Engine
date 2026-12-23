@@ -8,6 +8,7 @@ import functools
 import http.server
 import json
 import os
+import re
 import socket
 import sys
 import threading
@@ -46,6 +47,7 @@ from contextbridge.computer.browser import (
     validate_url,
     worker_env,
 )
+from contextbridge.computer.browser_proxy import BrowserProxy
 from contextbridge.computer.dispatch import (
     BROWSER_SCREENSHOT_TOOL,
     BROWSER_TOOLS,
@@ -75,9 +77,9 @@ from contextbridge.computer.server import (
     create_computer_server,
 )
 from contextbridge.oauth.dashboard import SCOPE_LABELS
-from contextbridge.oauth.provider import SCOPE_DESCRIPTIONS
+from contextbridge.oauth.provider import SCOPE_DESCRIPTIONS, RemoteSettings
 from contextbridge.oauth.remote import create_remote_server
-from contextbridge.oauth.store import OAuthStore
+from contextbridge.oauth.store import GrantWatcher, OAuthStore
 from contextbridge.remote.agent import Agent, Identity, enroll, load_agent_config
 from contextbridge.remote.hub import AgentHub
 from contextbridge.remote.protocol import FEATURE_BROWSER_REVOKE, encode
@@ -414,6 +416,132 @@ def test_validate_url_test_only_loopback_exception():
         validate_url(pol, "http://example.com/", resolve_dns=False)
 
 
+def test_shared_and_mapped_addresses_are_private():
+    pol = BrowserPolicy(enabled=True, allowed_sites=("100.64.0.1", "[::ffff:10.0.0.1]", "[::ffff:169.254.169.254]"))
+    for url in ("https://100.64.0.1/", "https://[::ffff:10.0.0.1]/", "https://[::ffff:169.254.169.254]/"):
+        with pytest.raises(PolicyViolation):
+            validate_url(pol, url)
+    with pytest.raises(PolicyViolation, match="metadata"):
+        validate_url(replace(pol, allow_private_networks=True), "https://[::ffff:169.254.169.254]/")
+
+
+def test_readme_browser_example_loads(tmp_path: Path):
+    readme = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8")
+    example = re.search(r"### Managed browser.*?```yaml\n(.*?)```", readme, re.S)
+    assert example
+    cfg = {"filesystem": {"roots": [str(tmp_path)]}, **yaml.safe_load(example.group(1))}
+    assert load_policy(cfg).browser.enabled
+
+
+# ------------------------------------------------------------------ filtering proxy (no Chromium needed)
+
+
+class _Echo(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        return
+
+    def _answer(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = f"{self.command} {self.path} {self.headers.get('Connection')} {self.rfile.read(length).decode()}".encode()
+        self.server.seen.append(self.path)  # type: ignore[attr-defined]
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = do_POST = _answer
+
+
+@pytest.fixture
+def echo_site():
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Echo)
+    srv.seen = []  # type: ignore[attr-defined]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        yield srv
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def _through_proxy(policy: BrowserPolicy, request: str) -> str:
+    proxy = BrowserProxy(policy)
+    try:
+        with socket.create_connection(("127.0.0.1", int(proxy.url.rsplit(":", 1)[1])), timeout=10) as sock:
+            sock.sendall(request.encode())
+            sock.settimeout(10)
+            received = b""
+            while chunk := sock.recv(65536):
+                received += chunk
+            return received.decode()
+    finally:
+        proxy.close()
+
+
+def test_proxy_forwards_allowed_requests_and_refuses_the_rest(echo_site):
+    port = echo_site.server_address[1]
+    allowed = BrowserPolicy(
+        enabled=True, allowed_sites=(f"127.0.0.1:{port}",), allow_http=True, allow_loopback_for_testing=True
+    )
+    reply = _through_proxy(
+        allowed,
+        f"POST http://127.0.0.1:{port}/a?b=1 HTTP/1.1\r\nHost: x\r\nProxy-Connection: keep-alive\r\n"
+        "Content-Length: 5\r\n\r\nhello",
+    )
+    assert reply.startswith("HTTP/1.0 200") and reply.endswith("POST /a?b=1 close hello")
+    tunnelled = _through_proxy(allowed, f"CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\nGET /tunnel HTTP/1.0\r\n\r\n")
+    assert tunnelled.startswith("HTTP/1.1 200 Connection established\r\n\r\nHTTP/1.0 200")
+    assert "GET /tunnel" in tunnelled
+    echo_site.seen.clear()
+
+    elsewhere = replace(allowed, allowed_sites=("example.com",))
+    for policy, request in (
+        (elsewhere, f"GET http://127.0.0.1:{port}/ HTTP/1.1\r\n\r\n"),
+        (elsewhere, f"CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n"),  # https and WebSockets
+        (replace(allowed, allow_http=False), f"GET http://127.0.0.1:{port}/ HTTP/1.1\r\n\r\n"),
+        (replace(allowed, allow_loopback_for_testing=False), f"CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n"),
+        (allowed, "CONNECT 169.254.169.254:80 HTTP/1.1\r\n\r\n"),
+    ):
+        assert _through_proxy(policy, request).startswith("HTTP/1.1 403"), request
+    assert echo_site.seen == []
+
+
+def test_proxy_connects_only_to_the_address_it_checked(monkeypatch):
+    lookups: list[str] = []
+    dialed: list[tuple[str, int]] = []
+    answers = iter(["93.184.216.34", "127.0.0.1"])
+
+    def flapping(host, port, *args, **kwargs):
+        lookups.append(host)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (next(answers), port))]
+
+    real_connect = socket.create_connection
+
+    def dial(address, *args, **kwargs):
+        if kwargs.get("timeout") == 7.0:  # the proxy's own connection, not the test client's
+            dialed.append(address)
+            raise OSError("not reached in tests")
+        return real_connect(address, *args, **kwargs)
+
+    policy = BrowserPolicy(enabled=True, allowed_sites=("flap.example.com",), timeout_seconds=7.0)
+    monkeypatch.setattr(browser_mod.socket, "getaddrinfo", flapping)
+    monkeypatch.setattr(browser_mod.socket, "create_connection", dial)
+    request = "CONNECT flap.example.com:443 HTTP/1.1\r\n\r\n"
+    # The test client's own connection must not use the fake resolver.
+    proxy = BrowserProxy(policy)
+    try:
+        for expected in ("HTTP/1.1 502", "HTTP/1.1 403"):
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.settimeout(10)
+                sock.connect(("127.0.0.1", int(proxy.url.rsplit(":", 1)[1])))
+                sock.sendall(request.encode())
+                assert sock.recv(4096).decode().startswith(expected)
+    finally:
+        proxy.close()
+    assert lookups == ["flap.example.com"] * 2  # one lookup per connection
+    assert dialed == [("93.184.216.34", 443)]
+
+
 def test_validate_key_allowlist():
     for k in ALLOWED_KEYS:
         assert validate_key(k) == k
@@ -665,8 +793,9 @@ def test_idle_reaper_terminates_worker_and_deletes_namespace(tmp_path: Path, fak
         assert _pid_alive(pid)
         assert ns.is_dir()
 
-        deadline = time.monotonic() + 4.0
-        while mgr.active_count() > 0 and time.monotonic() < deadline:
+        # An instance stops counting as active before its processes and namespace are gone.
+        deadline = time.monotonic() + 15.0
+        while ns.exists() and time.monotonic() < deadline:
             time.sleep(0.1)
         assert mgr.active_count() == 0
         assert not _pid_alive(pid)
@@ -1162,7 +1291,7 @@ def test_remote_in_process_oauth_revocation_tears_down_worker_and_namespace(tmp_
             assert env.agent.engine.browser.active_count() == 1
 
             # Verify OAuth provider exposes the live updated grant_rev=1 in AccessToken.claims.
-            from contextbridge.oauth.provider import ContextBridgeOAuthProvider, RemoteSettings
+            from contextbridge.oauth.provider import ContextBridgeOAuthProvider
 
             provider = ContextBridgeOAuthProvider(
                 RemoteSettings(
@@ -1241,6 +1370,56 @@ def test_remote_gateway_disconnect_tears_down_browser_worker(tmp_path: Path, fak
             assert not _pid_alive(child)
 
     asyncio.run(run())
+
+
+def test_cli_revocation_closes_a_local_browser_without_a_device_hub(tmp_path: Path, fake_worker):
+    policy = _make_policy(tmp_path)
+    engine = Engine(policy, transfer_dir=tmp_path / "state", browser_worker_cmd=fake_worker)
+    engine.browser.shutdown()
+    engine.browser = BrowserManager(policy.browser, tmp_path / "local", worker_cmd=fake_worker, reaper_interval=0.1)
+    audit = ComputerAuditLog(tmp_path / "audit.jsonl", echo=False)
+    store = OAuthStore(tmp_path / "oauth.json")
+    try:
+        store.save_client({"client_id": "c", "client_name": "Local", "redirect_uris": []})
+        store.save_code("code", {"client_id": "c", "expires_at": time.time() + 60})
+        grant_id, _, _ = store.create_grant(
+            client_id="c", scopes=[SCOPE_BROWSER_ACT], devices=["local"], resource=None, code="code",
+            access_seconds=3600, refresh_seconds=86400,
+        )
+        create_remote_server(
+            DeviceRouter(engine, None),
+            audit=audit,
+            settings=RemoteSettings(
+                public_url="https://gw.example.com", allow_scopes=(SCOPE_BROWSER_ACT,), allow_devices=("local",),
+                allowed_redirect_hosts=("example.com",), access_seconds=3600, refresh_seconds=86400,
+            ),
+            store=store,
+        )
+        owner = browser_owner_key("remote", "c", grant_id)
+        ns = Path(engine.browser.navigate("https://example.com", owner=owner)["home"]).parent
+        OAuthStore(store.path).revoke_grant(grant_id, by="cli")
+        deadline = time.monotonic() + 15
+        while ns.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not ns.exists()
+        with pytest.raises(PolicyViolation, match="revoked"):
+            engine.browser.navigate("https://example.com", owner=owner)
+    finally:
+        engine.shutdown()
+
+
+def test_grant_watcher_retries_after_a_failed_read(tmp_path: Path, monkeypatch):
+    store = OAuthStore(tmp_path / "oauth.json")
+    ended: list[Any] = []
+    watcher = GrantWatcher(store, ended.extend)
+    watcher._active = {("c", "g", 0)}
+    store.save_client({"client_id": "c", "client_name": "x", "redirect_uris": []})
+    with monkeypatch.context() as broken:
+        broken.setattr(store, "active_grant_owners", lambda: (_ for _ in ()).throw(OSError("busy")))
+        with pytest.raises(OSError):
+            watcher.poll()
+    watcher.poll()
+    assert ended == [("c", "g", 0)]
 
 
 # ------------------------------------------------------------------ live Playwright + Chromium integration tests
@@ -1418,7 +1597,10 @@ def test_live_playwright_full_8_tool_flow_and_security_controls(tmp_path: Path, 
     tok = _bind_owner(audit, owner)
     try:
         nav = mgr.navigate(f"{synthetic_site}/")
-        assert nav == {"status": "done", "scheme": "http", "host": "127.0.0.1"}
+        assert nav == {
+            "status": "done", "tab_id": "tab_1", "scheme": "http", "host": "127.0.0.1",
+            "title": "Synthetic Test App", "http_status": 200,
+        }
 
         # Verify worker tree has NO --no-sandbox flag on any Chromium process.
         inst = mgr._instances[owner]
@@ -1515,7 +1697,7 @@ def test_live_playwright_full_8_tool_flow_and_security_controls(tmp_path: Path, 
         assert raw_png.startswith(b"\x89PNG\r\n\x1a\n")
         assert shot["bytes"] == len(raw_png)
 
-        # Server-side redirect to cloud metadata IP is blocked by context.route / post-redirect validation!
+        # Server-side redirect to cloud metadata IP is refused.
         with pytest.raises((BrowserError, PolicyViolation)):
             mgr.navigate(f"{synthetic_site}/redirect-blocked")
 
@@ -1531,6 +1713,87 @@ def test_live_playwright_full_8_tool_flow_and_security_controls(tmp_path: Path, 
     finally:
         unbind_call(tok)
         mgr.shutdown()
+
+
+@pytest.mark.browser
+@pytest.mark.skipif(not _playwright_ready(), reason="Playwright + Chromium not installed")
+def test_live_redirects_and_websockets_never_reach_a_site_that_is_not_allowed(tmp_path: Path, echo_site):
+    blocked = f"127.0.0.1:{echo_site.server_address[1]}"
+    states = "['geolocation','notifications','camera','microphone','clipboard-read','local-fonts']"
+    pages = {
+        "/": "<h1>Home</h1><a href='/redirect'>Go</a>",
+        "/image": "<h1>Image</h1><img src='/redirect'>",
+        "/socket": f"<h1 id=o>waiting</h1><script>const w = new WebSocket('ws://{blocked}/ws');"
+        "w.onerror = () => { o.textContent = 'socket failed'; };</script>",
+        "/permissions": f"<h1 id=o>x</h1><script>Promise.all({states}.map(name => navigator.permissions.query({{name}})))"
+        ".then(all => { o.textContent = all.map(s => s.state).join(' '); });</script>",
+        "/deep": "<div>" * 60 + "<p>Deep text</p>" + "</div>" * 60,
+        "/long": "<p>line</p>" * 3000,
+    }
+
+    class Site(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def do_GET(self):
+            body = pages.get(self.path, "").encode()
+            self.send_response(302 if self.path == "/redirect" else 200)
+            if self.path == "/redirect":
+                self.send_header("Location", f"http://{blocked}/secret")
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    site = f"localhost:{srv.server_address[1]}"
+    policy = _make_policy(tmp_path, allowed_sites=[site], allow_http=True, timeout_seconds=15, allow_loopback_for_testing=True)
+    mgr = BrowserManager(policy.browser, tmp_path / "browser-state")
+    call = functools.partial
+
+    def snapshot_until(text: str) -> dict[str, Any]:
+        deadline = time.monotonic() + 10
+        while text not in _tree_text((snap := mgr.snapshot(owner="o"))["tree"]):
+            assert time.monotonic() < deadline, snap
+            time.sleep(0.1)
+        return snap
+
+    try:
+        # A redirect by navigation, by a new tab and by a click: the page it led to can never be read.
+        for go in (call(mgr.navigate, f"http://{site}/redirect"), call(mgr.tabs, "new", url=f"http://{site}/redirect")):
+            with pytest.raises(PolicyViolation, match="allowed_sites"):
+                go(owner="o")
+            assert mgr.snapshot(owner="o")["scheme"] == "about"
+        mgr.navigate(f"http://{site}/", owner="o")
+        link = _find_ref(mgr.snapshot(owner="o")["tree"], name="Go", role="link")
+        assert link
+        mgr.click(link, owner="o")
+        with pytest.raises(PolicyViolation, match="allowed_sites"):
+            for _ in range(50):
+                mgr.snapshot(owner="o")
+                time.sleep(0.1)
+
+        mgr.navigate(f"http://{site}/image", owner="o")
+        mgr.navigate(f"http://{site}/socket", owner="o")
+        snapshot_until("socket failed")
+        assert echo_site.seen == []  # no request of any kind arrived
+
+        mgr.navigate(f"http://{site}/permissions", owner="o")
+        snapshot_until(" ".join(["denied"] * 6))
+
+        mgr.navigate(f"http://{site}/deep", owner="o")
+        assert snapshot_until("Deep text")["truncated"] is False
+        mgr.navigate(f"http://{site}/long", owner="o")
+        assert mgr.snapshot(owner="o")["truncated"] is True
+
+        assert len(mgr.tabs("list", owner="o")["tabs"]) == 2
+        mgr.tabs("close", owner="o")  # the active tab
+        assert len(mgr.tabs("list", owner="o")["tabs"]) == 1
+    finally:
+        mgr.shutdown()
+        srv.shutdown()
+        srv.server_close()
 
 
 @pytest.mark.browser

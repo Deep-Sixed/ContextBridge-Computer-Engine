@@ -39,6 +39,7 @@ from ..computer.authz import (
 from ..computer.dispatch import BROWSER_TOOLS, ENGINE_TOOLS, OWNED_TOOLS, RESERVED_TOOL_NAMES
 from ..computer.federation import FederatedTool, tools_from_wire
 from ..computer.policy import PolicyViolation
+from ..oauth.store import GrantWatcher
 from .protocol import (
     FEATURE_BROWSER_REVOKE,
     FEATURE_HOST_SCOPES,
@@ -247,21 +248,14 @@ class AgentHub:
         self._background: set[asyncio.Task[None]] = set()
         # Called when the tools a device offers change: it connects, disconnects, or reports new MCP tools.
         self._tools_listeners: list[Callable[[], None]] = []
-        self._oauth_store: Any = None
-        self._oauth_stamp: Any = None
-        self._active_grants: set[tuple[str, str, int]] = set()
-        self._on_grants_revoked: Callable[[list[tuple[str, str, int]]], None] | None = None
+        self._grant_watcher: GrantWatcher | None = None
         self.port: int | None = None
 
     def watch_oauth_store(
         self, store: Any, on_revoked: Callable[[list[tuple[str, str, int]]], None]
     ) -> None:
         """Poll ``store`` in the hub monitor so out-of-process CLI revocations/narrowings tear down live browser instances."""
-        self._oauth_store = store
-        self._on_grants_revoked = on_revoked
-        with contextlib.suppress(Exception):
-            self._active_grants = set(store.active_grant_owners())
-            self._oauth_stamp = store._file_stamp()
+        self._grant_watcher = GrantWatcher(store, on_revoked)
 
     def revoke_owner(self, owner: str) -> None:
         """Broadcast ``revoke_owner`` to every connected agent that supports browser revocation teardown."""
@@ -762,7 +756,8 @@ class AgentHub:
             await asyncio.sleep(MONITOR_INTERVAL_SECONDS)
             try:
                 self._check_connections()
-                self._check_oauth_revocations()
+                if self._grant_watcher is not None:
+                    self._grant_watcher.poll()
             except Exception as exc:  # noqa: BLE001 -- the monitor must outlive any one bad pass
                 if str(exc) != problem:  # once per problem, not twice a second
                     problem = str(exc)
@@ -771,22 +766,6 @@ class AgentHub:
                 problem = None
             if self._connections and time.monotonic() - self._last_seen_saved >= LAST_SEEN_SAVE_SECONDS:
                 self._save_last_seen()
-
-    def _check_oauth_revocations(self) -> None:
-        """Detect out-of-process OAuthStore revocations (e.g. contextbridge-admin CLI) and notify callbacks."""
-        store = self._oauth_store
-        cb = self._on_grants_revoked
-        if store is None or cb is None:
-            return
-        stamp = store._file_stamp()
-        if stamp == self._oauth_stamp:
-            return
-        self._oauth_stamp = stamp
-        current = set(store.active_grant_owners())
-        revoked = sorted(self._active_grants - current)
-        self._active_grants = current
-        if revoked:
-            cb(revoked)
 
     # ------------------------------------------------------- last seen
 
