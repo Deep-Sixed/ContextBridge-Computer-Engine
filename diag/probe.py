@@ -35,7 +35,7 @@ for i in range(N):
             "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
             f"open({pid_file!r}, 'w').write(str(child.pid))\n"
             "print('started', flush=True)\n")
-    instrument = i % 2 == 0
+    instrument = i % 2 == 0 and "plain" not in sys.argv
     tree = pt.ProcessTree([sys.executable, "-c", code], cwd=tmp, env=dict(os.environ),
                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     tree.proc.stdout.readline()

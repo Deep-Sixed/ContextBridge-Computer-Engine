@@ -92,10 +92,19 @@ if IS_WINDOWS:  # pragma: no cover - exercised on Windows CI
     _kernel32.TerminateJobObject.restype = wintypes.BOOL
     _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     _kernel32.CloseHandle.restype = wintypes.BOOL
+    _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _kernel32.OpenProcess.restype = wintypes.HANDLE
+    _kernel32.IsProcessInJob.argtypes = [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
+    _kernel32.IsProcessInJob.restype = wintypes.BOOL
+    _kernel32.WaitForMultipleObjects.argtypes = [
+        wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE), wintypes.BOOL, wintypes.DWORD
+    ]
+    _kernel32.WaitForMultipleObjects.restype = wintypes.DWORD
     _ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
     _ntdll.NtResumeProcess.restype = ctypes.c_long
 
     _JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION = 1
+    _JOB_OBJECT_BASIC_PROCESS_ID_LIST = 3
     _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
     _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
     _JOB_OBJECT_LIMIT_JOB_TIME = 0x00000004
@@ -103,6 +112,11 @@ if IS_WINDOWS:  # pragma: no cover - exercised on Windows CI
     _CREATE_SUSPENDED = 0x00000004
     _CREATE_NEW_PROCESS_GROUP = 0x00000200
     _CREATE_NO_WINDOW = 0x08000000
+    _SYNCHRONIZE = 0x00100000
+    _PROCESS_QUERY_LIMITED_INFORMATION = 0x00001000
+    _ERROR_MORE_DATA = 234
+    _MAXIMUM_WAIT_OBJECTS = 64
+    _WAIT_FAILED = 0xFFFFFFFF
 
     def _win_error(what: str) -> OSError:
         code = ctypes.get_last_error()
@@ -133,6 +147,58 @@ if IS_WINDOWS:  # pragma: no cover - exercised on Windows CI
         ):
             return None
         return int(info.ActiveProcesses)
+
+    def _job_pids(job: int) -> list[int] | None:
+        """The ids of the processes in the job, or None if the job cannot be queried."""
+        capacity = 64
+        while True:
+
+            class _PidList(ctypes.Structure):
+                _fields_ = [
+                    ("NumberOfAssignedProcesses", wintypes.DWORD),
+                    ("NumberOfProcessIdsInList", wintypes.DWORD),
+                    ("ProcessIdList", ctypes.c_size_t * capacity),
+                ]
+
+            info = _PidList()
+            if _kernel32.QueryInformationJobObject(
+                job, _JOB_OBJECT_BASIC_PROCESS_ID_LIST, ctypes.byref(info), ctypes.sizeof(info), None
+            ):
+                return [int(pid) for pid in info.ProcessIdList[: info.NumberOfProcessIdsInList]]
+            if ctypes.get_last_error() != _ERROR_MORE_DATA or capacity >= 1 << 16:
+                return None
+            capacity = max(capacity * 4, int(info.NumberOfAssignedProcesses) + 16)
+
+    def _open_job_processes(job: int) -> list[int] | None:
+        """Waitable handles to the processes in the job, or None if the job cannot be queried.
+
+        A process that is already gone cannot be opened and is skipped. A number that has been
+        given to a process outside the job since the list was read is skipped too."""
+        pids = _job_pids(job)
+        if pids is None:
+            return None
+        handles: list[int] = []
+        for pid in pids:
+            handle = _kernel32.OpenProcess(_SYNCHRONIZE | _PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not handle:
+                continue
+            in_job = wintypes.BOOL(False)
+            if _kernel32.IsProcessInJob(handle, job, ctypes.byref(in_job)) and in_job.value:
+                handles.append(handle)
+            else:
+                _kernel32.CloseHandle(handle)
+        return handles
+
+    def _wait_for_handles(handles: list[int], deadline: float) -> bool:
+        """Wait until every handle is signalled or the deadline passes; True if all were signalled."""
+        for start in range(0, len(handles), _MAXIMUM_WAIT_OBJECTS):
+            chunk = handles[start : start + _MAXIMUM_WAIT_OBJECTS]
+            array = (wintypes.HANDLE * len(chunk))(*chunk)
+            millis = max(0, int((deadline - time.monotonic()) * 1000))
+            result = _kernel32.WaitForMultipleObjects(len(chunk), array, True, millis)
+            if result == _WAIT_FAILED or result >= len(chunk):  # WAIT_TIMEOUT, WAIT_FAILED, abandoned
+                return False
+        return True
 
 
 class Limits:
@@ -261,14 +327,34 @@ class ProcessTree:
         Closing a kill-on-close job, like TerminateJobObject, only starts the termination: a
         process can still be running for a moment after the call returns. Callers release a
         tree to promise that nothing the command started is left, so wait for that to be true.
+
+        The job's ActiveProcesses count is not enough on its own: it drops to 0 before the
+        processes have finished exiting (their handles are not yet signalled, and psutil still
+        reports them running). So wait on each process's own handle, and also for the count to
+        reach 0. A query that fails is not taken to mean the job is empty: it is retried.
         """
         job = self._job
         if job is not None:  # pragma: no cover - Windows
             _kernel32.TerminateJobObject(job, 1)
             deadline = time.monotonic() + _JOB_EXIT_SECONDS
-            while time.monotonic() < deadline:
-                active = _active_processes(job)
-                if not active:  # 0, or None if the job cannot be queried
+            while True:
+                handles = _open_job_processes(job)
+                exited = handles is not None
+                if handles:
+                    try:
+                        exited = _wait_for_handles(handles, deadline)
+                    finally:
+                        for handle in handles:
+                            _kernel32.CloseHandle(handle)
+                if exited and _active_processes(job) == 0:
+                    break
+                if time.monotonic() >= deadline:
+                    print(
+                        f"[computer] processes of command {self.proc.pid} were still exiting after "
+                        f"{_JOB_EXIT_SECONDS:g} s",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                     break
                 time.sleep(0.01)
         self._close_job()

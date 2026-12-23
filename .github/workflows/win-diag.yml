@@ -20,7 +20,7 @@ jobs:
           allow-prereleases: true
       - run: python -m pip install -e ".[test]"
       - name: Probe
-        run: python diag/probe.py 200
+        run: python diag/probe.py 400 plain
       - name: Loop the test 50 times
         shell: bash
         run: |
