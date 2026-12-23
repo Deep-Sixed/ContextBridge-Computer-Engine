@@ -788,10 +788,22 @@ _ATA_BAD = {5: "reallocated_sectors", 187: "reported_uncorrectable", 196: "reall
 _ATA_INFO = {9: "power_on_hours", 12: "power_cycles", 194: "temperature_c", 199: "interface_crc_errors"}
 WEAR_WARNING_PERCENT = 90
 
+# A drive's counters can come back blank on one read and filled in on the next, so a blank read is
+# tried once more.
 _WIN_DISK_HEALTH = r"""
+function Test-Blank($c) {
+  -not $c -or ($null -eq $c.PowerOnHours -and $null -eq $c.ReadErrorsUncorrected -and
+    $null -eq $c.WriteErrorsUncorrected -and -not $c.Temperature -and -not $c.Wear)
+}
 $out = foreach ($d in (Get-PhysicalDisk | Sort-Object DeviceId)) {
   $c = $null; $denied = $false
-  try { $c = $d | Get-StorageReliabilityCounter -ErrorAction Stop } catch { $denied = $true }
+  try {
+    $c = $d | Get-StorageReliabilityCounter -ErrorAction Stop
+    if (Test-Blank $c) {
+      Start-Sleep -Milliseconds 500
+      $c = $d | Get-StorageReliabilityCounter -ErrorAction Stop
+    }
+  } catch { $denied = $true }
   [pscustomobject]@{
     number = [string]$d.DeviceId; model = [string]$d.FriendlyName; media_type = [string]$d.MediaType;
     bus = [string]$d.BusType; health = [string]$d.HealthStatus; status = @($d.OperationalStatus | ForEach-Object { [string]$_ });
@@ -835,21 +847,33 @@ def windows_disk_health(row: dict[str, Any]) -> dict[str, Any]:
     wear = _int(row.get("wear_percent"))
     if wear is not None and wear >= WEAR_WARNING_PERCENT:
         warnings.append("worn_out")
-    for key in ("read_errors_uncorrected", "write_errors_uncorrected"):
-        if (_int(row.get(key)) or 0) > 0:
-            warnings.append("uncorrected_errors")
-            break
+    counts = [_int(row.get(k)) for k in ("read_errors_uncorrected", "write_errors_uncorrected")]
+    reported = [n for n in counts if n is not None]
+    # Many SSDs never give Windows an error count: that is None, not 0.
+    errors = sum(reported) if reported else None
+    if errors:
+        warnings.append("uncorrected_errors")
+    # Windows gives 0 when a drive does not report its temperature; no running drive is at 0 °C.
+    temperature = _int(row.get("temperature_c")) or None
+    hours = _int(row.get("power_on_hours"))
+    # Wear 0 is also what a blank read gives, so on its own it is not evidence of a reading.
+    has_counters = errors is not None or temperature is not None or hours is not None or bool(wear)
+    if not has_counters:
+        wear = None
     result: dict[str, Any] = {
         "disk": f"Disk {row.get('number')}", "model": row.get("model") or None, "media_type": row.get("media_type") or None,
         "bus": row.get("bus") or None, "os_health": health or None,
-        # Windows gives 0 when a drive does not report its temperature; no running drive is at 0 °C.
-        "temperature_c": _int(row.get("temperature_c")) or None, "wear_percent": wear,
-        "power_on_hours": _int(row.get("power_on_hours")),
-        "uncorrected_errors": sum(_int(row.get(k)) or 0 for k in ("read_errors_uncorrected", "write_errors_uncorrected")),
+        "temperature_c": temperature, "wear_percent": wear, "power_on_hours": hours,
+        "uncorrected_errors": errors,
     }
     if row.get("counters_unavailable"):
         result["note"] = "Reliability counters need administrator rights; the agent does not elevate."
-    result["assessment"] = _assess(failing, sorted(set(warnings)), bool(health))
+    elif not has_counters:
+        result["note"] = "Windows returned no reliability counters for this disk; run the check again."
+    elif errors is None:
+        result["note"] = "This disk reports no error counts to Windows."
+    # "Healthy" from Windows alone is not enough for ok: it says so of drives with uncorrected errors.
+    result["assessment"] = _assess(failing, sorted(set(warnings)), bool(health) and has_counters)
     result["reasons"] = failing + sorted(set(warnings))
     return result
 
