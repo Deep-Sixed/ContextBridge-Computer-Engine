@@ -250,12 +250,17 @@ NAV = (
 )
 
 
-def shell(content: str, *, current: str, device_count: int, gateway: str, calls_this_month: int) -> str:
+ACCOUNTS_NAV = ("accounts", "/devices/accounts", "Accounts", "user")
+
+
+def shell(
+    content: str, *, current: str, device_count: int, gateway: str, calls_this_month: int, accounts: bool = False
+) -> str:
     """The signed-in layout: the sidebar (pages, gateway status, owner) and the page content."""
     nav = "".join(
         f'<a href="{href}"{" aria-current=page" if key == current else ""}>{icon(ic)}<span class="label">{label}</span>'
         f'<span class="badge">{device_count if key == "devices" else ""}</span></a>'
-        for key, href, label, ic in NAV
+        for key, href, label, ic in ((*NAV[:-1], ACCOUNTS_NAV, NAV[-1]) if accounts else NAV)
     )
     calls = f"{calls_this_month:,} tool call{'s' if calls_this_month != 1 else ''} this month"
     return f"""<div class="app">

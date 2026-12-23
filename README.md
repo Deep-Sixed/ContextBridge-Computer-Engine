@@ -582,7 +582,7 @@ macOS is not supported by the installers yet.
 
 Each grant keeps its change history (who, what, when), and every change is also an `oauth_grant_changed` audit event. The pages run no scripts and load nothing from elsewhere. Signing in starts a 15-minute session held in gateway memory (a gateway restart ends it). Its cookie is `HttpOnly`, `SameSite=Strict`, and on https `Secure` and `__Host-` prefixed. Every change is a POST carrying the session's CSRF token, and Remove and Revoke ask for confirmation first. Events: `dashboard_signed_in`, `dashboard_sign_in_failed`, `device_revoked_by_owner`, `oauth_grant_changed`, `oauth_reauth_requested`, `oauth_reauth_cancelled`, `oauth_grant_renamed`, `owner_passphrase_changed`, and `oauth_grant_revoked` with `by: owner_dashboard`.
 
-If the dashboard warns that no device is connected although some were just seen, another gateway process is using the same state directory and holds the agents' connections. If it warns about a loopback public URL, set `remote.public_url` to the https address clients reach.
+Only one gateway can use a state folder: a second one refuses to start. If the dashboard warns that no device is connected although some were just seen, an older release that does not take that lock may be running on the same folder and holding the agents' connections. If it warns about a loopback public URL, set `remote.public_url` to the https address clients reach.
 
 ### How the channel is secured
 
@@ -752,6 +752,30 @@ remote:
 - **Exact hosts.** A loopback address you don't list, such as `127.0.0.2`, is refused, and so is a name that only starts with one (`127.0.0.1.example.com`).
 - **Consent is unchanged.** Each client still needs the owner's passphrase and authenticator code. The consent page names where the code goes (`127.0.0.1:<port>`), and you tick its scopes and devices. Approve a local model's client narrowly, for example `desktop:observe` and `computer:read` on one device.
 - **Why it is safe.** A loopback redirect only reaches the computer whose browser approved the request, so a code can't be sent anywhere else. It doesn't help an attacker who can't already run programs on that computer.
+
+### User accounts
+
+On a hosted gateway, the owner (the site admin) can invite other people to sign in. **A user account cannot reach or approve any device yet:** the consent page, `/activate` and the whole dashboard still take only the admin's passphrase and authenticator code. A signed-in user can change their password and sign out. Devices of their own come in a later release ([plan](docs/accounts-plan.md)).
+
+Accounts are off by default. To turn them on:
+
+```yaml
+audit:
+  retention_days: 90       # required: the privacy notice tells each user how long their calls are logged
+remote:
+  client_ip_header: CF-Connecting-IP   # behind Cloudflare: limits failed sign-ins per address too
+  accounts:
+    enabled: true
+    google_client_id: 1234-abc.apps.googleusercontent.com   # optional: "Continue with Google"
+```
+
+- **Setting `audit.retention_days` deletes older audit entries**, at startup and then daily, whether or not accounts are on. First it saves each day's call count, and nothing else, in `<audit log>.usage.json`, so the Usage page keeps its totals. Leave it unset to keep the log forever.
+- **Google sign-in** needs an OAuth client of type *Web application* from the Google Cloud console, with the redirect URI `<public_url>/account/google/callback`. Put its secret in the environment as `CONTEXTBRIDGE_GOOGLE_CLIENT_SECRET`, never in the config; without it the gateway refuses to start. ContextBridge asks Google only for the email address and account id.
+- **Inviting.** The dashboard's **Accounts** page makes a link to send to the person. It works once, for 7 days, and a newer link for the same address replaces it. They read the privacy notice, accept it, and choose Google (the invited address only) or a password of at least 12 characters. Using a link does not prove who owns the address, so password accounts show as *email unverified*.
+- **Signing in** is at `<public_url>/account`. Sessions end after 15 idle minutes or 12 hours, and when the password changes, the account is suspended, or the user picks **Sign out everywhere**. Five failures in 15 minutes stop password sign-in for that email or address; they never count toward the admin's lockout.
+- **The admin can** suspend an account and make a one-hour password reset link. If you raise `audit.retention_days`, each user must accept the notice again.
+
+Events: `account_invited`, `account_invite_cancelled`, `account_created`, `account_signed_in`, `account_sign_in_failed`, `account_password_changed`, `account_sessions_ended`, `account_notice_accepted`, `account_reset_link_created`, `account_suspended`, `account_unsuspended`, and `audit_log_pruned`. They name accounts by id, not email.
 
 ### How the remote endpoint is secured
 

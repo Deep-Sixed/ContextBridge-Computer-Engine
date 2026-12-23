@@ -131,7 +131,10 @@ _MACHINE_CHANGER_PREFIXES = ("mkfs",)  # mkfs, mkfs.ext4, mkfs.vfat, ...
 # MCP_AUTH_TOKEN belonged to the retired knowledge route; a host that still sets it
 # keeps it out of commands too.
 ALWAYS_STRIPPED_ENV: frozenset[str] = frozenset(
-    {"MCP_AUTH_TOKEN", "CONTEXTBRIDGE_FS_AUTH_TOKEN", "CONTEXTBRIDGE_COMPUTER_TOKEN"}
+    {
+        "MCP_AUTH_TOKEN", "CONTEXTBRIDGE_FS_AUTH_TOKEN", "CONTEXTBRIDGE_COMPUTER_TOKEN",
+        "CONTEXTBRIDGE_GOOGLE_CLIENT_SECRET",
+    }
 )
 
 _UNQUOTED_OPERATORS = frozenset("|&<>")
