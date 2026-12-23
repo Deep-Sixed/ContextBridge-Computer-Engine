@@ -31,6 +31,7 @@ from ..computer.scopes import LEGACY_SCOPES
 from ..computer.server import ALL_SCOPES, AgentListenerConfig, RemoteListenerConfig
 from ..oauth import totp
 from ..oauth.store import MIN_PASSPHRASE_LENGTH, OAuthStateError, OAuthStore
+from ..ownership import Devices
 from .registry import DEFAULT_ENROLLMENT_MINUTES, DeviceRegistry, RegistryError
 from .tls import cert_fingerprint, generate_self_signed
 
@@ -163,8 +164,12 @@ def cmd_owner_init(remote: RemoteListenerConfig, args: argparse.Namespace) -> No
 
 
 def cmd_oauth_clients(remote: RemoteListenerConfig, args: argparse.Namespace) -> None:
+    store = _store(remote)
     try:
-        clients = _store(remote).clients()
+        # With the device registry, grants show device names; without an agent listener there is only "local".
+        section = (yaml.safe_load(Path(args.config).expanduser().read_text(encoding="utf-8")) or {}).get("agents")
+        store.devices = Devices(DeviceRegistry(_listener(args.config).registry) if section else None)
+        clients = store.clients()
     except OAuthStateError as exc:
         raise SystemExit(str(exc)) from None
     if not clients:

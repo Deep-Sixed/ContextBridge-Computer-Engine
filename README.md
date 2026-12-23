@@ -698,7 +698,7 @@ ChatGPT and Claude reach MCP servers from their own clouds, so they need a publi
 1. **Fill in `remote`** in `configs/computer.yaml`:
    - `public_url`: the **exact public HTTPS origin** the tunnel serves, for example `https://mcp.example.com` (no `/mcp` path). The remote Host/Origin guard accepts that hostname, and OAuth discovery and authorization URLs use it. Update this setting whenever you rename the public hostname.
    - `allow_scopes`: the most any remote client can ever be approved for. The default is `[computer:read]`.
-   - `allow_devices`: which devices remote clients can be offered. The default is `[local]`; `"*"` means every enrolled device.
+   - `allow_devices`: which devices remote clients can be offered. The default is `[local]`; `"*"` means every enrolled device. A name means the admin's device.
 2. **Create the owner credentials.** Approving a remote client needs both a passphrase and a code from an authenticator app:
 
    ```sh

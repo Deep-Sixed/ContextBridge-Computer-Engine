@@ -216,6 +216,7 @@ def _bind_owner(audit: ComputerAuditLog, owner_key: str, tool: str = "browser_na
             "client",
             scopes=(SCOPE_BROWSER_OBSERVE, SCOPE_BROWSER_ACT),
             transfer_owner=owner_key,
+            account="admin",
         )
     )
 

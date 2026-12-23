@@ -205,7 +205,8 @@ def test_local_and_remote_devices_side_by_side(tmp_path, workspace, policy):
 
 def authorized(gw, tool: str, scopes=ALL_SCOPES) -> CallAudit:
     """A call as the gateway sends it after authorizing it for ``scopes``."""
-    return CallAudit(ComputerAuditLog(gw.audit_path, echo=False), uuid.uuid4().hex[:16], tool, "test", scopes=tuple(scopes))
+    return CallAudit(ComputerAuditLog(gw.audit_path, echo=False), uuid.uuid4().hex[:16], tool, "test", scopes=tuple(scopes),
+                     account="admin")
 
 
 def test_agent_policy_is_authoritative_even_if_the_gateway_is_not(tmp_path, workspace):

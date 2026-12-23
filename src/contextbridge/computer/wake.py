@@ -42,6 +42,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from ..ownership import ADMIN
 from .audit import CallAudit, ComputerAuditLog, bind_call, mark_started, unbind_call
 from .policy import ComputerPolicy, PolicyError, PolicyViolation
 from .scopes import SCOPE_EXECUTE
@@ -277,6 +278,9 @@ class Waker:
         """
         if not isinstance(device, str) or not device:
             raise WakeError("Name the device to wake (see list_devices).")
+        if caller.account != ADMIN:
+            # wake.targets and their relays are the admin's: a relay's packet goes out on the gateway's authority.
+            raise PolicyViolation(f"Device '{device}' cannot be woken from this account.")
         if not caller.allows(device, SCOPE_EXECUTE):
             raise PolicyViolation(f"Not authorized to wake device '{device}' (needs {SCOPE_EXECUTE} there).")
         target = self.targets.get(device)
@@ -339,7 +343,8 @@ class Waker:
         except _device_errors() as exc:
             self.audit.record("failed", reason=str(exc), **common)
             return {"relay": relay, "sent": False, "reason": str(exc)}
-        call = CallAudit(self.audit, common["request_id"], RELAY_TOOL, "gateway", device=relay, scopes=(SCOPE_EXECUTE,))
+        call = CallAudit(self.audit, common["request_id"], RELAY_TOOL, "gateway", device=relay, scopes=(SCOPE_EXECUTE,),
+                         account=ADMIN)
         binding = bind_call(call)
         try:
             reply = await _invoke(self.router, relay, RELAY_TOOL, args)

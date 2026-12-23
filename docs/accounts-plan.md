@@ -130,6 +130,19 @@ The order matters for safety. Today, anyone who passes the approval check can ap
   - **transfer:** a call waiting during the transfer fails; a `released` carrying a previous attempt's operation id is ignored and the transfer stays pending; a running `start_process` session, a browser instance and an unfinished upload of the old owner are gone before `released` is accepted; afterwards the old owner's access and refresh tokens are refused on that device but still work on their other devices; the new owner has no grant until approving one; a transfer interrupted after step 1 leaves the device refusing calls, and the startup check reconciles it;
   - **suspend and remove:** an unexpired access token and a refresh token are both refused while the account is suspended and work again after unsuspending; after removal they never work again; an admin session on the account's devices ends; quarantine refuses calls without deleting the device.
 
+#### PR 2 as built so far
+
+Built first, because everything else depends on it. **User accounts still cannot approve or reach any device**, and nothing in the product gives a device to one.
+
+- **State.** Devices have an `owner` and grants an `account`. The admin is written as `admin` in both, not as the admin's account id, because there is exactly one. Grants and pending approvals name devices by id. Both files are upgraded with the marker described under Migration.
+- **Enforcement.** Every call says whose it is, and a device name is looked up only among that account's devices. The gateway refuses a call that does not say. This covers assistants, the local token, copies, syncs, direct transfers, uploads and the Files page. Tool-call events in the audit log carry the account and the device id.
+- **Clients** belong to the first account that approves them, and the Endpoints page and its bulk revoke cover the admin's only.
+- **Suspended accounts'** access and refresh tokens are refused, and work again after unsuspending.
+- **`transfer-owners.json` and `sync-state/`** are not emptied. Their old entries are under device names and are no longer matched, except for the gateway's own computer, whose id is unchanged.
+- **Waking** is the admin's only. `wake.targets` does not take `account/name` yet.
+
+Still to build in PR 2: consent, `/activate`, the dashboard, Usage and Files for user accounts; per-account client limits; **Open as admin** sessions; quarantine; **Transfer device** with `release`; removing accounts; linking sign-in methods; and showing users' devices in the fleet update.
+
 ### PR 3: installation and onboarding
 
 - First-run setup asks **Standalone or Hosted**. Hosted lists the VPS requirements (Linux server, a domain on Cloudflare, outbound HTTPS) before any step that depends on them.

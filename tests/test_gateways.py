@@ -324,6 +324,7 @@ def test_grouping_changes_no_scopes_devices_or_tokens(dash):
         assert access.claims == {
             "devices": ["hermes"],
             "device_scopes": {"hermes": [SCOPE_READ]},
+            "account": "admin",
             "grant": gid,
             "grant_rev": 0,
         }

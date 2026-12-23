@@ -27,6 +27,8 @@ from typing import Any
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+from ..ownership import ADMIN
+
 try:
     import fcntl
 except ImportError:  # Windows: the gateway runs on Linux; agents never touch the registry
@@ -35,7 +37,8 @@ except ImportError:  # Windows: the gateway runs on Linux; agents never touch th
 NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 RESERVED_NAMES = frozenset({"local", "all", "gateway"})
 DEFAULT_ENROLLMENT_MINUTES = 15
-REGISTRY_VERSION = 1
+REGISTRY_VERSION = 2  # 2 adds each device's owner (an account); see oauth/migrate.py
+READABLE_VERSIONS = (1, REGISTRY_VERSION)
 
 
 class RegistryError(ValueError):
@@ -84,6 +87,7 @@ class DeviceRecord:
     created_at: str
     revoked_at: str | None = None
     info: dict[str, Any] = field(default_factory=dict)
+    owner: str = ADMIN  # whose device it is: "admin" or a user's account id (ownership.py)
 
     @property
     def active(self) -> bool:
@@ -120,7 +124,8 @@ class DeviceRegistry:
             state = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise RegistryError(f"cannot read device registry {self.path}: {exc}") from None
-        if not isinstance(state, dict) or state.get("version") != REGISTRY_VERSION:
+        if not isinstance(state, dict) or state.get("version") not in READABLE_VERSIONS:
+            # Version 1 stays version 1, and everything in it the admin's, until the gateway upgrades it at startup.
             raise RegistryError(f"{self.path} is not a version {REGISTRY_VERSION} device registry")
         return state
 
@@ -197,9 +202,10 @@ class DeviceRegistry:
         raw = self.state["devices"].get(device_id)
         return DeviceRecord(**raw) if raw else None
 
-    def by_name(self, name: str) -> DeviceRecord | None:
+    def by_name(self, name: str, owner: str = ADMIN) -> DeviceRecord | None:
+        """``owner``'s active device called ``name``. Another account's device of that name is never found."""
         for device in self.devices():
-            if device.name == name and device.active:
+            if device.name == name and device.owner == owner and device.active:
                 return device
         return None
 
@@ -208,7 +214,7 @@ class DeviceRegistry:
     def create_enrollment(
         self, name: str, scopes: list[str], *, minutes: float = DEFAULT_ENROLLMENT_MINUTES
     ) -> tuple[str, float]:
-        """Return a one-time code and its expiry (epoch seconds)."""
+        """Return a one-time code and its expiry (epoch seconds). The device will be the admin's."""
         validate_name(name)
         if not scopes:
             raise RegistryError("a device needs at least one scope")
@@ -217,10 +223,7 @@ class DeviceRegistry:
         expires = _now() + minutes * 60
         with self._locked() as state:
             self._prune(state)
-            if any(d["name"] == name and d["revoked_at"] is None for d in state["devices"].values()):
-                raise RegistryError(f"a device named {name!r} is already enrolled; revoke it first")
-            if any(e["name"] == name for e in state["enrollments"].values()):
-                raise RegistryError(f"an enrollment for {name!r} is already pending")
+            self._check_name_free(state, name, ADMIN)
             state["enrollments"][_code_hash(code)] = {"name": name, "scopes": list(scopes), "expires_at": expires}
         return code, expires
 
@@ -241,26 +244,40 @@ class DeviceRegistry:
             return self._add_device(state, pending["name"], public_key, pending["scopes"], info)
 
     def register(
-        self, name: str, public_key: str, scopes: list[str], info: dict[str, Any] | None = None
+        self, name: str, public_key: str, scopes: list[str], info: dict[str, Any] | None = None, *, owner: str = ADMIN
     ) -> DeviceRecord:
-        """Enroll a device the owner approved in the browser (activation), without a one-time code."""
+        """Enroll a device approved in the browser (activation), without a one-time code; ``owner`` approved it."""
         validate_name(name)
         load_public_key(public_key)
         if not scopes:
             raise RegistryError("a device needs at least one scope")
         with self._locked() as state:
             self._prune(state)
-            if any(d["name"] == name and d["revoked_at"] is None for d in state["devices"].values()):
-                raise RegistryError(f"a device named {name!r} is already enrolled; revoke it first")
-            if any(e["name"] == name for e in state["enrollments"].values()):
-                raise RegistryError(f"an enrollment for {name!r} is already pending")
+            self._check_name_free(state, name, owner)
             if any(d["public_key"] == public_key for d in state["devices"].values()):
                 raise RegistryError("this device key is already enrolled")
-            return self._add_device(state, name, public_key, list(scopes), info)
+            if owner != ADMIN and state["version"] < 2:
+                raise RegistryError("the device registry must be upgraded first; restart the gateway")
+            return self._add_device(state, name, public_key, list(scopes), info, owner)
+
+    @staticmethod
+    def _taken(state: dict[str, Any], name: str, owner: str) -> bool:
+        return any(
+            d["name"] == name and d.get("owner", ADMIN) == owner and d["revoked_at"] is None
+            for d in state["devices"].values()
+        )
+
+    @classmethod
+    def _check_name_free(cls, state: dict[str, Any], name: str, owner: str) -> None:
+        if cls._taken(state, name, owner):
+            raise RegistryError(f"a device named {name!r} is already enrolled; revoke it first")
+        if owner == ADMIN and any(e["name"] == name for e in state["enrollments"].values()):
+            raise RegistryError(f"an enrollment for {name!r} is already pending")
 
     @staticmethod
     def _add_device(
-        state: dict[str, Any], name: str, public_key: str, scopes: list[str], info: dict[str, Any] | None
+        state: dict[str, Any], name: str, public_key: str, scopes: list[str], info: dict[str, Any] | None,
+        owner: str = ADMIN,
     ) -> DeviceRecord:
         record = DeviceRecord(
             device_id="dev_" + secrets.token_hex(8),
@@ -269,24 +286,33 @@ class DeviceRegistry:
             scopes=scopes,
             created_at=_iso(_now()),
             info=dict(info or {}),
+            owner=owner,
         )
-        state["devices"][record.device_id] = asdict(record)
+        raw = asdict(record)
+        if state["version"] < 2:
+            del raw["owner"]  # an older gateway that is still running would not accept the field
+        state["devices"][record.device_id] = raw
         return record
 
     def name_taken(self, name: str) -> bool:
-        """Whether an active device or a pending enrollment already uses ``name``."""
+        """Whether one of the admin's active devices or a pending enrollment already uses ``name``."""
         self.refresh()
         state = self.state
         now = _now()
-        return any(d["name"] == name and d["revoked_at"] is None for d in state["devices"].values()) or any(
+        return self._taken(state, name, ADMIN) or any(
             e["name"] == name and e["expires_at"] > now for e in state["enrollments"].values()
         )
 
     def revoke(self, name_or_id: str) -> str:
-        """Revoke an active device, or cancel a pending enrollment. Returns what was revoked."""
+        """Revoke an active device, or cancel a pending enrollment. Returns what was revoked.
+
+        A name means the admin's device; name a user's device by its id.
+        """
         with self._locked() as state:
             for device_id, raw in state["devices"].items():
-                if raw["revoked_at"] is None and name_or_id in (device_id, raw["name"]):
+                if raw["revoked_at"] is None and (
+                    name_or_id == device_id or (name_or_id == raw["name"] and raw.get("owner", ADMIN) == ADMIN)
+                ):
                     raw["revoked_at"] = _iso(_now())
                     return f"device {raw['name']} ({device_id})"
             removed = [h for h, e in state["enrollments"].items() if e["name"] == name_or_id]

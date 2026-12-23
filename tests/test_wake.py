@@ -432,19 +432,19 @@ class OfflineHub:
 
     def __init__(self, records: dict[str, list[str]]) -> None:
         self.records = {n: SimpleNamespace(name=n, scopes=s, active=True) for n, s in records.items()}
-        self.registry = SimpleNamespace(by_name=self.records.get, refresh=lambda: None)
+        self.registry = SimpleNamespace(by_name=lambda name, owner="admin": self.records.get(name), refresh=lambda: None)
         self.online: set[str] = set()
 
-    def connection(self, name):
+    def connection(self, name, account="admin"):
         return SimpleNamespace(tools=frozenset(), federated={}) if name in self.online else None
 
-    def online_tools(self, devices=None, scopes=()):
+    def online_tools(self, devices=None, scopes=(), account="admin"):
         return frozenset()
 
-    def online_federated(self, devices=None):
+    def online_federated(self, devices=None, account="admin"):
         return {}
 
-    def describe(self):
+    def describe(self, account="admin"):
         return [{"device": n, "online": n in self.online, "scopes": r.scopes} for n, r in self.records.items()]
 
     def add_tools_listener(self, listener):

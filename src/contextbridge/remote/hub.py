@@ -23,7 +23,7 @@ import sys
 import time
 import uuid
 from collections import OrderedDict, deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -40,6 +40,7 @@ from ..computer.dispatch import BROWSER_TOOLS, ENGINE_TOOLS, OWNED_TOOLS, RESERV
 from ..computer.federation import FederatedTool, tools_from_wire
 from ..computer.policy import PolicyViolation
 from ..oauth.store import GrantWatcher
+from ..ownership import ADMIN
 from .protocol import (
     FEATURE_BROWSER_REVOKE,
     FEATURE_HOST_SCOPES,
@@ -300,41 +301,47 @@ class AgentHub:
 
     # -------------------------------------------------------------- queries
 
-    def connection(self, name: str) -> AgentConnection | None:
-        for conn in self._connections.values():
-            if conn.device.name == name:
-                return conn
-        return None
+    def connection(self, name: str, account: str = ADMIN) -> AgentConnection | None:
+        """The live connection of ``account``'s device called ``name``, if it is enrolled and connected."""
+        record = self.registry.by_name(name, account)
+        return self._connections.get(record.device_id) if record is not None else None
 
-    def online_tools(self, devices: frozenset[str] | None = None, scopes: tuple[str, ...] = ()) -> frozenset[str]:
-        """Tools offered by connected devices (only those named in ``devices``, unless None).
+    def _owned(self, account: str, devices: frozenset[str] | None) -> Iterator[tuple[DeviceRecord, AgentConnection]]:
+        """``account``'s connected devices (only those named in ``devices``, unless None).
+
+        By the registry's record as it is now, not the one the connection signed in with.
+        """
+        for conn in list(self._connections.values()):
+            record = self.registry.get(conn.device.device_id)
+            if record is not None and record.active and record.owner == account:
+                if devices is None or record.name in devices:
+                    yield record, conn
+
+    def online_tools(
+        self, devices: frozenset[str] | None = None, scopes: tuple[str, ...] = (), account: str = ADMIN
+    ) -> frozenset[str]:
+        """Tools offered by ``account``'s connected devices (only those named in ``devices``, unless None).
 
         With ``scopes``, only devices whose current registry record holds every one of them count,
         so a tool is not listed for a device that would refuse it.
         """
         tools: set[str] = set()
-        for conn in self._connections.values():
-            if devices is not None and conn.device.name not in devices:
-                continue
-            if scopes:
-                record = self.registry.by_name(conn.device.name)
-                if record is None or any(s not in record.scopes for s in scopes):
-                    continue
-            tools |= conn.tools
+        for record, conn in self._owned(account, devices):
+            if all(s in record.scopes for s in scopes):
+                tools |= conn.tools
         return frozenset(tools)
 
-    def online_federated(self, devices: frozenset[str] | None = None) -> dict[str, dict[str, FederatedTool]]:
-        """Federated tools per connected device (only devices in ``devices``, unless None)."""
-        return {
-            conn.device.name: conn.federated
-            for conn in self._connections.values()
-            if conn.federated and (devices is None or conn.device.name in devices)
-        }
+    def online_federated(
+        self, devices: frozenset[str] | None = None, account: str = ADMIN
+    ) -> dict[str, dict[str, FederatedTool]]:
+        """Federated tools per connected device of ``account`` (only those named in ``devices``, unless None)."""
+        return {record.name: conn.federated for record, conn in self._owned(account, devices) if conn.federated}
 
-    def describe(self) -> list[dict[str, Any]]:
+    def describe(self, account: str = ADMIN) -> list[dict[str, Any]]:
+        """``account``'s devices, connected or not."""
         rows = []
         for device in sorted(self.registry.devices(), key=lambda d: d.name):
-            if not device.active:
+            if not device.active or device.owner != account:
                 continue
             conn = self._connections.get(device.device_id)
             row: dict[str, Any] = {
@@ -360,7 +367,9 @@ class AgentHub:
     # --------------------------------------------------------------- calls
 
     async def call(self, name: str, tool: str, args: dict[str, Any], call: CallAudit | None) -> dict[str, Any]:
-        conn = self.connection(name)
+        if call is not None and call.account is None:
+            raise RemoteDenied(f"Call to '{tool}' on device '{name}' refused: it does not say whose it is.")
+        conn = self.connection(name, call.account if call is not None and call.account else ADMIN)
         if conn is None:
             raise DeviceUnavailable(f"Device '{name}' is offline.")
         if tool not in conn.tools and tool not in conn.federated:

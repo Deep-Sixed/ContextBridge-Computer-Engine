@@ -28,6 +28,7 @@ from ..computer.server import (
     token_authorizer,
     tool_scopes,
 )
+from ..ownership import Devices
 from ..remote.registry import DeviceRegistry
 from .account_pages import AccountPages
 from .accounts import Accounts
@@ -60,6 +61,23 @@ def remote_authorizer(settings: RemoteSettings) -> Authorizer:
     return authorize
 
 
+def claims_account(claims: dict[str, Any]) -> str:
+    """The account whose grant these token claims come from. Without one, no account: it owns no device."""
+    account = claims.get("account")
+    return account if isinstance(account, str) else ""
+
+
+def remote_account() -> str:
+    """The account of the current request's grant."""
+    from fastmcp.server.dependencies import get_access_token
+
+    try:
+        token = get_access_token()
+    except Exception:  # noqa: BLE001 -- no request context at all: no account
+        token = None
+    return claims_account((token.claims or {}) if token is not None else {})
+
+
 def remote_devices(settings: RemoteSettings) -> DeviceGrant:
     """The devices named in the caller's grant that the config still allows. No grant, no devices.
 
@@ -78,7 +96,8 @@ def remote_devices(settings: RemoteSettings) -> DeviceGrant:
         granted = claims.get("devices")
         if not isinstance(granted, list):
             return frozenset()
-        reachable = frozenset(d for d in granted if isinstance(d, str) and settings.device_allowed(d))
+        account = claims_account(claims)
+        reachable = frozenset(d for d in granted if isinstance(d, str) and settings.device_allowed(d, account))
         if scope is None:
             return reachable
         per_device = claims.get("device_scopes")
@@ -95,17 +114,18 @@ def _remote_builder(settings: RemoteSettings) -> Any:
         granted = claims.get("devices") if isinstance(claims.get("devices"), list) else []
         per_device = claims.get("device_scopes") if isinstance(claims.get("device_scopes"), dict) else {}
         scopes = frozenset(token.scopes or ())
+        account = claims_account(claims)
 
         def allows(device: str, scope: str) -> bool:
             return (
                 scope in scopes
                 and scope in settings.allow_scopes
                 and device in granted
-                and settings.device_allowed(device)
+                and settings.device_allowed(device, account)
                 and scope in (per_device.get(device) or ())
             )
 
-        return Caller(token.client_id, allows, "remote")
+        return Caller(token.client_id, allows, "remote", account=account)
 
     return build
 
@@ -169,6 +189,7 @@ def create_remote_server(
         for client_id, grant_id, rev in triples:
             router.revoke_owner(browser_owner_key("remote", client_id, grant_id, rev))
 
+    store.devices = Devices(router.hub.registry if router.hub is not None else registry)
     store.add_revoke_listener(_on_grants_revoked)
     if router.hub is not None:
         router.hub.watch_oauth_store(store, _on_grants_revoked)
@@ -192,6 +213,7 @@ def create_remote_server(
         listener="remote",
         name=name,
         caller=remote_caller(settings, provider),
+        account=remote_account,
     )
     pages = None
     if retention_days is not None:

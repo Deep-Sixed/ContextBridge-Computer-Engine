@@ -54,6 +54,7 @@ from starlette.routing import Route
 from ..computer.audit import AuditError, ComputerAuditLog
 from ..computer.copyjobs import CopyError
 from ..computer.scopes import ALL_SCOPES, SCOPE_READ
+from ..ownership import ADMIN
 from ..remote.registry import DeviceRegistry, RegistryError
 from . import explorer, gateways
 from . import store as store_limits
@@ -518,14 +519,14 @@ cd C:\\ContextBridge; py -3 -m venv .venv
     # ---------------------------------------------------------- endpoints
 
     def _federation(self) -> gateways.Federation:
-        return gateways.federate(self.store.clients(), self.allowed_redirect_hosts)
+        return gateways.federate(self.store.clients(ADMIN), self.allowed_redirect_hosts)
 
     def _grants(
         self, federation: gateways.Federation | None = None, clients: list[dict[str, Any]] | None = None
     ) -> list[dict[str, Any]]:
         """Every active grant. ``clients`` (as :meth:`OAuthStore.clients` returns them) reads that state instead."""
         rows = []
-        clients = self.store.clients() if clients is None else clients
+        clients = self.store.clients(ADMIN) if clients is None else clients
         classes = (federation or gateways.federate(clients, self.allowed_redirect_hosts)).classes
         for client in clients:
             kind = classes.get(client["client_id"])
@@ -1029,7 +1030,7 @@ policies and audit log.</p></div></header>
             return ids if ids and set(ids) == confirmed else None
 
         try:
-            revoked = self.store.revoke_selected(exactly_what_was_confirmed, by="owner")
+            revoked = self.store.revoke_selected(exactly_what_was_confirmed, by="owner", account=ADMIN)
         except OAuthStateError:
             group = self._assistant_of(grant_id) or []
             targets = self._idle(group) if older_only else group
@@ -1103,7 +1104,7 @@ policies and audit log.</p></div></header>
 
     def _evicted_section(self) -> str:
         """Approved registrations removed to make room: kept as a record, since their grants already ended."""
-        records = self.store.evicted_clients()
+        records = self.store.evicted_clients(ADMIN)
         if not records:
             return ""
         rows = []
@@ -1442,7 +1443,7 @@ reconnecting needs your approval on the consent page again.</p>
             return [g.grant_id for _, g in now.active_grants()]
 
         try:
-            revoked = self.store.revoke_selected(exactly_what_was_confirmed, by="owner")
+            revoked = self.store.revoke_selected(exactly_what_was_confirmed, by="owner", account=ADMIN)
         except OAuthStateError:
             current = self._federation().gateway(origin)
             if current is None or not current.active_grants():

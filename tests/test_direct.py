@@ -391,18 +391,18 @@ class DirectDevices:
     def engine(self, name):
         return self.devices[name][1]
 
-    def device_identity(self, device):
+    def device_identity(self, device, account="admin"):
         if device not in self.devices:
             return None
         return f"dev-{device}", self.registry_keys.get(device, self.devices[device][2].public)
 
-    def offers(self, device, tool):
+    def offers(self, device, tool, account="admin"):
         return tool in self.engine(device).tools
 
     def device_allows(self, device, scope):
         return True
 
-    def check(self, device, tool, needs):
+    def check(self, device, tool, needs, account="admin"):
         from contextbridge.computer.server import AuthorizationError
 
         if tool not in self.engine(device).tools:
@@ -823,7 +823,7 @@ def test_an_agent_without_leases_is_not_used_for_direct_transfers(jobs_for, monk
     router, jobs = jobs_for()
     (router.devices["a"][0] / "work" / "f.bin").write_bytes(os.urandom(5000))
     real = router.offers
-    monkeypatch.setattr(router, "offers", lambda d, t: t != "direct_renew_receiver" and real(d, t))
+    monkeypatch.setattr(router, "offers", lambda d, t, account: t != "direct_renew_receiver" and real(d, t, account))
     job = copy(jobs)
     assert job.state == "completed" and job.public()["transport"] == "relay"
     assert not any(t.startswith("direct_") for _, t in router.calls)

@@ -69,10 +69,11 @@ from ..computer.server import (
     SCOPE_MEDIA_DISCOVER,
     SCOPE_WRITE,
 )
+from ..ownership import ADMIN
 from ..remote.registry import NAME_PATTERN
 from . import gateways
 from .logo import favicon
-from .store import OAuthStateError, OAuthStore, clean_label, grant_label, new_token
+from .store import OAuthStateError, OAuthStore, clean_label, grant_account, grant_label, new_token
 
 CODE_SECONDS = 300
 PENDING_SECONDS = 600
@@ -121,8 +122,11 @@ class RemoteSettings:
     def resource_url(self) -> str:
         return self.public_url.rstrip("/") + "/mcp"
 
-    def device_allowed(self, device: str) -> bool:
-        return "*" in self.allow_devices or device in self.allow_devices
+    def device_allowed(self, device: str, account: str = ADMIN) -> bool:
+        """Whether ``allow_devices`` lets remote clients reach ``account``'s ``device``. A bare name in it is the
+        admin's device; a user's is written ``account/name``."""
+        name = device if account == ADMIN else f"{account}/{device}"
+        return "*" in self.allow_devices or name in self.allow_devices
 
 
 @dataclass
@@ -633,6 +637,8 @@ Only approve a request you started yourself.</p>
                 access_seconds=self.settings.access_seconds,
                 refresh_seconds=self.settings.refresh_seconds,
                 device_scopes=record.get("device_scopes"),
+                device_ids=True,
+                account=grant_account(record),
                 supersedes=record.get("supersedes"),
                 label=record.get("label"),
                 approved_from=record.get("approved_from"),
@@ -641,7 +647,7 @@ Only approve a request you started yourself.</p>
             raise TokenError("invalid_grant", str(exc)) from None
         self._log(
             "oauth_token_issued", client=client.client_id, grant=grant_id, scopes=record["scopes"],
-            devices=record["devices"],
+            devices=[self.store.label(d) for d in record["devices"]],
         )
         return OAuthToken(
             access_token=access,
@@ -700,6 +706,7 @@ Only approve a request you started yourself.</p>
         if found is None:
             return None
         grant_id, grant, expires_at = found
+        grant = self.store.view(grant)
         if grant.get("resource") not in (None, self.settings.resource_url):
             return None
         return AccessToken(
@@ -710,7 +717,8 @@ Only approve a request you started yourself.</p>
             resource=grant.get("resource"),
             claims={
                 "devices": grant["devices"],
-                "device_scopes": self.store.device_scopes(grant),
+                "device_scopes": grant["device_scopes"],
+                "account": grant["account"],
                 "grant": grant_id,
                 "grant_rev": int(grant.get("revision") or 0),
             },

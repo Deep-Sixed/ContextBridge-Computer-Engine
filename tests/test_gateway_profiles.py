@@ -136,7 +136,7 @@ def test_friendly_names_and_the_bound_on_stored_names(store):  # noqa: F811
 
 
 def test_names_and_last_activity_survive_the_state_upgrade_and_a_pruned_log(store, tmp_path):  # noqa: F811
-    from contextbridge.oauth.migrate import migrate_oauth_state
+    from contextbridge.oauth.migrate import migrate_state
 
     approve(store, hosted("claude-2", client_id="omni-1"))
     key = profile_key(OMNI, "claude-2")
@@ -144,7 +144,7 @@ def test_names_and_last_activity_survive_the_state_upgrade_and_a_pruned_log(stor
     with store.update() as state:
         state["version"] = 1
         del state["accounts"], state["invites"]
-    assert migrate_oauth_state(store) and store.profile_names() == {key: "Laptop"}
+    assert migrate_state(store) and store.profile_names() == {key: "Laptop"}
 
     log = tmp_path / "calls.jsonl"
 

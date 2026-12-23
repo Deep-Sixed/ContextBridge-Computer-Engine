@@ -227,9 +227,11 @@ By hand, the steps are:
 3. **Check:** `list_devices` shows each agent online with the new `agent_version`, and a test command runs on it. Move on to the next agent only after that.
 4. **Clean up:** after a few days without problems, delete the old installation folders.
 
-**The release that adds accounts upgrades `oauth.json`** the first time the gateway starts, whether or not you turn accounts on. It first copies `oauth.json` and `devices.json` to `<name>.before-v2-<time>` in the `state` folder and logs their names. Devices, approvals and your sign-in stay as they are.
+**The releases that add accounts and device ownership upgrade `oauth.json` and `devices.json`** the first time the gateway starts, whether or not you turn accounts on. The gateway first copies both to `<name>.before-v<N>-<time>` beside them and logs the copies' names. Every device and approval becomes the admin's. Approvals then name devices by permanent id instead of by name, so a new device that takes a removed one's name gets none of its access. Assistants keep working, and your sign-in stays as it is. If an approval names a device that is no longer enrolled, that name is dropped and logged.
 
-- **Going back:** the previous release refuses the upgraded file. Stop the gateway, copy the `oauth.json.before-v2-…` backup over `oauth.json`, install the previous release and start it. Approvals and changes made since the upgrade are lost, and assistants that refreshed their sign-in since then must be approved again. `devices.json` was not changed, so leave it.
+- **If the upgrade is interrupted** (a crash or power loss), start the same release again: it finishes from where it stopped. If it cannot, it refuses to start and says which copies to restore.
+- **Going back:** the previous release refuses the upgraded files. Stop the gateway, copy both `.before-v…` backups over `oauth.json` and `devices.json`, delete `migration.json` if it is there, install the previous release and start it. Approvals, devices added and changes made since the upgrade are lost, and assistants that refreshed their sign-in since then must be approved again.
+- **Uploads and syncs:** an upload that was unfinished on another device starts again, and the next sync of each folder pair compares file contents once.
 - **Afterwards:** the backups hold the same passphrase hash and authenticator secret as the live file. Delete them once the new release has run well for a few days.
 - **One gateway per folder:** a second gateway on the same `state` folder now refuses to start.
 

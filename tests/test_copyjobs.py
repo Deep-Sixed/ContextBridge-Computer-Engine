@@ -56,7 +56,7 @@ class TwoDevices:
     def device_allows(self, device: str, scope: str) -> bool:
         return device in self.engines
 
-    def check(self, device: str, tool: str, needs) -> None:
+    def check(self, device: str, tool: str, needs, account: str = "admin") -> None:
         from contextbridge.computer.server import AuthorizationError
         from contextbridge.remote.hub import DeviceUnavailable
 
@@ -407,7 +407,7 @@ def test_the_oauth_caller_follows_its_grant(tmp_path):
     def token(scopes, per_device, *, expires=None):
         return SimpleNamespace(
             token="t", client_id="claude", scopes=scopes, expires_at=expires or int(time.time()) + 600,
-            claims={"devices": list(per_device), "device_scopes": per_device},
+            claims={"devices": list(per_device), "device_scopes": per_device, "account": "admin"},
         )
 
     current = {"token": token([SCOPE_READ, SCOPE_WRITE], {"a": [SCOPE_READ], "b": [SCOPE_READ, SCOPE_WRITE]})}

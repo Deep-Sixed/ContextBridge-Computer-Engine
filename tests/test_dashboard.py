@@ -261,7 +261,10 @@ def test_saving_the_grid_narrows_and_widens_per_device_and_records_who_and_what(
     assert saved.status_code == 200 and "Saved 2 changes for ChatGPT" in saved.text
     assert "need re-authorization" in saved.text and "Needs re-authorization" in saved.text
     assert forged.status_code == 303
-    stored = dash.store.state["grants"][gid]
+    raw = dash.store.state["grants"][gid]
+    raven = dash.registry.by_name("raven").device_id
+    assert raw["devices"] == [raven] and raw["device_scopes"] == {raven: [SCOPE_READ, SCOPE_WRITE]}  # ids on disk
+    stored = dash.store.view(raw)
     assert stored["devices"] == ["raven"]
     assert stored["device_scopes"] == {"raven": [SCOPE_READ, SCOPE_WRITE]}
     assert stored["scopes"] == [SCOPE_READ]  # the token ceiling never moves from the dashboard
