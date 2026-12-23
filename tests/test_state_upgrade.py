@@ -29,7 +29,8 @@ def version_1(tmp_path, *, clients: int = 1) -> OAuthStore:
     store = OAuthStore(tmp_path / "state" / "oauth.json")
     store.set_owner(PASSPHRASE, totp.new_secret())
     for n in range(clients):
-        grant(store, client_id=f"client-{n}", devices=("hermes", "raven") if n % 2 else ("hermes",))
+        # Named apart: clients of one name are reconnects of one assistant, each replacing the one before.
+        grant(store, client_id=f"client-{n}", name=f"Assistant {n}", devices=("hermes", "raven") if n % 2 else ("hermes",))
     state = json.loads(store.path.read_text())
     del state["accounts"], state["invites"]
     state["version"] = 1

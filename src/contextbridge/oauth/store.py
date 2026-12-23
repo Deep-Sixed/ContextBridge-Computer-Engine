@@ -79,6 +79,7 @@ def assistant_key(client: dict[str, Any]) -> tuple[str, tuple[str, ...]]:
 
 
 MAX_LABEL = 60
+MAX_PROFILES = 200  # display names kept for gateway profiles
 
 
 def clean_label(label: Any) -> str:
@@ -771,6 +772,25 @@ class OAuthStore:
                     0, {"at": time.time(), "by": "owner", "text": f"renamed this connection from {before} to {name}"}
                 )
                 del grant["history"][MAX_HISTORY:]
+
+    def profile_names(self) -> dict[str, str]:
+        """The owner's display names for gateway profiles, by :func:`gateways.profile_key`."""
+        return {str(k): str(v["name"]) for k, v in self.state.get("gateway_profiles", {}).items()}
+
+    def set_profile_name(self, key: str, name: str) -> str:
+        """Name a gateway profile, or go back to its own name with an empty one. Returns what was stored.
+
+        Kept apart from grants, so it outlives re-links; display only, nothing about access reads it.
+        """
+        name = clean_label(name)
+        with self.update() as state:
+            profiles = state.setdefault("gateway_profiles", {})
+            profiles.pop(key, None)
+            if name:
+                if len(profiles) >= MAX_PROFILES:
+                    del profiles[min(profiles, key=lambda k: profiles[k].get("at", 0))]
+                profiles[key] = {"name": name, "at": time.time()}
+        return name
 
     def cancel_reauth(self, grant_id: str) -> None:
         """Withdraw a re-authorization request: the grant refreshes normally again, as it was."""

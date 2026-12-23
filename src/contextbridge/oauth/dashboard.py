@@ -60,7 +60,7 @@ from . import store as store_limits
 from .accounts import AccountError, Accounts
 from .dashboard_view import STYLE, centered, esc, hidden, icon, shell
 from .logo import logo
-from .store import MIN_PASSPHRASE_LENGTH, OAuthStateError, OAuthStore, assistant_key, grant_label
+from .store import MIN_PASSPHRASE_LENGTH, OAuthStateError, OAuthStore, assistant_key, clean_label, grant_label
 from .usage import UsageCounter
 
 SESSION_SECONDS = 15 * 60
@@ -220,6 +220,7 @@ class OwnerDashboard:
             Route("/devices/reauth", self._reauth, methods=["POST"]),
             Route("/devices/cancel-reauth", self._cancel_reauth, methods=["POST"]),
             Route("/devices/gateways/revoke", self._revoke_gateway, methods=["POST"]),
+            Route("/devices/gateways/profile", self._name_profile, methods=["POST"]),
             Route("/devices/gateways/check", self._check_gateway, methods=["POST"]),
             Route("/devices/passphrase", self._passphrase, methods=["POST"]),
             Route("/devices/theme", self._theme, methods=["POST"]),
@@ -668,8 +669,10 @@ cd C:\\ContextBridge; py -3 -m venv .venv
 </div>"""
 
     def _grant_panel(
-        self, session: dict[str, Any], group: list[dict[str, Any]], caps: dict[str, dict[str, Any]], open_: bool
+        self, session: dict[str, Any], group: list[dict[str, Any]], caps: dict[str, dict[str, Any]], open_: bool,
+        *, bare: bool = False,
     ) -> str:
+        """The panel of a connection; ``bare`` leaves out its own expander, for use inside a profile's."""
         grant = group[0]
         scopes = self.allow_scopes
         token = set(grant["scopes"])
@@ -766,13 +769,14 @@ reconnects, it loses access: cancel the request to keep its current access inste
         elif grant.get("cli_link"):
             tags += f'<span class="tag tag-neutral">Claims {esc(gateways.PRODUCT)} CLI link</span>'
         chips = "".join(f'<code class="chip">{esc(s)}</code>' for s in grant["scopes"])
-        return f"""
+        summary = f"""
 <details class="grant" id="{esc(grant["grant_id"])}"{" open" if open_ else ""}>
 <summary class="row" style="padding:var(--space-4) var(--space-6)"><div class="grow stack" style="gap:2px">
 <span class="strong" style="font-size:14px">{esc(name)}</span>
 <span class="small faint">{esc(assistant)}{esc(grant["origin"])} · {count} device{"s" if count != 1 else ""}{esc(approved_from)}{connections}</span></div>
 {tags}<span class="chev">{icon("caret")}</span></summary>
-<div class="grant-body">
+<div class="grant-body">"""
+        body = f"""
  {claim_note}
  <div class="row wrap small muted" style="gap:var(--space-2)"><span>Token scopes</span>{chips}
  <span class="fainter">· approved {esc(grant["approved"])}. The gateway never enforces more than these.</span></div>
@@ -792,8 +796,10 @@ reconnects, it loses access: cancel the request to keep its current access inste
  <div class="row wrap" style="justify-content:flex-end;gap:var(--space-2)">{rename}
  <form method="post" action="{revoke}">{self._csrf(session)}
  {hidden("grant", grant["grant_id"])}<button class="btn btn-secondary btn-sm muted">Revoke access</button></form></div>
-</div>
-</details>"""
+"""
+        if bare:
+            return f'<div class="stack gap6" id="{esc(grant["grant_id"])}">{tags and f"<div>{tags}</div>"}{body}</div>'
+        return f"{summary}{body}</div>\n</details>"
 
     def _endpoints_page(
         self, request: Request, session: dict[str, Any], *, open_grant: str = "", notice: str = "", error: str = "",
@@ -1183,6 +1189,76 @@ has to register again.</span></div><span class="chev">{icon("caret")}</span></su
 <div class="stack" style="gap:2px"><span class="strong sm">{esc(member.client_name)}</span>
 <span class="small faint">{esc(" · ".join(facts))}</span></div>{"".join(parts)}</div>"""
 
+    def _registration(self, member: gateways.Member) -> str:
+        """One past or current registration in a profile's history: its facts and the grants that ended."""
+        facts = [f"registered {_stamp(member.registered_at)}" if member.registered_at else "registered at an unknown time"]
+        if member.software_version:
+            facts.append(f"version {member.software_version} (self-reported)")
+        facts.append(f"client {member.client_id}")
+        ended = "".join(self._ended_grant(g) for g in member.grants if g.status != gateways.ACTIVE)
+        if member.active:
+            tag, note = gateways.ACTIVE, "in use now"
+        else:
+            tag = member.grants[0].status if member.grants else (member.status or gateways.REVOKED)
+            note = "" if member.grants else "no grant history kept"
+        return (
+            '<div class="stack" style="gap:2px;padding-top:var(--space-3)">'
+            f'<div class="row wrap" style="gap:var(--space-2)"><span class="tag {self._STATUS_TAGS.get(tag, "tag-outline")}">'
+            f'{esc(tag.title())}</span><span class="small faint" style="overflow-wrap:anywhere">'
+            f'{esc(" · ".join(filter(None, [*facts, note])))}</span></div>{ended}</div>'
+        )
+
+    def _profile_name(self, profile: gateways.Profile, names: dict[str, str]) -> str:
+        return names.get(profile.key) or gateways.friendly(profile.principal)
+
+    def _profile_panel(
+        self, session: dict[str, Any], profile: gateways.Profile, rows: dict[str, dict[str, Any]],
+        caps: dict[str, dict[str, Any]], names: dict[str, str], calls: dict[str, dict[str, str]], open_grant: str,
+    ) -> str:
+        """One delegated principal: its name, each active grant with its own controls, and what came before."""
+        now = datetime.now(timezone.utc)
+        name = self._profile_name(profile, names)
+        active = [rows[g.grant_id] for _, g in profile.active if g.grant_id in rows]
+        devices = {d for r in active for d, scopes in r["device_scopes"].items() if scopes}
+        last = max((calls[m.client_id] for m in profile.members if m.client_id in calls), key=lambda c: c["at"], default=None)
+        used = f"last used {ago(_parse(last['at']), now)}" if last else "no recorded use"
+        issued = max((r["used"] for r in active if r["used"]), default=None)
+        detail = (
+            f"{last['tool']}{' on ' + last['device'] if last['device'] else ''}, {_stamp(last['at'])} UTC" if last
+            else "No completed tool call in the current audit log"
+        )
+        status = gateways.ACTIVE if active else gateways.REVOKED
+        count = len(devices)
+        several = (
+            f'<div class="note note-warn small" role="note">{len(active)} separate authorizations are active under this '
+            "name. Each has its own devices, permissions and Revoke; changing one leaves the other as it is.</div>"
+            if len(active) > 1 else ""
+        )
+        panels = '<hr style="border:0;border-top:1px solid var(--color-neutral-900);margin:0">'.join(
+            self._grant_panel(session, [r], caps, True, bare=True) for r in active
+        ) or '<div class="sm muted">No active authorization. To use it again, link it from the gateway and approve it.</div>'
+        is_open = open_grant == profile.key or any(r["grant_id"] == open_grant for r in active)
+        n = len(profile.members)
+        return f"""
+<details class="grant" id="{profile.key}"{" open" if is_open else ""}>
+<summary class="row" style="padding:var(--space-3) var(--space-6)"><div class="grow stack" style="gap:2px">
+<span class="strong" style="font-size:14px">{esc(name)}</span>
+<span class="small faint">{count} device{"s" if count != 1 else ""} · {esc(used)}</span></div>
+<span class="tag {self._STATUS_TAGS[status]}">{"Active" if active else "Inactive"}</span>
+<span class="chev">{icon("caret")}</span></summary>
+<div class="grant-body">
+ <form method="post" action="/devices/gateways/profile" class="stack gap2">{self._csrf(session)}{hidden("origin", profile.origin)}{hidden("principal", profile.principal)}
+  <label class="small faint" for="name-{profile.key}">Display name</label>
+  <div class="row wrap" style="gap:var(--space-2)"><input class="input" id="name-{profile.key}" name="name" maxlength="60"
+  value="{esc(name)}" style="max-width:320px"><button class="btn btn-secondary btn-sm">Save name</button></div>
+  <span class="small fainter">Principal {esc(profile.principal)} (self-reported). The name is only for this page; leave it empty to go back.</span></form>
+ <div class="log" style="grid-template-columns:max-content minmax(0,1fr)"><span class="at">Last activity</span><span class="what">{esc(detail)}</span>
+ <span class="at">Last token</span><span class="what">{esc(ago(issued, now)) if issued else "none active"}</span></div>
+ {several}{panels}
+ <details class="disclosure"><summary style="padding-left:0;padding-right:0"><span class="grow small faint">Registration history ({n})</span>
+ <span class="chev">{icon("caret")}</span></summary>{"".join(self._registration(m) for m in profile.members)}</details>
+</div></details>"""
+
     @staticmethod
     def _fact(key: str, ok: bool, label: str, detail: str, extra: str = "") -> str:
         """One separately stated fact about a gateway (CB-04): never merged into a single "verified" label."""
@@ -1261,15 +1337,32 @@ has to register again.</span></div><span class="chev">{icon("caret")}</span></su
         caps: dict[str, dict[str, Any]], open_grant: str,
     ) -> str:
         cards = []
+        names, calls = self.store.profile_names(), self.usage.last_calls()
         for gw in federation.gateways:
-            members = "".join(self._gateway_member(session, m, rows, caps, open_grant) for m in gw.members)
+            profiles = gw.profiles
+            current = [p for p in profiles if p.active]
+            inactive = [p for p in profiles if not p.active]
+
+            def panels(group: list[gateways.Profile]) -> str:
+                ordered = sorted(group, key=lambda p: self._profile_name(p, names).lower())
+                return "".join(self._profile_panel(session, p, rows, caps, names, calls, open_grant) for p in ordered)
+
+            members = panels(current)
+            if inactive:
+                shown = " open" if any(p.key == open_grant for p in inactive) else ""
+                members += f"""<details class="disclosure"{shown}><summary style="padding-left:0;padding-right:0">
+<span class="grow small faint">Inactive profiles ({len(inactive)})</span><span class="chev">{icon("caret")}</span></summary>
+<div class="stack gap3">{panels(inactive)}</div></details>"""
             possible = "".join(self._gateway_member(session, m, rows, caps, open_grant) for m in gw.possible)
             if possible:
-                possible = f"""<div class="stack gap3" style="border-top:1px solid var(--color-neutral-900);padding-top:var(--space-4)">
-<div class="stack" style="gap:2px"><span class="sm strong">Possible gateway delegations · no gateway metadata</span>
-<span class="small muted">Registered before gateways sent identifying metadata. They are named like {esc(gateways.PRODUCT)}
+                # Folded away once it is only history; a registration that still has access stays in view.
+                held = sum(1 for m in gw.possible if m.active)
+                possible = f"""<details class="disclosure" style="border-top:1px solid var(--color-neutral-900)"{" open" if held else ""}>
+<summary style="padding-left:0;padding-right:0"><div class="grow stack" style="gap:2px"><span class="sm strong">Possible gateway delegations · no gateway metadata ({len(gw.possible)})</span>
+<span class="small faint">{f"{held} still active" if held else "Legacy registrations, none active"}</span></div><span class="chev">{icon("caret")}</span></summary>
+<div class="stack gap3"><span class="small muted">Registered before gateways sent identifying metadata. They are named like {esc(gateways.PRODUCT)}
 delegations and their redirects go to {esc(gw.origin)}, but they are not counted as this gateway's members and the
-gateway-wide revocation leaves them alone. Manage each one on its own.</span></div>{possible}</div>"""
+gateway-wide revocation leaves them alone. Manage each one on its own.</span>{possible}</div></details>"""
             if gw.members:
                 active = gw.active_grants()
                 revoke_all = f"""<form method="post" action="/devices/gateways/revoke" class="row" style="justify-content:flex-end">
@@ -1279,7 +1372,10 @@ gateway-wide revocation leaves them alone. Manage each one on its own.</span></d
                     f"{esc(gateways.PRODUCT)} (self-reported) · delegated principals: {esc(', '.join(gw.principals))} "
                     "(self-reported)"
                 )
-                body = f'<span class="small faint">Delegated principals</span>{members}{revoke_all}'
+                body = (
+                    f'<div class="stack gap3" id="{self._gateway_anchor(gw.origin)}-profiles"><span class="panel-title">Profiles '
+                    f'<span class="faint" style="font-weight:400">· {len(current)} active</span></span>{members}</div>{revoke_all}'
+                )
             else:
                 subtitle = "No registration here sent gateway metadata."
                 body = ""
@@ -1368,6 +1464,29 @@ reconnecting needs your approval on the consent page again.</p>
             request, session,
             notice=f"Revoked {len(revoked)} grant{'s' if len(revoked) != 1 else ''} of {gw.host}. Direct connections are unchanged.",
         )
+
+    async def _name_profile(self, request: Request) -> Response:
+        session, form = await self._authorized_form(request)
+        if session is None:
+            return self._signed_out()
+        gw = self._federation().gateway(str(form.get("origin", "")))
+        principal = str(form.get("principal", ""))
+        profile = next((p for p in gw.profiles if p.principal == principal), None) if gw is not None else None
+        if gw is None or profile is None:
+            return self._endpoints_page(request, session, error="That gateway profile no longer exists.", status=404)
+        names = self.store.profile_names()
+        name = clean_label(form.get("name"))
+        if name == gateways.friendly(principal):
+            name = ""  # its own name: nothing to remember
+        shown = name or gateways.friendly(principal)
+        if any(p.key != profile.key and self._profile_name(p, names).lower() == shown.lower() for p in gw.profiles):
+            return self._endpoints_page(
+                request, session, open_grant=profile.key, status=400,
+                error=f"Another profile is already called {shown}. Choose a different name.",
+            )
+        self.store.set_profile_name(profile.key, name)
+        self._log("oauth_profile_renamed", gateway=gw.origin, principal=principal, name=shown, by="owner_dashboard")
+        return self._endpoints_page(request, session, open_grant=profile.key, notice=f"This profile is called {shown}.")
 
     async def _check_gateway(self, request: Request) -> Response:
         session, form = await self._authorized_form(request)

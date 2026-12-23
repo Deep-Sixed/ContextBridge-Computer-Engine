@@ -181,6 +181,43 @@ class Member:
         return [g for g in self.grants if g.status == ACTIVE]
 
 
+_WORDS = {"chatgpt": "ChatGPT", "cli": "CLI", "opencode": "OpenCode", "ide": "IDE"}
+
+
+def friendly(principal: str) -> str:
+    """A readable default for a principal's name: ``codex-cli`` reads "Codex CLI"."""
+    words = principal.replace("-", " ").replace("_", " ").split()
+    return " ".join(_WORDS.get(w.lower(), w[:1].upper() + w[1:]) for w in words) or principal
+
+
+def profile_key(origin: str, principal: str) -> str:
+    """Names one profile: what a gateway at ``origin`` calls ``principal``."""
+    return "profile-" + hashlib.sha256(json.dumps([origin, principal]).encode()).hexdigest()[:16]
+
+
+@dataclass
+class Profile:
+    """One delegated principal of one gateway, across every registration it has made.
+
+    **For display only.** The principal is the gateway's claim, so a profile is never a unit of access: each
+    active grant in it keeps its own devices, permissions and revocation, and none is merged with another.
+    Only members (metadata matched) are in profiles, and the redirect origin is part of the key, so another
+    origin naming the same principal gets a profile of its own.
+    """
+
+    origin: str
+    principal: str  # claimed
+    members: list[Member] = field(default_factory=list)  # newest registration first
+
+    @property
+    def key(self) -> str:
+        return profile_key(self.origin, self.principal)
+
+    @property
+    def active(self) -> list[tuple[Member, GrantView]]:
+        return [(m, g) for m in self.members for g in m.active]
+
+
 @dataclass
 class Gateway:
     origin: str  # the redirect origin every member shares, on an allowed host (ContextBridge policy)
@@ -194,6 +231,14 @@ class Gateway:
     @property
     def principals(self) -> list[str]:
         return sorted({m.principal for m in self.members}, key=str.lower)
+
+    @property
+    def profiles(self) -> list[Profile]:
+        """One per principal the members name, by name."""
+        found: dict[str, Profile] = {}
+        for m in sorted(self.members, key=lambda m: -(m.registered_at or 0)):
+            found.setdefault(m.principal, Profile(self.origin, m.principal)).members.append(m)
+        return sorted(found.values(), key=lambda p: p.principal.lower())
 
     @property
     def versions(self) -> list[str]:
