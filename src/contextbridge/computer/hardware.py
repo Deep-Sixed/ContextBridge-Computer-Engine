@@ -1296,7 +1296,7 @@ def _mount_of(path: PurePath, mounts: list[str], windows: bool) -> str | None:
 def readable_mounts(policy: ComputerPolicy, mounts: list[str]) -> dict[str, list[str]]:
     """mount point -> the policy's readable roots that lie on it."""
     result: dict[str, list[str]] = {}
-    for root in policy.roots:
+    for root in policy.all_roots():
         path = PureWindowsPath(root) if policy.windows else root
         mount = _mount_of(path, mounts, policy.windows)
         if mount is not None:

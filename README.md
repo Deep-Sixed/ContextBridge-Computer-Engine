@@ -103,7 +103,7 @@ The computer route serves files, search, commands, processes, and documents on t
 |---|---|
 | `list_directory`, `read_file`, `get_file_info`, `search_files`, `search_code`, `get_system_info` | always (read-only) |
 | `file_checksum`, `read_file_bytes` | always (read-only): download any file type in chunks, with SHA-256 (see [Binary transfer](docs/binary-transfer.md)) |
-| `write_file`, `edit_block`, `create_directory`, `move_file` | `filesystem.writable_roots` is non-empty |
+| `write_file`, `edit_block`, `create_directory`, `move_file` | `filesystem.writable_roots` is non-empty, or `filesystem.drives: write` (the same goes for "writable roots" below) |
 | `upload_begin`, `upload_chunk`, `upload_status`, `upload_commit`, `upload_cancel` | `filesystem.writable_roots` is non-empty: resumable uploads of any file type, verified with SHA-256 and placed atomically |
 | `copy_file`, `sync_folders`, `copy_status`, `copy_cancel`, `copy_resume` | Gateway tools: copy a file, or a folder with `recursive=true`, between devices (or within one) in the background, or keep folders in sync, one way or both ways (incremental, with conflict handling and a dry-run preview), needing read on the source and write on the destination (see [Device-to-device copies](docs/binary-transfer.md#device-to-device-copies)) |
 | `delete_file` | writable roots, and `filesystem.delete` is `trash` (default) or `permanent` |
@@ -156,6 +156,21 @@ These checks run on **every tool call**, at the moment it executes:
 ### Policy
 
 - **Paths.** Every path resolves through symlinks before it is checked, so neither `..` nor a symlink can escape `filesystem.roots`. Writes are allowed only inside `filesystem.writable_roots`. Any path with a component matching a `deny` glob (`.ssh`, `.env*`, `*.pem`, `*.kdbx`, and so on), in any letter case, is hidden from listings and searches and refused for reads and writes. The policy file and the audit log can never be written or moved through ContextBridge.
+- **External drives.** `filesystem.roots` is read once, at startup, and every folder in it must exist then. For drives that come and go, set `filesystem.drives` instead of listing them:
+
+  ```yaml
+  filesystem:
+    roots: ["C:/"]            # always present; the agent does not start without it
+    writable_roots: ["C:/"]
+    drives: write             # off (default) | read | write
+  ```
+
+  A drive then works within a second or so of being plugged in, under whatever letter it gets, and is refused again once removed. `list_devices` and the dashboard show it within about 5 seconds.
+  - **Windows:** every local drive letter counts, internal data drives included, because Windows reports an external hard disk and an internal one alike. Network drives, optical drives and `subst` letters don't count.
+  - **Linux and macOS:** local file systems mounted under `/media`, `/run/media` or `/Volumes`.
+  - **Left to the config:** the Windows system drive, any drive holding a folder you list in `roots` or `writable_roots` (it keeps exactly the access you gave it), and any drive holding the agent's own code, config or state.
+  - **Same rules otherwise.** Deny patterns apply, links can't lead off the drive to somewhere else that isn't allowed, and each drive has its own trash, which still restores correctly if the drive returns under another letter.
+  - **Any drive means any drive.** Whatever someone plugs in is opened to clients allowed to use this device. Use `read` if they only need to read.
 - **Limits.** Reads, writes, search results, and search time all have caps. A `search_code` regular expression is matched in a separate worker process that is killed when `max_search_seconds` runs out, so a slow pattern cannot stall the gateway or an agent. Rewrites are atomic and preserve file mode. `edit_block` fails unless the match count is exactly what the caller expected; when `old_string` is not found, the error shows the closest text, as on the filesystem route (**Near misses** above).
 - **Commands.** `allowlist` mode runs one program per call without a shell. The program must be on the allowlist, and pipes, redirects, `;` and `&&` are refused before anything runs. `unrestricted` mode runs through a shell: `bash -c` by default (PowerShell on Windows), or whatever `commands.shell` names (`bash`, `sh`, `powershell`, `pwsh`, `cmd`, or an argv list). The working directory must be inside a readable root. Every command has a hard timeout (`max_timeout_seconds` caps whatever the caller asks for), and a timed-out command is killed along with every process it started. Output is capped in memory, keeping the head and the tail. Variables that look like credentials (`*TOKEN*`, `*SECRET*`, `*PASSWORD*`, …) are removed from the child's environment, and both route tokens (`CONTEXTBRIDGE_FS_AUTH_TOKEN`, `CONTEXTBRIDGE_COMPUTER_TOKEN`) are always removed, whatever `env_strip` says, as is the retired `MCP_AUTH_TOKEN`. On Linux every ContextBridge server also marks itself non-dumpable at startup, so a command cannot read the tokens back out of the server's own `/proc/<pid>/environ` (`ps e` shows exactly that); as a side effect the servers write no core dumps and attaching a debugger to one needs root.
 - **Sessions.** `start_process` runs long or interactive programs in the background. Concurrent sessions are capped (`max_sessions`) and each is killed when it reaches `max_session_seconds`.

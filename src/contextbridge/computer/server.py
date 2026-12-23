@@ -892,6 +892,10 @@ def _instructions(policy: ComputerPolicy | None, remote: bool) -> str:
     if policy is not None:
         roots = ", ".join(str(p) for p in policy.roots)
         writable = ", ".join(str(p) for p in policy.writable_roots) or "none (read-only)"
+        if policy.drives != "off":
+            roots += ", plus external drives while connected"
+            if policy.drives == "write":
+                writable += ", plus external drives while connected"
         if policy.command_mode == "allowlist":
             cmds = "allowlist only: " + ", ".join(sorted(policy.command_allow)) + " (no shell operators)"
         else:

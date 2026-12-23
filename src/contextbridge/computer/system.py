@@ -36,7 +36,7 @@ def system_info(policy: ComputerPolicy) -> dict[str, Any]:
         }
         for v in volumes
     ]
-    for root in policy.roots:  # a root on a volume psutil did not list (a network share, say)
+    for root in policy.all_roots():  # a root on a volume psutil did not list (a network share, say)
         if any(str(root) in roots for roots in readable.values()):
             continue
         try:
