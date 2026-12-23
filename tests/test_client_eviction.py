@@ -64,7 +64,8 @@ def superseded(store: OAuthStore, client_id: str) -> None:
 
 
 def active(store: OAuthStore, client_id: str) -> str:
-    return approve(store, direct(client_id=client_id))[0]
+    # Named apart: clients of one name would be reconnects of one assistant, each replacing the one before.
+    return approve(store, direct(client_id, client_id=client_id))[0]
 
 
 def fill(store: OAuthStore, n: int, make) -> None:
@@ -91,7 +92,7 @@ def test_eviction_order_never_approved_then_superseded_then_ended_oldest_first(s
 
     order = []
     for i in range(6):
-        evicted = register(store, f"new-{i}")
+        evicted = register(store, f"new-{i}", client_name=f"new-{i}")  # each its own assistant
         order.append((evicted[0]["client_id"], evicted[0]["reason"]))
         # Each new registration is protected only by being newest: give it access so it is not next.
         approve(store, direct(client_id=f"new-{i}"))
@@ -330,7 +331,7 @@ def test_concurrent_registrations_never_evict_a_client_with_access(store):
             for i in range(15):
                 # As the consent page does: register, then approve with the registration in hand, so an
                 # approval reinstates the client if a concurrent registration evicted it meanwhile.
-                client = direct(client_id=f"live-{i}")
+                client = direct(f"live-{i}", client_id=f"live-{i}")
                 store.save_client(client)
                 code = f"code-{i}"
                 store.save_code(code, {"client_id": client["client_id"], "expires_at": time.time() + 60}, client=client)

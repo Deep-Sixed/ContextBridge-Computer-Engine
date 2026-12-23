@@ -22,7 +22,8 @@ from contextbridge.oauth.store import OAuthStore
 
 def _active(store: OAuthStore, n: int, prefix: str = "busy") -> None:
     for i in range(n):
-        store_approve(store, direct(client_id=f"{prefix}-{i:02d}"))
+        # Each its own assistant: clients of one name would be reconnects, each replacing the one before.
+        store_approve(store, direct(f"{prefix}-{i:02d}", client_id=f"{prefix}-{i:02d}"))
 
 
 def _approved_then_revoked(store: OAuthStore, client_id: str) -> str:
