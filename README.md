@@ -22,7 +22,7 @@ python3 -m pytest        # includes acceptance tests that launch the gateways an
 
 ContextBridge requires Python 3.11+ and FastMCP 3.x (`fastmcp>=3,<4`). It has no runtime dependency on Node or npx, and the acceptance tests run both gateways in an environment without them.
 
-`tests/test_fs.py` covers the filesystem operations and path rules, and `tests/test_fs_gateway.py` pins the filesystem route's MCP contract (tool set, annotations, schemas, reported version, default-deny for every other method) and starts its entrypoint. CI runs the whole suite on Ubuntu and Windows, with Python 3.11 against the oldest supported FastMCP (3.0.0) and Python 3.13 against the newest 3.x release.
+`tests/test_fs.py` covers the filesystem operations and path rules, and `tests/test_fs_gateway.py` pins the filesystem route's MCP contract (tool set, annotations, schemas, reported version, default-deny for every other method) and starts its entrypoint. CI runs the whole suite on Ubuntu and Windows, with Python 3.11 against the oldest supported FastMCP (3.0.0) and Python 3.13, 3.14 and 3.15 against the newest 3.x release.
 
 ## Filesystem route
 
@@ -493,9 +493,11 @@ Then:
 
 ```sh
 contextbridge-admin --config configs/computer.yaml tls-init --hostname friday --ip 100.101.102.103
-contextbridge-admin --config configs/computer.yaml pair thanatos            # prints a one-time code + fingerprint
+contextbridge-admin --config configs/computer.yaml pair thanatos --scopes computer:read   # prints a one-time code + fingerprint
 ./scripts/run-computer.sh                                                   # gateway with the agent listener
 ```
+
+**Choose the scopes when you pair.** Without `--scopes`, `pair` grants the device the six original scopes (`computer:read`, `computer:write`, `computer:execute`, `computer:process`, `desktop:observe`, `media:discover`), which include running commands. Pass `--scopes` with a comma-separated list to grant less, or to grant a newer scope such as `logs:read` or `browser:observe`, which is never included by default. Browser activation, by contrast, starts with only `computer:read` ticked. A device's scopes cap what any client can do on it, alongside its own policy file.
 
 On the device, copy `configs/agent.yaml` and set:
 - `name`;
@@ -730,7 +732,7 @@ contextbridge-admin --config configs/computer.yaml oauth-revoke <client_id>   # 
 contextbridge-admin --config configs/computer.yaml oauth-unlock               # clear a consent lockout
 ```
 
-- **New devices need a new approval.** A grant names the devices ticked on the consent page, so a device enrolled later is not visible to existing clients, even with `allow_devices: ["*"]`. Revoke the client and reconnect it, ticking the new device.
+- **New devices need your approval.** A grant names its devices, so a device enrolled later is not visible to existing clients, even with `allow_devices: ["*"]`. Add it to a client's access on the dashboard's **Endpoints** page (see [Owner dashboard](#owner-dashboard)), within the permissions the client was approved for. Without the dashboard, revoke the client and reconnect it, ticking the new device.
 - **Missing tools are usually scopes.** A tool appears only when its scope is in both `allow_scopes` and the client's grant. For example, `list_windows` and `media_inventory` stay hidden until `desktop:observe` and `media:discover` are allowed.
 - **Keep approval prompts on in the client.** Claude and ChatGPT can ask before each tool call. Let the read-only tools run unprompted if you like, but keep approval for anything that writes, deletes, runs commands or kills processes. Text the assistant reads, such as a web page or a file, can contain planted instructions, and with prompts off those run unattended. Under `command_mode: unrestricted`, a command runs with all of the agent account's access, regardless of the device's file rules, so `run_command` and `start_process` matter most.
 - **Disconnect, not uninstall.** To reauthorize a connector, disconnect and reconnect it. Uninstalling it in the client removes the connector itself, and you have to add it again.
@@ -867,14 +869,16 @@ Do not forward ports 8791, 8792, or 8794 to the internet. Publish 8793 only thro
 8. ~~MCP federation, phase 1: MCP servers a device runs, offered through the gateway with a `device` argument~~
 9. Hardware and system discovery: ~~devices, disks, partitions and volumes (`list_hardware`, `list_disks`, `list_volumes`), Windows device enable/disable, drivers, memory modules and GPUs (`list_drivers`, `list_memory`, `list_gpus`), services (phase 1), disk health (`get_disk_health`), Linux device control (PCI and USB)~~
 
+Also delivered outside the numbered phases: [browser activation](#activating-a-device-from-the-browser), the [one-command installers](#one-command-install-linux-and-windows), the [owner dashboard](#owner-dashboard) with per-device permissions per assistant, [`contextbridge-doctor`](#when-a-device-is-not-working-contextbridge-doctor), and `contextbridge-update-fleet` (see [docs/vps-gateway.md](docs/vps-gateway.md#8-upgrading)).
+
 ## Documentation
 
-The files in `docs/` are planning documents. The filesystem and computer routes implement the roadmap's filesystem operations; the filesystem route now also offers asynchronous file and content search. The computer route covers search, commands, processes, remote devices, documents (PDF, Word, Excel) and native recoverable delete. Synchronization remains unimplemented. The documents refer to Friday (Linux) and Thanatos (Windows).
+`docs/` holds two kinds of document: guides and references for what exists (`vps-gateway.md`, `local-health-check.md`, `binary-transfer.md`, `p2p-transfers.md`, `phase-1-acceptance.md`), and designs and plans (`gateway-federation.md`, the `phase-1-*` and `phase-2-*` design files, `capability-roadmap.pdf`, `computer-use-linux-review.pdf`). Parts of the designs are already built, and a status line at the top of a design can lag behind the code. The filesystem and computer routes implement the roadmap's filesystem operations; the filesystem route now also offers asynchronous file and content search. The computer route covers search, commands, processes, remote devices, documents (PDF, Word, Excel) and native recoverable delete. Synchronization remains unimplemented. The documents refer to Friday (Linux) and Thanatos (Windows).
 
 - `docs/phase-2-desktop-plan.md` plans desktop interaction. Its first step, `list_windows`, is implemented, and so are milestone 2.2 of `docs/phase-2-desktop-design.md` (`get_desktop_session`, `lock_screen` and `contextbridge-doctor desktop`; see [Desktop and media inventory](#desktop-and-media-inventory)) and the capture part of 2.3 (`capture_screen`; see [Screen capture](#screen-capture)); the rest is not. Its phase numbers are its own and don't match the [Roadmap](#roadmap) above.
 - `docs/capability-roadmap.pdf` lists the capabilities ContextBridge targets, with an implementation checklist. The checklist is a blank tracker, not a status report. It is generated by `scripts/build-roadmap-pdf.py`.
 - `docs/vps-gateway.md` runs the gateway on a Linux VPS behind Cloudflare Tunnel, with agents connecting from any network without Tailscale, and migrates an existing gateway's devices and client approvals to it.
-- `docs/local-health-check.md` is the on-host checklist for Friday and Thanatos: deployed revision, service and enrollment state, exposure, and crash, restart, reboot and half-open recovery tests. Its scripts are in `scripts/healthcheck/`.
+- `docs/local-health-check.md` is the on-host checklist for Friday and Thanatos: deployed revision, service and enrollment state, exposure, and crash, restart, reboot and half-open recovery tests. Its scripts are in `scripts/healthcheck/`. They were written for the Tailscale layout; the guide lists what to expect on a VPS gateway.
 - `docs/computer-use-linux-review.pdf` evaluates `agent-sh/computer-use-linux` as a Linux desktop-control engine for ContextBridge. It is generated by `scripts/build-review-pdf.py`.
 
 Both scripts share `scripts/pdf_common.py`. To rebuild a PDF after editing its script (requires the DejaVu fonts; set `CONTEXTBRIDGE_FONT_DIR` if they are not in a standard font directory):
@@ -887,7 +891,7 @@ python3 -m pip install -e '.[docs]'
 
 ## Status
 
-No route is production-validated yet. Authentication-front/sidecar deployments and systemd services are intentionally left out.
+No route is production-validated yet. Authentication-front/sidecar deployments are intentionally left out. Service setup is covered where it exists: the Linux one-command installer runs the agent as a systemd user service, the Windows scripts register a scheduled task, and `docs/vps-gateway.md` gives a systemd unit for the gateway. Running the gateway on Friday as a service is left to you.
 
 **Upgrading an older deployment.**
 - **The read-only knowledge route is gone.** It served `search` and `fetch` over a JSONL export of a retired data store. `scripts/run-contextbridge.sh`, `configs/contextbridge.yaml`, port 8790 and `MCP_AUTH_TOKEN` are no longer used; stop any service that starts the route and remove its connector from ChatGPT or Claude. `MCP_AUTH_TOKEN` is still stripped from command environments in case a host keeps it set.
