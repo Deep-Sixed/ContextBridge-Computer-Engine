@@ -35,6 +35,7 @@ A standalone install is today's setup with accounts switched off: nothing in thi
 - **Root access is a separate, explicit step.** To troubleshoot a user's device, the admin chooses **Open as admin** on that account and:
   - enters the passphrase and a fresh authenticator code again, even if already signed in;
   - names the device or devices and gives a reason;
+  - ticks screen capture or managed-browser access separately if it is needed; both are off by default (see Decisions);
   - gets a time-limited admin session, usable only from the admin console, never by an assistant's OAuth token;
   - every call in it is audited with the session id and reason, and the user sees it on their own dashboard ("The site admin accessed `raven` on Nov 19 for: …").
 
@@ -117,7 +118,7 @@ The order matters for safety. Today, anyone who passes the approval check can ap
   - **limits:** one account at its client cap cannot stop another from connecting an assistant;
   - **immutable ids:** two accounts each with a `laptop` never reach each other's; renaming a device leaves its grants unchanged; a device enrolled with a removed device's name gets none of its grants;
   - **admin role:** without an admin session the admin's console, assistants and local token cannot call a user's device;
-  - **admin sessions:** a session reaches only its named device ids; it ends at its expiry and cannot be extended; it ends when the user or admin ends it; a POST without its CSRF token is refused; with **Require my approval** on, no session opens until the user approves;
+  - **admin sessions:** a session reaches only its named device ids; screen capture and browser tools are refused unless they were ticked when it opened, and the user's notice names them; it ends at its expiry and cannot be extended; it ends when the user or admin ends it; a POST without its CSRF token is refused; with **Require my approval** on, no session opens until the user approves;
   - **transfer:** a call waiting during the transfer fails; a `released` carrying a previous attempt's operation id is ignored and the transfer stays pending; a running `start_process` session, a browser instance and an unfinished upload of the old owner are gone before `released` is accepted; afterwards the old owner's access and refresh tokens are refused on that device but still work on their other devices; the new owner has no grant until approving one; a transfer interrupted after step 1 leaves the device refusing calls, and the startup check reconciles it;
   - **suspend and remove:** an unexpired access token and a refresh token are both refused while the account is suspended and work again after unsuspending; after removal they never work again; an admin session on the account's devices ends; quarantine refuses calls without deleting the device.
 
@@ -174,13 +175,8 @@ Sign-in failures for user accounts are counted separately from the admin's locko
    - what the gateway stores about them: account details, device names and system information, assistant approvals and the history of changes to them, daily call counts, and an audit log of every call (tool, device, time, and paths or commands as sent, but file contents only as a size and hash), kept for 90 days by default (`audit.retention_days` in the config, which hosted setup requires to be set before the first invite, and which the notice quotes);
    - that the site admin sees call counts, and can open an audited admin session on their devices that they see on their dashboard, or must approve if they choose;
    - that whoever has root access to the server itself is not bound by the application's controls and could read or alter its data and logs.
-
-## Open questions (new since the decisions above)
-
-`main` gained tools that see more of a person than files and commands do. These need the operator's decision before PR 2; the recommendations are proposals.
-
-1. **Screens and browsers in an admin session.** An admin session could now capture a user's screen (`desktop:app_capture`) or use a managed browser (`browser:observe`, `browser:act`). *Recommended:* leave those scopes out by default. The admin ticks them separately when opening the session, and the user's notice names them.
-2. **Consent at the computer.** [Deep-Sixed/ContextBridge#142](https://github.com/Deep-Sixed/ContextBridge/pull/142) proposes that the person at the computer agrees before an AI sees or controls the screen. *Recommended:* if it is adopted, it applies to admin sessions too, and only the account that owns a device can set its standing authorizations.
+6. **Screens and browsers in an admin session.** Off by default. `desktop:app_capture`, `browser:observe` and `browser:act` are left out unless the admin ticks them separately when opening the session, and the user's notice names the ones that were ticked.
+7. **Consent at the computer.** If the design in [#142](https://github.com/Deep-Sixed/ContextBridge/pull/142), where the person at the computer agrees before an AI sees or controls the screen, is adopted, it applies to admin sessions too. Only the account that owns a device can set its standing authorizations.
 
 ## Related pull requests
 
