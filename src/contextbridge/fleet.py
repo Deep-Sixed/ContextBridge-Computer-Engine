@@ -7,7 +7,9 @@ reaches each remote agent through the gateway's own local MCP endpoint, the same
         --fleet /opt/contextbridge/config/fleet.yaml --env-file /etc/contextbridge/gateway.env
     contextbridge-update-fleet ... --dry-run        # show what would change, change nothing
 
-For each machine it moves the checkout forward to the target commit (fast-forward only) and then does only what
+For each machine it first checks that the service or scheduled task starts its program from the same folder as the
+Python named in the fleet file, and stops if not: the update would otherwise go to an installation nothing runs, and
+be reported as done. Then it moves the checkout forward to the target commit (fast-forward only) and then does only what
 the change needs:
 
 - no change under ``src/`` or to ``pyproject.toml``: nothing else; the running code is already identical;
@@ -46,7 +48,10 @@ Exit status: 0 all up to date, 1 a step failed (later machines were not touched)
 from __future__ import annotations
 
 import argparse
+import ntpath
 import os
+import posixpath
+import re
 import shlex
 import subprocess
 import sys
@@ -203,6 +208,21 @@ class Change:
         return f"{len(self.files)} file(s), none of them package code (no restart needed)"
 
 
+def exec_start_program(value: str) -> str:
+    """The program in ``systemctl show -p ExecStart`` output, or "" when the unit is missing or starts nothing."""
+    match = re.search(r"\bpath=(.*?) ;", value)
+    return match.group(1).strip() if match else ""
+
+
+def _wrong_install(where: str, starter: str, program: str, expected: str) -> FleetError:
+    if not program:
+        return FleetError(f"{where}: {starter} does not exist or starts no program; correct its name in the fleet file")
+    return FleetError(
+        f"{where}: {starter} runs {program}, which is not in {expected}, the installation the fleet file names, so "
+        "updating that would not change what runs; correct the fleet file (or the service), then run this again"
+    )
+
+
 def say(message: str) -> None:
     print(message, flush=True)
 
@@ -276,8 +296,19 @@ def dependency_spec(pyproject: str | None) -> object:
     )
 
 
+def check_local_service(venv: str, service: str) -> None:
+    """Refuse to go on unless ``service`` runs from ``venv``, the one about to be updated."""
+    program = exec_start_program(_run(["systemctl", "show", "--value", "-p", "ExecStart", service]))
+    expected = f"{venv.rstrip('/')}/bin"
+    if not program or os.path.realpath(posixpath.dirname(program)) != os.path.realpath(expected):
+        raise _wrong_install("gateway", f"service '{service}'", program, expected)
+
+
 def update_gateway(gw: Gateway, target: str, *, dry_run: bool) -> bool:
     """Bring the gateway host to ``target``. Returns True when the gateway was restarted."""
+    check_local_service(gw.venv, gw.service)
+    for agent in gw.local_agents:
+        check_local_service(agent.venv, agent.service)
     old = _run(["git", "-C", gw.checkout, "rev-parse", "HEAD"], user=gw.user)
     change = diff_files(gw, old, target)
     say(f"==> gateway: {old[:7]} -> {target[:7]}: {change.describe()}")
@@ -326,6 +357,14 @@ def device_command(windows: bool, steps: list[list[str]]) -> str:
     return " && ".join(shlex.join(argv) for argv in steps)
 
 
+# Run on the device: the real folder of each path given. No double quotes: PowerShell 5 drops them from arguments.
+_REAL_FOLDERS = "import os,sys; [print(os.path.normcase(os.path.realpath(os.path.dirname(p)))) for p in sys.argv[1:]]"
+
+
+def _folder(paths: Any, program: str) -> str:
+    return paths.normcase(paths.normpath(paths.dirname(program)))
+
+
 def _connected_since(row: dict[str, Any]) -> datetime | None:
     value = row.get("connected_since")
     if not value:
@@ -348,10 +387,45 @@ class DeviceUpdate:
             raise FleetError(f"{self.device.name}: command failed ({result.get('exit_code')}): {detail}")
         return str(result.get("stdout") or "").strip()
 
+    async def check_running_install(self) -> None:
+        """Refuse to go on unless the device's service or task runs from the installation about to be updated."""
+        d = self.device
+        if d.systemd_user_unit:
+            starter = f"service '{d.systemd_user_unit}'"
+            out = await self.run_command(
+                [["systemctl", "--user", "show", "--value", "-p", "ExecStart", d.systemd_user_unit]], timeout=60
+            )
+            program = exec_start_program(out)
+        else:
+            starter = f"task '{d.windows_task}'"
+            command = (
+                f"Get-ScheduledTask -TaskName {_ps_quote(d.windows_task or '')} -ErrorAction SilentlyContinue | "
+                "ForEach-Object { $_.Actions } | Where-Object { $_.Execute } | Select-Object -First 1 | "
+                "ForEach-Object { [Environment]::ExpandEnvironmentVariables($_.Execute) }; exit 0"
+            )
+            result = await self.call("run_command", {"device": d.name, "command": command, "timeout_seconds": 60})
+            if result.get("exit_code") != 0:
+                raise FleetError(f"{d.name}: could not read {starter}: {str(result.get('stderr') or '').strip()[:500]}")
+            program = str(result.get("stdout") or "").strip().strip('"')
+        paths = ntpath if self.windows else posixpath
+        expected = paths.dirname(d.python)
+        if program and _folder(paths, program) == _folder(paths, d.python):
+            return
+        if program:  # the names differ, but one may be a link to the other: only the device can tell
+            try:
+                out = await self.run_command([[d.python, "-c", _REAL_FOLDERS, program, d.python]], timeout=60)
+            except FleetError:  # that Python is gone, which is no match either
+                out = ""
+            folders = out.splitlines()
+            if len(folders) == 2 and folders[0].strip() == folders[1].strip():
+                return
+        raise _wrong_install(d.name, starter, program, expected)
+
     async def run(self) -> None:
         d = self.device
         if not self.row.get("online"):
             raise FleetError(f"{d.name}: offline; start its agent and run this again")
+        await self.check_running_install()
         git = ["git", "-C", d.checkout]
         head = await self.run_command([[*git, "rev-parse", "HEAD"]])
         head = head.splitlines()[-1].strip()

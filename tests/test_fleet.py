@@ -112,11 +112,21 @@ def test_device_command_quotes_for_each_shell():
     assert device_command(False, steps) == "git -C 'C:/it'\"'\"'s here' rev-parse HEAD && py -c 'print(1)'"
 
 
+def exec_start(program: str) -> str:
+    """What `systemctl show --value -p ExecStart` prints; nothing for a unit that does not exist."""
+    return f"{{ path={program} ; argv[]={program} run --config /x ; ignore_errors=no ; pid=1 ; status=0/0 }}" if program else ""
+
+
 class FakeGateway:
     """Answers run_command and list_devices the way the gateway does, and records every command."""
 
-    def __init__(self, device: Device, *, windows: bool, location: str):
+    def __init__(self, device: Device, *, windows: bool, location: str, program: str | None = None):
         self.device, self.windows, self.location = device, windows, location
+        # What the service or task starts: by default a program next to the device's Python, as installed.
+        folder = device.python.rpartition("/")[0]
+        default = f"{folder}/pythonw.exe".replace("/", "\\") if windows else f"{folder}/contextbridge-agent"
+        self.program = default if program is None else program
+        self.real_folders: str | None = None  # None: that Python does not exist
         self.head = OLD
         self.commands: list[str] = []
         self.reconnected = False
@@ -136,7 +146,15 @@ class FakeGateway:
         command = args["command"]
         self.commands.append(command)
         out = ""
-        if "rev-parse" in command:
+        if "ExecStart" in command:
+            out = exec_start(self.program)
+        elif "$_.Execute" in command:
+            out = self.program + "\r\n"
+        elif "realpath" in command:
+            if self.real_folders is None:
+                return {"exit_code": 127, "stdout": "", "stderr": "No such file or directory"}
+            out = self.real_folders
+        elif "rev-parse" in command:
             out = self.head
         elif "merge" in command:
             self.head = NEW
@@ -219,7 +237,7 @@ def test_dry_run_changes_nothing(monkeypatch):
     fake = FakeGateway(FRIDAY, windows=False, location="")
     run_update(fake, ["src/contextbridge/remote/agent.py"], monkeypatch, dry_run=True)
     assert fake.head == OLD
-    assert all("rev-parse" in c for c in fake.commands)
+    assert all("rev-parse" in c or c.startswith("systemctl --user show") for c in fake.commands)  # reads only
 
 
 def test_local_edits_to_tracked_files_stop_the_update(monkeypatch):
@@ -273,6 +291,8 @@ def test_gateway_reinstalls_local_agents_as_their_venv_owner(monkeypatch, tmp_pa
 
     def fake_run(argv, *, user=None, cwd=None, check=True):
         ran.append((argv, user))
+        if "ExecStart" in argv:
+            return exec_start({"cb": "/opt/venv/bin/contextbridge-computer", "cb-agent": f"{tmp_path}/bin/contextbridge-agent"}[argv[-1]])
         return OLD if "rev-parse" in argv else ""
 
     monkeypatch.setattr(fleet, "_run", fake_run)
@@ -306,3 +326,72 @@ def test_gateway_restart_counts_a_reconnect_within_the_same_second():
     anyio.run(lambda: fleet.wait_for_reconnect(call, "friday", after=restarted, inclusive=True, seconds=1))
     with pytest.raises(FleetError, match="did not reconnect"):  # a device restart still needs a newer connection
         anyio.run(lambda: fleet.wait_for_reconnect(call, "friday", after=restarted, seconds=1))
+
+
+# ------------------------------------------------------------------ the installation that actually runs
+
+
+def test_a_service_running_from_another_folder_stops_before_anything_changes(monkeypatch):
+    # Friday, 2026-12-23: the fleet file still named the old version folder, so that was updated, the service
+    # (which runs from the new one) was restarted, and the unchanged agent was reported as updated.
+    old = Device("friday", "/home/j/v/accd8d7", "/home/j/v/accd8d7/.venv/bin/python", systemd_user_unit="cb.service")
+    fake = FakeGateway(old, windows=False, location="", program="/home/j/v/a722cc4/.venv/bin/contextbridge-agent")
+    fake.real_folders = "/home/j/v/a722cc4/.venv/bin\n/home/j/v/accd8d7/.venv/bin"
+    with pytest.raises(FleetError, match="friday: service 'cb.service' runs /home/j/v/a722cc4/.* not in /home/j/v/accd8d7/"):
+        run_update(fake, ["src/x.py"], monkeypatch)
+    assert fake.head == OLD
+    assert not any("merge" in c or "pip" in c or "systemd-run" in c for c in fake.commands)
+
+
+@pytest.mark.parametrize("head, dry_run", [(OLD, True), (NEW, False)], ids=["dry run", "checkout already at the target"])
+def test_the_running_install_is_checked_even_when_nothing_would_change(monkeypatch, head, dry_run):
+    fake = FakeGateway(FRIDAY, windows=False, location="", program="/elsewhere/.venv/bin/contextbridge-agent")
+    fake.head = head
+    with pytest.raises(FleetError, match="correct the fleet file"):
+        run_update(fake, ["src/x.py"], monkeypatch, dry_run=dry_run)
+
+
+def test_a_moved_windows_install_names_the_task_instead_of_failing_in_git(monkeypatch):
+    # The fleet file's folder is gone, Python included.
+    fake = FakeGateway(THANATOS, windows=True, location="", program="C:\\ContextBridge\\.venv\\Scripts\\pythonw.exe")
+    with pytest.raises(FleetError, match="task 'ContextBridge Agent Omnilink' runs"):
+        run_update(fake, ["src/x.py"], monkeypatch)
+    assert not any("'git'" in c for c in fake.commands)
+
+
+@pytest.mark.parametrize("device, windows", [(FRIDAY, False), (P70, True)], ids=["linux", "windows"])
+def test_a_missing_service_or_task_is_reported_as_such(monkeypatch, device, windows):
+    fake = FakeGateway(device, windows=windows, location="", program="")
+    with pytest.raises(FleetError, match="does not exist or starts no program"):
+        run_update(fake, ["src/x.py"], monkeypatch)
+
+
+def test_windows_paths_match_whatever_their_case_slashes_or_quotes(monkeypatch):
+    fake = FakeGateway(P70, windows=True, location="", program='"c:\\contextbridge\\.VENV\\Scripts\\pythonw.exe"')
+    run_update(fake, ["README.md"], monkeypatch)
+    assert fake.head == NEW
+    assert not any("realpath" in c for c in fake.commands)
+
+
+def test_a_link_to_the_same_folder_is_accepted(monkeypatch):
+    fake = FakeGateway(FRIDAY, windows=False, location="", program="/home/j/current/.venv/bin/contextbridge-agent")
+    fake.real_folders = "/home/j/cb/.venv/bin\n/home/j/cb/.venv/bin"
+    run_update(fake, ["README.md"], monkeypatch)
+    assert fake.head == NEW
+
+
+@pytest.mark.parametrize("wrong", ["cb", "cb-agent"])
+def test_gateway_host_services_are_checked_before_anything_changes(monkeypatch, wrong):
+    ran: list[list[str]] = []
+    programs = {"cb": "/opt/venv/bin/contextbridge-computer", "cb-agent": "/opt/agent/venv/bin/contextbridge-agent"}
+    programs[wrong] = "/opt/other/venv/bin/x"
+
+    def fake_run(argv, *, user=None, cwd=None, check=True):
+        ran.append(argv)
+        return exec_start(programs[argv[-1]])
+
+    monkeypatch.setattr(fleet, "_run", fake_run)
+    gw = Gateway("/opt/app", "/opt/venv", "cb", "cb", [LocalAgent("/opt/agent/venv", "cb-agent")])
+    with pytest.raises(FleetError, match=f"gateway: service '{wrong}' runs /opt/other/venv/bin/x"):
+        fleet.update_gateway(gw, NEW, dry_run=True)
+    assert all(argv[0] == "systemctl" for argv in ran)
