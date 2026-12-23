@@ -178,6 +178,24 @@ Audit: one `oauth_grant_revoked` per grant (`by=owner_dashboard`, `via=gateway`,
 `oauth_gateway_revoked` with the origin and the grant and client ids. Individual revocations and permission
 changes keep their existing audit events.
 
+## Profiles: one panel per delegated principal
+
+Every re-link registers a new client, so a gateway's registrations pile up. The Endpoints page shows one **profile**
+per principal instead, folded: name, device count, last use. Opened, it has an editable display name, each active
+grant with its devices, permissions, current authorization and Revoke, and the registration history.
+
+- **Display only.** A profile is keyed by redirect origin (ContextBridge's fact) *and* principal (the gateway's
+  claim), and holds only registrations whose metadata matched. It is never a unit of access: no grant is merged
+  with another, changed through another, or revoked with another. Two active grants of one principal are both shown,
+  with a note, each with its own controls.
+- **The display name** is kept in the state file under `gateway_profiles` (at most 200), apart from grants, so it
+  outlives re-links. Nothing about access or consent reads it. Audit: `oauth_profile_renamed`.
+- **Last activity** is the latest completed tool call of any of the profile's registrations, read from the audit log.
+  A log that was rotated or pruned shows only what it still holds.
+- **History is folded, not removed.** Principals with no active grant are under *Inactive profiles*. Possible
+  delegations (no metadata) stay apart; they fold away once none has access, and stay open while one does.
+- The gateway-wide revocation is unchanged and separate.
+
 ## Optional verification: discovery check
 
 A gateway whose metadata matched can be checked against `<origin>/.well-known/oauth-authorization-server`, which OmniLink serves
