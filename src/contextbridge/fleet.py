@@ -15,8 +15,8 @@ the change needs:
 - no change under ``src/`` or to ``pyproject.toml``: nothing else; the running code is already identical;
 - a code change: reinstall the package (skipped for editable installs, which run from the checkout), then restart
   the agent or gateway and wait until it is back;
-- a dependency change (``requires-python``, ``dependencies``, ``optional-dependencies`` or the build requirements
-  in ``pyproject.toml``; other edits there, such as a new command, are ordinary code changes) on a Windows agent:
+- a dependency change (``requires-python``, ``dependencies`` or the build requirements in ``pyproject.toml``; other
+  edits there, such as a new command or optional extra, are ordinary code changes) on a Windows agent:
   stop and say so, because new dependencies cannot be installed under a running agent there; upgrade that
   machine by hand (``scripts/bootstrap-agent.ps1``).
 
@@ -279,6 +279,7 @@ def _show(gw: Gateway, commit: str, path: str) -> str | None:
 def dependency_spec(pyproject: str | None) -> object:
     """The parts of pyproject.toml that decide what pip installs besides this package itself.
 
+    Optional extras are left out: the update never installs any, so a change to one changes nothing it installs.
     A file that is missing or does not parse gets a value equal to nothing, so it counts as a dependency change.
     """
     if pyproject is None:
@@ -291,7 +292,6 @@ def dependency_spec(pyproject: str | None) -> object:
     return (
         project.get("requires-python"),
         project.get("dependencies"),
-        project.get("optional-dependencies"),
         data.get("build-system", {}).get("requires"),
     )
 
