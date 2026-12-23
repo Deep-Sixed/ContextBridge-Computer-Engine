@@ -286,15 +286,15 @@ class Engine:
         mark_started(mcp_server=self.federation.server_for(tool), **digest)
         return self.federation.call(tool, arguments)
 
-    def fence_owner(self, owner_key: str, *, permanent: bool = True) -> None:
+    def fence_owner(self, owner_key: str) -> None:
         """Non-blocking fence preventing new or in-flight browser workers for ``owner_key``."""
         if self.browser is not None:
-            self.browser.fence_owner(owner_key, permanent=permanent)
+            self.browser.fence_owner(owner_key)
 
-    def revoke_owner(self, owner_key: str, *, permanent: bool = True) -> bool:
+    def revoke_owner(self, owner_key: str) -> bool:
         """Immediately fence and terminate managed browser state owned by ``owner_key``."""
         if self.browser is not None:
-            return self.browser.revoke_owner(owner_key, permanent=permanent)
+            return self.browser.revoke_owner(owner_key)
         return False
 
     def on_gateway_disconnected(self) -> int:

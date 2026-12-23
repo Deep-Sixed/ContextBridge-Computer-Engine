@@ -159,16 +159,11 @@ def create_remote_server(
 ) -> FastMCP:
     from ..computer.audit import browser_owner_key
 
-    def _on_grants_revoked(pairs: list[tuple[str, str]]) -> None:
-        for client_id, grant_id in pairs:
-            router.revoke_owner(browser_owner_key("remote", client_id, grant_id), permanent=True)
-
-    def _on_grants_narrowed(pairs: list[tuple[str, str]]) -> None:
-        for client_id, grant_id in pairs:
-            router.revoke_owner(browser_owner_key("remote", client_id, grant_id), permanent=False)
+    def _on_grants_revoked(triples: list[tuple[str, str, int]]) -> None:
+        for client_id, grant_id, rev in triples:
+            router.revoke_owner(browser_owner_key("remote", client_id, grant_id, rev))
 
     store.add_revoke_listener(_on_grants_revoked)
-    store.add_narrow_listener(_on_grants_narrowed)
     if router.hub is not None:
         router.hub.watch_oauth_store(store, _on_grants_revoked)
 

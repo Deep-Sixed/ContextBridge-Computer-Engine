@@ -236,9 +236,18 @@ def transfer_owner_key(listener: str, client: str, job: str | None = None) -> st
     return hashlib.sha256(json.dumps([listener, client, job], separators=(",", ":")).encode()).hexdigest()
 
 
-def browser_owner_key(listener: str, client: str, grant_id: str) -> str:
-    """Namespace managed browser instances by ``(listener, client, grant_id)``."""
-    return hashlib.sha256(json.dumps(["browser", listener, client, grant_id], separators=(",", ":")).encode()).hexdigest()
+def browser_owner_key(listener: str, client: str, grant_id: str, revision: int = 0) -> str:
+    """Namespace managed browser instances by ``(listener, client, grant_id, revision)``.
+
+    ``revision`` increments when a grant's browser scopes are narrowed so superseded permissions
+    can be permanently fenced without blocking newly authorized calls on later revisions.
+    """
+    if isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:
+        raise ValueError("revision must be a non-negative integer")
+    scoped_grant = grant_id if revision == 0 else f"{grant_id}:r{revision}"
+    return hashlib.sha256(
+        json.dumps(["browser", listener, client, scoped_grant], separators=(",", ":")).encode()
+    ).hexdigest()
 
 
 def mark_started(**fields: Any) -> None:

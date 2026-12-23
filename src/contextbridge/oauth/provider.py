@@ -621,7 +621,12 @@ Only approve a request you started yourself.</p>
             scopes=self.store.access_scopes(grant, token),
             expires_at=int(expires_at),
             resource=grant.get("resource"),
-            claims={"devices": grant["devices"], "device_scopes": self.store.device_scopes(grant), "grant": grant_id},
+            claims={
+                "devices": grant["devices"],
+                "device_scopes": self.store.device_scopes(grant),
+                "grant": grant_id,
+                "grant_rev": int(grant.get("revision") or 0),
+            },
         )
 
     async def revoke_token(self, token: AccessToken | RefreshToken) -> None:

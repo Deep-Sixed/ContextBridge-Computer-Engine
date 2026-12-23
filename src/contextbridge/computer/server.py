@@ -468,12 +468,12 @@ class DeviceRouter:
                     row["wakeable"] = True  # wake_device can wake it when it is offline
         return [row for row in rows if devices is None or row["device"] in devices]
 
-    def revoke_owner(self, owner_key: str, *, permanent: bool = True) -> None:
-        """Tear down managed browser state owned by ``owner_key`` on local and all connected remote devices."""
+    def revoke_owner(self, owner_key: str) -> None:
+        """Tear down and permanently fence managed browser state owned by ``owner_key`` on local and remote devices."""
         if self.local is not None:
-            self.local.revoke_owner(owner_key, permanent=permanent)
+            self.local.revoke_owner(owner_key)
         if self.hub is not None:
-            self.hub.revoke_owner(owner_key, permanent=permanent)
+            self.hub.revoke_owner(owner_key)
 
 
 def _device_errors() -> tuple[type[Exception], ...]:
@@ -684,7 +684,7 @@ class ComputerPolicyMiddleware(Middleware):
         return self._authorize is not token_authorizer
 
     def _browser_owner(self, client: str) -> str:
-        """Per-(listener, client, grant) owner key for managed browser isolation and revocation."""
+        """Per-(listener, client, grant, revision) owner key for managed browser isolation and revocation."""
         token = self._current_token()
         if token is not None:
             claims = getattr(token, "claims", None) or {}
@@ -693,7 +693,10 @@ class ComputerPolicyMiddleware(Middleware):
                 raise AuthorizationError(
                     "Managed browser tools require an OAuth grant (not a static token)."
                 )
-            return browser_owner_key(self._listener, client, grant_id)
+            rev = claims.get("grant_rev", 0)
+            if isinstance(rev, bool) or not isinstance(rev, int) or rev < 0:
+                raise AuthorizationError("Invalid OAuth grant revision claim.")
+            return browser_owner_key(self._listener, client, grant_id, rev)
         if self._authorize is token_authorizer:
             raise AuthorizationError("Authentication required.")
         return browser_owner_key(self._listener, client, f"direct:{client}")
@@ -2044,8 +2047,10 @@ class AgentListenerConfig:
             raise SystemExit(f"{where}: agents.tls_cert/tls_key are required when agents.host is not loopback.")
         if self.registry is None:
             raise SystemExit(f"{where}: agents.registry is required.")
-        if not 1 <= self.heartbeat_seconds <= 300 or self.call_timeout_seconds <= 0:
-            raise SystemExit(f"{where}: agents.heartbeat_seconds must be 1-300 and call_timeout_seconds positive.")
+        if not (1 <= self.heartbeat_seconds <= 300) or not (0 < self.call_timeout_seconds <= 86400):
+            raise SystemExit(
+                f"{where}: agents.heartbeat_seconds must be 1-300 and call_timeout_seconds must be >0 and <=86400."
+            )
 
     def ssl_context(self):
         if self.tls_cert is None or self.tls_key is None:

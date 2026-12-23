@@ -249,32 +249,32 @@ class AgentHub:
         self._tools_listeners: list[Callable[[], None]] = []
         self._oauth_store: Any = None
         self._oauth_stamp: Any = None
-        self._active_grants: set[tuple[str, str]] = set()
-        self._on_grants_revoked: Callable[[list[tuple[str, str]]], None] | None = None
+        self._active_grants: set[tuple[str, str, int]] = set()
+        self._on_grants_revoked: Callable[[list[tuple[str, str, int]]], None] | None = None
         self.port: int | None = None
 
     def watch_oauth_store(
-        self, store: Any, on_revoked: Callable[[list[tuple[str, str]]], None]
+        self, store: Any, on_revoked: Callable[[list[tuple[str, str, int]]], None]
     ) -> None:
-        """Poll ``store`` in the hub monitor so out-of-process CLI revocations tear down live browser instances."""
+        """Poll ``store`` in the hub monitor so out-of-process CLI revocations/narrowings tear down live browser instances."""
         self._oauth_store = store
         self._on_grants_revoked = on_revoked
         with contextlib.suppress(Exception):
             self._active_grants = set(store.active_grant_owners())
             self._oauth_stamp = store._file_stamp()
 
-    def revoke_owner(self, owner: str, *, permanent: bool = True) -> None:
+    def revoke_owner(self, owner: str) -> None:
         """Broadcast ``revoke_owner`` to every connected agent that supports browser revocation teardown."""
         for conn in list(self._connections.values()):
             if FEATURE_BROWSER_REVOKE not in conn.features:
                 continue
-            task = asyncio.create_task(self._send_revoke_owner(conn, owner, permanent=permanent))
+            task = asyncio.create_task(self._send_revoke_owner(conn, owner))
             self._background.add(task)
             task.add_done_callback(self._background.discard)
 
-    async def _send_revoke_owner(self, conn: AgentConnection, owner: str, *, permanent: bool = True) -> None:
+    async def _send_revoke_owner(self, conn: AgentConnection, owner: str) -> None:
         with contextlib.suppress(ConnectionClosed, OSError):
-            await conn.send({"type": "revoke_owner", "owner": owner, "permanent": permanent})
+            await conn.send({"type": "revoke_owner", "owner": owner})
 
     # ------------------------------------------------------------ lifecycle
 

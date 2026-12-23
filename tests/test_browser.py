@@ -824,6 +824,171 @@ for line in sys.stdin:
         mgr.shutdown()
 
 
+def test_revocation_fence_retention_capacity_exhaustion_and_pruning(tmp_path: Path, fake_worker):
+    """P2: retention covers max OAuth token lifetime (24h), capacity exhaustion fails closed without premature eviction, and aged entries + obsolete generation records prune safely."""
+    assert browser_mod._MIN_REVOKED_RETENTION_SECONDS >= 86_400.0
+
+    now = [100.0]
+    policy = _make_policy(tmp_path)
+    audit = ComputerAuditLog(tmp_path / "audit.jsonl", echo=False)
+    state_dir = tmp_path / "browser-state"
+    mgr = BrowserManager(
+        policy.browser,
+        state_dir,
+        worker_cmd=fake_worker,
+        max_revoked_fence=3,
+        min_revoked_retention=60.0,
+        clock=lambda: now[0],
+    )
+    try:
+        # Start an active worker for a valid grant.
+        active = browser_owner_key("remote", "c_active", "grant_active")
+        tok = _bind_owner(audit, active)
+        try:
+            res = mgr.navigate("https://example.com")
+        finally:
+            unbind_call(tok)
+        pid, child, ns = res["worker_pid"], res["child_pid"], Path(res["home"]).parent
+        assert _pid_alive(pid)
+
+        # Fill fence to capacity (3) within the retention window.
+        r1 = browser_owner_key("remote", "c", "g1")
+        r2 = browser_owner_key("remote", "c", "g2")
+        r3 = browser_owner_key("remote", "c", "g3")
+        r4 = browser_owner_key("remote", "c", "g4")
+        mgr.revoke_owner(r1)
+        mgr.revoke_owner(r2)
+        mgr.revoke_owner(r3)
+        assert mgr.active_count() == 1
+        assert {r1, r2, r3} <= set(mgr._revoked_owners)
+
+        # 4th revocation while all 3 entries are < 60s old exhausts capacity -> fail closed, ZERO premature eviction!
+        now[0] = 110.0
+        mgr.revoke_owner(r4)
+        assert {r1, r2, r3} <= set(mgr._revoked_owners)
+        assert len(mgr._revoked_owners) == 3
+        assert mgr.active_count() == 0
+        assert not _pid_alive(pid)
+        assert not _pid_alive(child)
+        assert not ns.exists()
+
+        # Flooding 25 more revocations while saturated must NOT evict r1..r3 or grow _owner_gen unboundedly.
+        for i in range(25):
+            mgr.revoke_owner(browser_owner_key("remote", f"flood{i}", f"g_flood_{i}"))
+        assert {r1, r2, r3} <= set(mgr._revoked_owners)
+        assert len(mgr._revoked_owners) == 3
+        assert len(mgr._owner_gen) == 0
+
+        # Brand-new unrevoked owner is refused fail-closed while saturated.
+        fresh = browser_owner_key("remote", "c_fresh", "grant_fresh")
+        tok_f = _bind_owner(audit, fresh)
+        try:
+            with pytest.raises(PolicyViolation, match="capacity exhausted"):
+                mgr.navigate("https://example.com")
+        finally:
+            unbind_call(tok_f)
+
+        # Even at t=165 (r1..r3 aged past 100+60=160, but saturation lasts until 110+60=170), still fail-closed!
+        now[0] = 165.0
+        tok_f = _bind_owner(audit, fresh)
+        try:
+            with pytest.raises(PolicyViolation, match="capacity exhausted"):
+                mgr.navigate("https://example.com")
+        finally:
+            unbind_call(tok_f)
+
+        # Once past saturation window (t=171 >= 170), aged entries and obsolete _owner_gen prune cleanly and new calls succeed.
+        now[0] = 171.0
+        tok_f = _bind_owner(audit, fresh)
+        try:
+            ok = mgr.navigate("https://example.com")
+            assert ok["status"] == "done"
+        finally:
+            unbind_call(tok_f)
+        assert not mgr._revoked_owners
+        assert not mgr._owner_gen
+
+        # Configurable agent call timeout cannot exceed the 24h revocation-fence retention floor.
+        from contextbridge.computer.server import AgentListenerConfig
+
+        with pytest.raises(SystemExit, match="86400"):
+            AgentListenerConfig(
+                {
+                    "host": "127.0.0.1",
+                    "port": 9443,
+                    "registry": str(tmp_path / "devices.yaml"),
+                    "call_timeout_seconds": 86401,
+                },
+                tmp_path,
+                tmp_path / "gateway.yaml",
+            )
+    finally:
+        mgr.shutdown()
+
+
+def test_disconnect_during_worker_spawn_cancels_and_cleans_up(tmp_path: Path):
+    """Gateway disconnect racing with worker startup cancels the spawn cleanly with zero leftover processes."""
+    pid_file = tmp_path / "dc_pids.json"
+    slow_script = tmp_path / "slow_dc_worker.py"
+    slow_script.write_text(
+        f"""\
+import json, os, subprocess, sys, time
+from pathlib import Path
+
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"])
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    if req.get("op") == "init":
+        Path({str(pid_file)!r}).write_text(json.dumps({{"pid": os.getpid(), "child": child.pid}}), encoding="utf-8")
+        time.sleep(2.0)
+        reply = {{"ok": True, "result": {{"status": "ready"}}}}
+    else:
+        reply = {{"ok": True, "result": {{"status": "done"}}}}
+    sys.stdout.write(json.dumps(reply) + "\\n")
+    sys.stdout.flush()
+""",
+        encoding="utf-8",
+    )
+
+    policy = _make_policy(tmp_path)
+    audit = ComputerAuditLog(tmp_path / "audit.jsonl", echo=False)
+    state_dir = tmp_path / "browser-state"
+    mgr = BrowserManager(policy.browser, state_dir, worker_cmd=(sys.executable, str(slow_script)))
+    owner = browser_owner_key("remote", "dc-client", "grant_dc_race")
+    result: list[BaseException | dict[str, Any]] = []
+
+    def start_call() -> None:
+        tok = _bind_owner(audit, owner)
+        try:
+            result.append(mgr.navigate("https://example.com"))
+        except BaseException as exc:  # noqa: BLE001
+            result.append(exc)
+        finally:
+            unbind_call(tok)
+
+    try:
+        t = threading.Thread(target=start_call)
+        t.start()
+        deadline = time.monotonic() + 5.0
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert pid_file.exists()
+        pids = json.loads(pid_file.read_text(encoding="utf-8"))
+        mgr.on_gateway_disconnected()
+        t.join(timeout=5.0)
+        assert len(result) == 1
+        assert isinstance(result[0], BrowserError) and "disconnected" in str(result[0]).lower()
+        assert mgr.active_count() == 0
+        assert not _pid_alive(pids["pid"])
+        assert not _pid_alive(pids["child"])
+        assert not list(state_dir.glob("ns-*"))
+    finally:
+        mgr.shutdown()
+
+
 # ------------------------------------------------------------------ remote gateway + revocation
 
 
@@ -871,16 +1036,11 @@ async def _remote_env(tmp_path: Path, fake_worker: tuple[str, ...]):
     router = DeviceRouter(None, hub)
     store = OAuthStore(tmp_path / "state" / "oauth.json")
 
-    def on_revoked(revoked: list[tuple[str, str]]) -> None:
-        for cid, gid in revoked:
-            router.revoke_owner(browser_owner_key("remote", cid, gid), permanent=True)
-
-    def on_narrowed(narrowed: list[tuple[str, str]]) -> None:
-        for cid, gid in narrowed:
-            router.revoke_owner(browser_owner_key("remote", cid, gid), permanent=False)
+    def on_revoked(triples: list[tuple[str, str, int]]) -> None:
+        for cid, gid, rev in triples:
+            router.revoke_owner(browser_owner_key("remote", cid, gid, rev))
 
     store.add_revoke_listener(on_revoked)
-    store.add_narrow_listener(on_narrowed)
     hub.watch_oauth_store(store, on_revoked)
 
     try:
@@ -952,9 +1112,10 @@ def test_remote_in_process_oauth_revocation_tears_down_worker_and_namespace(tmp_
                 unbind_call(tok_late)
             assert env.agent.engine.browser.active_count() == 0
 
-            # Also verify narrowing a grant via set_device_scopes tears down live browser workers!
+            # Scope narrowing via set_device_scopes bumps grant revision and permanently fences superseded rev=0!
+            # Also verify compatibility with legacy grants on disk that lack a "revision" field.
             env.store.save_code("code2", {"client_id": "cli_1", "expires_at": time.time() + 60})
-            grant2, _, _ = env.store.create_grant(
+            grant2, access2, _ = env.store.create_grant(
                 client_id="cli_1",
                 scopes=[SCOPE_BROWSER_OBSERVE, SCOPE_BROWSER_ACT],
                 devices=["worker-box"],
@@ -963,16 +1124,67 @@ def test_remote_in_process_oauth_revocation_tears_down_worker_and_namespace(tmp_
                 access_seconds=3600,
                 refresh_seconds=86400,
             )
-            owner2 = browser_owner_key("remote", "cli_1", grant2)
-            tok2 = _bind_owner(env.gw_audit, owner2)
+            with env.store.update() as st:
+                st["grants"][grant2].pop("revision", None)  # simulate pre-existing legacy grant
+            assert env.store.grant_revision(env.store.state["grants"][grant2]) == 0
+            assert browser_owner_key("remote", "cli_1", grant2, 0) == browser_owner_key("remote", "cli_1", grant2)
+
+            owner2_r0 = browser_owner_key("remote", "cli_1", grant2, 0)
+            tok2 = _bind_owner(env.gw_audit, owner2_r0)
             try:
                 res2 = await env.router.call("worker-box", "browser_navigate", {"url": "https://example.com"})
             finally:
                 unbind_call(tok2)
             pid2, ns2 = res2["worker_pid"], Path(res2["home"]).parent
             assert _pid_alive(pid2)
-            env.store.set_device_scopes(grant2, {"worker-box": ["computer:read"]}, changes=["removed browser"])
+
+            # Narrow away browser:act while keeping browser:observe -> revision bumps 0 -> 1 and r0 is permanently fenced!
+            env.store.set_device_scopes(
+                grant2, {"worker-box": [SCOPE_BROWSER_OBSERVE]}, changes=["removed browser:act"]
+            )
+            assert env.store.grant_revision(env.store.state["grants"][grant2]) == 1
             await _wait_for(lambda: not _pid_alive(pid2) and not ns2.exists(), timeout=5.0)
+
+            # A late, previously-authorized call carrying superseded rev=0 CANNOT execute after narrowing!
+            tok2_stale = _bind_owner(env.gw_audit, owner2_r0)
+            try:
+                with pytest.raises(Exception, match="revoked"):
+                    await env.router.call("worker-box", "browser_navigate", {"url": "https://example.com"})
+            finally:
+                unbind_call(tok2_stale)
+            assert env.agent.engine.browser.active_count() == 0
+
+            # Newly authorized call on rev=1 for the still-permitted browser:observe scope succeeds cleanly!
+            owner2_r1 = browser_owner_key("remote", "cli_1", grant2, 1)
+            assert owner2_r1 != owner2_r0
+            tok2_r1 = _bind_owner(env.gw_audit, owner2_r1, "browser_snapshot")
+            try:
+                snap = await env.router.call("worker-box", "browser_snapshot", {})
+                assert snap["tab_id"] == "tab_1"
+            finally:
+                unbind_call(tok2_r1)
+            assert env.agent.engine.browser.active_count() == 1
+
+            # Verify OAuth provider exposes the live updated grant_rev=1 in AccessToken.claims.
+            from contextbridge.oauth.provider import ContextBridgeOAuthProvider, RemoteSettings
+
+            provider = ContextBridgeOAuthProvider(
+                RemoteSettings(
+                    public_url="https://gw.example.com",
+                    allow_scopes=(SCOPE_BROWSER_OBSERVE, SCOPE_BROWSER_ACT),
+                    allow_devices=("worker-box",),
+                    allowed_redirect_hosts=("example.com",),
+                    access_seconds=3600,
+                    refresh_seconds=86400,
+                ),
+                env.store,
+                env.gw_audit,
+                offered_devices=lambda: ["worker-box"],
+            )
+            loaded_tok = await provider.load_access_token(access2)
+            assert loaded_tok is not None
+            assert loaded_tok.claims["grant"] == grant2
+            assert loaded_tok.claims["grant_rev"] == 1
 
     asyncio.run(run())
 

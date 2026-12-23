@@ -34,7 +34,7 @@ import sys
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -79,6 +79,8 @@ _METADATA_HOSTS: frozenset[str] = frozenset(
 _REAPER_INTERVAL_SECONDS = 15.0
 _STARTUP_TIMEOUT_SECONDS = 30.0
 _MAX_REVOKED_FENCE = 10_000
+# 24h: covers maximum configurable OAuth access_token_minutes (1440m), agents.call_timeout_seconds, and browser.idle_seconds (86,400s).
+_MIN_REVOKED_RETENTION_SECONDS = 86_400.0
 
 
 class BrowserError(RuntimeError):
@@ -308,7 +310,7 @@ class _WorkerInstance:
 
 
 class BrowserManager:
-    """Owns per-``(principal, grant)`` browser worker subprocesses on one device."""
+    """Owns per-``(principal, grant, revision)`` browser worker subprocesses on one device."""
 
     def __init__(
         self,
@@ -317,6 +319,9 @@ class BrowserManager:
         *,
         worker_cmd: Sequence[str] | None = None,
         reaper_interval: float = _REAPER_INTERVAL_SECONDS,
+        max_revoked_fence: int = _MAX_REVOKED_FENCE,
+        min_revoked_retention: float = _MIN_REVOKED_RETENTION_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.policy = policy
         self.state_dir = state_dir.resolve()
@@ -328,6 +333,9 @@ class BrowserManager:
         self._worker_cmd = tuple(worker_cmd) if worker_cmd is not None else (
             sys.executable, "-m", "contextbridge.computer.browser_worker",
         )
+        self._clock = clock
+        self._max_revoked_fence = max(1, int(max_revoked_fence))
+        self._min_revoked_retention = max(0.0, float(min_revoked_retention))
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._instances: dict[str, _WorkerInstance] = {}
@@ -335,6 +343,7 @@ class BrowserManager:
         self._spawning_instances: dict[str, _WorkerInstance] = {}
         self._owner_gen: dict[str, int] = {}
         self._revoked_owners: OrderedDict[str, float] = OrderedDict()
+        self._fence_saturated_until: float = 0.0
         self._disconnect_gen = 0
         self._stop_reaper = threading.Event()
         self._reaper = threading.Thread(
@@ -355,9 +364,10 @@ class BrowserManager:
 
     def reap_idle(self) -> int:
         """Stop and clean up instances idle longer than ``policy.idle_seconds``."""
-        now = time.monotonic()
+        now = self._clock()
         expired: list[_WorkerInstance] = []
         with self._cond:
+            self._prune_revoked_locked(now)
             for owner, inst in list(self._instances.items()):
                 if now - inst.last_used >= self.policy.idle_seconds and not inst.call_lock.locked():
                     inst.closed = True
@@ -368,18 +378,48 @@ class BrowserManager:
             self._terminate(inst)
         return len(expired)
 
-    def _fence_owner_locked(self, owner_key: str, *, permanent: bool) -> None:
-        self._owner_gen[owner_key] = self._owner_gen.get(owner_key, 0) + 1
-        if permanent:
-            self._revoked_owners[owner_key] = time.monotonic()
-            self._revoked_owners.move_to_end(owner_key)
-            while len(self._revoked_owners) > _MAX_REVOKED_FENCE:
-                self._revoked_owners.popitem(last=False)
+    def _prune_revoked_locked(self, now: float) -> None:
+        """Prune revocation entries strictly older than ``_min_revoked_retention`` and obsolete generation records."""
+        cleared_saturation = False
+        if self._fence_saturated_until > 0.0 and now >= self._fence_saturated_until:
+            self._fence_saturated_until = 0.0
+            cleared_saturation = True
+        while self._revoked_owners:
+            oldest_key, oldest_ts = next(iter(self._revoked_owners.items()))
+            if now - oldest_ts < self._min_revoked_retention:
+                break
+            self._revoked_owners.popitem(last=False)
+            if oldest_key not in self._instances and oldest_key not in self._starting:
+                self._owner_gen.pop(oldest_key, None)
+        if cleared_saturation or (self._fence_saturated_until == 0.0 and len(self._owner_gen) > self._max_revoked_fence):
+            for key in list(self._owner_gen):
+                if key not in self._revoked_owners and key not in self._instances and key not in self._starting:
+                    self._owner_gen.pop(key, None)
 
-    def fence_owner(self, owner_key: str, *, permanent: bool = True) -> None:
+    def _fence_owner_locked(self, owner_key: str) -> bool:
+        """Durably fence ``owner_key`` without prematurely evicting active entries. Returns True if saturated."""
+        now = self._clock()
+        self._prune_revoked_locked(now)
+        if owner_key in self._starting or owner_key in self._instances or owner_key in self._owner_gen:
+            self._owner_gen[owner_key] = self._owner_gen.get(owner_key, 0) + 1
+        if owner_key in self._revoked_owners:
+            self._revoked_owners[owner_key] = now
+            self._revoked_owners.move_to_end(owner_key)
+        elif len(self._revoked_owners) < self._max_revoked_fence:
+            self._revoked_owners[owner_key] = now
+        else:
+            # Capacity exhausted with all entries still within minimum retention: fail closed without evicting any.
+            self._fence_saturated_until = max(self._fence_saturated_until, now + self._min_revoked_retention)
+            for inst in self._instances.values():
+                inst.closed = True
+            for sp in self._spawning_instances.values():
+                sp.closed = True
+        return now < self._fence_saturated_until
+
+    def fence_owner(self, owner_key: str) -> None:
         """Non-blocking revocation fence: immediately blocks new or in-flight spawns for ``owner_key``."""
         with self._cond:
-            self._fence_owner_locked(owner_key, permanent=permanent)
+            self._fence_owner_locked(owner_key)
             inst = self._instances.get(owner_key)
             if inst is not None:
                 inst.closed = True
@@ -389,22 +429,33 @@ class BrowserManager:
             self._cond.notify_all()
 
     def is_revoked(self, owner_key: str) -> bool:
+        now = self._clock()
         with self._cond:
-            return owner_key in self._revoked_owners
+            self._prune_revoked_locked(now)
+            return now < self._fence_saturated_until or owner_key in self._revoked_owners
 
-    def revoke_owner(self, owner_key: str, *, permanent: bool = True) -> bool:
-        """Fence ``owner_key`` and immediately terminate any active or spawning browser worker tree."""
+    def revoke_owner(self, owner_key: str) -> bool:
+        """Durably fence ``owner_key`` and immediately terminate any active or spawning browser worker tree."""
         to_kill: list[_WorkerInstance] = []
         with self._cond:
-            self._fence_owner_locked(owner_key, permanent=permanent)
-            inst = self._instances.pop(owner_key, None)
-            if inst is not None:
-                inst.closed = True
-                to_kill.append(inst)
-            spawning = self._spawning_instances.get(owner_key)
-            if spawning is not None:
-                spawning.closed = True
-                to_kill.append(spawning)
+            saturated = self._fence_owner_locked(owner_key)
+            if saturated:
+                for inst in self._instances.values():
+                    inst.closed = True
+                    to_kill.append(inst)
+                self._instances.clear()
+                for sp in self._spawning_instances.values():
+                    sp.closed = True
+                    to_kill.append(sp)
+            else:
+                inst = self._instances.pop(owner_key, None)
+                if inst is not None:
+                    inst.closed = True
+                    to_kill.append(inst)
+                spawning = self._spawning_instances.get(owner_key)
+                if spawning is not None:
+                    spawning.closed = True
+                    to_kill.append(spawning)
             self._cond.notify_all()
         for inst in to_kill:
             self._terminate(inst)
@@ -490,21 +541,28 @@ class BrowserManager:
             return call.transfer_owner
         raise PolicyViolation("Browser tools require an authenticated caller ownership key.")
 
+    def _check_fence_locked(self, owner: str, now: float) -> None:
+        self._prune_revoked_locked(now)
+        if now < self._fence_saturated_until:
+            raise PolicyViolation("Browser revocation fence capacity exhausted; refusing new browser sessions.")
+        if owner in self._revoked_owners:
+            raise PolicyViolation("Browser access for this grant has been revoked.")
+
     def _get_or_start(self, owner: str) -> _WorkerInstance:
         if not self.policy.enabled:
             raise PolicyViolation("Managed browser is disabled on this device.")
         stale: _WorkerInstance | None = None
         while True:
             reap_needed = False
+            now = self._clock()
             with self._cond:
-                if owner in self._revoked_owners:
-                    raise PolicyViolation("Browser access for this grant has been revoked.")
+                self._check_fence_locked(owner, now)
                 if owner in self._starting:
                     self._cond.wait(timeout=0.5)
                     continue
                 existing = self._instances.get(owner)
                 if existing is not None and not existing.closed and existing.tree.proc.poll() is None:
-                    existing.last_used = time.monotonic()
+                    existing.last_used = now
                     return existing
                 if existing is not None:
                     self._instances.pop(owner, None)
@@ -522,9 +580,9 @@ class BrowserManager:
                 stale = None
             if reap_needed:
                 if self.reap_idle() == 0:
+                    now = self._clock()
                     with self._cond:
-                        if owner in self._revoked_owners:
-                            raise PolicyViolation("Browser access for this grant has been revoked.")
+                        self._check_fence_locked(owner, now)
                         if len(self._instances) + len(self._starting) >= self.policy.max_instances:
                             raise PolicyViolation(
                                 f"Maximum managed browser instances ({self.policy.max_instances}) reached on this device."
@@ -535,27 +593,32 @@ class BrowserManager:
         inst: _WorkerInstance | None = None
         try:
             inst = self._spawn(owner, start_gen=start_gen, start_dc=start_dc)
+            now = self._clock()
             with self._cond:
                 self._starting.discard(owner)
                 self._spawning_instances.pop(owner, None)
-                fenced = (
-                    owner in self._revoked_owners
-                    or self._owner_gen.get(owner, 0) != start_gen
-                    or self._disconnect_gen != start_dc
-                    or inst.closed
-                )
-                if not fenced:
+                self._prune_revoked_locked(now)
+                saturated = now < self._fence_saturated_until
+                revoked = owner in self._revoked_owners or self._owner_gen.get(owner, 0) != start_gen
+                disconnected = self._disconnect_gen != start_dc
+                self._owner_gen.pop(owner, None)
+                if not (saturated or revoked or disconnected or inst.closed):
                     self._instances[owner] = inst
                     self._cond.notify_all()
                     return inst
                 inst.closed = True
                 self._cond.notify_all()
             self._terminate(inst)
-            raise PolicyViolation("Browser access for this grant has been revoked.")
+            if saturated:
+                raise PolicyViolation("Browser revocation fence capacity exhausted; refusing new browser sessions.")
+            if revoked:
+                raise PolicyViolation("Browser access for this grant has been revoked.")
+            raise BrowserError("Gateway disconnected; browser worker cancelled.")
         except Exception:
             with self._cond:
                 self._starting.discard(owner)
                 self._spawning_instances.pop(owner, None)
+                self._owner_gen.pop(owner, None)
                 self._cond.notify_all()
             if inst is not None:
                 self._terminate(inst)
@@ -577,19 +640,24 @@ class BrowserManager:
         except OSError as exc:
             shutil.rmtree(ns, ignore_errors=True)
             raise BrowserError(f"Could not start contained browser worker: {exc}") from None
-        inst = _WorkerInstance(owner=owner, namespace=ns, tree=tree)
+        inst = _WorkerInstance(owner=owner, namespace=ns, tree=tree, last_used=self._clock())
+        now = self._clock()
         with self._cond:
-            if (
-                owner in self._revoked_owners
-                or self._owner_gen.get(owner, 0) != start_gen
-                or self._disconnect_gen != start_dc
-            ):
+            self._prune_revoked_locked(now)
+            saturated = now < self._fence_saturated_until
+            revoked = owner in self._revoked_owners or self._owner_gen.get(owner, 0) != start_gen
+            disconnected = self._disconnect_gen != start_dc
+            if saturated or revoked or disconnected:
                 inst.closed = True
             else:
                 self._spawning_instances[owner] = inst
         if inst.closed:
             self._terminate(inst)
-            raise PolicyViolation("Browser access for this grant has been revoked.")
+            if saturated:
+                raise PolicyViolation("Browser revocation fence capacity exhausted; refusing new browser sessions.")
+            if revoked:
+                raise PolicyViolation("Browser access for this grant has been revoked.")
+            raise BrowserError("Gateway disconnected; browser worker cancelled.")
         try:
             reply = self._rpc(
                 inst,
@@ -600,13 +668,17 @@ class BrowserManager:
                 raise BrowserError(str(reply.get("error") or "browser worker failed to initialize"))
         except Exception:
             self._terminate(inst)
+            now = self._clock()
             with self._cond:
-                if (
-                    owner in self._revoked_owners
-                    or self._owner_gen.get(owner, 0) != start_gen
-                    or self._disconnect_gen != start_dc
-                ):
+                self._prune_revoked_locked(now)
+                if now < self._fence_saturated_until:
+                    raise PolicyViolation(
+                        "Browser revocation fence capacity exhausted; refusing new browser sessions."
+                    ) from None
+                if owner in self._revoked_owners or self._owner_gen.get(owner, 0) != start_gen:
                     raise PolicyViolation("Browser access for this grant has been revoked.") from None
+                if self._disconnect_gen != start_dc:
+                    raise BrowserError("Gateway disconnected; browser worker cancelled.") from None
             raise
         return inst
 
@@ -663,7 +735,7 @@ class BrowserManager:
                 if self.is_revoked(owner):
                     raise PolicyViolation("Browser access for this grant has been revoked.") from None
                 raise
-            inst.last_used = time.monotonic()
+            inst.last_used = self._clock()
         if not reply.get("ok"):
             category = reply.get("category") or "failed"
             msg = str(reply.get("error") or f"browser operation '{op}' failed")[:300]
