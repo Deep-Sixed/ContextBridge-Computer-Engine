@@ -24,54 +24,40 @@ def alive(pid):
     except psutil.NoSuchProcess:
         return False
 
-print("executable", sys.executable, "base", getattr(sys, "_base_executable", None), "prefix", sys.prefix, sys.base_prefix)
-N = int(sys.argv[1]) if len(sys.argv) > 1 else 100
+print("executable", sys.executable, "venv", sys.prefix != sys.base_prefix)
+def signaled(pid_or_handle):
+    return k.WaitForSingleObject(pid_or_handle, 0) == 0
+N = int(sys.argv[1])
 tmp = tempfile.mkdtemp()
-stats = {"not_in_job": 0, "none_queries": 0, "unsignaled_at_zero": 0, "psutil_alive_after_signal_close": 0, "release_alive": 0}
-lingers = []
+st = dict(N=N, not_in_job=0, job_sizes={}, unsignaled=0, psutil_alive=0, psutil_alive_but_signaled=0, slowest_ms=0)
 for i in range(N):
-    pid_file = os.path.join(tmp, f"c{i}.pid")
+    f = os.path.join(tmp, f"c{i}.pid")
+    kill = i % 4 >= 2
     code = ("import subprocess, sys, time\n"
             "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
-            f"open({pid_file!r}, 'w').write(str(child.pid))\n"
-            "print('started', flush=True)\n")
-    instrument = i % 2 == 0 and "plain" not in sys.argv
+            f"open({f!r}, 'w').write(str(child.pid))\nprint('started', flush=True)\n" + ("time.sleep(60)" if kill else ""))
     tree = pt.ProcessTree([sys.executable, "-c", code], cwd=tmp, env=dict(os.environ),
-                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     tree.proc.stdout.readline()
-    pid = int(open(pid_file).read())
+    pid = int(open(f).read())
+    if i % 10 == 0: time.sleep(0.2)  # let a venv launcher start the real interpreter
     pids = job_pids(tree._job)
-    if pids is not None and pid not in pids:
-        stats["not_in_job"] += 1
-    if not instrument:  # exactly what run_command does
-        tree.proc.wait()
-        tree.release()
-        if alive(pid):
-            stats["release_alive"] += 1
-            t0 = time.perf_counter()
-            while alive(pid) and time.perf_counter() - t0 < 5:
-                time.sleep(0.001)
-            lingers.append(round((time.perf_counter() - t0) * 1000, 1))
-        tree.proc.stdout.close(); tree.proc.stderr.close()
-        continue
-    h = k.OpenProcess(0x00100000 | 0x1000, False, pid)
+    st["not_in_job"] += pid not in pids
+    st["job_sizes"][len(pids)] = st["job_sizes"].get(len(pids), 0) + 1
+    h = k.OpenProcess(0x00101000, False, pid) if i % 2 else None
+    if kill: tree.kill()
     tree.proc.wait()
-    job = tree._job
-    k.TerminateJobObject(job, 1)
     t0 = time.perf_counter()
-    while True:
-        a = pt._active_processes(job)
-        if a is None:
-            stats["none_queries"] += 1
-        if a == 0:
-            break
-        time.sleep(0.001)
-    if k.WaitForSingleObject(h, 0) != 0:
-        stats["unsignaled_at_zero"] += 1
-        k.WaitForSingleObject(h, 5000)
-    k.CloseHandle(h)
-    tree._close_job()
-    if alive(pid):
-        stats["psutil_alive_after_signal_close"] += 1
-    tree.proc.stdout.close(); tree.proc.stderr.close()
-print("N", N, stats, "linger ms", lingers)
+    tree.release()
+    ms = (time.perf_counter() - t0) * 1000
+    if h:
+        st["unsignaled"] += not signaled(h)
+        k.CloseHandle(h)
+    elif alive(pid):
+        h2 = k.OpenProcess(0x00101000, False, pid)
+        st["psutil_alive"] += 1
+        st["psutil_alive_but_signaled"] += bool(h2 and signaled(h2))
+        if h2: k.CloseHandle(h2)
+    st["slowest_ms"] = max(st["slowest_ms"], round(ms, 1))
+    tree.proc.stdout.close()
+print("RESULT", st)
