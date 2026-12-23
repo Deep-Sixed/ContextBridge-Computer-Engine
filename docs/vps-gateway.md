@@ -71,7 +71,7 @@ agents:
   failure_window_seconds: 600
   registry: ../state/devices.json
   heartbeat_seconds: 15
-  call_timeout_seconds: 660
+  call_timeout_seconds: 660  # >0 and <=86400 (default 660s)
 
 remote:
   enabled: true

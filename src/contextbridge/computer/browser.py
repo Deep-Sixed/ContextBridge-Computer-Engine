@@ -79,8 +79,9 @@ _METADATA_HOSTS: frozenset[str] = frozenset(
 _REAPER_INTERVAL_SECONDS = 15.0
 _STARTUP_TIMEOUT_SECONDS = 30.0
 _MAX_REVOKED_FENCE = 10_000
-# 24h: covers maximum configurable OAuth access_token_minutes (1440m), agents.call_timeout_seconds, and browser.idle_seconds (86,400s).
-_MIN_REVOKED_RETENTION_SECONDS = 86_400.0
+# 25h (86,400s + 3,600s headroom): strictly exceeds max configurable OAuth access_token_minutes (1440m),
+# agents.call_timeout_seconds (86,400s), and browser.idle_seconds (86,400s) plus browser timeout/dispatch/queueing delays.
+_MIN_REVOKED_RETENTION_SECONDS = 90_000.0
 
 
 class BrowserError(RuntimeError):

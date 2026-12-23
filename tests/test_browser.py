@@ -825,8 +825,8 @@ for line in sys.stdin:
 
 
 def test_revocation_fence_retention_capacity_exhaustion_and_pruning(tmp_path: Path, fake_worker):
-    """P2: retention covers max OAuth token lifetime (24h), capacity exhaustion fails closed without premature eviction, and aged entries + obsolete generation records prune safely."""
-    assert browser_mod._MIN_REVOKED_RETENTION_SECONDS >= 86_400.0
+    """P2: retention strictly exceeds max configurable lifetimes + dispatch headroom, capacity exhaustion fails closed without premature eviction, and aged entries + obsolete generation records prune safely."""
+    assert browser_mod._MIN_REVOKED_RETENTION_SECONDS > 86_400.0 + 300.0 + browser_mod._STARTUP_TIMEOUT_SECONDS
 
     now = [100.0]
     policy = _make_policy(tmp_path)
@@ -908,20 +908,16 @@ def test_revocation_fence_retention_capacity_exhaustion_and_pruning(tmp_path: Pa
         assert not mgr._revoked_owners
         assert not mgr._owner_gen
 
-        # Configurable agent call timeout cannot exceed the 24h revocation-fence retention floor.
+        # Configurable agent call timeout preserves existing valid values (default, 660, 86400) while rejecting >86400 or non-finite values.
         from contextbridge.computer.server import AgentListenerConfig
 
-        with pytest.raises(SystemExit, match="86400"):
-            AgentListenerConfig(
-                {
-                    "host": "127.0.0.1",
-                    "port": 9443,
-                    "registry": str(tmp_path / "devices.yaml"),
-                    "call_timeout_seconds": 86401,
-                },
-                tmp_path,
-                tmp_path / "gateway.yaml",
-            )
+        base_cfg = {"host": "127.0.0.1", "port": 9443, "registry": str(tmp_path / "devices.yaml")}
+        assert AgentListenerConfig(dict(base_cfg), tmp_path, tmp_path / "gateway.yaml").call_timeout_seconds == 660.0
+        assert AgentListenerConfig({**base_cfg, "call_timeout_seconds": 660}, tmp_path, tmp_path / "gateway.yaml").call_timeout_seconds == 660.0
+        assert AgentListenerConfig({**base_cfg, "call_timeout_seconds": 86400}, tmp_path, tmp_path / "gateway.yaml").call_timeout_seconds == 86400.0
+        for bad_timeout in (0, -5, 86401, float("nan"), float("inf")):
+            with pytest.raises(SystemExit, match="86400"):
+                AgentListenerConfig({**base_cfg, "call_timeout_seconds": bad_timeout}, tmp_path, tmp_path / "gateway.yaml")
     finally:
         mgr.shutdown()
 

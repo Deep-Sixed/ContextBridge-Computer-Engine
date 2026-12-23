@@ -321,7 +321,12 @@ def test_grouping_changes_no_scopes_devices_or_tokens(dash):
         access = asyncio.run(provider.load_access_token(token))
         # Exactly what the consent approved: a gateway member gets nothing extra, a spoof nothing less or more.
         assert access.scopes == [SCOPE_READ]
-        assert access.claims == {"devices": ["hermes"], "device_scopes": {"hermes": [SCOPE_READ]}, "grant": gid}
+        assert access.claims == {
+            "devices": ["hermes"],
+            "device_scopes": {"hermes": [SCOPE_READ]},
+            "grant": gid,
+            "grant_rev": 0,
+        }
     for secret in (member_access, member_refresh, token_hash(member_access), token_hash(member_refresh)):
         assert secret not in page.text  # never on the dashboard
 
