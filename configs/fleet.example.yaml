@@ -12,7 +12,8 @@ gateway:
 
 # Remote agents, updated in this order through the gateway's local MCP endpoint. Each needs the gateway's token to
 # reach it with computer:execute, and a policy that lets it run git and its Python (command mode unrestricted).
-# Devices not listed are left alone.
+# Devices not listed are left alone. The service or task must start its program from the folder `python` is in;
+# the update stops if it does not, so change this file whenever an installation moves.
 devices:
   friday:
     checkout: /home/jarvis/contextbridge-agent

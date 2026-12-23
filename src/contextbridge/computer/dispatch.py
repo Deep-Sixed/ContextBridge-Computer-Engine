@@ -10,26 +10,74 @@ from __future__ import annotations
 
 import importlib.util
 from collections.abc import Callable
+from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError, validate_call
 
-from . import commands, desktop, documents, files, media, trash
+from . import (
+    browser,
+    capture,
+    commands,
+    crash,
+    dumps,
+    desktop,
+    documents,
+    files,
+    hardware,
+    logs,
+    media,
+    registry,
+    services,
+    tasks,
+    transfer,
+    trash,
+    wake,
+)
 from .audit import digest_args, mark_started
 from .commands import ExitCallback, SessionManager
-from .federation import MAX_ARGUMENT_BYTES, Federation, FederatedTool, McpServerConfig
+from .federation import MAX_ARGUMENT_BYTES, FederatedTool, Federation, McpServerConfig
 from .policy import ComputerPolicy, PolicyViolation
 from .system import system_info
 
+# Binary transfer (see transfer.py): downloads need read, uploads write. An agent that predates them does
+# not list them, which is how a gateway or dashboard tells whether a device can transfer files.
+TRANSFER_READ_TOOLS = frozenset({"file_checksum", "read_file_bytes"})
+TRANSFER_WRITE_TOOLS = frozenset({"upload_begin", "upload_chunk", "upload_status", "upload_commit", "upload_cancel"})
+# Direct device-to-device transfers (direct.py): offered only where the device's policy enables them, and
+# reached only from gateway copy jobs. direct_listen writes into an upload session, so it carries the
+# upload's owner like the upload tools do.
+DIRECT_READ_TOOLS = frozenset({"direct_prepare", "direct_send", "direct_status", "direct_abort", "direct_renew_source"})
+DIRECT_WRITE_TOOLS = frozenset({"direct_listen", "direct_renew_receiver"})
+DIRECT_TOOLS = DIRECT_READ_TOOLS | DIRECT_WRITE_TOOLS
+# Native Python Playwright browser tools (browser.py): disabled by default; per-(principal, grant) isolated.
+BROWSER_TABS_TOOL = "browser_tabs"
+BROWSER_SCREENSHOT_TOOL = "browser_take_screenshot"
+BROWSER_OBSERVE_TOOLS = frozenset({"browser_snapshot", BROWSER_SCREENSHOT_TOOL})
+BROWSER_ACT_TOOLS = frozenset({"browser_navigate", "browser_click", "browser_type", "browser_press_key", "browser_close"})
+BROWSER_TOOLS = BROWSER_OBSERVE_TOOLS | BROWSER_ACT_TOOLS | {BROWSER_TABS_TOOL}
+# Sends a Wake-on-LAN packet for the gateway's wake_device (wake.py): offered only where the device's policy
+# opts in (wake.relay), and called only by the gateway, with a configured target's values.
+WAKE_RELAY_TOOL = wake.RELAY_TOOL
+# Device tools only the gateway calls; never offered to, or callable by, MCP clients.
+INTERNAL_TOOLS = DIRECT_TOOLS | {WAKE_RELAY_TOOL}
+OWNED_TOOLS = TRANSFER_WRITE_TOOLS | DIRECT_WRITE_TOOLS | BROWSER_TOOLS
 READ_TOOLS = frozenset(
     {"list_directory", "read_file", "get_file_info", "search_files", "search_code", "get_system_info"}
-)
-WRITE_TOOLS = frozenset({"write_file", "edit_block", "create_directory", "move_file"})
+) | TRANSFER_READ_TOOLS
+WRITE_TOOLS = frozenset({"write_file", "edit_block", "create_directory", "move_file"}) | TRANSFER_WRITE_TOOLS
 COMMAND_TOOLS = frozenset(
     {"run_command", "start_process", "read_process_output", "interact_with_process", "force_terminate", "list_sessions"}
 )
-DESKTOP_TOOLS = frozenset({"list_windows"})
+DESKTOP_READ_TOOLS = frozenset({"list_windows", "get_desktop_session"})
+DESKTOP_LOCK_TOOL = "lock_screen"
+DESKTOP_TOOLS = DESKTOP_READ_TOOLS | {DESKTOP_LOCK_TOOL}
+CAPTURE_TOOL = "capture_screen"
 MEDIA_TOOLS = frozenset({"media_inventory"})
+HARDWARE_READ_TOOLS = frozenset({"list_hardware", "list_disks", "list_volumes", "list_drivers", "list_memory", "list_gpus",
+                                 "get_disk_health"})
+HARDWARE_CONTROL_TOOLS = frozenset({"enable_device", "disable_device"})
 PROCESS_LIST_TOOL = "list_processes"
 PROCESS_KILL_TOOL = "kill_process"
 DOCUMENT_READ_TOOLS = frozenset({"read_document"})
@@ -37,10 +85,30 @@ DOCUMENT_WRITE_TOOLS = frozenset({"write_document", "edit_document", "write_spre
 DELETE_TOOL = "delete_file"
 TRASH_READ_TOOL = "list_deleted"
 TRASH_RESTORE_TOOL = "restore_deleted"
+TRASH_EMPTY_TOOL = "empty_trash"
+SERVICE_READ_TOOLS = frozenset({"list_services", "get_service"})
+SERVICE_STOP_TOOL = "stop_service"
+SERVICE_START_TOOLS = frozenset({"start_service", "restart_service"})
+SERVICE_CONFIGURE_TOOL = "set_service_start_type"
+SERVICE_CONTROL_TOOLS = SERVICE_START_TOOLS | {SERVICE_STOP_TOOL}
+SERVICE_TOOLS = SERVICE_READ_TOOLS | SERVICE_CONTROL_TOOLS | {SERVICE_CONFIGURE_TOOL}
+LOG_TOOL = "read_logs"
+REGISTRY_READ_TOOL = "read_registry"
+REGISTRY_WRITE_TOOL = "write_registry"
+REGISTRY_TOOLS = frozenset({REGISTRY_READ_TOOL, REGISTRY_WRITE_TOOL})
+TASK_READ_TOOL = "list_scheduled_tasks"
+TASK_WRITE_TOOLS = frozenset({"create_scheduled_task", "delete_scheduled_task"})
+TASK_TOOLS = TASK_WRITE_TOOLS | {TASK_READ_TOOL}
+CRASH_READ_TOOL = "get_reboot_history"
+CRASH_LOG_TOOLS = frozenset({"list_system_crashes", "get_crash_details", "get_system_reliability"})
+DUMP_TOOL = "analyze_crash_dump"
+CRASH_TOOLS = CRASH_LOG_TOOLS | {CRASH_READ_TOOL, DUMP_TOOL}
 ENGINE_TOOLS = (
-    READ_TOOLS | WRITE_TOOLS | COMMAND_TOOLS | DESKTOP_TOOLS | MEDIA_TOOLS
-    | DOCUMENT_READ_TOOLS | DOCUMENT_WRITE_TOOLS
-    | {PROCESS_LIST_TOOL, PROCESS_KILL_TOOL, DELETE_TOOL, TRASH_READ_TOOL, TRASH_RESTORE_TOOL}
+    READ_TOOLS | WRITE_TOOLS | COMMAND_TOOLS | DESKTOP_TOOLS | {CAPTURE_TOOL} | MEDIA_TOOLS
+    | HARDWARE_READ_TOOLS | HARDWARE_CONTROL_TOOLS | DOCUMENT_READ_TOOLS | DOCUMENT_WRITE_TOOLS
+    | SERVICE_TOOLS | {LOG_TOOL} | REGISTRY_TOOLS | TASK_TOOLS | CRASH_TOOLS | BROWSER_TOOLS
+    | {PROCESS_LIST_TOOL, PROCESS_KILL_TOOL, DELETE_TOOL, TRASH_READ_TOOL, TRASH_RESTORE_TOOL, TRASH_EMPTY_TOOL}
+    | INTERNAL_TOOLS
 )
 # Names a federated tool may never take: every built-in tool, including the gateway's own.
 RESERVED_TOOL_NAMES = ENGINE_TOOLS | {"list_devices"}
@@ -49,6 +117,9 @@ _DOCUMENT_LIBRARIES = ("pypdf", "docx", "openpyxl", "reportlab")
 def documents_available() -> bool:
     return all(importlib.util.find_spec(name) is not None for name in _DOCUMENT_LIBRARIES)
 
+
+def browser_available() -> bool:
+    return importlib.util.find_spec("playwright") is not None
 
 
 def build_federation(servers: tuple[McpServerConfig, ...], policy: ComputerPolicy) -> Federation | None:
@@ -67,6 +138,10 @@ def call_succeeded(tool: str, result: Any) -> bool:
     federated tools: no error result)."""
     if tool == "run_command" and isinstance(result, dict):
         return result.get("exit_code") == 0 and not result.get("timed_out")
+    if tool in TASK_WRITE_TOOLS | {REGISTRY_WRITE_TOOL} and isinstance(result, dict):
+        return result.get("outcome") == "completed"
+    if tool in SERVICE_CONTROL_TOOLS | {SERVICE_CONFIGURE_TOOL} and isinstance(result, dict):
+        return result.get("outcome") == "completed" and result.get("succeeded") is True
     if tool not in ENGINE_TOOLS and isinstance(result, dict):
         return result.get("is_error") is not True
     return True
@@ -86,16 +161,65 @@ def available_tools(policy: ComputerPolicy) -> frozenset[str]:
         names.add(DELETE_TOOL)
         if policy.delete_mode == "trash":
             names |= {TRASH_READ_TOOL, TRASH_RESTORE_TOOL}
+        if policy.can_empty_trash:
+            names.add(TRASH_EMPTY_TOOL)
     if policy.commands_enabled:
         names |= COMMAND_TOOLS
     if policy.media_discover:
         names |= MEDIA_TOOLS
     if policy.desktop_observe:
-        names |= DESKTOP_TOOLS
+        names |= DESKTOP_READ_TOOLS
+        if policy.windows and desktop.lock_supported():
+            names.add(DESKTOP_LOCK_TOOL)
+    if policy.desktop.capture == "application" and policy.windows and capture.capture_supported():
+        names.add(CAPTURE_TOOL)
+    if policy.browser.enabled and browser_available():
+        names |= BROWSER_TOOLS - ({BROWSER_SCREENSHOT_TOOL} if not policy.browser.screenshots else set())
+    if policy.hardware_discover:
+        names |= HARDWARE_READ_TOOLS
+    if policy.hardware_control and hardware.device_control_supported(policy):
+        names |= HARDWARE_CONTROL_TOOLS
     if policy.list_processes:
         names.add(PROCESS_LIST_TOOL)
     if policy.allow_kill:
         names.add(PROCESS_KILL_TOOL)
+    if policy.direct_enabled:
+        names |= DIRECT_READ_TOOLS
+        if policy.can_write:
+            names |= DIRECT_WRITE_TOOLS
+    if policy.wake_relay:
+        names.add(WAKE_RELAY_TOOL)
+    names |= service_tools(policy)
+    if policy.logs.read and logs.supported(policy):
+        names.add(LOG_TOOL)
+    if registry.supported(policy):
+        if policy.registry.read:
+            names.add(REGISTRY_READ_TOOL)
+        if policy.registry.write:
+            names.add(REGISTRY_WRITE_TOOL)
+    if policy.scheduled_tasks in ("read", "manage") and tasks.supported(policy):
+        names.add(TASK_READ_TOOL)
+    if policy.scheduled_tasks == "manage" and tasks.manage_supported(policy):
+        names |= TASK_WRITE_TOOLS
+    if policy.crash.enabled and crash.supported(policy):
+        names |= CRASH_TOOLS - {DUMP_TOOL}
+        if policy.crash.dump_analysis and dumps.supported(policy):
+            names.add(DUMP_TOOL)
+    return frozenset(names)
+
+
+def service_tools(policy: ComputerPolicy) -> frozenset[str]:
+    """The service tools ``admin.services`` enables, on a platform whose agent implements them."""
+    svc = policy.services
+    if not services.supported(policy):
+        return frozenset()
+    names: set[str] = set()
+    if svc.read:
+        names |= SERVICE_READ_TOOLS
+    if svc.control:
+        names |= SERVICE_CONTROL_TOOLS
+        if svc.configure:
+            names.add(SERVICE_CONFIGURE_TOOL)
     return frozenset(names)
 
 
@@ -112,9 +236,22 @@ class Engine:
         *,
         on_exit: ExitCallback | None = None,
         federation: Federation | None = None,
+        transfer_dir: Any = None,
+        browser_worker_cmd: tuple[str, ...] | list[str] | None = None,
     ) -> None:
-        self.policy = policy
-        self.tools = available_tools(policy)
+        state = Path(transfer_dir if transfer_dir is not None else transfer.default_state_dir()).resolve()
+        self.policy = replace(policy, private_roots=policy.private_roots | {state})
+        self.uploads = transfer.Uploads(self.policy, state)
+        self.direct: Any = None  # a DirectService, attached by an agent whose policy enables direct transfers
+        self.browser = (
+            browser.BrowserManager(self.policy.browser, state / "browser", worker_cmd=browser_worker_cmd)
+            if self.policy.browser.enabled
+            else None
+        )
+        tools = available_tools(policy)
+        if self.policy.browser.enabled and browser_worker_cmd is not None:
+            tools = tools | (BROWSER_TOOLS - ({BROWSER_SCREENSHOT_TOOL} if not self.policy.browser.screenshots else set()))
+        self.tools = tools
         self.sessions = SessionManager(policy, on_exit=on_exit) if policy.commands_enabled else None
         self.federation = federation
 
@@ -131,7 +268,11 @@ class Engine:
         try:
             return handler(self, **(args or {}))
         except ValidationError as exc:
-            problems = "; ".join(f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}" for e in exc.errors())
+            if tool in BROWSER_TOOLS:
+                # Never echo browser argument values (typed text, URL tokens) in validation errors.
+                problems = "; ".join(f"{'.'.join(str(p) for p in e['loc'])}: {e['type']}" for e in exc.errors())
+            else:
+                problems = "; ".join(f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}" for e in exc.errors())
             raise InvalidArguments(f"Invalid arguments for '{tool}': {problems}") from None
 
     def _execute_federated(self, tool: str, args: dict[str, Any] | None) -> dict[str, Any]:
@@ -145,7 +286,28 @@ class Engine:
         mark_started(mcp_server=self.federation.server_for(tool), **digest)
         return self.federation.call(tool, arguments)
 
+    def fence_owner(self, owner_key: str) -> None:
+        """Non-blocking fence preventing new or in-flight browser workers for ``owner_key``."""
+        if self.browser is not None:
+            self.browser.fence_owner(owner_key)
+
+    def revoke_owner(self, owner_key: str) -> bool:
+        """Immediately fence and terminate managed browser state owned by ``owner_key``."""
+        if self.browser is not None:
+            return self.browser.revoke_owner(owner_key)
+        return False
+
+    def on_gateway_disconnected(self) -> int:
+        """Cancel and stop active/idle managed browser workers when the gateway disconnects."""
+        if self.browser is not None:
+            return self.browser.on_gateway_disconnected()
+        return 0
+
     def shutdown(self) -> None:
+        if self.browser is not None:
+            self.browser.shutdown()
+        if self.direct is not None:
+            self.direct.shutdown()
         if self.sessions is not None:
             self.sessions.shutdown()
         if self.federation is not None:
@@ -171,6 +333,108 @@ def _list_directory(engine: Any, path: str, depth: int = 1) -> dict[str, Any]:
 @_handler("read_file")
 def _read_file(engine: Any, path: str, offset: int = 0, length: int | None = None) -> dict[str, Any]:
     return files.read_file(engine.policy, path, offset=offset, length=length)
+
+
+@_handler("file_checksum")
+def _file_checksum(engine: Any, path: str, expect_modified_ns: int | None = None) -> dict[str, Any]:
+    return transfer.file_checksum(engine.policy, path, expect_modified_ns=expect_modified_ns)
+
+
+@_handler("read_file_bytes")
+def _read_file_bytes(
+    engine: Any, path: str, offset: int = 0, length: int | None = None, expect_modified_ns: int | None = None
+) -> dict[str, Any]:
+    return transfer.read_file_bytes(
+        engine.policy, path, offset=offset, length=length, expect_modified_ns=expect_modified_ns
+    )
+
+
+@_handler("upload_begin")
+def _upload_begin(
+    engine: Any, path: str, size: int, overwrite: bool = False, sha256: str | None = None
+) -> dict[str, Any]:
+    return engine.uploads.begin(path, size, overwrite=overwrite, sha256=sha256)
+
+
+@_handler("upload_chunk")
+def _upload_chunk(engine: Any, transfer_id: str, offset: int, data: str, sha256: str | None = None) -> dict[str, Any]:
+    _fence(engine, transfer_id)
+    return engine.uploads.chunk(transfer_id, offset, data, sha256=sha256)
+
+
+@_handler("upload_status")
+def _upload_status(engine: Any, transfer_id: str) -> dict[str, Any]:
+    return engine.uploads.status(transfer_id)
+
+
+@_handler("upload_commit")
+def _upload_commit(engine: Any, transfer_id: str, sha256: str | None = None) -> dict[str, Any]:
+    _fence(engine, transfer_id)
+    return engine.uploads.commit(transfer_id, sha256=sha256)
+
+
+@_handler("upload_cancel")
+def _upload_cancel(engine: Any, transfer_id: str) -> dict[str, Any]:
+    _fence(engine, transfer_id)
+    return engine.uploads.cancel(transfer_id)
+
+
+def _fence(engine: Any, transfer_id: Any) -> None:
+    """Receiver-side fencing: no relay write, commit or cancel while a direct transfer holds the upload."""
+    if getattr(engine, "direct", None) is not None:
+        engine.direct.fence(transfer_id)
+
+
+def _direct(engine: Any) -> Any:
+    if getattr(engine, "direct", None) is None:
+        raise PolicyViolation("Direct transfers are not available on this device.")
+    return engine.direct
+
+
+@_handler("direct_prepare")
+def _direct_prepare(engine: Any, ticket: dict[str, Any]) -> dict[str, Any]:
+    return _direct(engine).prepare(ticket)
+
+
+@_handler("direct_listen")
+def _direct_listen(engine: Any, ticket: dict[str, Any], source_certificate: str) -> dict[str, Any]:
+    return _direct(engine).listen(ticket, source_certificate)
+
+
+@_handler("direct_send")
+def _direct_send(engine: Any, ticket_id: str, endpoints: list[dict[str, Any]], receiver_certificate: str) -> dict[str, Any]:
+    return _direct(engine).send(ticket_id, endpoints, receiver_certificate)
+
+
+@_handler("direct_status")
+def _direct_status(engine: Any, ticket_id: str) -> dict[str, Any]:
+    return _direct(engine).status(ticket_id)
+
+
+@_handler("direct_renew_source")
+def _direct_renew_source(engine: Any, ticket_id: str) -> dict[str, Any]:
+    return _direct(engine).renew(ticket_id, "source")
+
+
+@_handler("direct_renew_receiver")
+def _direct_renew_receiver(engine: Any, ticket_id: str) -> dict[str, Any]:
+    return _direct(engine).renew(ticket_id, "receiver")
+
+
+@_handler("direct_abort")
+def _direct_abort(engine: Any, ticket_id: str) -> dict[str, Any]:
+    return _direct(engine).abort(ticket_id)
+
+
+@_handler(WAKE_RELAY_TOOL)
+def _send_wake_packet(
+    engine: Any,
+    mac: str,
+    broadcast: str = wake.LIMITED_BROADCAST,
+    port: int = wake.DEFAULT_PORT,
+    count: int = wake.PACKETS_PER_RELAY,
+) -> dict[str, Any]:
+    return wake.send_wake_packet(engine.policy, mac, broadcast=broadcast, port=port, count=count)
 
 
 @_handler("get_file_info")
@@ -246,6 +510,11 @@ def _list_deleted(engine: Any, limit: int = 50) -> dict[str, Any]:
 @_handler("restore_deleted")
 def _restore_deleted(engine: Any, trash_id: str) -> dict[str, Any]:
     return trash.restore_deleted(engine.policy, trash_id)
+
+
+@_handler("empty_trash")
+def _empty_trash(engine: Any, trash_id: str | None = None, all_items: bool = False) -> dict[str, Any]:
+    return trash.empty_trash(engine.policy, trash_id=trash_id, all_items=all_items)
 
 
 @_handler("read_document")
@@ -369,6 +638,89 @@ def _list_windows(engine: Any) -> dict[str, Any]:
     return desktop.list_windows(authorized=engine.policy.desktop_observe)
 
 
+@_handler("get_desktop_session")
+def _get_desktop_session(engine: Any) -> dict[str, Any]:
+    result = desktop.get_desktop_session(authorized=engine.policy.desktop_observe)
+    backend = (result.get("backends") or {}).get("capture")
+    if isinstance(backend, dict):
+        backend["enabled"] = CAPTURE_TOOL in engine.tools
+        if backend["enabled"]:
+            backend["level"] = engine.policy.desktop.capture
+    return result
+
+
+def chooser(policy: ComputerPolicy) -> capture.Chooser:
+    """What application-level capture may show on this device: its chosen programs, minus sensitive windows."""
+    return capture.Chooser(
+        applications=frozenset(policy.desktop.applications),
+        sensitive_processes=capture.BUILTIN_SENSITIVE_PROCESSES | frozenset(policy.desktop.sensitive_processes),
+        sensitive_titles=capture.BUILTIN_SENSITIVE_TITLES + policy.desktop.sensitive_titles,
+        case_insensitive=policy.windows,
+    )
+
+
+@_handler(CAPTURE_TOOL)
+def _capture_screen(engine: Any, monitor: int | None = None, window: str | None = None) -> dict[str, Any]:
+    if engine.policy.desktop.capture != "application":
+        raise PolicyViolation("screen capture is disabled on this computer")
+    return capture.capture_screen(chooser(engine.policy), max_pixels=engine.policy.desktop.max_capture_pixels,
+                                  monitor=monitor, window=window)
+
+
+@_handler(DESKTOP_LOCK_TOOL)
+def _lock_screen(engine: Any) -> dict[str, Any]:
+    return desktop.lock_screen(authorized=engine.policy.desktop_observe)
+
+
+@_handler("list_hardware")
+def _list_hardware(
+    engine: Any, category: str | None = None, problems_only: bool = False, include_absent: bool = False
+) -> dict[str, Any]:
+    return hardware.list_hardware(
+        engine.policy, category=category, problems_only=problems_only, include_absent=include_absent
+    )
+
+
+@_handler("list_disks")
+def _list_disks(engine: Any) -> dict[str, Any]:
+    return hardware.list_disks(engine.policy)
+
+
+@_handler("list_drivers")
+def _list_drivers(engine: Any, problems_only: bool = False, filter: str | None = None) -> dict[str, Any]:
+    return hardware.list_drivers(engine.policy, problems_only=problems_only, filter=filter)
+
+
+@_handler("list_memory")
+def _list_memory(engine: Any) -> dict[str, Any]:
+    return hardware.list_memory(engine.policy)
+
+
+@_handler("list_gpus")
+def _list_gpus(engine: Any) -> dict[str, Any]:
+    return hardware.list_gpus(engine.policy)
+
+
+@_handler("get_disk_health")
+def _get_disk_health(engine: Any, disk: str | None = None) -> dict[str, Any]:
+    return hardware.get_disk_health(engine.policy, disk)
+
+
+@_handler("list_volumes")
+def _list_volumes(engine: Any) -> dict[str, Any]:
+    return hardware.list_volumes(engine.policy)
+
+
+@_handler("enable_device")
+def _enable_device(engine: Any, instance_id: str) -> dict[str, Any]:
+    return hardware.set_device_enabled(engine.policy, instance_id, True)
+
+
+@_handler("disable_device")
+def _disable_device(engine: Any, instance_id: str) -> dict[str, Any]:
+    return hardware.set_device_enabled(engine.policy, instance_id, False)
+
+
 @_handler("list_processes")
 def _list_processes(engine: Any, name_filter: str | None = None, limit: int = 200) -> dict[str, Any]:
     return commands.list_processes(
@@ -379,6 +731,168 @@ def _list_processes(engine: Any, name_filter: str | None = None, limit: int = 20
 @_handler("kill_process")
 def _kill_process(engine: Any, pid: int, force: bool = False) -> dict[str, Any]:
     return commands.kill_process(pid, force=force)
+
+
+@_handler("list_services")
+def _list_services(
+    engine: Any, filter: str | None = None, offset: int = 0, limit: int = services.DEFAULT_LIST_LIMIT
+) -> dict[str, Any]:
+    return services.list_services(engine.policy, filter=filter, offset=offset, limit=limit)
+
+
+@_handler("get_service")
+def _get_service(engine: Any, name: str) -> dict[str, Any]:
+    return services.get_service(engine.policy, name)
+
+
+@_handler("start_service")
+def _start_service(engine: Any, name: str) -> dict[str, Any]:
+    return services.control_service(engine.policy, name, "start")
+
+
+@_handler("stop_service")
+def _stop_service(engine: Any, name: str) -> dict[str, Any]:
+    return services.control_service(engine.policy, name, "stop")
+
+
+@_handler("restart_service")
+def _restart_service(engine: Any, name: str) -> dict[str, Any]:
+    return services.control_service(engine.policy, name, "restart")
+
+
+@_handler("set_service_start_type")
+def _set_service_start_type(engine: Any, name: str, start_type: str) -> dict[str, Any]:
+    return services.set_start_type(engine.policy, name, start_type)
+
+
+@_handler("read_logs")
+def _read_logs(
+    engine: Any,
+    log: str = "system",
+    since: str | None = None,
+    until: str | None = None,
+    min_level: str | None = None,
+    source: str | None = None,
+    limit: int = logs.DEFAULT_LIMIT,
+) -> dict[str, Any]:
+    return logs.read_logs(
+        engine.policy, log, since=since, until=until, min_level=min_level, source=source, limit=limit,
+    )
+
+
+@_handler("read_registry")
+def _read_registry(engine: Any, key: str, value: str | None = None, view: str = "64") -> dict[str, Any]:
+    return registry.read_registry(engine.policy, key, value, view)
+
+
+@_handler("write_registry")
+def _write_registry(
+    engine: Any, key: str, value: str, data: Any = None, type: str | None = None, delete: bool = False,
+    view: str = "64",
+) -> dict[str, Any]:
+    return registry.write_registry(engine.policy, key, value, data=data, type=type, delete=delete, view=view)
+
+
+@_handler("list_scheduled_tasks")
+def _list_scheduled_tasks(
+    engine: Any, filter: str | None = None, offset: int = 0, limit: int = tasks.DEFAULT_LIMIT
+) -> dict[str, Any]:
+    return tasks.list_scheduled_tasks(engine.policy, filter=filter, offset=offset, limit=limit)
+
+
+@_handler("create_scheduled_task")
+def _create_scheduled_task(
+    engine: Any,
+    name: str,
+    executable: str,
+    trigger: dict[str, Any],
+    arguments: list[str] | None = None,
+    working_directory: str | None = None,
+    time_limit_hours: int = tasks.MAX_HOURS,
+    replace: bool = False,
+) -> dict[str, Any]:
+    return tasks.create_scheduled_task(
+        engine.policy, name, executable, trigger, arguments=arguments, working_directory=working_directory,
+        time_limit_hours=time_limit_hours, replace=replace,
+    )
+
+
+@_handler("delete_scheduled_task")
+def _delete_scheduled_task(engine: Any, name: str) -> dict[str, Any]:
+    return tasks.delete_scheduled_task(engine.policy, name)
+
+
+@_handler("get_reboot_history")
+def _get_reboot_history(engine: Any, limit: int = 10) -> dict[str, Any]:
+    return crash.get_reboot_history(engine.policy, limit=limit)
+
+
+@_handler("list_system_crashes")
+def _list_system_crashes(engine: Any, limit: int = 50) -> dict[str, Any]:
+    return crash.list_system_crashes(engine.policy, limit=limit)
+
+
+@_handler("get_crash_details")
+def _get_crash_details(engine: Any, id: str) -> dict[str, Any]:
+    return crash.get_crash_details(engine.policy, id)
+
+
+@_handler("analyze_crash_dump")
+def _analyze_crash_dump(engine: Any, id: str) -> dict[str, Any]:
+    return dumps.analyze_crash_dump(engine.policy, id)
+
+
+@_handler("get_system_reliability")
+def _get_system_reliability(engine: Any, days: int = 30) -> dict[str, Any]:
+    return crash.get_system_reliability(engine.policy, days=days)
+
+
+def _browser(engine: Any) -> browser.BrowserManager:
+    if engine.browser is None:
+        raise PolicyViolation("Managed browser is disabled on this computer.")
+    return engine.browser
+
+
+@_handler("browser_navigate")
+def _browser_navigate(engine: Any, url: str) -> dict[str, Any]:
+    return _browser(engine).navigate(url)
+
+
+@_handler("browser_snapshot")
+def _browser_snapshot(engine: Any, max_depth: int | None = None) -> dict[str, Any]:
+    return _browser(engine).snapshot(max_depth=max_depth)
+
+
+@_handler("browser_click")
+def _browser_click(engine: Any, ref: str) -> dict[str, Any]:
+    return _browser(engine).click(ref)
+
+
+@_handler("browser_type")
+def _browser_type(engine: Any, ref: str, text: str, clear: bool = False) -> dict[str, Any]:
+    return _browser(engine).type_text(ref, text, clear=clear)
+
+
+@_handler("browser_press_key")
+def _browser_press_key(engine: Any, key: str) -> dict[str, Any]:
+    return _browser(engine).press_key(key)
+
+
+@_handler("browser_tabs")
+def _browser_tabs(
+    engine: Any, action: str = "list", url: str | None = None, tab_id: str | None = None
+) -> dict[str, Any]:
+    return _browser(engine).tabs(action=action, url=url, tab_id=tab_id)
+
+
+@_handler("browser_take_screenshot")
+def _browser_take_screenshot(engine: Any, full_page: bool = False) -> dict[str, Any]:
+    return _browser(engine).take_screenshot(full_page=full_page)
+
+
+@_handler("browser_close")
+def _browser_close(engine: Any) -> dict[str, Any]:
+    return _browser(engine).close()
 
 
 if set(_HANDLERS) != ENGINE_TOOLS:

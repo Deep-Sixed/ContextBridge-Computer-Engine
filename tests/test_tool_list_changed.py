@@ -11,9 +11,9 @@ import contextlib
 import socket
 
 import mcp.types
+import uvicorn
 from fastmcp import Client
 from fastmcp.client.messages import MessageHandler
-from helpers import free_port
 from test_federation import FAKE_TOOLS, _late_server
 from test_remote import DEVICE, allow_scopes, connected_agent, gateway, wait_for
 
@@ -122,14 +122,19 @@ def test_only_a_change_to_the_offered_tools_notifies(tmp_path, workspace):
 def test_notifications_reach_a_client_over_streamable_http(tmp_path, workspace):
     # Remote clients (Claude, ChatGPT) connect over HTTP, where a notification that answers no
     # request travels on the client's standing GET stream.
-    port = free_port()
+    #
+    # The test holds the listening socket from the moment its port is chosen. Picking a free
+    # port and letting the server bind it later left a window in which another process on a
+    # busy CI runner could take it ("address already in use").
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
 
     async def scenario():
         async with gateway(tmp_path) as gw:
-            server = remote_server(gw)
-            serving = asyncio.create_task(
-                server.run_http_async(host="127.0.0.1", port=port, show_banner=False, log_level="warning")
-            )
+            app = remote_server(gw).http_app()
+            server = uvicorn.Server(uvicorn.Config(app, lifespan="on", log_level="warning"))
+            serving = asyncio.create_task(server.serve(sockets=[sock]))
             try:
                 await wait_for(lambda: _listening(port), timeout=30)
                 recorder = Recorder()
@@ -139,11 +144,14 @@ def test_notifications_reach_a_client_over_streamable_http(tmp_path, workspace):
                         await wait_for(lambda: recorder.changes >= 1, timeout=10)
                         return {t.name for t in await client.list_tools()}
             finally:
-                serving.cancel()
+                server.should_exit = True
                 with contextlib.suppress(asyncio.CancelledError):
-                    await serving
+                    await asyncio.wait_for(serving, timeout=10)
 
-    assert "read_file" in asyncio.run(scenario())
+    try:
+        assert "read_file" in asyncio.run(scenario())
+    finally:
+        sock.close()
 
 
 def _listening(port: int) -> bool:

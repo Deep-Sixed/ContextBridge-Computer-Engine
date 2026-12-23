@@ -51,6 +51,12 @@ _AUDITED_ARGS = (
     "device",
     "recursive",
     "trash_id",
+    "transfer_id",
+    "offset",
+    "size",
+    "overwrite",
+    "sha256",
+    "expect_modified_ns",
     "pages",
     "sheet",
     "cell_range",
@@ -62,13 +68,13 @@ _AUDITED_ARGS = (
     "insert_at",
     "output_path",
 )
-_DIGESTED_ARGS = ("content", "old_string", "new_string", "input", "old_text", "new_text", "rows")
+_DIGESTED_ARGS = ("data", "content", "old_string", "new_string", "input", "old_text", "new_text", "rows", "text")
 _OUTCOME_FIELDS = ("pid", "session_id", "exit_code", "timed_out", "stdout_truncated", "stderr_truncated")
 MAX_AUDIT_VALUE = 1000
 
 
 def summarize_args(arguments: dict[str, Any] | None) -> dict[str, Any]:
-    """Audit-safe view of tool arguments: paths and commands verbatim, content as size + hash."""
+    """Audit-safe view of tool arguments: paths and commands verbatim, content as size + hash, URLs as scheme+host."""
     fields: dict[str, Any] = {}
     args = arguments if isinstance(arguments, dict) else {}
     for key in _AUDITED_ARGS:
@@ -78,6 +84,16 @@ def summarize_args(arguments: dict[str, Any] | None) -> dict[str, Any]:
         if isinstance(value, str) and len(value) > MAX_AUDIT_VALUE:
             value = value[: MAX_AUDIT_VALUE - 3] + "..."
         fields[key] = value
+    raw_url = args.get("url")
+    if isinstance(raw_url, str) and raw_url:
+        from urllib.parse import urlsplit
+
+        try:
+            parts = urlsplit(raw_url)
+            fields["url_scheme"] = parts.scheme.lower()
+            fields["url_host"] = (parts.hostname or "").lower()
+        except ValueError:
+            fields["url_scheme"] = "invalid"
     for key in _DIGESTED_ARGS:
         value = args.get(key)
         if value is not None:
@@ -86,6 +102,27 @@ def summarize_args(arguments: dict[str, Any] | None) -> dict[str, Any]:
             fields[f"{key}_bytes"] = len(data)
             fields[f"{key}_sha256"] = hashlib.sha256(data).hexdigest()[:16]
     return fields
+
+
+MAX_TARGET_CHARS = 256
+
+
+def bounded_target(text: str) -> str:
+    """An admin tool's target (a service name, say) as it may appear in the audit log.
+
+    Newlines are removed and other control characters escaped; a target longer than
+    :data:`MAX_TARGET_CHARS` is truncated and followed by the SHA-256 of the full value, so it can
+    still be matched.
+    """
+    full = str(text)
+    cleaned = "".join(
+        "" if c in "\r\n" else (c if c.isprintable() else f"\\x{ord(c):02x}" if ord(c) < 0x100 else f"\\u{ord(c):04x}")
+        for c in full
+    )
+    if len(cleaned) <= MAX_TARGET_CHARS:
+        return cleaned
+    digest = hashlib.sha256(full.encode("utf-8", "surrogatepass")).hexdigest()
+    return f"{cleaned[:MAX_TARGET_CHARS]}...(sha256:{digest})"
 
 
 def digest_args(arguments: dict[str, Any]) -> dict[str, Any]:
@@ -151,6 +188,18 @@ class CallAudit:
     device: str | None = None
     on_started: Callable[[dict[str, Any]], None] | None = None
     started: bool = False
+    scopes: tuple[str, ...] | None = None
+    """On the gateway, the scopes it authorized this call for. Sent to the device with the call, which
+    refuses it unless every scope the device itself resolves as required is among them. None (never
+    authorized) makes the device refuse the call."""
+
+    transfer_owner: str | None = None
+    """Opaque stable owner assigned by the authenticated gateway, never a tool argument."""
+
+    owner_claim: str | None = None
+    """On a device, the owner value exactly as the gateway sent it (``transfer_owner`` is derived from it).
+    A direct-transfer ticket names the owner by this value, so the device can check it. None on the
+    gateway, where ``transfer_owner`` is that value."""
 
     def emit(self, event: str, **fields: Any) -> None:
         self.log.record(
@@ -180,6 +229,25 @@ def unbind_call(token) -> None:
 
 def current_call() -> CallAudit | None:
     return _current_call.get()
+
+
+def transfer_owner_key(listener: str, client: str, job: str | None = None) -> str:
+    """Namespace authenticated client identities by listener and, for internal copies, job."""
+    return hashlib.sha256(json.dumps([listener, client, job], separators=(",", ":")).encode()).hexdigest()
+
+
+def browser_owner_key(listener: str, client: str, grant_id: str, revision: int = 0) -> str:
+    """Namespace managed browser instances by ``(listener, client, grant_id, revision)``.
+
+    ``revision`` increments when a grant's browser scopes are narrowed so superseded permissions
+    can be permanently fenced without blocking newly authorized calls on later revisions.
+    """
+    if isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:
+        raise ValueError("revision must be a non-negative integer")
+    scoped_grant = grant_id if revision == 0 else f"{grant_id}:r{revision}"
+    return hashlib.sha256(
+        json.dumps(["browser", listener, client, scoped_grant], separators=(",", ":")).encode()
+    ).hexdigest()
 
 
 def mark_started(**fields: Any) -> None:

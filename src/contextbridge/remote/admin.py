@@ -27,6 +27,7 @@ from typing import Any
 
 import yaml
 
+from ..computer.scopes import LEGACY_SCOPES
 from ..computer.server import ALL_SCOPES, AgentListenerConfig, RemoteListenerConfig
 from ..oauth import totp
 from ..oauth.store import MIN_PASSPHRASE_LENGTH, OAuthStateError, OAuthStore
@@ -77,7 +78,7 @@ def cmd_tls_init(listener: AgentListenerConfig, args: argparse.Namespace) -> Non
 
 
 def cmd_pair(listener: AgentListenerConfig, args: argparse.Namespace) -> None:
-    scopes = args.scopes.split(",") if args.scopes else list(ALL_SCOPES)
+    scopes = args.scopes.split(",") if args.scopes else list(LEGACY_SCOPES)
     unknown = [s for s in scopes if s not in ALL_SCOPES]
     if unknown:
         raise SystemExit(f"unknown scope(s) {unknown}; valid: {list(ALL_SCOPES)}")
@@ -212,7 +213,10 @@ def main(argv: list[str] | None = None) -> None:
 
     pair = sub.add_parser("pair", help="issue a one-time enrollment code for a new device")
     pair.add_argument("name")
-    pair.add_argument("--scopes", help=f"comma-separated, default all: {','.join(ALL_SCOPES)}")
+    pair.add_argument(
+        "--scopes",
+        help=f"comma-separated, default: {','.join(LEGACY_SCOPES)}; valid: {','.join(ALL_SCOPES)}",
+    )
     pair.add_argument("--minutes", type=float, default=DEFAULT_ENROLLMENT_MINUTES, help="code lifetime")
     pair.set_defaults(fn=cmd_pair)
 

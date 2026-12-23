@@ -31,10 +31,19 @@ from websockets.asyncio.server import Server, ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 
 from ..computer.audit import AuditError, CallAudit, ComputerAuditLog
-from ..computer.dispatch import ENGINE_TOOLS, RESERVED_TOOL_NAMES
+from ..computer.authz import (
+    check_authorization,
+    needs_explicit_authorization,
+    required_scopes,
+)
+from ..computer.dispatch import BROWSER_TOOLS, ENGINE_TOOLS, OWNED_TOOLS, RESERVED_TOOL_NAMES
 from ..computer.federation import FederatedTool, tools_from_wire
 from ..computer.policy import PolicyViolation
+from ..oauth.store import GrantWatcher
 from .protocol import (
+    FEATURE_BROWSER_REVOKE,
+    FEATURE_HOST_SCOPES,
+    FEATURE_TRANSFER_OWNER,
     GATEWAY_FEATURES,
     HANDSHAKE_TIMEOUT_SECONDS,
     MAX_MESSAGE_BYTES,
@@ -46,6 +55,7 @@ from .protocol import (
     decode,
     encode,
     error,
+    features_from_wire,
 )
 from .registry import DeviceRecord, DeviceRegistry, EnrollmentRejected, RegistryError
 from .tailnet import TailnetAdmissionDenied, verify_local_tailnet_peer
@@ -57,6 +67,31 @@ TAKEOVER_PROBE_SECONDS = 5.0
 # How often last-seen times of connected devices are saved, so a gateway crash loses at most this much.
 LAST_SEEN_SAVE_SECONDS = 60.0
 _MAX_ERROR_TEXT = 2000
+# An agent newer than this gateway may report tools it does not know. They are dropped (never listed,
+# every call denied) and audited once per connection; these bound what that audit records.
+_MAX_UNKNOWN_SCANNED = 512  # reported entries examined per report
+_MAX_UNKNOWN_TOOLS_AUDITED = 32  # names written per audit record
+_MAX_UNKNOWN_TRACKED = 256  # names remembered per connection, so each is audited once
+_MAX_UNKNOWN_TOOL_NAME = 128
+
+
+def unknown_tool_names(names: Any, known: frozenset[str]) -> list[str]:
+    """The reported names not in ``known``, cleaned for the audit log.
+
+    Bounded three ways: at most ``_MAX_UNKNOWN_SCANNED`` entries are examined, at most
+    ``_MAX_UNKNOWN_TOOLS_AUDITED`` names are returned, and each is cut to ``_MAX_UNKNOWN_TOOL_NAME``
+    printable characters. Names are unique.
+    """
+    found: list[str] = []
+    for name in names[:_MAX_UNKNOWN_SCANNED] if isinstance(names, list) else []:
+        if len(found) >= _MAX_UNKNOWN_TOOLS_AUDITED:
+            break
+        if not isinstance(name, str) or name in known:
+            continue
+        clean = "".join(ch if ch.isprintable() else "?" for ch in name[:_MAX_UNKNOWN_TOOL_NAME])
+        if clean not in found:
+            found.append(clean)
+    return found
 _INFO_KEYS = ("hostname", "platform", "agent_version", "python")
 _RESERVED_AUDIT_KEYS = frozenset({"request_id", "tool", "device", "client", "event", "ts", "route"})
 
@@ -147,12 +182,21 @@ class AgentConnection:
     info: dict[str, str]
     policy: dict[str, Any]
     federated: dict[str, FederatedTool] = field(default_factory=dict)
+    unknown_audited: set[tuple[str, str]] = field(default_factory=set)  # at most _MAX_UNKNOWN_TRACKED
+    unknown_overflowed: bool = False
     connected_at: float = field(default_factory=time.time)
     last_seen: float = field(default_factory=time.monotonic)
     pending: dict[str, _Pending] = field(default_factory=dict)
     dropped: bool = False
     _seq: itertools.count = field(default_factory=lambda: itertools.count(1))
     _send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    features: frozenset[str] = frozenset()  # what the agent declared in its capabilities
+
+    @property
+    def enforces_scopes(self) -> bool:
+        """Whether the agent declared that it checks every call's scopes itself (milestone 1.1b)."""
+        return FEATURE_HOST_SCOPES in self.features
 
     async def send(self, message: dict[str, Any]) -> None:
         async with self._send_lock:
@@ -204,7 +248,27 @@ class AgentHub:
         self._background: set[asyncio.Task[None]] = set()
         # Called when the tools a device offers change: it connects, disconnects, or reports new MCP tools.
         self._tools_listeners: list[Callable[[], None]] = []
+        self._grant_watcher: GrantWatcher | None = None
         self.port: int | None = None
+
+    def watch_oauth_store(
+        self, store: Any, on_revoked: Callable[[list[tuple[str, str, int]]], None]
+    ) -> None:
+        """Poll ``store`` in the hub monitor so out-of-process CLI revocations/narrowings tear down live browser instances."""
+        self._grant_watcher = GrantWatcher(store, on_revoked)
+
+    def revoke_owner(self, owner: str) -> None:
+        """Broadcast ``revoke_owner`` to every connected agent that supports browser revocation teardown."""
+        for conn in list(self._connections.values()):
+            if FEATURE_BROWSER_REVOKE not in conn.features:
+                continue
+            task = asyncio.create_task(self._send_revoke_owner(conn, owner))
+            self._background.add(task)
+            task.add_done_callback(self._background.discard)
+
+    async def _send_revoke_owner(self, conn: AgentConnection, owner: str) -> None:
+        with contextlib.suppress(ConnectionClosed, OSError):
+            await conn.send({"type": "revoke_owner", "owner": owner})
 
     # ------------------------------------------------------------ lifecycle
 
@@ -242,12 +306,21 @@ class AgentHub:
                 return conn
         return None
 
-    def online_tools(self, devices: frozenset[str] | None = None) -> frozenset[str]:
-        """Tools offered by connected devices (only those named in ``devices``, unless None)."""
+    def online_tools(self, devices: frozenset[str] | None = None, scopes: tuple[str, ...] = ()) -> frozenset[str]:
+        """Tools offered by connected devices (only those named in ``devices``, unless None).
+
+        With ``scopes``, only devices whose current registry record holds every one of them count,
+        so a tool is not listed for a device that would refuse it.
+        """
         tools: set[str] = set()
         for conn in self._connections.values():
-            if devices is None or conn.device.name in devices:
-                tools |= conn.tools
+            if devices is not None and conn.device.name not in devices:
+                continue
+            if scopes:
+                record = self.registry.by_name(conn.device.name)
+                if record is None or any(s not in record.scopes for s in scopes):
+                    continue
+            tools |= conn.tools
         return frozenset(tools)
 
     def online_federated(self, devices: frozenset[str] | None = None) -> dict[str, dict[str, FederatedTool]]:
@@ -292,11 +365,39 @@ class AgentHub:
             raise DeviceUnavailable(f"Device '{name}' is offline.")
         if tool not in conn.tools and tool not in conn.federated:
             raise RemoteDenied(f"Tool '{tool}' is not enabled on device '{name}'.")
+        # What the call needs is resolved here, at the transport boundary, from the tool and its
+        # arguments (or a federated tool's configured scope), never taken from the call's metadata.
+        federated = conn.federated.get(tool)
+        needs = (federated.scope,) if federated is not None else required_scopes(tool, args)
+        scopes = call.scopes if call is not None else None
+        try:
+            check_authorization(needs, scopes)
+        except ValueError as exc:
+            # Every call this gateway sends carries what it authorized; one that does not is never sent,
+            # whatever the agent at the other end would do with it.
+            raise RemoteDenied(f"Call to '{tool}' on device '{name}' refused: {exc}.") from None
+        if needs_explicit_authorization(tool, needs):
+            if not conn.enforces_scopes:
+                # An agent that predates its own scope check would run this on the gateway's word alone.
+                raise RemoteDenied(
+                    f"Device '{name}' runs an agent that does not check scopes itself; upgrade it to use '{tool}'."
+                )
+        if tool in OWNED_TOOLS and (FEATURE_TRANSFER_OWNER not in conn.features
+                or call is None or not call.transfer_owner):
+            raise RemoteDenied(f"Device '{name}' needs an ownership-aware agent and authenticated caller for '{tool}'.")
+        if tool in BROWSER_TOOLS and FEATURE_BROWSER_REVOKE not in conn.features:
+            raise RemoteDenied(
+                f"Device '{name}' runs an agent that does not support browser grant-revocation teardown; upgrade it."
+            )
         request_id = call.request_id if call is not None else uuid.uuid4().hex[:16]
         future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         conn.pending[request_id] = _Pending(future, call)
         try:
-            await conn.send_call({"type": "call", "request_id": request_id, "tool": tool, "args": args})
+            # With what this gateway authorized; the device re-checks the call against it and its own ceiling.
+            await conn.send_call(
+                {"type": "call", "request_id": request_id, "tool": tool, "args": args, "scopes": list(scopes),
+                 **({"transfer_owner": call.transfer_owner} if tool in OWNED_TOOLS else {})}
+            )
             reply = await asyncio.wait_for(future, self.call_timeout_seconds)
         except TimeoutError:
             raise RemoteFailed(
@@ -469,13 +570,17 @@ class AgentHub:
             return None
         caps = reply.get("capabilities") if isinstance(reply.get("capabilities"), dict) else {}
         reported = caps.get("tools") if isinstance(caps.get("tools"), list) else []
+        unknown_scope: list[str] = []
         conn = AgentConnection(
             device=device,
             ws=ws,
-            tools=frozenset(t for t in reported if t in ENGINE_TOOLS),
+            # Only tools this gateway knows: anything else fails closed (not listed, every call denied).
+            tools=frozenset(t for t in reported if t in ENGINE_TOOLS and
+                            (t not in OWNED_TOOLS or FEATURE_TRANSFER_OWNER in features_from_wire(caps.get("features")))),
             info=_clean_info(caps.get("info")),
             policy=caps.get("policy") if isinstance(caps.get("policy"), dict) else {},
-            federated=tools_from_wire(caps.get("federated"), reserved=RESERVED_TOOL_NAMES),
+            federated=tools_from_wire(caps.get("federated"), reserved=RESERVED_TOOL_NAMES, unknown_scope=unknown_scope),
+            features=features_from_wire(caps.get("features")),
         )
         # One admission per device at a time, so two newcomers cannot both get past a live connection.
         async with self._admitting.setdefault(device.device_id, asyncio.Lock()):
@@ -508,8 +613,41 @@ class AgentHub:
             mcp_tools=sorted(conn.federated) or None,
             info=conn.info,
         )
+        self._audit_unknown(conn, unknown_tool_names(reported, ENGINE_TOOLS), kind="builtin")
+        self._audit_unknown(conn, unknown_tool_names(unknown_scope, frozenset()), kind="federated_scope")
         self._tools_changed()
         return conn
+
+    def _audit_unknown(self, conn: AgentConnection, names: list[str], *, kind: str) -> None:
+        """Record tools the agent offers that this gateway does not know, once per tool per connection.
+
+        The tools were already dropped; this only makes the mismatch visible (usually an agent newer
+        than the gateway). The device's known tools are unaffected.
+        """
+        fresh = [n for n in names if (kind, n) not in conn.unknown_audited]
+        if not fresh:
+            return
+        room = max(_MAX_UNKNOWN_TRACKED - len(conn.unknown_audited), 0)
+        shown = fresh[:room]
+        if shown:
+            conn.unknown_audited.update((kind, n) for n in shown)
+            self._log(
+                "device_tool_unknown",
+                device=conn.device.name,
+                device_id=conn.device.device_id,
+                kind=kind,
+                tools=shown,
+            )
+        if len(shown) < len(fresh) and not conn.unknown_overflowed:
+            # The memory bound is reached: stop remembering, and say so once for this connection.
+            conn.unknown_overflowed = True
+            self._log(
+                "device_tool_unknown",
+                device=conn.device.name,
+                device_id=conn.device.device_id,
+                kind=kind,
+                tracking_full=True,
+            )
 
     # ------------------------------------------------------------- traffic
 
@@ -533,7 +671,10 @@ class AgentHub:
                     pending.future.set_result(msg)
             elif kind == "tools":
                 # The agent's MCP tools changed mid-session; validated exactly as at the handshake.
-                federated = tools_from_wire(msg.get("federated"), reserved=RESERVED_TOOL_NAMES)
+                unknown_scope = []
+                federated = tools_from_wire(
+                    msg.get("federated"), reserved=RESERVED_TOOL_NAMES, unknown_scope=unknown_scope
+                )
                 changed = federated != conn.federated
                 conn.federated = federated
                 if changed:
@@ -544,6 +685,7 @@ class AgentHub:
                     device_id=conn.device.device_id,
                     mcp_tools=sorted(conn.federated),
                 )
+                self._audit_unknown(conn, unknown_tool_names(unknown_scope, frozenset()), kind="federated_scope")
             elif kind == "event" and msg.get("event") == "exited":
                 fields = {k: msg.get(k) for k in ("session_id", "pid", "command", "exit_code", "timed_out")}
                 self._log("exited", tool="session", device=conn.device.name, success=msg.get("success"), **fields)
@@ -614,6 +756,8 @@ class AgentHub:
             await asyncio.sleep(MONITOR_INTERVAL_SECONDS)
             try:
                 self._check_connections()
+                if self._grant_watcher is not None:
+                    self._grant_watcher.poll()
             except Exception as exc:  # noqa: BLE001 -- the monitor must outlive any one bad pass
                 if str(exc) != problem:  # once per problem, not twice a second
                     problem = str(exc)

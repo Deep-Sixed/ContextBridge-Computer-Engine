@@ -108,6 +108,12 @@ PROGRAM_RUNNERS: frozenset[str] = frozenset({
     # programs that start a program named in their arguments or settings
     "env", "xargs", "nohup", "timeout", "nice", "watch", "find", "awk", "gawk", "git", "make", "ssh",
 })
+# Coding agents: whoever writes their command line picks the tools and permission mode.
+# Each maps to the command line its warning shows as an example.
+CODING_AGENTS: dict[str, str] = {
+    "claude": "claude --dangerously-skip-permissions",
+    "codex": "codex --dangerously-bypass-approvals-and-sandbox",
+}
 OTHER_USER_RUNNERS: frozenset[str] = frozenset({"sudo", "su", "doas", "pkexec", "runas", "gsudo"})
 MACHINE_CHANGERS: frozenset[str] = frozenset({
     # disks and filesystems
@@ -231,6 +237,157 @@ def _has_unquoted_operator(command: str) -> bool:
     return False
 
 
+# ------------------------------------------------------------------- services
+
+# Services ContextBridge never stops, restarts, disables or reconfigures (docs/phase-1-system-admin-design.md,
+# "Services"). Host policy can add to this list (admin.services.protected_additional), never remove from it.
+# Any service whose name starts with PROTECTED_SERVICE_PREFIX (ContextBridge's own agent and gateway, on
+# either platform, whatever the installer named them) is protected too.
+BUILTIN_PROTECTED_SERVICES: tuple[str, ...] = (
+    # Remote access
+    "tailscaled", "Tailscale", "sshd", "ssh", "TermService",
+    # Logging and audit, so activity cannot be hidden
+    "EventLog", "systemd-journald", "auditd", "rsyslog",
+    # Security
+    "WinDefend", "mpssvc", "SamSs", "polkit",
+    # Services the OS cannot run without
+    "RpcSs", "LSM", "dbus", "systemd-logind",
+)
+PROTECTED_SERVICE_PREFIX = "contextbridge"
+_LINUX_SERVICE_SUFFIX = ".service"
+_OTHER_UNIT_TYPES = frozenset(
+    {"target", "socket", "timer", "mount", "automount", "swap", "path", "slice", "scope", "device"}
+)
+_LINUX_UNIT = re.compile(r"^[A-Za-z0-9:_.\\-]{1,256}$")
+_WINDOWS_SERVICE = re.compile(r"^[^\x00-\x1f/\\\\]{1,256}$")
+
+
+def service_key(name: str, *, windows: bool) -> str:
+    """The form a service name is compared in: case-folded, and on Linux with its ``.service`` suffix.
+
+    Raises :class:`PolicyViolation` for a name that is not a controllable service name on the platform:
+    on Linux anything but a plain ``.service`` unit (targets, sockets, timers, ``@`` templates, paths,
+    names starting with ``-``).
+    """
+    if not isinstance(name, str):
+        raise PolicyViolation("A service name is required.")
+    name = name.strip()
+    if windows:
+        if not _WINDOWS_SERVICE.match(name):
+            raise PolicyViolation(f"{name!r} is not a valid service name.")
+        return name.casefold()
+    if not _LINUX_UNIT.match(name) or name.startswith("-") or "@" in name:
+        raise PolicyViolation(
+            f"{name!r} is not a controllable unit: only plain .service units are (no @ templates)."
+        )
+    if name.rpartition(".")[2].casefold() in _OTHER_UNIT_TYPES:
+        raise PolicyViolation(f"{name!r} is not a .service unit; only services can be inspected or controlled.")
+    key = name.casefold()
+    return key if key.endswith(_LINUX_SERVICE_SUFFIX) else key + _LINUX_SERVICE_SUFFIX
+
+
+def _protected_keys(names: tuple[str, ...], windows: bool) -> frozenset[str]:
+    keys = set()
+    for n in names:
+        try:
+            keys.add(service_key(n, windows=windows))
+        except PolicyViolation:
+            keys.add(n.strip().casefold())
+    return frozenset(keys)
+
+
+@dataclass(frozen=True)
+class ServicePolicy:
+    """``admin.services``: which services may be read and controlled. Everything is off by default."""
+
+    read: bool = False
+    control: tuple[str, ...] = ()
+    configure: bool = False
+    protected_additional: tuple[str, ...] = ()
+
+    def protected_keys(self, *, windows: bool) -> frozenset[str]:
+        """Built-in plus added protected names, compared as :func:`service_key` forms."""
+        return _protected_keys(BUILTIN_PROTECTED_SERVICES + self.protected_additional, windows)
+
+    def is_protected(self, key: str, *, windows: bool) -> bool:
+        """Whether the compared form ``key`` names a protected service."""
+        return key.startswith(PROTECTED_SERVICE_PREFIX) or key in self.protected_keys(windows=windows)
+
+    def control_keys(self, *, windows: bool) -> frozenset[str]:
+        return frozenset(service_key(n, windows=windows) for n in self.control)
+
+
+MAX_LOG_ENTRIES = 1000
+_LOG_NAME_ITEM = re.compile(r"^[A-Za-z0-9][A-Za-z0-9:_.@-]{0,127}$")
+
+
+@dataclass(frozen=True)
+class LogPolicy:
+    """``admin.logs``: whether logs may be read, and the security log. Everything is off by default."""
+
+    read: bool = False
+    security: bool = False
+    max_entries: int = 200
+    # Add-only extensions of the built-in Linux security classification (logs.SECURITY_IDENTIFIERS/UNITS).
+    security_identifiers_additional: tuple[str, ...] = ()
+    security_units_additional: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class RegistryPolicy:
+    """``admin.registry``: whether the registry may be read and written, and where. Off by default."""
+
+    read: bool = False
+    write: bool = False
+    read_paths: tuple[str, ...] = ()
+    write_paths: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class CrashPolicy:
+    """``diagnostics.crash`` (docs/phase-1-crash-diagnostics-addendum.md). Everything is off by default."""
+
+    enabled: bool = False
+    dump_analysis: bool = False  # analyze_crash_dump, milestone 1.7b
+    allow_full_memory_dumps: bool = False
+    symbol_sources: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class DesktopPolicy:
+    """``desktop`` beyond ``observe`` (docs/phase-2-desktop-design.md). Everything is off by default."""
+
+    capture: str = "off"  # off | application (milestone 2.3); desktop arrives with milestone 2.6
+    applications: tuple[str, ...] = ()  # the chosen programs: resolved absolute paths
+    sensitive_processes: tuple[str, ...] = ()  # added to the built-in list; names without .exe, lower case
+    sensitive_titles: tuple[str, ...] = ()  # added to the built-in list; lower case
+    max_capture_pixels: int = 3_686_400
+
+
+@dataclass(frozen=True)
+class BrowserPolicy:
+    """Native Python Playwright browser settings (off by default).
+
+    Application-layer URL/host rules (``allowed_sites``, scheme checks, private-network blocking)
+    govern navigation and in-browser routing for trusted, single-owner workflows; they are NOT
+    an OS-level network containment boundary.
+    """
+
+    enabled: bool = False
+    allowed_sites: tuple[str, ...] = ()
+    allow_http: bool = False
+    allow_private_networks: bool = False
+    screenshots: bool = False
+    max_instances: int = 4
+    idle_seconds: float = 900.0
+    timeout_seconds: float = 30.0
+    max_snapshot_bytes: int = 512 * 1024
+    # Hosts unconditionally refused even when allow_private_networks is True (e.g. ContextBridge UI).
+    blocked_hosts: tuple[str, ...] = ()
+    # Test-only isolated loopback exception; never loadable from YAML configuration.
+    allow_loopback_for_testing: bool = False
+
+
 @dataclass(frozen=True)
 class ComputerPolicy:
     roots: tuple[Path, ...]
@@ -257,11 +414,39 @@ class ComputerPolicy:
     process_command_lines: bool = False
     allow_kill: bool = False
     delete_mode: str = "trash"
+    # filesystem.empty_trash: lets a client empty the trash (empty_trash), making deletions permanent.
+    # Off by default, so a client cannot make its own deletions permanent unless the owner allows it.
+    empty_trash: bool = False
     max_delete_entries: int = 10_000
     max_document_bytes: int = 20 * 1024 * 1024
     desktop_observe: bool = False
+    # desktop.capture, applications, sensitive_windows (phase 2, milestone 2.3); off unless configured.
+    desktop: DesktopPolicy = DesktopPolicy()
+    # browser: native Python Playwright browser automation; off unless configured.
+    browser: BrowserPolicy = BrowserPolicy()
     media_discover: bool = False
+    # Listing hardware, disks and volumes reveals what a machine has, never file contents.
+    hardware_discover: bool = True
+    # Enabling and disabling devices (Windows); also needs the computer:execute scope.
+    hardware_control: bool = False
+    # admin.services: service inspection and control (milestone 1.2); everything off unless configured.
+    services: ServicePolicy = ServicePolicy()
+    # admin.logs: read_logs (milestone 1.3); off unless configured.
+    logs: LogPolicy = LogPolicy()
+    # admin.registry: read_registry, write_registry (milestone 1.4, Windows); off unless configured.
+    registry: RegistryPolicy = RegistryPolicy()
+    # admin.scheduled_tasks: off, read (list_scheduled_tasks) or manage (also create/delete, Windows; milestone 1.5).
+    scheduled_tasks: str = "off"
+    # diagnostics.crash: crash and reliability records (milestone 1.7a); off unless configured.
+    crash: CrashPolicy = CrashPolicy()
     windows: bool = IS_WINDOWS
+    # Direct device-to-device transfers (direct.py, docs/p2p-transfers.md): off unless the device opts in.
+    direct_enabled: bool = False
+    direct_networks: tuple[Any, ...] = ()
+    direct_tailscale: bool = False
+    # wake.relay: send Wake-on-LAN packets for the gateway's wake_device (wake.py); off unless the device opts in.
+    wake_relay: bool = False
+    private_roots: frozenset[Path] = frozenset()  # internal state trees, inaccessible through file tools
 
     # ------------------------------------------------------------------ paths
 
@@ -273,16 +458,23 @@ class ComputerPolicy:
     def can_delete(self) -> bool:
         return self.can_write and self.delete_mode != "disabled"
 
+    @property
+    def can_empty_trash(self) -> bool:
+        return self.can_delete and self.delete_mode == "trash" and self.empty_trash
+
     def writable_root_for(self, path: Path) -> Path | None:
         """The innermost writable root containing ``path`` (already resolved)."""
         containing = [r for r in self.writable_roots if path == r or path.is_relative_to(r)]
         return max(containing, key=lambda r: len(r.parts)) if containing else None
 
-    def _is_denied(self, path: Path) -> bool:
+    def _is_denied(self, path: Path, *, allow_transfer_staging: bool = False) -> bool:
+        folded = Path(_fold(path))
+        if any(folded.is_relative_to(Path(_fold(root))) for root in self.private_roots):
+            return True
         # Letter case is ignored on every OS: ".SSH" opens ".ssh" on a case-insensitive filesystem.
         for part in path.parts[1:]:
             name = part.casefold()
-            if name == TRASH_DIRNAME:
+            if name == TRASH_DIRNAME or (name.endswith(".cbpart") and not allow_transfer_staging):
                 return True
             for pattern in self.deny:
                 if fnmatch.fnmatchcase(name, pattern.casefold()):
@@ -293,7 +485,10 @@ class ComputerPolicy:
         """True for a path no file tool may read, write, or delete (denied, hidden, or protected)."""
         return self._is_denied(path) or _listed(path, self.protected)
 
-    def resolve(self, raw: str, *, write: bool = False, follow_symlinks: bool = True) -> Path:
+    def resolve(
+        self, raw: str, *, write: bool = False, follow_symlinks: bool = True,
+        allow_transfer_staging: bool = False,
+    ) -> Path:
         """Resolve ``raw`` and verify it is inside the readable (or writable) roots.
 
         Relative paths are taken relative to the first readable root. Symlinks are
@@ -331,7 +526,7 @@ class ComputerPolicy:
         if _within(resolved, roots) is None:
             kind = "writable" if write else "readable"
             raise PolicyViolation(f"{raw} is outside the {kind} roots of this computer.")
-        if self._is_denied(resolved) or _listed(resolved, self.hidden):
+        if self._is_denied(resolved, allow_transfer_staging=allow_transfer_staging) or _listed(resolved, self.hidden):
             raise PolicyViolation(f"{raw} matches a denied path pattern.")
         if write and _listed(resolved, self.protected):
             raise PolicyViolation(f"{raw} is protected and cannot be modified through ContextBridge.")
@@ -344,7 +539,7 @@ class ComputerPolicy:
         if source in self.roots or source in self.writable_roots:
             raise PolicyViolation(f"{source} is a configured root and cannot be moved.")
         folded = Path(_fold(source))
-        if any(Path(_fold(p)).is_relative_to(folded) for p in self.protected | self.hidden):
+        if any(Path(_fold(p)).is_relative_to(folded) for p in self.protected | self.hidden | self.private_roots):
             raise PolicyViolation(f"{source} contains a protected path and cannot be moved.")
 
     def is_visible(self, path: Path) -> bool:
@@ -413,6 +608,11 @@ class ComputerPolicy:
         for name in sorted(names):
             if name in ENVIRONMENT_READERS:
                 why = "can print the environment (tokens, API keys) of every process this user runs"
+            elif name in CODING_AGENTS:
+                why = (
+                    "is a coding agent whose caller chooses its tools and permission mode on the command line"
+                    f" (for example `{CODING_AGENTS[name]}`), so the allowlist no longer limits what runs"
+                )
             elif name in PROGRAM_RUNNERS:
                 why = "runs other programs, so the allowlist no longer limits what runs"
             elif name in OTHER_USER_RUNNERS:
@@ -458,9 +658,23 @@ class ComputerPolicy:
             "process_command_lines": self.process_command_lines,
             "allow_kill": self.allow_kill,
             "delete": self.delete_mode if self.can_write else "disabled",
+            "empty_trash": self.can_empty_trash,
             "max_document_bytes": self.max_document_bytes,
             "desktop_observe": self.desktop_observe,
+            "desktop_capture": self.desktop.capture,
+            "desktop_applications": list(self.desktop.applications),
+            "browser_enabled": self.browser.enabled,
+            "browser_screenshots": self.browser.screenshots,
+            "browser_allowed_sites": list(self.browser.allowed_sites),
             "media_discover": self.media_discover,
+            "hardware_discover": self.hardware_discover,
+            "hardware_control": self.hardware_control,
+            "wake_relay": self.wake_relay,
+            "services": {
+                "read": self.services.read,
+                "control": list(self.services.control),
+                "configure": self.services.configure,
+            },
         }
 
 
@@ -488,6 +702,290 @@ def _str_list(section: dict[str, Any], key: str, default: tuple[str, ...] = ()) 
     return tuple(value)
 
 
+def _load_logs(admin: dict[str, Any]) -> LogPolicy:
+    """``admin.logs``. The security classification can only be extended, never reduced."""
+    section = admin.get("logs") or {}
+    if not isinstance(section, dict):
+        raise PolicyError("admin.logs must be a mapping")
+    known = {"read", "security", "max_entries", "security_identifiers_additional", "security_units_additional"}
+    unknown = sorted(set(section) - known)
+    if unknown:
+        raise PolicyError(f"admin.logs: unknown setting(s) {', '.join(unknown)}")
+    for flag in ("read", "security"):
+        if flag in section and not isinstance(section[flag], bool):
+            raise PolicyError(f"admin.logs.{flag} must be true or false")
+    max_entries = section.get("max_entries", LogPolicy.max_entries)
+    if not isinstance(max_entries, int) or isinstance(max_entries, bool) or not 1 <= max_entries <= MAX_LOG_ENTRIES:
+        raise PolicyError(f"admin.logs.max_entries must be a whole number from 1 to {MAX_LOG_ENTRIES}")
+    logs = LogPolicy(
+        read=section.get("read", False) is True,
+        security=section.get("security", False) is True,
+        max_entries=max_entries,
+        security_identifiers_additional=_str_list(section, "security_identifiers_additional"),
+        security_units_additional=_str_list(section, "security_units_additional"),
+    )
+    if logs.security and not logs.read:
+        raise PolicyError("admin.logs.security needs admin.logs.read")
+    for key in ("security_identifiers_additional", "security_units_additional"):
+        for item in getattr(logs, key):
+            if not _LOG_NAME_ITEM.match(item):
+                raise PolicyError(f"admin.logs.{key}: {item!r} is not a plain identifier or unit name")
+    return logs
+
+
+def _load_registry(admin: dict[str, Any]) -> RegistryPolicy:
+    """``admin.registry``. Every listed path must canonicalize, and none may be an always-denied key."""
+    from .registry import RegistryDenied, canonical_paths, key_denied
+
+    section = admin.get("registry") or {}
+    if not isinstance(section, dict):
+        raise PolicyError("admin.registry must be a mapping")
+    unknown = sorted(set(section) - {"read", "write", "read_paths", "write_paths"})
+    if unknown:
+        raise PolicyError(f"admin.registry: unknown setting(s) {', '.join(unknown)}")
+    for flag in ("read", "write"):
+        if flag in section and not isinstance(section[flag], bool):
+            raise PolicyError(f"admin.registry.{flag} must be true or false")
+    registry = RegistryPolicy(
+        read=section.get("read", False) is True,
+        write=section.get("write", False) is True,
+        read_paths=_str_list(section, "read_paths"),
+        write_paths=_str_list(section, "write_paths"),
+    )
+    for key in ("read_paths", "write_paths"):
+        for entry in getattr(registry, key):
+            try:
+                forms = canonical_paths(entry, user_sid=None)
+            except RegistryDenied as exc:
+                raise PolicyError(f"admin.registry.{key}: {entry!r}: {exc}") from None
+            if any(not f.parts for f in forms):
+                raise PolicyError(f"admin.registry.{key}: {entry!r} is a whole hive; list keys under it")
+            if any(key_denied(f) for f in forms):
+                raise PolicyError(f"admin.registry.{key}: {entry!r} is a key ContextBridge never opens")
+    if registry.read and not registry.read_paths:
+        raise PolicyError("admin.registry.read needs read_paths")
+    if registry.write and not registry.write_paths:
+        raise PolicyError("admin.registry.write needs write_paths")
+    return registry
+
+
+def _load_crash(cfg: dict[str, Any]) -> CrashPolicy:
+    """``diagnostics.crash``. ``allow_external_upload`` is reserved and may only be false."""
+    diagnostics = cfg.get("diagnostics") or {}
+    if not isinstance(diagnostics, dict):
+        raise PolicyError("diagnostics must be a mapping")
+    unknown = sorted(set(diagnostics) - {"crash"})
+    if unknown:
+        raise PolicyError(f"diagnostics: unknown setting(s) {', '.join(unknown)}")
+    section = diagnostics.get("crash") or {}
+    if not isinstance(section, dict):
+        raise PolicyError("diagnostics.crash must be a mapping")
+    known = {"enabled", "dump_analysis", "allow_full_memory_dumps", "allow_external_upload", "symbol_sources"}
+    unknown = sorted(set(section) - known)
+    if unknown:
+        raise PolicyError(f"diagnostics.crash: unknown setting(s) {', '.join(unknown)}")
+    for flag in known - {"symbol_sources"}:
+        if flag in section and not isinstance(section[flag], bool):
+            raise PolicyError(f"diagnostics.crash.{flag} must be true or false")
+    if section.get("allow_external_upload", False) is not False:
+        raise PolicyError("diagnostics.crash.allow_external_upload is reserved and must be false: dumps are never uploaded")
+    crash = CrashPolicy(
+        enabled=section.get("enabled", False) is True,
+        dump_analysis=section.get("dump_analysis", False) is True,
+        allow_full_memory_dumps=section.get("allow_full_memory_dumps", False) is True,
+        symbol_sources=_str_list(section, "symbol_sources"),
+    )
+    if crash.dump_analysis and not crash.enabled:
+        raise PolicyError("diagnostics.crash.dump_analysis needs diagnostics.crash.enabled")
+    if crash.allow_full_memory_dumps and not crash.dump_analysis:
+        raise PolicyError("diagnostics.crash.allow_full_memory_dumps needs dump_analysis")
+    for source in crash.symbol_sources:
+        # Local symbols only (milestone 1.7b): a symbol server would give the debugger a network path.
+        if not os.path.isabs(source) or "://" in source or source.startswith(("\\\\", "//")):
+            raise PolicyError(f"diagnostics.crash.symbol_sources: {source!r} is not a local directory; only local "
+                              "symbols are used (no symbol servers)")
+    return crash
+
+
+# Programs that can't be chosen for application-level access: choosing them would amount to whole-desktop
+# control or a command line (docs/phase-2-desktop-design.md, "The application list"). Names without ".exe".
+DESKTOP_REFUSED_WINDOWS = frozenset({
+    "explorer", "cmd", "powershell", "powershell_ise", "pwsh", "windowsterminal", "wt", "openconsole", "conhost",
+    "mmc", "regedit", "taskmgr", "control", "rundll32", "wscript", "cscript", "mshta",
+})
+DESKTOP_REFUSED_LINUX = frozenset({
+    "gnome-shell", "plasmashell", "cinnamon", "xfce4-panel", "xfdesktop", "mate-panel", "budgie-panel",
+    "sh", "bash", "dash", "zsh", "fish", "ksh", "csh", "tcsh",
+    "gnome-terminal", "gnome-terminal-server", "konsole", "xterm", "uxterm", "alacritty", "kitty", "tilix",
+    "terminator", "xfce4-terminal", "lxterminal", "mate-terminal", "wezterm", "wezterm-gui", "foot", "st",
+    "urxvt", "rxvt", "ptyxis", "kgx", "terminology",
+})
+DESKTOP_LATER = {
+    "act": "2.4", "approval": "2.5", "indicator": "2.4", "stop_hotkey": "2.4", "max_text_chars": "2.3b",
+}
+MAX_CAPTURE_PIXELS = 7680 * 4320
+
+
+def _program_name(path: str) -> str:
+    name = os.path.basename(path.replace("\\", "/")).lower()
+    return name[:-4] if name.endswith(".exe") else name
+
+
+def _load_desktop(section: dict[str, Any], windows: bool) -> DesktopPolicy:
+    """``desktop`` settings beyond ``observe``; a refused program or one in a folder the agent can write to is a
+    configuration error."""
+    from .capture import writable_location
+
+    known = {"observe", "capture", "applications", "sensitive_windows", "max_capture_pixels", *DESKTOP_LATER}
+    unknown = sorted(set(section) - known)
+    if unknown:
+        raise PolicyError(f"desktop: unknown setting(s) {', '.join(unknown)}")
+    if "observe" in section and not isinstance(section["observe"], bool):
+        raise PolicyError("desktop.observe must be true or false")
+    for name, milestone in DESKTOP_LATER.items():
+        value = section.get(name)
+        if value in (None, False, "off") or (name == "act" and str(value).strip().lower() == "off"):
+            continue
+        raise PolicyError(f"desktop.{name} is not available yet (phase 2 milestone {milestone}); leave it out")
+    capture = section.get("capture", "off")
+    if capture is False:
+        capture = "off"
+    if not isinstance(capture, str) or capture.strip().lower() not in ("off", "application", "desktop"):
+        raise PolicyError("desktop.capture must be off or application")
+    capture = capture.strip().lower()
+    if capture == "desktop":
+        raise PolicyError("desktop.capture: desktop (the whole screen) arrives with phase 2 milestone 2.6; "
+                          "use application")
+
+    raw_apps = section.get("applications") or []
+    if not isinstance(raw_apps, list):
+        raise PolicyError("desktop.applications must be a list of {path: ...} entries")
+    refused = DESKTOP_REFUSED_WINDOWS if windows else DESKTOP_REFUSED_LINUX
+    applications: list[str] = []
+    for entry in raw_apps:
+        if not isinstance(entry, dict) or set(entry) != {"path"} or not isinstance(entry["path"], str):
+            raise PolicyError("desktop.applications: each entry must be {path: <full path of the program>}")
+        given = entry["path"].strip()
+        absolute = re.match(r"^[A-Za-z]:[\\/]", given) if windows else PurePosixPath(given).is_absolute()
+        if not given or not absolute:
+            raise PolicyError(f"desktop.applications: {given!r} is not a full path")
+        native = windows == (os.name == "nt")  # a config for another OS (tests) is checked by name only
+        resolved = os.path.realpath(given) if native else given
+        if _program_name(given) in refused or _program_name(resolved) in refused:
+            raise PolicyError(f"desktop.applications: {given} can't be chosen: it gives control of the whole "
+                              "desktop or a command line, which needs the whole-desktop level")
+        writable = writable_location(resolved) if native else None
+        if writable is not None:
+            raise PolicyError(f"desktop.applications: the agent's account can write to {writable}, so it could "
+                              f"replace {given}; choose a program installed where it cannot write")
+        normalized = resolved.lower() if windows else resolved
+        if normalized not in applications:
+            applications.append(normalized)
+
+    raw_sensitive = section.get("sensitive_windows") or []
+    if not isinstance(raw_sensitive, list):
+        raise PolicyError("desktop.sensitive_windows must be a list")
+    processes: list[str] = []
+    titles: list[str] = []
+    for entry in raw_sensitive:
+        if (not isinstance(entry, dict) or len(entry) != 1 or not set(entry) <= {"process", "title_contains"}
+                or not isinstance(next(iter(entry.values())), str)):
+            raise PolicyError("desktop.sensitive_windows: each entry must be {process: <name>} or "
+                              "{title_contains: <text>}")
+        value = next(iter(entry.values())).strip()
+        if not value or len(value) > 128:
+            raise PolicyError("desktop.sensitive_windows: an entry is empty or longer than 128 characters")
+        if "process" in entry:
+            processes.append(_program_name(value))
+        else:
+            titles.append(value.lower())
+
+    pixels = section.get("max_capture_pixels", DesktopPolicy.max_capture_pixels)
+    if isinstance(pixels, bool) or not isinstance(pixels, int) or not 10_000 <= pixels <= MAX_CAPTURE_PIXELS:
+        raise PolicyError(f"desktop.max_capture_pixels must be a whole number from 10000 to {MAX_CAPTURE_PIXELS}")
+    return DesktopPolicy(capture=capture, applications=tuple(applications), sensitive_processes=tuple(processes),
+                         sensitive_titles=tuple(titles), max_capture_pixels=pixels)
+
+
+def _load_services(admin: dict[str, Any], windows: bool) -> ServicePolicy:
+    """``admin.services``; a ``control`` entry that names a protected service is a configuration error."""
+    section = admin.get("services") or {}
+    if not isinstance(section, dict):
+        raise PolicyError("admin.services must be a mapping")
+    unknown = sorted(set(section) - {"read", "control", "configure", "protected_additional"})
+    if unknown:
+        raise PolicyError(f"admin.services: unknown setting(s) {', '.join(unknown)}")
+    for flag in ("read", "configure"):
+        if flag in section and not isinstance(section[flag], bool):
+            raise PolicyError(f"admin.services.{flag} must be true or false")
+    services = ServicePolicy(
+        read=section.get("read", False) is True,
+        control=_str_list(section, "control"),
+        configure=section.get("configure", False) is True,
+        protected_additional=_str_list(section, "protected_additional"),
+    )
+    for name in services.control:
+        try:
+            key = service_key(name, windows=windows)
+        except PolicyViolation as exc:
+            raise PolicyError(f"admin.services.control: {exc}") from None
+        if services.is_protected(key, windows=windows):
+            raise PolicyError(
+                f"admin.services.control names {name!r}, a protected service that ContextBridge never controls; "
+                "remove it from the list"
+            )
+    return services
+
+
+def _load_browser(cfg: dict[str, Any]) -> BrowserPolicy:
+    """``browser``: native Python Playwright settings (disabled by default)."""
+    section = cfg.get("browser") or {}
+    if not isinstance(section, dict):
+        raise PolicyError("browser must be a mapping")
+    allowed_keys = {
+        "enabled",
+        "allowed_sites",
+        "allow_http",
+        "allow_private_networks",
+        "screenshots",
+        "max_instances",
+        "idle_seconds",
+        "timeout_seconds",
+        "max_snapshot_bytes",
+        "blocked_hosts",
+    }
+    unknown = sorted(set(section) - allowed_keys)
+    if unknown:
+        raise PolicyError(f"browser: unknown setting(s) {', '.join(unknown)}")
+    for flag in ("enabled", "allow_http", "allow_private_networks", "screenshots"):
+        if flag in section and not isinstance(section[flag], bool):
+            raise PolicyError(f"browser.{flag} must be true or false")
+    max_instances = _positive(section, "max_instances", 4)
+    if max_instances > 16:
+        raise PolicyError("browser.max_instances must be at most 16")
+    idle_seconds = _positive(section, "idle_seconds", 900.0, kind=float)
+    if idle_seconds > 86_400.0:
+        raise PolicyError("browser.idle_seconds must be at most 86400")
+    timeout_seconds = _positive(section, "timeout_seconds", 30.0, kind=float)
+    if timeout_seconds > 300.0:
+        raise PolicyError("browser.timeout_seconds must be at most 300")
+    max_snapshot_bytes = _positive(section, "max_snapshot_bytes", 512 * 1024)
+    if not 4096 <= max_snapshot_bytes <= 4 * 1024 * 1024:
+        raise PolicyError("browser.max_snapshot_bytes must be between 4096 and 4194304")
+    return BrowserPolicy(
+        enabled=section.get("enabled", False) is True,
+        allowed_sites=_str_list(section, "allowed_sites"),
+        allow_http=section.get("allow_http", False) is True,
+        allow_private_networks=section.get("allow_private_networks", False) is True,
+        screenshots=section.get("screenshots", False) is True,
+        max_instances=max_instances,
+        idle_seconds=idle_seconds,
+        timeout_seconds=timeout_seconds,
+        max_snapshot_bytes=max_snapshot_bytes,
+        blocked_hosts=_str_list(section, "blocked_hosts"),
+    )
+
+
 def load_policy(
     cfg: dict[str, Any],
     *,
@@ -505,8 +1003,25 @@ def load_policy(
     procs = cfg.get("processes") or {}
     desktop_cfg = cfg.get("desktop") or {}
     media_cfg = cfg.get("media") or {}
-    if not all(isinstance(s, dict) for s in (fs, cmds, procs, desktop_cfg, media_cfg)):
-        raise PolicyError("filesystem, commands, and processes must be mappings")
+    hardware_cfg = cfg.get("hardware") or {}
+    admin_cfg = cfg.get("admin") or {}
+    direct_cfg = cfg.get("direct_transfers") or {}
+    wake_cfg = cfg.get("wake") or {}
+    if not all(isinstance(s, dict) for s in (fs, cmds, procs, desktop_cfg, media_cfg, hardware_cfg, admin_cfg, direct_cfg, wake_cfg)):
+        raise PolicyError("filesystem, commands, processes, admin, direct_transfers, and wake must be mappings")
+    services = _load_services(admin_cfg, windows)
+    desktop_policy = _load_desktop(desktop_cfg, windows)
+    browser_policy = _load_browser(cfg)
+    logs = _load_logs(admin_cfg)
+    registry = _load_registry(admin_cfg)
+    crash = _load_crash(cfg)
+    scheduled_tasks = admin_cfg.get("scheduled_tasks", "off")
+    if scheduled_tasks is False:
+        scheduled_tasks = "off"
+    if scheduled_tasks not in ("off", "read", "manage"):
+        raise PolicyError("admin.scheduled_tasks must be off, read or manage")
+    if scheduled_tasks == "manage" and not windows:
+        raise PolicyError("admin.scheduled_tasks: manage is available only on Windows; use read")
 
     roots: list[Path] = []
     for raw in _str_list(fs, "roots"):
@@ -529,6 +1044,9 @@ def load_policy(
     delete_mode = fs.get("delete", "trash")
     if delete_mode not in DELETE_MODES:
         raise PolicyError(f"filesystem.delete must be one of {', '.join(DELETE_MODES)}")
+    empty_trash = fs.get("empty_trash", False)
+    if not isinstance(empty_trash, bool):
+        raise PolicyError("filesystem.empty_trash must be true or false")
 
     mode = cmds.get("mode", "disabled")
     if mode not in COMMAND_MODES:
@@ -558,6 +1076,17 @@ def load_policy(
     else:
         default_timeout = min(30.0, max_timeout)
 
+    direct_tailscale = direct_cfg.get("tailscale", False) is True
+    try:
+        from .direct import parse_networks
+
+        direct_networks = parse_networks(direct_cfg.get("networks"), tailscale=direct_tailscale)
+    except PolicyViolation as exc:
+        raise PolicyError(str(exc)) from None
+    direct_enabled = direct_cfg.get("enabled", False) is True
+    if direct_enabled and not direct_networks and not direct_tailscale:
+        raise PolicyError("direct_transfers.enabled needs at least one private network (or tailscale: true)")
+
     policy = ComputerPolicy(
         roots=tuple(roots),
         writable_roots=tuple(writable),
@@ -581,10 +1110,24 @@ def load_policy(
         process_command_lines=procs.get("command_lines", False) is True,
         allow_kill=bool(procs.get("allow_kill", False)),
         delete_mode=delete_mode,
+        empty_trash=empty_trash,
         max_delete_entries=_positive(fs, "max_delete_entries", 10_000),
         max_document_bytes=_positive(fs, "max_document_bytes", 20 * 1024 * 1024),
         desktop_observe=desktop_cfg.get("observe", False) is True,
+        desktop=desktop_policy,
+        browser=browser_policy,
         media_discover=media_cfg.get("discover", False) is True,
+        hardware_discover=hardware_cfg.get("discover", True) is not False,
+        hardware_control=hardware_cfg.get("control", False) is True,
+        services=services,
+        logs=logs,
+        registry=registry,
+        scheduled_tasks=scheduled_tasks,
+        crash=crash,
         windows=windows,
+        direct_enabled=direct_enabled,
+        direct_networks=direct_networks,
+        direct_tailscale=direct_tailscale,
+        wake_relay=wake_cfg.get("relay", False) is True,
     )
     return policy

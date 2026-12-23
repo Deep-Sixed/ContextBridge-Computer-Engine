@@ -12,7 +12,9 @@ the decisions:
   enter the passphrase *and* a TOTP code, and picks which scopes (capped by
   ``remote.allow_scopes``) and which devices (capped by ``remote.allow_devices``)
   the client receives. Only read access starts checked. Five failures lock
-  consent for 15 minutes.
+  consent for 15 minutes. A client may name the devices it wants (``devices``, an
+  extension parameter on ``/authorize``); the page then offers only those, and the
+  approval is held to them.
 * **Tokens** are opaque, stored hashed, bound to this MCP resource. Access tokens
   are short-lived; refresh tokens rotate on use and presenting a rotated one
   revokes the whole grant.
@@ -25,9 +27,10 @@ import ipaddress
 import secrets
 import time
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from fastmcp.server.auth import AccessToken, OAuthProvider
 from mcp.server.auth.provider import (
@@ -49,26 +52,54 @@ from starlette.routing import Route
 from ..computer.audit import AuditError, ComputerAuditLog
 from ..computer.server import (
     ALL_SCOPES,
+    SCOPE_ADMIN_WRITE,
+    SCOPE_BROWSER_ACT,
+    SCOPE_BROWSER_OBSERVE,
+    LEGACY_SCOPES,
     SCOPE_EXECUTE,
+    SCOPE_LOGS_READ,
+    SCOPE_LOGS_SECURITY,
     SCOPE_PROCESS,
     SCOPE_READ,
+    SCOPE_REGISTRY_READ,
+    SCOPE_DIAGNOSTICS_CRASH,
+    SCOPE_DESKTOP_APP_CAPTURE,
+    SCOPE_DESKTOP_LOCK,
     SCOPE_DESKTOP_OBSERVE,
     SCOPE_MEDIA_DISCOVER,
     SCOPE_WRITE,
 )
+from ..remote.registry import NAME_PATTERN
 from .store import OAuthStateError, OAuthStore, new_token
 
 CODE_SECONDS = 300
 PENDING_SECONDS = 600
 MAX_PENDING = 100
 MAX_PENDING_PER_CLIENT = 3
+# The ``devices`` extension parameter on /authorize: space-separated device names.
+DEVICES_PARAMETER = "devices"
+MAX_REQUESTED_DEVICES = 32
 SCOPE_DESCRIPTIONS = {
     SCOPE_READ: "Read files and documents, search, see system info, processes, and devices",
-    SCOPE_DESKTOP_OBSERVE: "Observe window titles and IDs on authorized desktops",
+    SCOPE_DESKTOP_OBSERVE: "Observe window titles and IDs and the desktop session on authorized desktops",
+    SCOPE_DESKTOP_LOCK: "Lock the screen of authorized desktops (nothing can unlock it remotely)",
+    SCOPE_DESKTOP_APP_CAPTURE: (
+        "See the windows of the applications this device's owner has chosen, and nothing else on the screen"
+    ),
+    SCOPE_BROWSER_OBSERVE: "Observe pages and tabs inside a managed headless browser on authorized devices",
+    SCOPE_BROWSER_ACT: "Navigate and interact with approved websites inside a managed headless browser on authorized devices",
     SCOPE_MEDIA_DISCOVER: "Inspect media-device availability without recording",
     SCOPE_WRITE: "Create, edit, move, and delete files and documents in writable folders",
     SCOPE_EXECUTE: "Run commands and interactive sessions",
     SCOPE_PROCESS: "Terminate processes",
+    SCOPE_ADMIN_WRITE: 'Stop approved services. Starting services and changing configuration also need "Run commands"',
+    SCOPE_LOGS_READ: "Read system and application logs (not security or sign-in records, but they can still contain sensitive details)",
+    SCOPE_LOGS_SECURITY: "Read security and sign-in logs",
+    SCOPE_REGISTRY_READ: "Read registry values in allowed locations, which may include stored secrets",
+    SCOPE_DIAGNOSTICS_CRASH: (
+        "Analyze crash dumps on the device. Dumps contain portions of the computer's memory, which can include "
+        "passwords, keys and documents that were open"
+    ),
 }
 
 
@@ -103,6 +134,54 @@ class _Pending:
     redirect_origin: str = field(default="")
     # The client as registered, so an approval can reinstate it if the full table dropped it meanwhile.
     client: dict[str, Any] = field(default_factory=dict)
+    # The devices the client named in its request (``devices``), or None when it named none.
+    requested_devices: tuple[str, ...] | None = None
+
+
+class _InvalidDevices(Exception):
+    pass
+
+
+# The ``devices`` of the /authorize request being handled. The SDK's handler builds
+# AuthorizationParams from the standard parameters only, so the route reads this one first;
+# the handler then calls authorize() in the same task, which sees it.
+_REQUESTED_DEVICES: ContextVar[tuple[str, ...] | _InvalidDevices | None] = ContextVar(
+    "requested_devices", default=None
+)
+
+
+def requested_devices(query_string: bytes) -> tuple[str, ...] | _InvalidDevices | None:
+    """The ``devices`` an authorization request names: None when absent, else the names in
+    order without repeats, or an error when the parameter is empty, repeated, too long, or
+    names something that cannot be a device."""
+    values = parse_qs(query_string.decode("latin-1"), keep_blank_values=True).get(DEVICES_PARAMETER)
+    if values is None:
+        return None
+    if len(values) != 1:
+        return _InvalidDevices("devices may be given once")
+    names = list(dict.fromkeys(values[0].split()))
+    if not names:
+        return _InvalidDevices("devices names no device")
+    if len(names) > MAX_REQUESTED_DEVICES:
+        return _InvalidDevices(f"devices may name at most {MAX_REQUESTED_DEVICES} devices")
+    if not all(NAME_PATTERN.fullmatch(n) for n in names):
+        return _InvalidDevices("devices must be device names separated by spaces")
+    return tuple(names)
+
+
+class _CaptureRequestedDevices:
+    """The /authorize route: reads ``devices`` from the query, then runs the SDK's handler.
+    A class, not a function, so Starlette serves it as an ASGI app."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        token = _REQUESTED_DEVICES.set(requested_devices(scope.get("query_string", b"")))
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            _REQUESTED_DEVICES.reset(token)
 
 
 def _is_loopback(host: str) -> bool:
@@ -126,8 +205,9 @@ class ContextBridgeOAuthProvider(OAuthProvider):
         super().__init__(
             base_url=settings.public_url,
             # Clients may ask for any scope; the owner decides at consent, capped by remote.allow_scopes.
+            # A client that names none gets the legacy set, so a scope added later must be asked for.
             client_registration_options=ClientRegistrationOptions(
-                enabled=True, valid_scopes=list(ALL_SCOPES), default_scopes=list(ALL_SCOPES)
+                enabled=True, valid_scopes=list(ALL_SCOPES), default_scopes=list(LEGACY_SCOPES)
             ),
             revocation_options=RevocationOptions(enabled=True),
         )
@@ -146,6 +226,19 @@ class ContextBridgeOAuthProvider(OAuthProvider):
             self.audit.record(event, **fields)
         except AuditError:
             pass  # the tool-call path is fail-closed; OAuth bookkeeping events are best effort
+
+    def _consent_in_progress(self) -> set[str]:
+        """Clients with an unexpired consent request: the ``protect`` set for every eviction (OAuthStore.eviction_reason)."""
+        now = time.time()
+        return {p.client_id for p in self._pending.values() if p.expires_at > now}
+
+    def _log_evicted(self, evicted: list[dict[str, Any]], *, for_client: str | None) -> None:
+        for record in evicted:
+            self._log(
+                "oauth_client_evicted", client=record["client_id"], client_name=record.get("client_name"),
+                reason=record["reason"], for_client=for_client,
+                ended_grants=[g.get("grant_id") for g in record.get("ended_grants", [])],
+            )
 
     def offered_devices(self) -> list[str]:
         return [d for d in self._offered_devices() if self.settings.device_allowed(d)]
@@ -187,9 +280,12 @@ class ContextBridgeOAuthProvider(OAuthProvider):
         for uri in client_info.redirect_uris or []:
             self._check_redirect(str(uri))
         try:
-            self.store.save_client(client_info.model_dump(mode="json", exclude_none=True))
+            evicted = self.store.save_client(
+                client_info.model_dump(mode="json", exclude_none=True), protect=self._consent_in_progress()
+            )
         except OAuthStateError as exc:
             raise RegistrationError("invalid_client_metadata", str(exc)) from None
+        self._log_evicted(evicted, for_client=client_info.client_id)
         self._log(
             "oauth_client_registered",
             client=client_info.client_id,
@@ -205,6 +301,9 @@ class ContextBridgeOAuthProvider(OAuthProvider):
             self.settings.public_url.rstrip("/"),
         ):
             raise AuthorizeError("invalid_request", "this server only issues tokens for its own MCP endpoint")
+        requested = _REQUESTED_DEVICES.get()
+        if isinstance(requested, _InvalidDevices):
+            raise AuthorizeError("invalid_request", str(requested))
         now = time.time()
         self._pending = {k: v for k, v in self._pending.items() if v.expires_at > now}
         self._make_room(client.client_id or "")
@@ -219,8 +318,12 @@ class ContextBridgeOAuthProvider(OAuthProvider):
             expires_at=now + PENDING_SECONDS,
             redirect_origin=f"{redirect.scheme}://{redirect.netloc}",
             client=client.model_dump(mode="json", exclude_none=True),
+            requested_devices=requested,
         )
-        self._log("oauth_authorization_requested", client=client.client_id, scopes=params.scopes)
+        self._log(
+            "oauth_authorization_requested", client=client.client_id, scopes=params.scopes,
+            **({"devices": list(requested)} if requested is not None else {}),
+        )
         return f"{self.settings.public_url.rstrip('/')}/consent?request={request_id}"
 
     def _make_room(self, client_id: str) -> None:
@@ -242,6 +345,11 @@ class ContextBridgeOAuthProvider(OAuthProvider):
 
     def get_routes(self, mcp_path: str | None = None) -> list[Route]:
         routes = super().get_routes(mcp_path)
+        routes = [
+            Route(r.path, _CaptureRequestedDevices(r.app), methods=["GET", "POST"])
+            if isinstance(r, Route) and r.path == "/authorize" else r
+            for r in routes
+        ]
         routes.append(Route("/consent", self._consent, methods=["GET", "POST"]))
         routes.extend(self.extra_routes)
         return routes
@@ -282,7 +390,7 @@ class ContextBridgeOAuthProvider(OAuthProvider):
             return self._form(request_id, pending, error="Wrong passphrase or authenticator code.", status=401)
 
         scopes = [s for s in form.getlist("scope") if s in self._grantable(pending)]
-        devices = [d for d in form.getlist("device") if d in self.offered_devices()]
+        devices = [d for d in form.getlist("device") if d in self._consent_devices(pending)]
         if not scopes or not devices:
             return self._form(request_id, pending, error="Choose at least one permission and one device.", status=400)
 
@@ -316,7 +424,7 @@ class ContextBridgeOAuthProvider(OAuthProvider):
         self, code: str, pending: _Pending, scopes: list[str], devices: list[str], *,
         device_scopes: dict[str, list[str]] | None = None, supersedes: str | None = None,
     ) -> None:
-        self.store.save_code(
+        evicted = self.store.save_code(
             code,
             {
                 "client_id": pending.client_id,
@@ -331,7 +439,17 @@ class ContextBridgeOAuthProvider(OAuthProvider):
                 "expires_at": time.time() + CODE_SECONDS,
             },
             client=pending.client,
+            protect=self._consent_in_progress(),
         )
+        self._log_evicted(evicted, for_client=pending.client_id)
+
+    def _consent_devices(self, pending: _Pending) -> list[str]:
+        """Devices the owner may approve: offered to remote clients and, when the client named
+        devices, among those. A request can narrow the choice, never widen it."""
+        offered = self.offered_devices()
+        if pending.requested_devices is None:
+            return offered
+        return [d for d in pending.requested_devices if d in offered]
 
     def _grantable(self, pending: _Pending) -> list[str]:
         """Scopes the owner may approve: allowed for remote use and registered by the client."""
@@ -355,8 +473,19 @@ class ContextBridgeOAuthProvider(OAuthProvider):
         device_rows = "".join(
             f'<label><input type="checkbox" name="device" value="{html.escape(d)}"'
             f'{" checked" if d in wanted_devices else ""}> {html.escape(d)}</label>'
-            for d in self.offered_devices()
-        ) or "<p>No devices are available to remote clients.</p>"
+            for d in self._consent_devices(pending)
+        ) or (
+            "<p>None of the devices this client asked for are available to remote clients.</p>"
+            if pending.requested_devices is not None else "<p>No devices are available to remote clients.</p>"
+        )
+        requested_note = ""
+        if pending.requested_devices is not None:
+            missing = [d for d in pending.requested_devices if d not in self._consent_devices(pending)]
+            requested_note = (
+                "<p>The client asked for these devices only"
+                + (f"; not available here: {html.escape(', '.join(missing))}" if missing else "")
+                + ".</p>"
+            )
         reauth_note = (
             "<p>You asked for this from the dashboard. Approving replaces the client's current access; "
             "each device keeps the permissions you chose there.</p>" if wanted else ""
@@ -369,11 +498,11 @@ Approving sends an authorization code to <strong>{html.escape(redirect_host)}</s
 Only approve a request you started yourself.</p>
 {reauth_note}
 {f'<p class="error">{html.escape(error)}</p>' if error else ""}
-<form method="post" action="/consent">
+<form method="post" action="/consent" autocomplete="off">
 <input type="hidden" name="request" value="{html.escape(request_id)}">
 <input type="hidden" name="form_token" value="{html.escape(pending.form_token)}">
 <fieldset><legend>Permissions</legend>{scope_rows}</fieldset>
-<fieldset><legend>Devices</legend>{device_rows}</fieldset>
+<fieldset><legend>Devices</legend>{requested_note}{device_rows}</fieldset>
 <fieldset><legend>Confirm it is you</legend>
 <label>Passphrase <input type="password" name="passphrase" autocomplete="current-password" required></label>
 <label>Authenticator code <input name="totp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]*" required></label>
@@ -441,7 +570,7 @@ Only approve a request you started yourself.</p>
         grant_id, grant, reused = found
         if reused:
             # A rotated token came back: assume it leaked and cut off the whole grant.
-            self.store.revoke_grant(grant_id)
+            self.store.revoke_grant(grant_id, by="refresh_reuse")
             self._log("oauth_refresh_reuse_detected", client=grant["client_id"], grant=grant_id)
             return None
         if grant["client_id"] != client.client_id:
@@ -492,13 +621,18 @@ Only approve a request you started yourself.</p>
             scopes=self.store.access_scopes(grant, token),
             expires_at=int(expires_at),
             resource=grant.get("resource"),
-            claims={"devices": grant["devices"], "device_scopes": self.store.device_scopes(grant), "grant": grant_id},
+            claims={
+                "devices": grant["devices"],
+                "device_scopes": self.store.device_scopes(grant),
+                "grant": grant_id,
+                "grant_rev": int(grant.get("revision") or 0),
+            },
         )
 
     async def revoke_token(self, token: AccessToken | RefreshToken) -> None:
         found = self.store.find_access(token.token) or self.store.find_refresh(token.token)
         if found is not None:
-            self.store.revoke_grant(found[0])
+            self.store.revoke_grant(found[0], by="client")
             self._log("oauth_grant_revoked", client=found[1]["client_id"], grant=found[0], by="client")
 
 
@@ -529,14 +663,20 @@ input[name=user_code]{display:block;width:100%;padding:.4rem;font-size:1.4rem;le
 
 def _page(
     body: str, *, status: int = 200, raw: bool = False, form_action: str = "", style: str = _STYLE,
-    title: str = "ContextBridge authorization", html_attrs: str = "",
+    title: str = "ContextBridge authorization", html_attrs: str = "", scripts: tuple[str, ...] = (),
 ) -> HTMLResponse:
-    """A hardened page: no scripts, no framing, not cached. ``body``, ``title`` and ``html_attrs`` are trusted HTML."""
+    """A hardened page: no framing, not cached. ``body``, ``title`` and ``html_attrs`` are trusted HTML.
+
+    No scripts run unless ``scripts`` names same-origin script paths; the page then allows only those
+    origins' scripts (``script-src 'self'``, no inline code) and requests back to this origin.
+    """
     content = body if raw else f"<h1>ContextBridge</h1><p>{html.escape(body)}</p>"
     document = (
         f"<!doctype html><html lang=en{(' ' + html_attrs) if html_attrs else ''}><head><meta charset=utf-8>"
         '<meta name=viewport content="width=device-width, initial-scale=1">'
-        f"<title>{title}</title><style>{style}</style></head><body>{content}</body></html>"
+        f"<title>{title}</title><style>{style}</style>"
+        + "".join(f'<script src="{html.escape(src)}" defer></script>' for src in scripts)
+        + f"</head><body>{content}</body></html>"
     )
     # The form posts to this page, which redirects to the client; browsers apply form-action to that redirect.
     form_sources = " ".join(filter(None, ["'self'", form_action]))
@@ -546,7 +686,7 @@ def _page(
     headers = {
         "Content-Security-Policy": (
             "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; "
-            f"form-action {form_sources}"
+            f"form-action {form_sources}" + ("; script-src 'self'; connect-src 'self'" if scripts else "")
         ),
         "X-Frame-Options": "DENY",
         "Referrer-Policy": "same-origin",
