@@ -227,6 +227,12 @@ By hand, the steps are:
 3. **Check:** `list_devices` shows each agent online with the new `agent_version`, and a test command runs on it. Move on to the next agent only after that.
 4. **Clean up:** after a few days without problems, delete the old installation folders.
 
+**The release that adds accounts upgrades `oauth.json`** the first time the gateway starts, whether or not you turn accounts on. It first copies `oauth.json` and `devices.json` to `<name>.before-v2-<time>` in the `state` folder and logs their names. Devices, approvals and your sign-in stay as they are.
+
+- **Going back:** the previous release refuses the upgraded file. Stop the gateway, copy the `oauth.json.before-v2-…` backup over `oauth.json`, install the previous release and start it. Approvals and changes made since the upgrade are lost, and assistants that refreshed their sign-in since then must be approved again. `devices.json` was not changed, so leave it.
+- **Afterwards:** the backups hold the same passphrase hash and authenticator secret as the live file. Delete them once the new release has run well for a few days.
+- **One gateway per folder:** a second gateway on the same `state` folder now refuses to start.
+
 New versions can add tools. Review the client's tool permissions after upgrading, and set any new write or delete tools to require approval.
 
 ## Checks

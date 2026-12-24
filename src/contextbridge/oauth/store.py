@@ -25,6 +25,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from ..computer.scopes import SCOPE_DESKTOP_APP_CAPTURE, SCOPE_DESKTOP_CONSENT_REQUEST
 from . import totp
@@ -34,7 +35,8 @@ try:
 except ImportError:  # the gateway runs on Linux
     fcntl = None  # type: ignore[assignment]
 
-STATE_VERSION = 1
+STATE_VERSION = 2  # 2 adds accounts and invites (oauth/accounts.py); see oauth/migrate.py
+READABLE_VERSIONS = (1, STATE_VERSION)
 LOCKOUT_FAILURES = 5
 LOCKOUT_WINDOW_SECONDS = 15 * 60
 LOCKOUT_SECONDS = 15 * 60
@@ -65,6 +67,30 @@ def _describe_access(device_scopes: dict[str, list[str]]) -> str:
     for device, scopes in sorted(device_scopes.items()):
         groups.setdefault(tuple(s.split(":", 1)[-1] for s in scopes), []).append(device)
     return "; ".join(f"{', '.join(k) or 'nothing'} on {', '.join(v)}" for k, v in groups.items()) or "no devices"
+
+
+def assistant_key(client: dict[str, Any]) -> tuple[str, tuple[str, ...]]:
+    """Which assistant a registered client is: its name and the hosts it is sent back to.
+
+    ChatGPT and Claude register a new client each time a connector is added again, so the client id
+    alone does not identify the assistant; its name and redirect hosts do.
+    """
+    hosts = sorted({urlsplit(u).netloc.lower() for u in client.get("redirect_uris", []) if "://" in str(u)})
+    return (str(client.get("client_name") or "").strip().lower(), tuple(hosts))
+
+
+MAX_LABEL = 60
+MAX_PROFILES = 200  # display names kept for gateway profiles
+
+
+def clean_label(label: Any) -> str:
+    """An owner-chosen connection name: one line, at most MAX_LABEL characters."""
+    return " ".join(str(label or "").split())[:MAX_LABEL]
+
+
+def grant_label(grant: dict[str, Any], client: dict[str, Any] | None) -> str:
+    """What the owner calls this connection: its label, else the client's name."""
+    return clean_label(grant.get("label")) or clean_label((client or {}).get("client_name")) or "Unnamed client"
 
 
 def new_token() -> str:
@@ -166,6 +192,8 @@ class OAuthStore:
             "clients": {},
             "codes": {},
             "grants": {},
+            "accounts": {},
+            "invites": {},
         }
 
     def _file_stamp(self) -> tuple[int, int, int] | None:
@@ -182,7 +210,9 @@ class OAuthStore:
             state = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise OAuthStateError(f"cannot read OAuth state {self.path}: {exc}") from None
-        if not isinstance(state, dict) or state.get("version") != STATE_VERSION:
+        if not isinstance(state, dict) or state.get("version") not in READABLE_VERSIONS:
+            # A version 1 file stays version 1 until the gateway upgrades it at startup, so the admin CLI can
+            # still work on it beside a gateway that has not been restarted yet.
             raise OAuthStateError(f"{self.path} is not a version {STATE_VERSION} OAuth state file")
         return state
 
@@ -325,6 +355,13 @@ class OAuthStore:
             state["owner"] = {"passphrase": hashed, "totp_secret": totp_secret, "totp_last_counter": 0}
             state["lockout"] = {"failures": [], "locked_until": 0}
             state.pop("lockouts", None)
+            if state["version"] == STATE_VERSION and not any(
+                a["kind"] == "admin" for a in state["accounts"].values()
+            ):
+                from .accounts import new_admin_account
+
+                admin = new_admin_account()
+                state["accounts"][admin["id"]] = admin
 
     @staticmethod
     def _lockout(state: dict[str, Any], client: str | None) -> dict[str, Any]:
@@ -547,12 +584,19 @@ class OAuthStore:
         self, *, client_id: str, scopes: list[str], devices: list[str], resource: str | None,
         code: str, access_seconds: int, refresh_seconds: int,
         device_scopes: dict[str, list[str]] | None = None, supersedes: str | None = None,
+        label: str | None = None, approved_from: str | None = None,
     ) -> tuple[str, str, str]:
         """Consume ``code`` and create a grant. Returns (grant_id, access_token, refresh_token).
 
         ``device_scopes`` narrows the scopes per device (each within ``scopes``); by default every
         device gets all of ``scopes``. ``supersedes`` names the grant this re-authorization replaces:
         it is revoked, and its change history carries over.
+
+        ``label`` is what the owner calls the connection (for example "ChatGPT (Chris)"); the consent page
+        asks, because an assistant does not say which of its accounts is connecting. Any other active grant
+        of the same assistant (see :func:`assistant_key`) with the same label is revoked: when a connection
+        authorizes again, the access it held before ends at once rather than lingering until its refresh
+        token expires. Connections with other labels, such as a second account, are left alone.
         """
         access, refresh = new_token(), new_token()
         now = time.time()
@@ -575,7 +619,14 @@ class OAuthStore:
                 event = "Re-authorized"
             else:
                 event = "Paired"
-            history.insert(0, {"at": now, "by": "consent", "text": f"{event} · {_describe_access(per_device)}"})
+            client = state["clients"].get(client_id)
+            name = clean_label(label) or (grant_label(old, client) if old is not None else grant_label({}, client))
+            replaced = self._replace_earlier(state, client_id, name, grant_id, now)
+            superseded += [(str(g["client_id"]), str(gid), self.grant_revision(g)) for gid, g in replaced]
+            if replaced and not history:
+                history = list(replaced[0][1].get("history", []))
+            note = f" · replaced {len(replaced)} earlier connection{'s' if len(replaced) != 1 else ''}" if replaced else ""
+            history.insert(0, {"at": now, "by": "consent", "text": f"{event} · {_describe_access(per_device)}{note}"})
             state["grants"][grant_id] = {
                 "client_id": client_id,
                 "scopes": scopes,
@@ -583,6 +634,7 @@ class OAuthStore:
                 "device_scopes": per_device,
                 "resource": resource,
                 "created_at": now,
+                "last_issued_at": now,
                 "refresh_hash": token_hash(refresh),
                 "refresh_expires_at": now + refresh_seconds,
                 "used_refresh": [],
@@ -590,10 +642,37 @@ class OAuthStore:
                 "revoked_at": None,
                 "revision": 0,
                 "history": history[:MAX_HISTORY],
+                "label": name,
+                **({"approved_from": clean_label(approved_from)} if approved_from else {}),
             }
         if superseded:
             self._notify_revoked(superseded)
         return grant_id, access, refresh
+
+    @staticmethod
+    def _replace_earlier(
+        state: dict[str, Any], client_id: str, label: str, grant_id: str, now: float
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """Revoke the active grants of the same assistant and connection name, for the new ``grant_id``.
+
+        Returns (grant id, grant), newest first; the caller tells the revoke listeners once it is saved.
+        """
+        client = state["clients"].get(client_id)
+        key = assistant_key(client) if client else None
+        replaced = []
+        for gid, grant in state["grants"].items():
+            if grant["revoked_at"] is not None:
+                continue
+            other = state["clients"].get(grant["client_id"])
+            same = grant["client_id"] == client_id or (key is not None and other is not None and assistant_key(other) == key)
+            if same and grant_label(grant, other).lower() == label.lower():
+                grant["revoked_at"] = now
+                grant["replaced"] = True
+                grant["superseded_by"] = grant_id
+                replaced.append((gid, grant))
+        return sorted(
+            replaced, key=lambda r: r[1].get("last_issued_at") or r[1].get("created_at") or 0, reverse=True
+        )
 
     @staticmethod
     def device_scopes(grant: dict[str, Any]) -> dict[str, list[str]]:
@@ -655,6 +734,67 @@ class OAuthStore:
                 0, {"at": now, "by": "owner", "text": "Requested re-authorization for " + ", ".join(scopes)}
             )
             del grant["history"][MAX_HISTORY:]
+
+    def connections(self, client_id: str, *, client: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        """The named connections the assistant ``client_id`` belongs to already holds, most recently used first.
+
+        ``client`` is its registration, for one the full table has dropped (see :meth:`save_code`).
+        """
+        state = self.state
+        client = state["clients"].get(client_id) or client
+        if client is None:
+            return []
+        key = assistant_key(client)
+        found: dict[str, dict[str, Any]] = {}
+        for grant in state["grants"].values():
+            other = state["clients"].get(grant["client_id"])
+            if grant["revoked_at"] is not None or other is None or assistant_key(other) != key:
+                continue
+            if grant["refresh_expires_at"] <= time.time():
+                continue
+            name = grant_label(grant, other)
+            used = grant.get("last_issued_at") or grant.get("created_at") or 0
+            entry = found.setdefault(name.lower(), {"label": name, "used": 0, "devices": set(), "count": 0})
+            entry["used"] = max(entry["used"], used)
+            entry["devices"] |= set(grant.get("devices", []))
+            entry["count"] += 1
+        return sorted(found.values(), key=lambda e: e["used"], reverse=True)
+
+    def set_label(self, grant_id: str, label: str) -> None:
+        """Name a connection, e.g. to tell two accounts of one assistant apart."""
+        name = clean_label(label)
+        if not name:
+            raise OAuthStateError("a connection needs a name")
+        with self.update() as state:
+            grant = state["grants"].get(grant_id)
+            if grant is None or grant["revoked_at"] is not None:
+                raise OAuthStateError("that access was already revoked")
+            before = grant_label(grant, state["clients"].get(grant["client_id"]))
+            grant["label"] = name
+            if before != name:
+                grant.setdefault("history", []).insert(
+                    0, {"at": time.time(), "by": "owner", "text": f"renamed this connection from {before} to {name}"}
+                )
+                del grant["history"][MAX_HISTORY:]
+
+    def profile_names(self) -> dict[str, str]:
+        """The owner's display names for gateway profiles, by :func:`gateways.profile_key`."""
+        return {str(k): str(v["name"]) for k, v in self.state.get("gateway_profiles", {}).items()}
+
+    def set_profile_name(self, key: str, name: str) -> str:
+        """Name a gateway profile, or go back to its own name with an empty one. Returns what was stored.
+
+        Kept apart from grants, so it outlives re-links; display only, nothing about access reads it.
+        """
+        name = clean_label(name)
+        with self.update() as state:
+            profiles = state.setdefault("gateway_profiles", {})
+            profiles.pop(key, None)
+            if name:
+                if len(profiles) >= MAX_PROFILES:
+                    del profiles[min(profiles, key=lambda k: profiles[k].get("at", 0))]
+                profiles[key] = {"name": name, "at": time.time()}
+        return name
 
     def cancel_reauth(self, grant_id: str) -> None:
         """Withdraw a re-authorization request: the grant refreshes normally again, as it was."""
@@ -726,6 +866,7 @@ class OAuthStore:
             grant["refresh_hash"] = token_hash(refresh)
             grant["refresh_expires_at"] = now + refresh_seconds
             grant["access"][token_hash(access)] = now + access_seconds
+            grant["last_issued_at"] = now  # when the client last refreshed: shows which connection is in use
             narrowed = [s for s in grant["scopes"] if s in scopes]
             if narrowed != grant["scopes"]:
                 grant.setdefault("access_scopes", {})[token_hash(access)] = narrowed

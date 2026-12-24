@@ -178,6 +178,24 @@ Audit: one `oauth_grant_revoked` per grant (`by=owner_dashboard`, `via=gateway`,
 `oauth_gateway_revoked` with the origin and the grant and client ids. Individual revocations and permission
 changes keep their existing audit events.
 
+## Profiles: one panel per delegated principal
+
+Every re-link registers a new client, so a gateway's registrations pile up. The Endpoints page shows one **profile**
+per principal instead, folded: name, device count, last use. Opened, it has an editable display name, each active
+grant with its devices, permissions, current authorization and Revoke, and the registration history.
+
+- **Display only.** A profile is keyed by redirect origin (ContextBridge's fact) *and* principal (the gateway's
+  claim), and holds only registrations whose metadata matched. It is never a unit of access: no grant is merged
+  with another, changed through another, or revoked with another. Two active grants of one principal are both shown,
+  with a note, each with its own controls.
+- **The display name** is kept in the state file under `gateway_profiles` (at most 200), apart from grants, so it
+  outlives re-links. Nothing about access or consent reads it. Audit: `oauth_profile_renamed`.
+- **Last activity** is the latest completed tool call of any of the profile's registrations, read from the audit log.
+  A log that was rotated or pruned shows only what it still holds.
+- **History is folded, not removed.** Principals with no active grant are under *Inactive profiles*. Possible
+  delegations (no metadata) stay apart; they fold away once none has access, and stay open while one does.
+- The gateway-wide revocation is unchanged and separate.
+
 ## Optional verification: discovery check
 
 A gateway whose metadata matched can be checked against `<origin>/.well-known/oauth-authorization-server`, which OmniLink serves
@@ -224,9 +242,8 @@ Protections (`gateways.fetch_discovery`):
 5. Whether legacy matching should be pinned to a configured gateway origin (for example a new
    `remote.gateway_origins` setting), so that a legacy-shaped registration on another host stays with direct
    connections. Not done, to keep 7b free of new configuration.
-6. Draft PR #91: which merges first, and whether to adopt the proposal above (7b's classification first, #91's
-   connection panels and "Revoke idle connections" only within direct access, and the principal as the
-   connection name for gateway delegations).
+6. ~~Draft PR #91: which merges first, and whether to adopt the proposal below.~~ Resolved: see
+   [Relationship to PR #91](#relationship-to-pr-91).
 7. Whether other gateways than OmniLink (another `software_id`) should be recognised; today only `omnilink-acp`.
 
 ## Client capacity: evicting registrations with no remaining access (owner decision)
@@ -303,9 +320,23 @@ obsolete. The order is kept because it is deterministic and does not depend on w
 - **#91.** #91's `replaced` grants count as superseded (step 2). #91 revokes at token issue, which only makes
   more clients eligible; it never makes a client with a usable grant eligible.
 
-## Relationship to draft PR #91
+## Relationship to PR #91
 
-Draft PR #91 ("One panel per assistant account; reconnecting replaces its old access", branch
+**Resolved in PR #91 when it was brought up to date with `main` (2026-12-23)**, following the proposals below:
+
+- 7b's classification runs first. Named connections, their panels and their bulk actions cover direct grants only;
+  a gateway's delegations keep one entry per principal and registration, without Rename.
+- "Revoke idle connections" and "Revoke access" cannot select a gateway's grant, and revoke exactly the set the
+  owner confirmed, in one transaction (`revoke_selected`, as for CB-03).
+- On the consent page a gateway delegation (`GATEWAY`) preselects the connection named after its principal. A
+  direct client preselects nothing.
+- A replaced grant gets `superseded_by` beside `replaced`, and the revoke listeners are told, so whatever it had
+  running (browser instances) stops.
+- The consent page asks which connection an approval is for even if the client was evicted while it was open.
+
+The analysis below is from before that merge.
+
+PR #91 ("One panel per assistant account; reconnecting replaces its old access", branch
 `claude/dashboard-group-assistants`, last updated 2026-11-19, based on an older `main`) also touches client
 grouping and replacing old access. 7b is **independent of it in design and compatible in behaviour, but the two
 conflict textually**. 7b does not build on #91 and does not change or close it.

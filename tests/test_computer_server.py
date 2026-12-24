@@ -229,6 +229,9 @@ def test_descriptions_name_only_real_parameters_tools_and_result_fields(make_pol
         results["sync_folders"] = synced
         hardware = await call("list_hardware", {})  # its description names a device field too
         results["list_hardware"] = {**hardware, **hardware["categories"][0]["devices"][0]}
+        storage = await call("list_disks", {})  # its description names disk and partition fields
+        parts = [p for d in storage["disks"] for p in d["partitions"]]
+        results["list_disks"] = {**storage, **storage["disks"][0], **(parts[0] if parts else {})}
         gone = await call("delete_file", {"path": "work/gone.txt"})
         results["empty_trash"] = await call("empty_trash", {"trash_id": gone["trash_id"]})
         results["list_deleted"] = (await call("list_deleted", {}))["items"][0]

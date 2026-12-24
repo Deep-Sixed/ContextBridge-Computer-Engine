@@ -696,6 +696,16 @@ class AgentHub:
                     mcp_tools=sorted(conn.federated),
                 )
                 self._audit_unknown(conn, unknown_tool_names(unknown_scope, frozenset()), kind="federated_scope")
+            elif kind == "policy":
+                # A drive came or went (filesystem.drives). For display only: the device enforces its policy.
+                if isinstance(msg.get("policy"), dict):
+                    conn.policy = msg["policy"]
+                    self._log(
+                        "device_drives_changed",
+                        device=conn.device.name,
+                        device_id=conn.device.device_id,
+                        drives=conn.policy.get("connected_drives"),
+                    )
             elif kind == "event" and msg.get("event") == "exited":
                 fields = {k: msg.get(k) for k in ("session_id", "pid", "command", "exit_code", "timed_out")}
                 self._log("exited", tool="session", device=conn.device.name, success=msg.get("success"), **fields)

@@ -29,6 +29,7 @@ from .oscompat import (
 )
 
 COMMAND_MODES = ("disabled", "allowlist", "unrestricted")
+DRIVE_MODES = ("off", "read", "write")
 DELETE_MODES = ("trash", "permanent", "disabled")
 # Deleted items move here, inside the writable root that held them. No file tool may
 # read, list, write, or delete anything under it, so a client cannot purge the trash.
@@ -131,7 +132,10 @@ _MACHINE_CHANGER_PREFIXES = ("mkfs",)  # mkfs, mkfs.ext4, mkfs.vfat, ...
 # MCP_AUTH_TOKEN belonged to the retired knowledge route; a host that still sets it
 # keeps it out of commands too.
 ALWAYS_STRIPPED_ENV: frozenset[str] = frozenset(
-    {"MCP_AUTH_TOKEN", "CONTEXTBRIDGE_FS_AUTH_TOKEN", "CONTEXTBRIDGE_COMPUTER_TOKEN"}
+    {
+        "MCP_AUTH_TOKEN", "CONTEXTBRIDGE_FS_AUTH_TOKEN", "CONTEXTBRIDGE_COMPUTER_TOKEN",
+        "CONTEXTBRIDGE_GOOGLE_CLIENT_SECRET",
+    }
 )
 
 _UNQUOTED_OPERATORS = frozenset("|&<>")
@@ -404,6 +408,9 @@ class BrowserPolicy:
 class ComputerPolicy:
     roots: tuple[Path, ...]
     writable_roots: tuple[Path, ...] = ()
+    # filesystem.drives: off, read or write. Connected drives join the two lists above while they are plugged
+    # in (drives.py), so anything asking "which roots?" uses all_roots()/all_writable_roots(), not the fields.
+    drives: str = "off"
     deny: tuple[str, ...] = DEFAULT_DENY
     protected: frozenset[Path] = frozenset()
     hidden: frozenset[Path] = frozenset()
@@ -462,9 +469,27 @@ class ComputerPolicy:
 
     # ------------------------------------------------------------------ paths
 
+    def drive_roots(self) -> tuple[Path, ...]:
+        """Plug-and-play drives connected right now that this policy opens (``filesystem.drives``)."""
+        if self.drives == "off":
+            return ()
+        from .drives import drive_roots
+
+        return drive_roots(
+            (*self.roots, *self.writable_roots), self.protected | self.hidden | self.private_roots, windows=self.windows
+        )
+
+    def all_roots(self) -> tuple[Path, ...]:
+        """Every readable root right now: the configured ones, then connected drives."""
+        return (*self.roots, *self.drive_roots())
+
+    def all_writable_roots(self) -> tuple[Path, ...]:
+        return (*self.writable_roots, *(self.drive_roots() if self.drives == "write" else ()))
+
     @property
     def can_write(self) -> bool:
-        return bool(self.writable_roots)
+        # Not whether a drive is connected: the tools offered must not come and go with a USB stick.
+        return bool(self.writable_roots) or self.drives == "write"
 
     @property
     def can_delete(self) -> bool:
@@ -476,7 +501,7 @@ class ComputerPolicy:
 
     def writable_root_for(self, path: Path) -> Path | None:
         """The innermost writable root containing ``path`` (already resolved)."""
-        containing = [r for r in self.writable_roots if path == r or path.is_relative_to(r)]
+        containing = [r for r in self.all_writable_roots() if path == r or path.is_relative_to(r)]
         return max(containing, key=lambda r: len(r.parts)) if containing else None
 
     def _is_denied(self, path: Path, *, allow_transfer_staging: bool = False) -> bool:
@@ -534,10 +559,13 @@ class ComputerPolicy:
                 # Nothing to keep unresolved. On Windows the name may be an 8.3
                 # alias (DEVICE~1.JSO for devices.json) that the checks would miss.
                 resolved = _real(resolved)
-        roots = self.writable_roots if write else self.roots
-        if _within(resolved, roots) is None:
-            kind = "writable" if write else "readable"
-            raise PolicyViolation(f"{raw} is outside the {kind} roots of this computer.")
+        # Configured roots first, so a slow or sleeping external drive never delays work elsewhere.
+        if _within(resolved, self.writable_roots if write else self.roots) is None:
+            drives = self.drive_roots() if not write or self.drives == "write" else ()
+            if _within(resolved, drives) is None:
+                kind = "writable" if write else "readable"
+                hint = " If it is on an external drive, check that the drive is connected." if self.drives != "off" else ""
+                raise PolicyViolation(f"{raw} is outside the {kind} roots of this computer.{hint}")
         if self._is_denied(resolved, allow_transfer_staging=allow_transfer_staging) or _listed(resolved, self.hidden):
             raise PolicyViolation(f"{raw} matches a denied path pattern.")
         if write and _listed(resolved, self.protected):
@@ -546,9 +574,10 @@ class ComputerPolicy:
 
     def guard_move(self, source: Path) -> None:
         """Refuse to move a root, or a directory holding a root or protected path, out from under the policy."""
-        if any(root != source and root.is_relative_to(source) for root in (*self.roots, *self.writable_roots)):
+        roots = (*self.all_roots(), *self.writable_roots)
+        if any(root != source and root.is_relative_to(source) for root in roots):
             raise PolicyViolation(f"{source} contains a configured root and cannot be moved.")
-        if source in self.roots or source in self.writable_roots:
+        if source in roots:
             raise PolicyViolation(f"{source} is a configured root and cannot be moved.")
         folded = Path(_fold(source))
         if any(Path(_fold(p)).is_relative_to(folded) for p in self.protected | self.hidden | self.private_roots):
@@ -656,9 +685,12 @@ class ComputerPolicy:
     # ---------------------------------------------------------------- summary
 
     def summary(self) -> dict[str, Any]:
+        drives = self.drive_roots()
         return {
-            "readable_roots": [str(p) for p in self.roots],
-            "writable_roots": [str(p) for p in self.writable_roots],
+            "readable_roots": [str(p) for p in (*self.roots, *drives)],
+            "writable_roots": [str(p) for p in (*self.writable_roots, *(drives if self.drives == "write" else ()))],
+            "drives": self.drives,
+            "connected_drives": [str(p) for p in drives],
             "denied_patterns": list(self.deny),
             "max_read_bytes": self.max_read_bytes,
             "max_write_bytes": self.max_write_bytes,
@@ -1075,11 +1107,18 @@ def load_policy(
     if scheduled_tasks == "manage" and not windows:
         raise PolicyError("admin.scheduled_tasks: manage is available only on Windows; use read")
 
+    drives = fs.get("drives", "off")
+    if drives is False:  # a bare off is false in YAML
+        drives = "off"
+    if drives not in DRIVE_MODES:
+        raise PolicyError(f"filesystem.drives must be one of {', '.join(DRIVE_MODES)}")
+
+    absent = " (for a drive that is not always connected, use filesystem.drives instead of listing it)"
     roots: list[Path] = []
     for raw in _str_list(fs, "roots"):
         root = _real(raw)
         if not root.is_dir():
-            raise PolicyError(f"filesystem.roots: {raw} is not an existing directory")
+            raise PolicyError(f"filesystem.roots: {raw} is not an existing directory{absent}")
         roots.append(root)
     if not roots:
         raise PolicyError("filesystem.roots must list at least one directory")
@@ -1088,7 +1127,7 @@ def load_policy(
     for raw in _str_list(fs, "writable_roots"):
         root = _real(raw)
         if not root.is_dir():
-            raise PolicyError(f"filesystem.writable_roots: {raw} is not an existing directory")
+            raise PolicyError(f"filesystem.writable_roots: {raw} is not an existing directory{absent}")
         if _within(root, tuple(roots)) is None:
             raise PolicyError(f"filesystem.writable_roots: {raw} must be inside a readable root")
         writable.append(root)
@@ -1142,6 +1181,7 @@ def load_policy(
     policy = ComputerPolicy(
         roots=tuple(roots),
         writable_roots=tuple(writable),
+        drives=drives,
         deny=_str_list(fs, "deny", DEFAULT_DENY + (WINDOWS_DEFAULT_DENY if windows else ())),
         protected=frozenset(_real(p) for p in (*protected, *hidden) if p),
         hidden=frozenset(_real(p) for p in hidden if p),

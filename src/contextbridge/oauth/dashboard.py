@@ -57,8 +57,10 @@ from ..computer.scopes import ALL_SCOPES, SCOPE_READ
 from ..remote.registry import DeviceRegistry, RegistryError
 from . import explorer, gateways
 from . import store as store_limits
+from .accounts import AccountError, Accounts
 from .dashboard_view import STYLE, centered, esc, hidden, icon, shell
-from .store import MIN_PASSPHRASE_LENGTH, OAuthStateError, OAuthStore
+from .logo import logo
+from .store import MIN_PASSPHRASE_LENGTH, OAuthStateError, OAuthStore, assistant_key, clean_label, grant_label
 from .usage import UsageCounter
 
 SESSION_SECONDS = 15 * 60
@@ -153,6 +155,7 @@ class OwnerDashboard:
         files: explorer.DeviceFiles | None = None,
         allowed_redirect_hosts: tuple[str, ...] = (),
         gateway_checker: gateways.DiscoveryChecker | None = None,
+        accounts: Accounts | None = None,
     ) -> None:
         self.public_url = public_url.rstrip("/")
         self.registry = registry
@@ -169,6 +172,7 @@ class OwnerDashboard:
         # Only used to tell gateway origins apart for display: authorization never reads it from here.
         self.allowed_redirect_hosts = tuple(h.lower() for h in allowed_redirect_hosts)
         self.gateway_checks = gateway_checker or gateways.DiscoveryChecker()
+        self.accounts = accounts
         self.gateway_name = socket.gethostname().split(".")[0].lower()
         self._sessions: dict[str, dict[str, Any]] = {}
         secure = urlsplit(self.public_url).scheme == "https"
@@ -209,13 +213,21 @@ class OwnerDashboard:
             Route("/devices/logout", self._logout, methods=["POST"]),
             Route("/devices/remove", self._remove, methods=["POST"]),
             Route("/devices/revoke-grant", self._revoke_grant, methods=["POST"]),
+            Route("/devices/revoke-older", self._revoke_older, methods=["POST"]),
+            Route("/devices/label", self._label, methods=["POST"]),
+            Route("/devices/revoke-assistant", self._revoke_assistant, methods=["POST"]),
             Route("/devices/grant-access", self._grant_access, methods=["POST"]),
             Route("/devices/reauth", self._reauth, methods=["POST"]),
             Route("/devices/cancel-reauth", self._cancel_reauth, methods=["POST"]),
             Route("/devices/gateways/revoke", self._revoke_gateway, methods=["POST"]),
+            Route("/devices/gateways/profile", self._name_profile, methods=["POST"]),
             Route("/devices/gateways/check", self._check_gateway, methods=["POST"]),
             Route("/devices/passphrase", self._passphrase, methods=["POST"]),
             Route("/devices/theme", self._theme, methods=["POST"]),
+            *([
+                Route("/devices/accounts", self._accounts, methods=["GET"]),
+                Route("/devices/accounts/change", self._change_account, methods=["POST"]),
+            ] if self.accounts is not None else []),
         ]
 
     # ------------------------------------------------------------ helpers
@@ -265,7 +277,7 @@ class OwnerDashboard:
         ])
         body = shell(
             flash + content, current=current, device_count=len(self._devices()), gateway=self.gateway_name,
-            calls_this_month=int(self.usage.summary()["this_month"]),
+            calls_this_month=int(self.usage.summary()["this_month"]), accounts=self.accounts is not None,
         )
         return self._render(request, body, status=status, title=title or current.title(), scripts=scripts)
 
@@ -310,7 +322,7 @@ class OwnerDashboard:
 
     def _login_form(self, request: Request, *, error: str = "", status: int = 200) -> Response:
         body = centered(f"""
-<div class="brand" style="padding:0"><div class="brand-mark">{icon("bridge")}</div>
+<div class="brand" style="padding:0">{logo(30)}
 <div><b>ContextBridge</b><span>Remote MCP</span></div></div>
 <div><h5>Sign in</h5><p class="sm muted">Manage your devices and the assistants that can reach them.</p></div>
 {f'<div class="note note-warn" role="alert">{esc(error)}</div>' if error else ""}
@@ -320,7 +332,7 @@ class OwnerDashboard:
 <div class="field"><label for="code">Authenticator code</label>
 <input class="input mono" id="code" name="totp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]*" required></div>
 <button class="btn btn-primary">Sign in</button>
-</form>""")
+</form>{'<p class="sm muted">Were you invited? <a href="/account">Sign in to your account</a>.</p>' if self.accounts else ""}""")
         return self._render(request, body, status=status, title="Sign in")
 
     # ------------------------------------------------------------ devices
@@ -508,10 +520,14 @@ cd C:\\ContextBridge; py -3 -m venv .venv
     def _federation(self) -> gateways.Federation:
         return gateways.federate(self.store.clients(), self.allowed_redirect_hosts)
 
-    def _grants(self, federation: gateways.Federation | None = None) -> list[dict[str, Any]]:
+    def _grants(
+        self, federation: gateways.Federation | None = None, clients: list[dict[str, Any]] | None = None
+    ) -> list[dict[str, Any]]:
+        """Every active grant. ``clients`` (as :meth:`OAuthStore.clients` returns them) reads that state instead."""
         rows = []
-        classes = (federation or self._federation()).classes
-        for client in self.store.clients():
+        clients = self.store.clients() if clients is None else clients
+        classes = (federation or gateways.federate(clients, self.allowed_redirect_hosts)).classes
+        for client in clients:
             kind = classes.get(client["client_id"])
             hosts = sorted({urlsplit(u).netloc for u in client.get("redirect_uris", []) if "://" in u})
             loopback = bool(hosts) and all(_is_loopback_url("http://" + h) for h in hosts)
@@ -519,10 +535,14 @@ cd C:\\ContextBridge; py -3 -m venv .venv
                 if grant.get("revoked_at") is not None or grant.get("refresh_expires_at", 0) <= time.time():
                     continue
                 created = _parse(grant.get("created_at"))
+                used = _parse(grant.get("last_issued_at")) or created
                 rows.append({
                     "grant_id": grant["grant_id"],
                     "client_id": client["client_id"],
-                    "client_name": client.get("client_name") or "Unnamed client",
+                    "client_name": grant_label(grant, client),
+                    "assistant": client.get("client_name") or "Unnamed client",
+                    "key": assistant_key(client),
+                    "approved_from": grant.get("approved_from") or "",
                     "hosts": hosts,
                     "origin": "Local PKCE" if loopback else ", ".join(hosts) or "unknown origin",
                     "devices": list(grant.get("devices", [])),
@@ -533,6 +553,9 @@ cd C:\\ContextBridge; py -3 -m venv .venv
                     "created": created,
                     "since": created.strftime("%b %d, %Y %H:%M UTC") if created else "unknown",
                     "approved": f"{created:%b} {created.day}" if created else "unknown",
+                    "used": used,
+                    # Holds an access token that has not expired: the assistant used it within the last hour or so.
+                    "live": any(exp > time.time() for exp in grant.get("access", {}).values()),
                     # Gateway grouping, for display only (see gateways.py): never consulted for access.
                     "grouped": kind is not None and kind.kind in (gateways.GATEWAY, gateways.POSSIBLE),
                     "flags": list(kind.flags) if kind is not None else [],
@@ -541,6 +564,30 @@ cd C:\\ContextBridge; py -3 -m venv .venv
         return sorted(
             rows, key=lambda r: (r["client_name"].lower(), r["created"] or datetime.min.replace(tzinfo=timezone.utc))
         )
+
+    def _assistants(self, grants: list[dict[str, Any]] | None = None) -> list[list[dict[str, Any]]]:
+        """Direct grants grouped into named connections (assistant + the owner's name for it), newest token first.
+
+        A new authorization replaces the earlier grants of its connection, but grants from before that,
+        or from before connections had names, can still be several per connection. The first in each
+        group is the one in use; the dashboard manages that one and lists the rest so they can be revoked
+        or renamed into a connection of their own (a second account of the same assistant, for example).
+
+        A gateway's delegations are left out: they have their own section, one entry per principal, and
+        nothing done to a group here (revoking its idle connections, say) may reach them.
+        """
+        oldest = datetime.min.replace(tzinfo=timezone.utc)
+        groups: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+        for grant in self._grants() if grants is None else grants:
+            if grant["grouped"]:
+                continue
+            groups.setdefault((grant["client_name"].lower(), grant["key"]), []).append(grant)
+        for members in groups.values():
+            members.sort(key=lambda g: (g["used"] or oldest, g["created"] or oldest), reverse=True)
+        return [groups[key] for key in sorted(groups)]
+
+    def _assistant_of(self, grant_id: str, grants: list[dict[str, Any]] | None = None) -> list[dict[str, Any]] | None:
+        return next((group for group in self._assistants(grants) if any(g["grant_id"] == grant_id for g in group)), None)
 
     def _capabilities(self) -> dict[str, dict[str, Any]]:
         """Each device an assistant may be given: what it can do at all, and a short description.
@@ -571,9 +618,62 @@ cd C:\\ContextBridge; py -3 -m venv .venv
             }
         return caps
 
+    def _rename_form(self, session: dict[str, Any], grant: dict[str, Any], verb: str) -> str:
+        """A small 'name this connection' form: tells two accounts of one assistant apart."""
+        return (
+            f'<details class="rename"><summary class="btn btn-quiet">{esc(verb)}</summary>'
+            f'<form method="post" action="/devices/label" class="row" style="gap:var(--space-2);margin-top:var(--space-2)">'
+            f'{self._csrf(session)}{hidden("grant", grant["grant_id"])}'
+            f'<input class="input" name="label" maxlength="60" value="{esc(grant["client_name"])}" '
+            f'aria-label="Connection name" style="min-height:30px;font-size:13px">'
+            '<button class="btn btn-secondary btn-sm">Save</button></form></details>'
+        )
+
+    def _connections(self, session: dict[str, Any], group: list[dict[str, Any]]) -> str:
+        """Every connection an assistant holds: the one in use, then older ones, each revocable."""
+        if len(group) < 2:
+            return ""
+        now = datetime.now(timezone.utc)
+        rows = []
+        for index, grant in enumerate(group):
+            devices = grant["devices"]
+            what = (
+                f'{"Token issued" if index == 0 else "Last token"} {ago(grant["used"], now)} · approved {grant["approved"]}'
+                f'{" from " + grant["approved_from"] if grant["approved_from"] else ""} · '
+                f'{len(devices)} device{"s" if len(devices) != 1 else ""}'
+                f'{": " + ", ".join(devices) if devices else ""}'
+            )
+            label = (
+                '<span class="tag tag-accent">In use</span>' if index == 0 or grant["live"]
+                else '<span class="tag tag-neutral">Idle</span>'
+            )
+            rows.append(
+                f'<div class="row" style="gap:var(--space-3);padding:var(--space-2) 0;border-top:1px solid var(--color-neutral-900)">'
+                f'{label}<span class="grow small muted">{esc(what)}</span>'
+                f'{self._rename_form(session, grant, "Name it")}'
+                f'<form method="post" action="/devices/revoke-grant">{self._csrf(session)}{hidden("grant", grant["grant_id"])}'
+                f'<button class="btn btn-quiet">Revoke</button></form></div>'
+            )
+        idle = len(self._idle(group))
+        bulk = (
+            f'<form method="post" action="/devices/revoke-older">{self._csrf(session)}{hidden("grant", group[0]["grant_id"])}'
+            f'<button class="btn btn-secondary btn-sm">Revoke {idle} idle connection{"s" if idle != 1 else ""}</button></form>'
+            if idle else ""
+        )
+        return f"""<div class="stack gap2">
+ <div class="row wrap" style="gap:var(--space-2)"><span class="small faint grow">Connections · {len(group)}. These are
+ from before connections had names. More than one <em>In use</em> usually means two accounts (two people's
+ {esc(group[0]["assistant"])}): name the other one to give it its own panel, then revoke the idle ones. The permissions
+ above are for the newest.</span>{bulk}</div>
+ <div>{"".join(rows)}</div>
+</div>"""
+
     def _grant_panel(
-        self, session: dict[str, Any], grant: dict[str, Any], caps: dict[str, dict[str, Any]], open_: bool
+        self, session: dict[str, Any], group: list[dict[str, Any]], caps: dict[str, dict[str, Any]], open_: bool,
+        *, bare: bool = False,
     ) -> str:
+        """The panel of a connection; ``bare`` leaves out its own expander, for use inside a profile's."""
+        grant = group[0]
         scopes = self.allow_scopes
         token = set(grant["scopes"])
         current = grant["device_scopes"]
@@ -644,6 +744,12 @@ reconnects, it loses access: cancel the request to keep its current access inste
             for h in grant["history"][:4]
         ) or '<span class="at"></span><span class="what fainter">No changes recorded yet.</span>'
         count = len(granted)
+        connections = f" · {len(group)} connections" if len(group) > 1 else ""
+        assistant = f"{grant['assistant']} · " if grant["assistant"].lower() != name.lower() else ""
+        approved_from = f" · approved from {grant['approved_from']}" if grant["approved_from"] else ""
+        # A gateway names its own delegations, and each is managed alone.
+        rename = "" if grant["grouped"] else self._rename_form(session, grant, "Rename")
+        revoke = "/devices/revoke-grant" if grant["grouped"] else "/devices/revoke-assistant"
         tags = (
             '<span class="tag tag-accent">Re-authorization requested</span>' if grant["reauth"] else
             '<span class="tag tag-outline">Needs re-authorization</span>' if beyond else ""
@@ -663,13 +769,14 @@ reconnects, it loses access: cancel the request to keep its current access inste
         elif grant.get("cli_link"):
             tags += f'<span class="tag tag-neutral">Claims {esc(gateways.PRODUCT)} CLI link</span>'
         chips = "".join(f'<code class="chip">{esc(s)}</code>' for s in grant["scopes"])
-        return f"""
+        summary = f"""
 <details class="grant" id="{esc(grant["grant_id"])}"{" open" if open_ else ""}>
 <summary class="row" style="padding:var(--space-4) var(--space-6)"><div class="grow stack" style="gap:2px">
 <span class="strong" style="font-size:14px">{esc(name)}</span>
-<span class="small faint">{esc(grant["origin"])} · {count} device{"s" if count != 1 else ""}</span></div>
+<span class="small faint">{esc(assistant)}{esc(grant["origin"])} · {count} device{"s" if count != 1 else ""}{esc(approved_from)}{connections}</span></div>
 {tags}<span class="chev">{icon("caret")}</span></summary>
-<div class="grant-body">
+<div class="grant-body">"""
+        body = f"""
  {claim_note}
  <div class="row wrap small muted" style="gap:var(--space-2)"><span>Token scopes</span>{chips}
  <span class="fainter">· approved {esc(grant["approved"])}. The gateway never enforces more than these.</span></div>
@@ -685,10 +792,14 @@ reconnects, it loses access: cancel the request to keep its current access inste
  </form>
  {reauth}
  <div class="stack gap2"><span class="small faint">Recent changes</span><div class="log">{history}</div></div>
- <form method="post" action="/devices/revoke-grant" class="row" style="justify-content:flex-end">{self._csrf(session)}
- {hidden("grant", grant["grant_id"])}<button class="btn btn-secondary btn-sm muted">Revoke access</button></form>
-</div>
-</details>"""
+ {self._connections(session, group)}
+ <div class="row wrap" style="justify-content:flex-end;gap:var(--space-2)">{rename}
+ <form method="post" action="{revoke}">{self._csrf(session)}
+ {hidden("grant", grant["grant_id"])}<button class="btn btn-secondary btn-sm muted">Revoke access</button></form></div>
+"""
+        if bare:
+            return f'<div class="stack gap6" id="{esc(grant["grant_id"])}">{tags and f"<div>{tags}</div>"}{body}</div>'
+        return f"{summary}{body}</div>\n</details>"
 
     def _endpoints_page(
         self, request: Request, session: dict[str, Any], *, open_grant: str = "", notice: str = "", error: str = "",
@@ -697,10 +808,12 @@ reconnects, it loses access: cancel the request to keep its current access inste
         endpoint = self.public_url + "/mcp"
         federation = self._federation()
         all_grants = self._grants(federation)
-        grants = [g for g in all_grants if not g["grouped"]]
+        assistants = self._assistants(all_grants)
         caps = self._capabilities()
-        first = open_grant or (grants[0]["grant_id"] if grants else "")
-        panels = "".join(self._grant_panel(session, g, caps, g["grant_id"] == first) for g in grants) or (
+        wanted = open_grant or (assistants[0][0]["grant_id"] if assistants else "")
+        panels = "".join(
+            self._grant_panel(session, group, caps, any(g["grant_id"] == wanted for g in group)) for group in assistants
+        ) or (
             '<div class="panel pad sm muted">No assistant has direct access. Connect one below.</div>'
         )
         gateway_section = self._gateways_section(
@@ -867,6 +980,101 @@ policies and audit log.</p></div></header>
             notice=f"Cancelled. {found['client_name']} keeps its current access and refreshes normally.",
         )
 
+    @staticmethod
+    def _idle(group: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Connections other than the newest that hold no unexpired access token."""
+        return [g for g in group[1:] if not g["live"]]
+
+    async def _revoke_many(
+        self, request: Request, *, older_only: bool,
+    ) -> Response:
+        session, form = await self._authorized_form(request)
+        if session is None:
+            return self._signed_out()
+        grant_id = str(form.get("grant", ""))
+        group = self._assistant_of(grant_id)
+        if group is None:
+            return self._endpoints_page(request, session, error="That access was already revoked.", status=404)
+        name = group[0]["client_name"]
+        targets = self._idle(group) if older_only else group
+        if not targets:
+            return self._endpoints_page(request, session, open_grant=grant_id, notice=f"{name} has no idle connections.")
+        action = "/devices/revoke-older" if older_only else "/devices/revoke-assistant"
+
+        def confirm(targets: list[dict[str, Any]], *, changed: bool = False) -> Response:
+            count = f"{len(targets)} idle connection{'s' if len(targets) != 1 else ''}"
+            if older_only:
+                title = f"Revoke {name}'s {count}?"
+                text = (f"The newest connection (token issued {ago(group[0]['used'])}) and any in use keep working. The "
+                        "idle ones stop at once. If one belongs to someone else, name it first so it gets its own panel.")
+            else:
+                title = f"Revoke all of {name}'s access?"
+                text = (f"All {len(targets)} of its connections stop working on the next request. To use it again, "
+                        "connect it from the assistant and approve it.")
+            if changed:
+                text = "Its connections changed since you opened this page; nothing was revoked. " + text
+            return self._confirm(
+                request, session, title=title, text=text, action=action, verb="Revoke", back="/devices/endpoints",
+                fields={"grant": grant_id, "grants": " ".join(sorted(g["grant_id"] for g in targets))},
+            )
+
+        if form.get("confirm") != "yes":
+            return confirm(targets)
+        confirmed = set(str(form.get("grants", "")).split())
+
+        def exactly_what_was_confirmed(clients: list[dict[str, Any]]) -> list[str] | None:
+            # Runs inside the store's lock, so a connection used, added or renamed meanwhile is seen.
+            now = self._assistant_of(grant_id, self._grants(clients=clients)) or []
+            ids = [g["grant_id"] for g in (self._idle(now) if older_only else now)]
+            return ids if ids and set(ids) == confirmed else None
+
+        try:
+            revoked = self.store.revoke_selected(exactly_what_was_confirmed, by="owner")
+        except OAuthStateError:
+            group = self._assistant_of(grant_id) or []
+            targets = self._idle(group) if older_only else group
+            if not targets:
+                return self._endpoints_page(
+                    request, session, open_grant=grant_id, status=409,
+                    error=f"{name}'s connections changed since you opened the page. Nothing was revoked.",
+                )
+            return confirm(targets, changed=True)
+        for revoked_id, client_id in revoked:
+            self._log("oauth_grant_revoked", client=client_id, grant=revoked_id, by="owner_dashboard")
+        count = f"{len(revoked)} connection{'s' if len(revoked) != 1 else ''}"
+        notice = f"Revoked {count} of {name}." + (" The one in use keeps working." if older_only else "")
+        return self._endpoints_page(request, session, open_grant=group[0]["grant_id"] if older_only else "", notice=notice)
+
+    async def _label(self, request: Request) -> Response:
+        session, form = await self._authorized_form(request)
+        if session is None:
+            return self._signed_out()
+        grant_id = str(form.get("grant", ""))
+        found = self._found_grant(grant_id)
+        if found is None:
+            return self._endpoints_page(request, session, error="That access was already revoked.", status=404)
+        if found["grouped"]:
+            return self._endpoints_page(
+                request, session, open_grant=grant_id, error="A gateway names its own delegations.", status=400
+            )
+        try:
+            self.store.set_label(grant_id, str(form.get("label", "")))
+        except OAuthStateError as exc:
+            return self._endpoints_page(request, session, open_grant=grant_id, error=str(exc), status=400)
+        renamed = self._found_grant(grant_id)
+        self._log("oauth_grant_renamed", client=found["client_id"], grant=grant_id, label=renamed["client_name"] if renamed else None)
+        return self._endpoints_page(
+            request, session, open_grant=grant_id,
+            notice=f"Renamed to {renamed['client_name'] if renamed else ''}. Approving it again on the consent page "
+                   "replaces only this connection.",
+        )
+
+    async def _revoke_older(self, request: Request) -> Response:
+        return await self._revoke_many(request, older_only=True)
+
+    async def _revoke_assistant(self, request: Request) -> Response:
+        return await self._revoke_many(request, older_only=False)
+
     async def _revoke_grant(self, request: Request) -> Response:
         session, form = await self._authorized_form(request)
         if session is None:
@@ -967,7 +1175,7 @@ has to register again.</span></div><span class="chev">{icon("caret")}</span></su
         for grant in member.grants:
             row = rows.get(grant.grant_id) if grant.status == gateways.ACTIVE else None
             parts.append(
-                self._grant_panel(session, row, caps, row["grant_id"] == open_grant) if row is not None
+                self._grant_panel(session, [row], caps, row["grant_id"] == open_grant) if row is not None
                 else self._ended_grant(grant)
             )
         if not member.grants:
@@ -980,6 +1188,76 @@ has to register again.</span></div><span class="chev">{icon("caret")}</span></su
         return f"""<div class="stack gap2" style="padding-top:var(--space-2)">
 <div class="stack" style="gap:2px"><span class="strong sm">{esc(member.client_name)}</span>
 <span class="small faint">{esc(" · ".join(facts))}</span></div>{"".join(parts)}</div>"""
+
+    def _registration(self, member: gateways.Member) -> str:
+        """One past or current registration in a profile's history: its facts and the grants that ended."""
+        facts = [f"registered {_stamp(member.registered_at)}" if member.registered_at else "registered at an unknown time"]
+        if member.software_version:
+            facts.append(f"version {member.software_version} (self-reported)")
+        facts.append(f"client {member.client_id}")
+        ended = "".join(self._ended_grant(g) for g in member.grants if g.status != gateways.ACTIVE)
+        if member.active:
+            tag, note = gateways.ACTIVE, "in use now"
+        else:
+            tag = member.grants[0].status if member.grants else (member.status or gateways.REVOKED)
+            note = "" if member.grants else "no grant history kept"
+        return (
+            '<div class="stack" style="gap:2px;padding-top:var(--space-3)">'
+            f'<div class="row wrap" style="gap:var(--space-2)"><span class="tag {self._STATUS_TAGS.get(tag, "tag-outline")}">'
+            f'{esc(tag.title())}</span><span class="small faint" style="overflow-wrap:anywhere">'
+            f'{esc(" · ".join(filter(None, [*facts, note])))}</span></div>{ended}</div>'
+        )
+
+    def _profile_name(self, profile: gateways.Profile, names: dict[str, str]) -> str:
+        return names.get(profile.key) or gateways.friendly(profile.principal)
+
+    def _profile_panel(
+        self, session: dict[str, Any], profile: gateways.Profile, rows: dict[str, dict[str, Any]],
+        caps: dict[str, dict[str, Any]], names: dict[str, str], calls: dict[str, dict[str, str]], open_grant: str,
+    ) -> str:
+        """One delegated principal: its name, each active grant with its own controls, and what came before."""
+        now = datetime.now(timezone.utc)
+        name = self._profile_name(profile, names)
+        active = [rows[g.grant_id] for _, g in profile.active if g.grant_id in rows]
+        devices = {d for r in active for d, scopes in r["device_scopes"].items() if scopes}
+        last = max((calls[m.client_id] for m in profile.members if m.client_id in calls), key=lambda c: c["at"], default=None)
+        used = f"last used {ago(_parse(last['at']), now)}" if last else "no recorded use"
+        issued = max((r["used"] for r in active if r["used"]), default=None)
+        detail = (
+            f"{last['tool']}{' on ' + last['device'] if last['device'] else ''}, {_stamp(last['at'])} UTC" if last
+            else "No completed tool call in the current audit log"
+        )
+        status = gateways.ACTIVE if active else gateways.REVOKED
+        count = len(devices)
+        several = (
+            f'<div class="note note-warn small" role="note">{len(active)} separate authorizations are active under this '
+            "name. Each has its own devices, permissions and Revoke; changing one leaves the other as it is.</div>"
+            if len(active) > 1 else ""
+        )
+        panels = '<hr style="border:0;border-top:1px solid var(--color-neutral-900);margin:0">'.join(
+            self._grant_panel(session, [r], caps, True, bare=True) for r in active
+        ) or '<div class="sm muted">No active authorization. To use it again, link it from the gateway and approve it.</div>'
+        is_open = open_grant == profile.key or any(r["grant_id"] == open_grant for r in active)
+        n = len(profile.members)
+        return f"""
+<details class="grant" id="{profile.key}"{" open" if is_open else ""}>
+<summary class="row" style="padding:var(--space-3) var(--space-6)"><div class="grow stack" style="gap:2px">
+<span class="strong" style="font-size:14px">{esc(name)}</span>
+<span class="small faint">{count} device{"s" if count != 1 else ""} · {esc(used)}</span></div>
+<span class="tag {self._STATUS_TAGS[status]}">{"Active" if active else "Inactive"}</span>
+<span class="chev">{icon("caret")}</span></summary>
+<div class="grant-body">
+ <form method="post" action="/devices/gateways/profile" class="stack gap2">{self._csrf(session)}{hidden("origin", profile.origin)}{hidden("principal", profile.principal)}
+  <label class="small faint" for="name-{profile.key}">Display name</label>
+  <div class="row wrap" style="gap:var(--space-2)"><input class="input" id="name-{profile.key}" name="name" maxlength="60"
+  value="{esc(name)}" style="max-width:320px"><button class="btn btn-secondary btn-sm">Save name</button></div>
+  <span class="small fainter">Principal {esc(profile.principal)} (self-reported). The name is only for this page; leave it empty to go back.</span></form>
+ <div class="log" style="grid-template-columns:max-content minmax(0,1fr)"><span class="at">Last activity</span><span class="what">{esc(detail)}</span>
+ <span class="at">Last token</span><span class="what">{esc(ago(issued, now)) if issued else "none active"}</span></div>
+ {several}{panels}
+ <details class="disclosure"><summary style="padding-left:0;padding-right:0"><span class="grow small faint">Registration history ({n})</span>
+ <span class="chev">{icon("caret")}</span></summary>{"".join(self._registration(m) for m in profile.members)}</details>
+</div></details>"""
 
     @staticmethod
     def _fact(key: str, ok: bool, label: str, detail: str, extra: str = "") -> str:
@@ -1059,15 +1337,32 @@ has to register again.</span></div><span class="chev">{icon("caret")}</span></su
         caps: dict[str, dict[str, Any]], open_grant: str,
     ) -> str:
         cards = []
+        names, calls = self.store.profile_names(), self.usage.last_calls()
         for gw in federation.gateways:
-            members = "".join(self._gateway_member(session, m, rows, caps, open_grant) for m in gw.members)
+            profiles = gw.profiles
+            current = [p for p in profiles if p.active]
+            inactive = [p for p in profiles if not p.active]
+
+            def panels(group: list[gateways.Profile]) -> str:
+                ordered = sorted(group, key=lambda p: self._profile_name(p, names).lower())
+                return "".join(self._profile_panel(session, p, rows, caps, names, calls, open_grant) for p in ordered)
+
+            members = panels(current)
+            if inactive:
+                shown = " open" if any(p.key == open_grant for p in inactive) else ""
+                members += f"""<details class="disclosure"{shown}><summary style="padding-left:0;padding-right:0">
+<span class="grow small faint">Inactive profiles ({len(inactive)})</span><span class="chev">{icon("caret")}</span></summary>
+<div class="stack gap3">{panels(inactive)}</div></details>"""
             possible = "".join(self._gateway_member(session, m, rows, caps, open_grant) for m in gw.possible)
             if possible:
-                possible = f"""<div class="stack gap3" style="border-top:1px solid var(--color-neutral-900);padding-top:var(--space-4)">
-<div class="stack" style="gap:2px"><span class="sm strong">Possible gateway delegations · no gateway metadata</span>
-<span class="small muted">Registered before gateways sent identifying metadata. They are named like {esc(gateways.PRODUCT)}
+                # Folded away once it is only history; a registration that still has access stays in view.
+                held = sum(1 for m in gw.possible if m.active)
+                possible = f"""<details class="disclosure" style="border-top:1px solid var(--color-neutral-900)"{" open" if held else ""}>
+<summary style="padding-left:0;padding-right:0"><div class="grow stack" style="gap:2px"><span class="sm strong">Possible gateway delegations · no gateway metadata ({len(gw.possible)})</span>
+<span class="small faint">{f"{held} still active" if held else "Legacy registrations, none active"}</span></div><span class="chev">{icon("caret")}</span></summary>
+<div class="stack gap3"><span class="small muted">Registered before gateways sent identifying metadata. They are named like {esc(gateways.PRODUCT)}
 delegations and their redirects go to {esc(gw.origin)}, but they are not counted as this gateway's members and the
-gateway-wide revocation leaves them alone. Manage each one on its own.</span></div>{possible}</div>"""
+gateway-wide revocation leaves them alone. Manage each one on its own.</span>{possible}</div></details>"""
             if gw.members:
                 active = gw.active_grants()
                 revoke_all = f"""<form method="post" action="/devices/gateways/revoke" class="row" style="justify-content:flex-end">
@@ -1077,7 +1372,10 @@ gateway-wide revocation leaves them alone. Manage each one on its own.</span></d
                     f"{esc(gateways.PRODUCT)} (self-reported) · delegated principals: {esc(', '.join(gw.principals))} "
                     "(self-reported)"
                 )
-                body = f'<span class="small faint">Delegated principals</span>{members}{revoke_all}'
+                body = (
+                    f'<div class="stack gap3" id="{self._gateway_anchor(gw.origin)}-profiles"><span class="panel-title">Profiles '
+                    f'<span class="faint" style="font-weight:400">· {len(current)} active</span></span>{members}</div>{revoke_all}'
+                )
             else:
                 subtitle = "No registration here sent gateway metadata."
                 body = ""
@@ -1166,6 +1464,29 @@ reconnecting needs your approval on the consent page again.</p>
             request, session,
             notice=f"Revoked {len(revoked)} grant{'s' if len(revoked) != 1 else ''} of {gw.host}. Direct connections are unchanged.",
         )
+
+    async def _name_profile(self, request: Request) -> Response:
+        session, form = await self._authorized_form(request)
+        if session is None:
+            return self._signed_out()
+        gw = self._federation().gateway(str(form.get("origin", "")))
+        principal = str(form.get("principal", ""))
+        profile = next((p for p in gw.profiles if p.principal == principal), None) if gw is not None else None
+        if gw is None or profile is None:
+            return self._endpoints_page(request, session, error="That gateway profile no longer exists.", status=404)
+        names = self.store.profile_names()
+        name = clean_label(form.get("name"))
+        if name == gateways.friendly(principal):
+            name = ""  # its own name: nothing to remember
+        shown = name or gateways.friendly(principal)
+        if any(p.key != profile.key and self._profile_name(p, names).lower() == shown.lower() for p in gw.profiles):
+            return self._endpoints_page(
+                request, session, open_grant=profile.key, status=400,
+                error=f"Another profile is already called {shown}. Choose a different name.",
+            )
+        self.store.set_profile_name(profile.key, name)
+        self._log("oauth_profile_renamed", gateway=gw.origin, principal=principal, name=shown, by="owner_dashboard")
+        return self._endpoints_page(request, session, open_grant=profile.key, notice=f"This profile is called {shown}.")
 
     async def _check_gateway(self, request: Request) -> Response:
         session, form = await self._authorized_form(request)
@@ -1904,6 +2225,93 @@ goes through the device's own policy and is recorded in the audit log.</p></div>
  <div class="bars">{bars}</div><span></span><div class="xaxis">{labels}</div></div>
 </div>"""
         return self._screen(request, session, "usage", content)
+
+    # ----------------------------------------------------------- accounts
+
+    def _accounts_page(
+        self, request: Request, session: dict[str, Any], *, notice: str = "", error: str = "", status: int = 200,
+        link: tuple[str, str] | None = None,
+    ) -> Response:
+        assert self.accounts is not None
+        csrf = self._csrf(session)
+
+        def button(action: str, target: str, label: str) -> str:
+            return f"""<form method="post" action="/devices/accounts/change">{csrf}{hidden("action", action)}
+ {hidden("target", target)}<button class="btn btn-quiet">{label}</button></form>"""
+
+        rows = []
+        for account in self.accounts.all():
+            if account["kind"] == "admin":
+                rows.append("""
+<div class="item"><div class="grow stack" style="gap:2px"><span class="name">Site admin</span>
+ <span class="small muted">Signs in with the passphrase and an authenticator code</span></div>
+ <span class="tag tag-accent">Admin</span></div>""")
+                continue
+            method = "Google" if account["google_sub"] else "email and password"
+            proven = "" if account["email_verified"] else " · email unverified"
+            seen = f"Last signed in {ago(_parse(account['last_sign_in']))}" if account["last_sign_in"] else "Never signed in"
+            suspended = account["suspended_at"] is not None
+            rows.append(f"""
+<div class="item"><div class="grow stack" style="gap:2px"><span class="name">{esc(account["email"])}</span>
+ <span class="small muted">{method}{proven} · {seen}</span></div>
+ <span class="tag {'tag-neutral' if suspended else 'tag-accent'}">{'Suspended' if suspended else 'Active'}</span>
+ {button("reset", account["id"], "Reset password") if account["password"] else ""}
+ {button("unsuspend", account["id"], "Unsuspend") if suspended else button("suspend", account["id"], "Suspend")}</div>""")
+        invites = "".join(f"""
+<div class="item"><div class="grow stack" style="gap:2px"><span class="name">{esc(row["email"])}</span>
+ <span class="small muted">Invited · expires {_stamp(row["expires_at"])} UTC</span></div>
+ {button("cancel", row["key"], "Cancel invite")}</div>""" for row in self.accounts.pending_invites())
+        shown = f"""<div class="panel pad stack gap2"><span class="panel-title">{esc(link[0])}</span>
+ <input class="input mono" readonly value="{esc(link[1])}" aria-label="Link">
+ <span class="small muted">Shown once. Anyone who opens this link can use it, so send it privately to that person
+ alone.</span></div>""" if link else ""
+        content = f"""
+<header class="page-head"><div><h2>Accounts</h2><p>People who can sign in to this gateway. A user account cannot reach
+or approve any device yet.</p></div></header>{shown}
+<form method="post" action="/devices/accounts/change" class="panel pad row wrap">{csrf}{hidden("action", "invite")}
+ <div class="field grow"><label for="invite">Invite by email</label>
+ <input class="input" id="invite" type="email" name="target" maxlength="254" autocomplete="off" required></div>
+ <button class="btn btn-primary">Create invite link</button></form>
+<section class="panel"><div class="list-head"><span class="panel-title">Accounts</span></div>{"".join(rows)}</section>
+{f'<section class="panel"><div class="list-head"><span class="panel-title">Waiting</span></div>{invites}</section>' if invites else ""}"""
+        return self._screen(request, session, "accounts", content, notice=notice, error=error, status=status)
+
+    async def _accounts(self, request: Request) -> Response:
+        session = self._session(request)
+        return self._accounts_page(request, session) if session is not None else self._signed_out()
+
+    async def _change_account(self, request: Request) -> Response:
+        assert self.accounts is not None
+        session, form = await self._authorized_form(request)
+        if session is None:
+            return self._signed_out()
+        action, target = str(form.get("action", "")), str(form.get("target", ""))
+        link = None
+        try:
+            if action == "invite":
+                token = self.accounts.invite(target)
+                self._log("account_invited")
+                notice = "Invite created. It works once, for 7 days, and replaces any earlier one for that address."
+                link = (f"Invite link for {target.strip().lower()}", f"{self.public_url}/account/invite?token={token}")
+            elif action == "reset":
+                token = self.accounts.reset_link(target)
+                self._log("account_reset_link_created", account=target)
+                notice = "Reset link created. It works once, for 1 hour."
+                link = ("Password reset link", f"{self.public_url}/account/reset?token={token}")
+            elif action == "cancel":
+                cancelled = self.accounts.cancel_invite(target)
+                if cancelled:
+                    self._log("account_invite_cancelled")
+                notice = "Invite cancelled." if cancelled else "That invite was already used or has expired."
+            elif action in ("suspend", "unsuspend"):
+                self.accounts.set_suspended(target, action == "suspend")
+                self._log(f"account_{action}ed", account=target)
+                notice = "Suspended and signed out." if action == "suspend" else "The account can sign in again."
+            else:
+                raise AccountError("unknown action")
+        except (AccountError, OAuthStateError) as exc:
+            return self._accounts_page(request, session, error=f"Not done: {exc}.", status=400)
+        return self._accounts_page(request, session, notice=notice, link=link)
 
     # ----------------------------------------------------------- settings
 

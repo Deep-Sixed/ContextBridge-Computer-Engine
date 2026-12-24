@@ -18,6 +18,7 @@ Session::
     agent   → {"type": "heartbeat"}
     agent   → {"type": "event", "event": "exited", ...}
     agent   → {"type": "tools", "federated"}   (only if "features" lists "tool_updates")
+    agent   → {"type": "policy", "policy"}   (only if "features" lists "policy_updates")
     gateway → {"type": "error", "code", "message"}   (then closes)
 
 ``federated`` lists tools from MCP servers the agent's own config runs
@@ -28,6 +29,9 @@ server that failed to start comes up, say), the agent sends it again in a
 this sends no ``features`` and would refuse an unknown message as a protocol
 error, which an agent treats as fatal, so an agent sends ``tools`` only to a
 gateway whose ``welcome`` lists ``tool_updates``.
+
+``policy`` works the same way for the policy summary, which changes during a session when a plug-and-play
+drive (``filesystem.drives``) is connected or removed. It is what the gateway shows, never what it enforces.
 
 ``scopes`` in a ``call`` lists the scopes the gateway authorized that call for. A gateway that sends
 them lists ``call_scopes`` in ``welcome``; an agent connected to such a gateway refuses a call without
@@ -67,13 +71,16 @@ AUTH_CONTEXT = b"contextbridge-agent-auth-v1"
 # Optional messages a gateway accepts, announced in "welcome".
 FEATURE_TOOL_UPDATES = "tool_updates"
 FEATURE_CALL_SCOPES = "call_scopes"
+FEATURE_POLICY_UPDATES = "policy_updates"
 FEATURE_TRANSFER_OWNER = "transfer_owner_v1"
 FEATURE_BROWSER_REVOKE = "browser_revoke_v1"
 # Consent from the person at the computer (milestone 2.3c). The gateway names the caller in each access call and
 # reports revoked owners; the agent runs capture_screen only in an access session granted on its own screen.
 FEATURE_DESKTOP_CONSENT = "desktop_consent_v1"
-GATEWAY_FEATURES = (FEATURE_TOOL_UPDATES, FEATURE_CALL_SCOPES, FEATURE_TRANSFER_OWNER, FEATURE_BROWSER_REVOKE,
-                    FEATURE_DESKTOP_CONSENT)
+GATEWAY_FEATURES = (
+    FEATURE_TOOL_UPDATES, FEATURE_CALL_SCOPES, FEATURE_TRANSFER_OWNER, FEATURE_BROWSER_REVOKE, FEATURE_POLICY_UPDATES,
+    FEATURE_DESKTOP_CONSENT,
+)
 
 # Optional behaviour an agent declares in "auth" capabilities.
 FEATURE_HOST_SCOPES = "host_scopes"  # the agent checks every call's scopes itself (milestone 1.1b)

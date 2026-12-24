@@ -78,6 +78,7 @@ from .protocol import (
     FEATURE_BROWSER_REVOKE,
     FEATURE_DESKTOP_CONSENT,
     FEATURE_CALL_SCOPES,
+    FEATURE_POLICY_UPDATES,
     FEATURE_TOOL_UPDATES,
     FEATURE_TRANSFER_OWNER,
     HANDSHAKE_TIMEOUT_SECONDS,
@@ -95,6 +96,7 @@ from .tls import PinMismatch, client_context, normalize_fingerprint, verify_pin
 
 SEEN_REQUEST_IDS = 10_000
 MAX_BACKOFF_SECONDS = 60.0
+DRIVE_POLL_SECONDS = 5.0  # how often an agent with filesystem.drives looks for drives that came or went
 STARTED_NOTIFY_TIMEOUT_SECONDS = 10.0
 _MAX_ERROR_TEXT = 2000
 
@@ -499,7 +501,12 @@ class Agent:
         finally:
             self.engine.shutdown()
 
+    def _policy_wire(self) -> dict[str, Any]:
+        return {**self.config.policy.summary(), "scopes": sorted(self.config.scopes)}
+
     async def _session(self) -> None:
+        # Off the event loop and before connecting: a sleeping external drive can take seconds to answer.
+        policy = await asyncio.to_thread(self._policy_wire)
         ws = await _open(self.config)
         try:
             await ws.send(encode({"type": "hello", "version": PROTOCOL_VERSION, "device_id": self.identity.device_id}))
@@ -512,7 +519,7 @@ class Agent:
             signature = self.identity.sign(auth_payload(self.identity.gateway_id, self.identity.device_id, nonce))
             capabilities = {
                 "tools": self._offered_tools(),
-                "policy": {**self.config.policy.summary(), "scopes": sorted(self.config.scopes)},
+                "policy": policy,
                 "info": _host_info(),
                 "federated": self._federated_wire(),
                 "features": list(AGENT_FEATURES),
@@ -540,6 +547,7 @@ class Agent:
                 mcp_tools=[t["name"] for t in self._federated_wire()] or None,
             )
             beat = asyncio.create_task(self._heartbeats(ws, heartbeat))
+            drives = asyncio.create_task(self._report_drives(ws, policy))
             await self._report_tools()  # in case they changed during the handshake
             try:
                 async for raw in ws:
@@ -557,6 +565,7 @@ class Agent:
                         raise ProtocolError(f"unexpected message {msg['type']!r}")
             finally:
                 beat.cancel()
+                drives.cancel()
                 self._ws = None
                 self.connected.clear()
                 stopped = await asyncio.to_thread(self.engine.on_gateway_disconnected)
@@ -602,6 +611,24 @@ class Agent:
             return  # the next connection reports them in its handshake
         self._advertised = current
         self._log("mcp_tools_reported", mcp_tools=[t["name"] for t in current])
+
+    async def _report_drives(self, ws: ClientConnection, reported: dict[str, Any]) -> None:
+        """Tell the gateway when a plug-and-play drive comes or goes, so what it shows is current.
+
+        Access does not wait for this: the policy looks at the connected drives on every call. An older
+        gateway learns of the change on the agent's next connection.
+        """
+        if self.config.policy.drives == "off" or FEATURE_POLICY_UPDATES not in self._gateway_features:
+            return
+        with contextlib.suppress(ConnectionClosed, OSError):
+            while True:
+                await asyncio.sleep(DRIVE_POLL_SECONDS)
+                current = await asyncio.to_thread(self._policy_wire)
+                if current == reported:
+                    continue
+                await self._send({"type": "policy", "policy": current}, session=ws)
+                reported = current
+                self._log("drives_changed", drives=current["connected_drives"])
 
     async def _heartbeats(self, ws: ClientConnection, interval: float) -> None:
         with contextlib.suppress(ConnectionClosed, asyncio.CancelledError):

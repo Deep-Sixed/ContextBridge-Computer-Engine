@@ -912,6 +912,10 @@ def _instructions(policy: ComputerPolicy | None, remote: bool) -> str:
     if policy is not None:
         roots = ", ".join(str(p) for p in policy.roots)
         writable = ", ".join(str(p) for p in policy.writable_roots) or "none (read-only)"
+        if policy.drives != "off":
+            roots += ", plus external drives while connected"
+            if policy.drives == "write":
+                writable += ", plus external drives while connected"
         if policy.command_mode == "allowlist":
             cmds = "allowlist only: " + ", ".join(sorted(policy.command_allow)) + " (no shell operators)"
         else:
@@ -1325,7 +1329,12 @@ def create_computer_server(
     async def list_disks(device: str = LOCAL_DEVICE) -> dict[str, Any]:
         """List physical disks (model, bus, SSD or HDD, size, partition style, health) and their
         partitions, including disks with no drive letter or mount point, such as a blank disk.
-        Shows what exists whether or not the file tools may read it. Read-only."""
+        Shows what exists whether or not the file tools may read it. disk_id is a stable, opaque ID that
+        tells same-model disks apart (names and numbers can change between boots); it is null when
+        identity is ambiguous or unavailable, and such a disk must not be chosen for anything that
+        writes to it. system_disk says whether the running system uses the disk (null: cannot tell).
+        Partitions report encryption (BitLocker, LUKS) and snapshot_support. Serial numbers are not
+        reported. Read-only."""
         return await run(device, "list_disks", {})
 
     @server.tool(annotations=_READ_ONLY)
@@ -2173,6 +2182,16 @@ class RemoteListenerConfig:
                 raise SystemExit(f"{where}: remote.{key} must be a number from {low} to {high}.")
         self.access_seconds = round(minutes * 60)
         self.refresh_seconds = round(days * 86400)
+        accounts = cfg.get("accounts") or {}
+        if not isinstance(accounts, dict) or not set(accounts) <= {"enabled", "google_client_id"}:
+            raise SystemExit(f"{where}: remote.accounts takes only enabled and google_client_id.")
+        if not isinstance(accounts.get("enabled", False), bool):
+            raise SystemExit(f"{where}: remote.accounts.enabled must be true or false.")
+        self.accounts = accounts.get("enabled", False)
+        client_id = accounts.get("google_client_id")
+        if client_id is not None and (not isinstance(client_id, str) or not client_id.strip()):
+            raise SystemExit(f"{where}: remote.accounts.google_client_id must be the client id Google issued.")
+        self.google_client_id = client_id.strip() if isinstance(client_id, str) and self.accounts else None
 
     @property
     def public_host(self) -> str:
@@ -2188,9 +2207,12 @@ class RemoteListenerConfig:
 
     @property
     def secret_paths(self) -> list[Path]:
-        """The OAuth state file and its lock and temp files: never visible to any file tool."""
+        """The OAuth state file, its lock and temp files and its backups: never visible to any file tool."""
+        from ..oauth.migrate import backups
+
         assert self.state is not None
-        return [self.state, *(self.state.with_name(self.state.name + suffix) for suffix in (".lock", ".tmp"))]
+        suffixed = (self.state.with_name(self.state.name + suffix) for suffix in (".lock", ".tmp"))
+        return [self.state, *suffixed, *backups(self.state)]
 
     def settings(self):
         from ..oauth.provider import RemoteSettings
@@ -2204,6 +2226,30 @@ class RemoteListenerConfig:
             refresh_seconds=self.refresh_seconds,
             client_ip_header=self.client_ip_header,
         )
+
+
+def load_retention_days(cfg: dict[str, Any], where: Path) -> int | None:
+    """``audit.retention_days``: how long audit entries are kept, or None to keep them all."""
+    section = cfg.get("audit") or {}
+    days = section.get("retention_days") if isinstance(section, dict) else section
+    if days is None:
+        return None
+    if not isinstance(days, int) or isinstance(days, bool) or not 1 <= days <= 3650:
+        raise SystemExit(f"{where}: audit.retention_days must be a whole number of days from 1 to 3650.")
+    return days
+
+
+def prune_audit_log(audit: ComputerAuditLog, retention_days: int) -> None:
+    """Delete entries from more than ``retention_days`` days ago, keeping the calls-per-day counts."""
+    from ..oauth.usage import archive_counts
+
+    before = time.strftime("%Y-%m-%d", time.gmtime(time.time() - retention_days * 86400))
+    try:
+        freed = audit.prune(before, lambda path: archive_counts(path, before))
+        if freed:
+            audit.record("audit_log_pruned", before=before, bytes=freed)
+    except (OSError, AuditError) as exc:
+        print(f"[computer] WARNING: could not prune the audit log: {exc}", file=sys.stderr, flush=True)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -2237,12 +2283,48 @@ def main(argv: list[str] | None = None) -> None:
     ports = [port] + ([listener.port] if listener else []) + ([remote.port] if remote else [])
     if len(set(ports)) != len(ports):
         raise SystemExit(f"{config_path}: serve.port, agents.port, and remote.port must all differ.")
+    retention_days = load_retention_days(cfg, config_path)
+    if remote is not None and remote.accounts and retention_days is None:
+        raise SystemExit(
+            f"{config_path}: remote.accounts needs audit.retention_days: the privacy notice tells each user how long "
+            "the log of their calls is kept."
+        )
+
+    from ..oauth.migrate import StateInUse, exclusive_state, migrate_oauth_state
+    from ..oauth.store import OAuthStateError, OAuthStore
+
+    folders = [Path(p).parent for p in (listener and listener.registry, remote and remote.state) if p]
+    try:
+        with exclusive_state(folders):
+            if remote is not None:
+                made = migrate_oauth_state(OAuthStore(remote.state), listener.registry if listener else None)
+                if made:
+                    print(
+                        f"[computer] upgraded {remote.state}; backups: {', '.join(map(str, made))}. They hold the same "
+                        "secrets: delete them once this release has run well.",
+                        file=sys.stderr, flush=True,
+                    )
+            _run_gateway(token, config_path, cfg, host, port, audit_path, listener, remote, retention_days)
+    except (StateInUse, OAuthStateError) as exc:
+        raise SystemExit(str(exc)) from None
+
+
+def _run_gateway(
+    token: str, config_path: Path, cfg: dict[str, Any], host: str, port: int, audit_path: Path,
+    listener: AgentListenerConfig | None, remote: RemoteListenerConfig | None, retention_days: int | None,
+) -> None:
+    """Build and serve the gateway. The caller holds the state folders' lock and has upgraded the state."""
+    from ..oauth.migrate import backups
+    from ..oauth.usage import archive_path
+
+    base = config_path.parent
     # The local device may never read the gateway's TLS key, device registry, or OAuth state,
     # nor rewrite its config.
     hidden: list[Path] = []
-    protected: list[Path] = [config_path, audit_path]
+    protected: list[Path] = [config_path, audit_path, archive_path(audit_path)]
     if listener is not None:
         hidden += [listener.registry, listener.registry.with_name(listener.registry.name + ".lock")]
+        hidden += backups(listener.registry)
         if listener.tls_key and listener.tls_cert:
             hidden.append(listener.tls_key)
             protected.append(listener.tls_cert)
@@ -2273,6 +2355,8 @@ def main(argv: list[str] | None = None) -> None:
         audit = ComputerAuditLog(audit_path)
     except AuditError as exc:
         raise SystemExit(str(exc)) from None
+    if retention_days is not None:
+        prune_audit_log(audit, retention_days)
 
     hub = None
     if listener is not None:
@@ -2343,6 +2427,19 @@ def main(argv: list[str] | None = None) -> None:
                 f"{config_path}: remote is enabled but no owner credentials exist (fail closed). Run:\n"
                 f"  contextbridge-admin --config {config_path} owner-init"
             )
+        google = None
+        if remote.google_client_id:
+            from ..oauth.google import CLIENT_SECRET_ENV, GoogleLogin
+
+            secret = os.environ.get(CLIENT_SECRET_ENV, "").strip()
+            if not secret:
+                raise SystemExit(f"{config_path}: remote.accounts.google_client_id is set; set {CLIENT_SECRET_ENV} too.")
+            google = GoogleLogin(remote.google_client_id, secret, remote.public_url)
+        if remote.accounts and not remote.client_ip_header:
+            print(
+                "[computer] WARNING: remote.accounts without remote.client_ip_header: failed user sign-ins are limited "
+                "per email address only.", file=sys.stderr, flush=True,
+            )
         remote_server = create_remote_server(
             router,
             audit=audit,
@@ -2351,6 +2448,8 @@ def main(argv: list[str] | None = None) -> None:
             name=name,
             registry=hub.registry if hub is not None else None,
             agents_url=listener.public_url if listener is not None else None,
+            retention_days=retention_days if remote.accounts else None,
+            google=google,
         )
     for srv in (server, remote_server):
         advertised = advertised_tool_names(srv) if srv is not None else SERVER_TOOLS
@@ -2420,6 +2519,11 @@ def main(argv: list[str] | None = None) -> None:
                 if running == 0:
                     all_stopped.set()
 
+        async def prune_daily() -> None:
+            while retention_days is not None:
+                await anyio.sleep(86400)
+                await anyio.to_thread.run_sync(prune_audit_log, audit, retention_days)
+
         async def stop_together() -> None:
             # uvicorn hands a stop signal from one server to the next, so all drain gracefully;
             # if a listener stops on its own instead, the rest follow within a few seconds.
@@ -2433,6 +2537,7 @@ def main(argv: list[str] | None = None) -> None:
                 for srv, options in listeners:
                     tg.start_soon(serve, srv, options)
                 tg.start_soon(stop_together)
+                tg.start_soon(prune_daily)
         finally:
             if hub is not None:
                 with contextlib.suppress(Exception):
