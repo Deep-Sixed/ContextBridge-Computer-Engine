@@ -306,6 +306,34 @@ def test_two_devices_of_one_name_never_answer_for_each_other(tmp_path, workspace
     assert done[1]["device_id"] == record.device_id != done[0]["device_id"]
 
 
+def test_a_transferred_devices_copies_end_for_good(policy, tmp_path):
+    router = build_router(policy, audit=ComputerAuditLog(None, echo=False), hub=None)
+    jobs = router.copies
+    who = Caller("assistant", lambda device, scope: True, "test")
+
+    async def scenario():
+        async def source():
+            return who
+
+        made = [jobs.start(who, source, source_device="pc", source_path="a", destination_device=target,
+                           destination_path=str(tmp_path / "b")) for target in ("local", "nas")]
+        other = jobs.start(who, source, source_device="nas", source_path="a", destination_device="local",
+                           destination_path=str(tmp_path / "c"))
+        for job in (*made, other):
+            await jobs.wait(job, 10)
+        before = [job.state for job in (*made, other)]
+        jobs.stop_device("pc", RAVEN)  # another account's device of that name
+        same = [job.state for job in (*made, other)]
+        jobs.stop_device("pc", ADMIN)
+        for job in made:
+            with pytest.raises(CopyError, match="cancelled"):
+                jobs.resume(who, source, job.job_id)
+        return before, same, [job.state for job in (*made, other)]
+
+    before, same, after = asyncio.run(scenario())
+    assert before == same == ["failed"] * 3 and after == ["cancelled", "cancelled", "failed"]
+
+
 def test_copies_stay_within_one_account(tmp_path, workspace, policy):
     hers = tmp_path / "hers"
     (hers / "work").mkdir(parents=True)

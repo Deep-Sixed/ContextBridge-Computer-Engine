@@ -88,6 +88,8 @@ class DeviceRecord:
     revoked_at: str | None = None
     info: dict[str, Any] = field(default_factory=dict)
     owner: str = ADMIN  # whose device it is: "admin" or a user's account id (ownership.py)
+    transfer: dict[str, Any] | None = None
+    """While the device moves to another account: ``{"id", "to", "started_at"}``. It refuses every call until then."""
 
     @property
     def active(self) -> bool:
@@ -268,8 +270,10 @@ class DeviceRegistry:
 
     @staticmethod
     def _taken(state: dict[str, Any], name: str, owner: str) -> bool:
+        """Whether ``owner`` has an active device called ``name``, or one of that name on its way to them."""
         return any(
-            d["name"] == name and d.get("owner", ADMIN) == owner and d["revoked_at"] is None
+            d["name"] == name and d["revoked_at"] is None
+            and owner in (d.get("owner", ADMIN), (d.get("transfer") or {}).get("to"))
             for d in state["devices"].values()
         )
 
@@ -295,10 +299,52 @@ class DeviceRegistry:
             owner=owner,
         )
         raw = asdict(record)
+        del raw["transfer"]  # stored only while there is one
         if state["version"] < 2:
             del raw["owner"]  # an older gateway that is still running would not accept the field
         state["devices"][record.device_id] = raw
         return record
+
+    # A device changes accounts in two steps: start_transfer blocks it, and complete_transfer moves it once its
+    # agent has confirmed that nothing of the old owner is still running there (AgentHub.check_transfers).
+
+    def start_transfer(self, device_id: str, *, owner: str, to: str) -> DeviceRecord:
+        """Block ``owner``'s active device and mark it as going to account ``to``."""
+        with self._locked() as state:
+            self._prune(state)
+            raw = state["devices"].get(device_id)
+            if raw is None or raw["revoked_at"] is not None or raw.get("owner", ADMIN) != owner:
+                raise RegistryError("there is no such device")
+            if raw.get("transfer"):
+                raise RegistryError(f"{raw['name']} is already being transferred")
+            if to == owner:
+                raise RegistryError(f"{raw['name']} already belongs to that account")
+            if state["version"] < 2:
+                raise RegistryError("the device registry must be upgraded first; restart the gateway")
+            if self._taken(state, raw["name"], to):
+                raise RegistryError(f"that account already has a device named {raw['name']!r}")
+            raw["transfer"] = {"id": secrets.token_hex(16), "to": to, "started_at": _iso(_now())}
+            return DeviceRecord(**raw)
+
+    def cancel_transfer(self, device_id: str, *, owner: str) -> DeviceRecord:
+        """Let ``owner`` keep the device."""
+        with self._locked() as state:
+            raw = state["devices"].get(device_id)
+            if raw is None or raw["revoked_at"] is not None or raw.get("owner", ADMIN) != owner or not raw.get("transfer"):
+                raise RegistryError("that device is not being transferred")
+            del raw["transfer"]
+            return DeviceRecord(**raw)
+
+    def complete_transfer(self, device_id: str, transfer_id: str) -> DeviceRecord:
+        """Give the device to its new owner, if ``transfer_id`` is still the transfer in progress."""
+        with self._locked() as state:
+            raw = state["devices"].get(device_id)
+            transfer = (raw or {}).get("transfer")
+            if raw is None or raw["revoked_at"] is not None or not transfer or transfer["id"] != transfer_id:
+                raise RegistryError("that transfer is no longer in progress")
+            raw["owner"] = transfer["to"]
+            del raw["transfer"]
+            return DeviceRecord(**raw)
 
     def name_taken(self, name: str) -> bool:
         """Whether one of the admin's active devices or a pending enrollment already uses ``name``."""

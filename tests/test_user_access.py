@@ -95,14 +95,14 @@ async def approve(http, location: str, *, devices, label: str = "", **extra) -> 
 
 
 @asynccontextmanager
-async def hosted(tmp_path, workspace, policy):
+async def hosted(tmp_path, workspace, policy, scopes=(SCOPE_READ, SCOPE_WRITE)):
     """A gateway with accounts on, the admin's device connected, and its HTTP pages."""
     async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw):
         store = OAuthStore(tmp_path / "state" / "oauth.json")
         store.set_owner(PASSPHRASE, totp.new_secret())
         audit = ComputerAuditLog(gw.audit_path, echo=False)
         router = build_router(policy, audit=audit, hub=gw.hub)
-        settings = RemoteSettings(PUBLIC, (SCOPE_READ, SCOPE_WRITE), ("*",), ("claude.ai",))
+        settings = RemoteSettings(PUBLIC, scopes, ("*",), ("claude.ai",))
         app = create_remote_server(
             router, audit=audit, settings=settings, store=store, registry=gw.registry, retention_days=90,
         ).http_app()

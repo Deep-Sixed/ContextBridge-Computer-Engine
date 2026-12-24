@@ -70,6 +70,7 @@ from .store import MIN_PASSPHRASE_LENGTH, OAuthStateError, OAuthStore, assistant
 from .usage import UsageCounter
 
 if TYPE_CHECKING:
+    from ..remote.hub import AgentHub
     from .account_pages import AccountPages
 
 SESSION_SECONDS = 15 * 60
@@ -164,6 +165,7 @@ class OwnerDashboard:
         allowed_redirect_hosts: tuple[str, ...] = (),
         gateway_checker: gateways.DiscoveryChecker | None = None,
         accounts: Accounts | None = None,
+        hub: AgentHub | None = None,
         account: str = ADMIN,
         email: str = "",
         user_pages: AccountPages | None = None,
@@ -187,6 +189,7 @@ class OwnerDashboard:
         self.allowed_redirect_hosts = tuple(h.lower() for h in allowed_redirect_hosts)
         self.gateway_checks = gateway_checker or gateways.DiscoveryChecker()
         self.accounts = accounts
+        self.hub = hub
         self.gateway_name = socket.gethostname().split(".")[0].lower()
         self._sessions: dict[str, dict[str, Any]] = {}
         secure = urlsplit(self.public_url).scheme == "https"
@@ -241,10 +244,12 @@ class OwnerDashboard:
             *([
                 Route("/devices/accounts", self._accounts, methods=["GET"]),
                 Route("/devices/accounts/change", self._change_account, methods=["POST"]),
+                Route("/devices/give", self._give, methods=["POST"]),
+                Route("/devices/keep", self._keep, methods=["POST"]),
             ] if self.accounts is not None else []),
         ]
 
-    _ADMIN_ONLY = frozenset({"_login", "_logout", "_passphrase", "_accounts", "_change_account", "_transfer_script"})
+    _ADMIN_ONLY = frozenset({"_login", "_logout", "_passphrase", "_accounts", "_change_account", "_transfer_script", "_give", "_keep"})
 
     def user_routes(self) -> list[tuple[str, str, list[str]]]:
         """(path, method name, HTTP methods) of the pages a user account has."""
@@ -419,9 +424,22 @@ connected to that one. Check which process listens on the agent port and serves 
             return "Not seen since the gateway started"
         return f"Last seen {ago(_parse(device.get('last_seen')), now)}"
 
+    _TRANSFER_WAITS = {
+        "offline": "Waiting for the device to come online and confirm",
+        "unsupported": "Its agent is too old to confirm; run the installer on it again to upgrade it",
+        "releasing": "Ending what is running on it",
+    }
+
+    def _recipients(self) -> list[dict[str, Any]]:
+        """The user accounts a device can be given to now."""
+        if self.accounts is None or self.hub is None:
+            return []
+        return [a for a in self.accounts.all() if self.accounts.user(a["id"]) is not None]
+
     def _device_rows(self, session: dict[str, Any], devices: list[dict[str, Any]]) -> str:
         now = datetime.now(timezone.utc)
         rows = []
+        can_give = bool(self._recipients())
         for device in devices:
             name = device.get("device", "")
             online = bool(device.get("online"))
@@ -432,14 +450,26 @@ connected to that one. Check which process listens on the agent port and serves 
             reconnect = "" if online else (
                 '<a class="btn btn-ghost btn-sm" href="/devices/add" title="Run the installer on it again">Reconnect</a>'
             )
+            tag = f'<span class="tag {"tag-accent" if online else "tag-neutral"}">{"Online" if online else "Offline"}</span>'
+            waits, give = "", ""
+            if device.get("transfer"):
+                tag = '<span class="tag tag-neutral">Being transferred</span>'
+                waits = (
+                    f'<span class="small muted">Refuses every call. {esc(self._TRANSFER_WAITS[device["transfer"]])}.</span>'
+                )
+                give = f"""<form method="post" action="/devices/keep">{self._csrf(session)}{hidden("device", name)}
+ <button class="btn btn-secondary btn-sm">Cancel transfer</button></form>""" if self.accounts is not None else ""
+            elif can_give and device.get("device_id"):
+                give = f"""<form method="post" action="/devices/give">{self._csrf(session)}{hidden("device", name)}
+ <button class="btn btn-quiet">Transfer</button></form>"""
             rows.append(f"""
 <div class="item">
  <span class="dot{' on' if online else ''}" aria-hidden="true"></span>
  <div class="grow stack" style="gap:2px"><span class="name">{esc(name)}</span>
  <span class="seen small muted">{esc(self._seen(device, now))}</span>
- {f'<span class="small fainter">{esc(details)}</span>' if details else ""}</div>
- <span class="tag {'tag-accent' if online else 'tag-neutral'}">{'Online' if online else 'Offline'}</span>
- {reconnect}
+ {f'<span class="small fainter">{esc(details)}</span>' if details else ""}{waits}</div>
+ {tag}
+ {reconnect}{give}
  <form method="post" action="/devices/remove">{self._csrf(session)}{hidden("device", name)}
  <button class="btn btn-quiet">Remove</button></form>
 </div>""")
@@ -545,6 +575,68 @@ cd C:\\ContextBridge; py -3 -m venv .venv
             return self._devices_page(request, session, error=str(exc), status=409)
         self._log("device_revoked_by_owner", device=name, device_id=record.device_id, via="dashboard")
         return self._devices_page(request, session, notice=f"Removed {name}.")
+
+    async def _give(self, request: Request) -> Response:
+        """Transfer one of the admin's devices to a user account."""
+        session, form = await self._authorized_form(request)
+        if session is None:
+            return self._signed_out()
+        name = str(form.get("device", ""))
+        record = self.registry.by_name(name, self.account)
+        if record is None:
+            return self._devices_page(request, session, error=f"No active device named {name!r}.", status=404)
+        people = self._recipients()
+        chosen = next((a for a in people if a["id"] == form.get("to")), None)
+        if form.get("confirm") != "yes" or chosen is None:
+            if not people:
+                return self._devices_page(request, session, error="There is no active user account to give it to.", status=409)
+            able = self.hub.can_release(record.device_id) if self.hub is not None else None
+            warn = {
+                None: "It is offline now, so the transfer waits until it connects again.",
+                False: "Its agent is too old to confirm a transfer. Run the installer on it again first, or the transfer "
+                       "waits, and the device refuses every call, until you do.",
+            }.get(able, "")
+            options = "".join(f'<option value="{esc(a["id"])}">{esc(a["email"])}</option>' for a in people)
+            body = centered(f"""<h5>Transfer {esc(name)}?</h5>
+<p class="sm muted">The device stays connected and keeps its files, but it leaves your account. You and your assistants
+can no longer reach it. To get it back, its new owner must remove it and you add it again.</p>
+<p class="sm muted">Commands, browsers and uploads running on it for you are stopped. Its new owner starts with no
+assistant connected to it.</p>
+{f'<div class="note note-warn" role="note">{esc(warn)}</div>' if warn else ""}
+<form method="post" action="/devices/give" class="stack gap4">{self._csrf(session)}{hidden("device", name)}
+{hidden("confirm", "yes")}<div class="field"><label for="to">New owner</label>
+<select class="input" id="to" name="to" required><option value="">Choose an account</option>{options}</select></div>
+<div class="actions"><a class="btn btn-secondary" href="/devices">Cancel</a>
+<button class="btn btn-primary">Transfer</button></div></form>""")
+            return self._render(request, body, title=f"Transfer {name}")
+        assert self.hub is not None
+        try:
+            moving = self.registry.start_transfer(record.device_id, owner=self.account, to=chosen["id"])
+        except RegistryError as exc:
+            return self._devices_page(request, session, error=f"Not transferred: {exc}.", status=409)
+        self._log("device_transfer_started", device=name, device_id=moving.device_id, to=chosen["id"])
+        self.hub.check_transfers()
+        return self._devices_page(
+            request, session, notice=f"Transferring {name} to {chosen['email']}. It leaves this list once it has confirmed.",
+        )
+
+    async def _keep(self, request: Request) -> Response:
+        """Cancel a transfer that has not finished."""
+        session, form = await self._authorized_form(request)
+        if session is None:
+            return self._signed_out()
+        name = str(form.get("device", ""))
+        record = self.registry.by_name(name, self.account)
+        try:
+            if record is None:
+                raise RegistryError("it is no longer yours")
+            self.registry.cancel_transfer(record.device_id, owner=self.account)
+        except RegistryError as exc:
+            return self._devices_page(request, session, error=f"Not cancelled: {exc}.", status=409)
+        self._log("device_transfer_cancelled", device=name, device_id=record.device_id)
+        if self.hub is not None:
+            self.hub.check_transfers()
+        return self._devices_page(request, session, notice=f"Cancelled. {name} stays yours.")
 
     def _confirm(
         self, request: Request, session: dict[str, Any], *, title: str, text: str, action: str,
@@ -2335,8 +2427,8 @@ goes through the device's own policy and is recorded in the audit log.</p></div>
  <span class="small muted">Shown once. Anyone who opens this link can use it, so send it privately to that person
  alone.</span></div>""" if link else ""
         content = f"""
-<header class="page-head"><div><h2>Accounts</h2><p>People who can sign in to this gateway. Each reaches only the
-devices it added itself, and you cannot reach theirs.</p></div></header>{shown}
+<header class="page-head"><div><h2>Accounts</h2><p>People who can sign in to this gateway. Each reaches only its
+own devices, and you cannot reach theirs. To give someone one of yours, use Transfer on the Devices page.</p></div></header>{shown}
 <form method="post" action="/devices/accounts/change" class="panel pad row wrap">{csrf}{hidden("action", "invite")}
  <div class="field grow"><label for="invite">Invite by email</label>
  <input class="input" id="invite" type="email" name="target" maxlength="254" autocomplete="off" required></div>

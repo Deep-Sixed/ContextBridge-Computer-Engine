@@ -143,9 +143,10 @@ Built first, because everything else depends on it. Then what users need to use 
 - **`/activate`** gives the device to whoever approves it. With accounts on, the installer is no longer told at the start that a name is taken, because that would reveal another account's devices; the approval page says so instead.
 - **Pages.** `/account/devices` is the same dashboard, made for one account on each request. Usage counts calls per account, also after old audit entries are deleted.
 - **The privacy notice** changed, so each user accepts it again.
+- **Transfer device** works as step by step above, from the admin's Devices page and for the admin's own devices only; a user cannot transfer theirs. The gateway asks again on every new connection, with a fresh operation id, and takes the device out of the old owner's grants and unused authorization codes before the new owner gets it. Three additions to the plan: sessions that already ended are forgotten too, because the new owner could otherwise read their output; an active screen access session ends; and the name is reserved in the new account meanwhile. MCP servers the agent runs are the device's, not a caller's, and are not restarted.
 - **Waking** is the admin's only. `wake.targets` does not take `account/name` yet.
 
-Still to build in PR 2: **Open as admin** sessions; quarantine; **Transfer device** with `release`; removing accounts; linking sign-in methods; and showing users' devices in the fleet update.
+Still to build in PR 2: **Open as admin** sessions; quarantine; removing accounts; linking sign-in methods; and showing users' devices in the fleet update.
 
 ### PR 3: installation and onboarding
 

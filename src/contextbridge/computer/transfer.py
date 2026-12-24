@@ -226,6 +226,7 @@ class Uploads:
     def __init__(self, policy: ComputerPolicy, state_dir: Path | None = None) -> None:
         self.policy = policy
         self.state_dir = Path(state_dir) if state_dir is not None else default_state_dir()
+        self.device = "local"  # whose uploads these are; an agent sets its device id (they may share the folder)
         self._lock = threading.Lock()
         # Running hashes of staged bytes, so a commit need not read the file again. Lost on restart, when
         # the staged bytes are hashed once more on the next chunk or commit.
@@ -309,6 +310,27 @@ class Uploads:
             except (OSError, ValueError, KeyError, TypeError):
                 continue
 
+    def release(self) -> bool:
+        """Drop every unfinished upload of this device, whoever began it, with its staging file.
+
+        One recorded before uploads named their device may be another agent's on this computer; it is dropped
+        too, since it may as well be this one's. True once none is left.
+        """
+        left = False
+        with self._lock:
+            for path in list(self.state_dir.glob("*.json")) if self.state_dir.is_dir() else []:
+                try:
+                    record = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(record, dict) and record.get("device", self.device) == self.device and "part" in record:
+                        self._drop(record)
+                except FileNotFoundError:
+                    continue
+                except ValueError:
+                    continue  # damaged: nobody can continue it either
+                except (OSError, KeyError):
+                    left = True
+        return not left
+
     def _status(self, record: dict[str, Any], received: int, **extra: Any) -> dict[str, Any]:
         return {
             "transfer_id": record["id"],
@@ -360,6 +382,7 @@ class Uploads:
             record = {
                 "id": transfer_id, "target": str(target), "part": str(part), "size": size,
                 "overwrite": bool(overwrite), "sha256": expected, "created": now, "updated": now, "owner": owner,
+                "device": self.device,
             }
             try:
                 self._save(record)

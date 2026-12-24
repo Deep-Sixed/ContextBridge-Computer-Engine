@@ -17,7 +17,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import IO, Any
 
@@ -110,8 +110,33 @@ def _pump(stream: IO[bytes], sink: Any) -> None:
             pass
 
 
+class RunningCommands:
+    """The ``run_command`` programs running now, so that they can be ended before their time."""
+
+    def __init__(self) -> None:
+        self._trees: set[ProcessTree] = set()
+        self._lock = threading.Lock()
+
+    @contextlib.contextmanager
+    def track(self, tree: ProcessTree) -> Iterator[None]:
+        with self._lock:
+            self._trees.add(tree)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._trees.discard(tree)
+
+    def kill_all(self) -> None:
+        with self._lock:
+            trees = list(self._trees)
+        for tree in trees:
+            tree.kill()
+
+
 def run_command(
-    policy: ComputerPolicy, command: str, *, cwd: str | None = None, timeout_seconds: float | None = None
+    policy: ComputerPolicy, command: str, *, cwd: str | None = None, timeout_seconds: float | None = None,
+    running: RunningCommands | None = None,
 ) -> dict[str, Any]:
     argv = policy.command_argv(command)
     directory = _resolve_cwd(policy, cwd)
@@ -141,7 +166,8 @@ def run_command(
         reader.start()
     timed_out = False
     try:
-        proc.wait(timeout=timeout)
+        with running.track(tree) if running is not None else contextlib.nullcontext():
+            proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         timed_out = True
         tree.kill()
@@ -464,6 +490,23 @@ class SessionManager:
         with self._lock:
             sessions = list(self._sessions.values())
         return [s.status() for s in sessions]
+
+    def release(self) -> bool:
+        """Kill every session and forget all of them, their commands and output included. True once none runs."""
+        with self._lock:
+            sessions = list(self._sessions.values())
+        for session in sessions:
+            if session.running():
+                session.tree.kill()
+        deadline = time.monotonic() + _JOIN_SECONDS
+        for session in sessions:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                session.proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+        with self._lock:
+            for session in sessions:
+                if not session.running():
+                    self._sessions.pop(session.id, None)
+            return not self._sessions
 
     def shutdown(self) -> None:
         with self._lock:

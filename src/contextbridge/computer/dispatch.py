@@ -286,6 +286,7 @@ class Engine:
             self.access = consent.DesktopAccess(
                 self.policy.desktop.consent, self.policy.desktop.applications, consent_ui, state=state)
         self.sessions = SessionManager(policy, on_exit=on_exit) if policy.commands_enabled else None
+        self.running = commands.RunningCommands()
         self.federation = federation
 
     @property
@@ -342,6 +343,22 @@ class Engine:
         if self.browser is not None:
             return self.browser.on_gateway_disconnected()
         return 0
+
+    def release(self) -> bool:
+        """End everything callers left running or unfinished here, because the device changes accounts.
+
+        Returns True once nothing is left. The agent lets no call start meanwhile, and repeats this until the
+        calls already running have ended too. MCP servers (``mcp_servers``) belong to the device and go on.
+        """
+        self.running.kill_all()
+        if self.access is not None:
+            self.access.end_all("device_transferred")
+        if self.browser is not None:
+            self.browser.on_gateway_disconnected()
+        stopped = self.sessions.release() if self.sessions is not None else True
+        if self.direct is not None:
+            stopped = self.direct.release() and stopped  # before the uploads it may be writing
+        return self.uploads.release() and stopped
 
     def shutdown(self) -> None:
         if self.access is not None:
@@ -634,7 +651,7 @@ def _edit_pdf(
 def _run_command(
     engine: Any, command: str, cwd: str | None = None, timeout_seconds: float | None = None
 ) -> dict[str, Any]:
-    return commands.run_command(engine.policy, command, cwd=cwd, timeout_seconds=timeout_seconds)
+    return commands.run_command(engine.policy, command, cwd=cwd, timeout_seconds=timeout_seconds, running=engine.running)
 
 
 @_handler("start_process")

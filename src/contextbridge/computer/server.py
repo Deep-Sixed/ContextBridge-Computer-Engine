@@ -396,7 +396,7 @@ class DeviceRouter:
         if device == LOCAL_DEVICE:
             return account == ADMIN
         record = self._record(device, account)
-        return record is not None and scope in record.scopes
+        return record is not None and record.transfer is None and scope in record.scopes
 
     def device_identity(self, device: str, account: str = ADMIN) -> tuple[str, str] | None:
         """An enrolled device's (device_id, Ed25519 public key) from the registry; None for ``local``."""
@@ -457,6 +457,10 @@ class DeviceRouter:
         record = self._record(device, account)
         if record is None:
             raise AuthorizationError(f"Unknown device '{device}'.")
+        if record.transfer is not None:
+            raise AuthorizationError(
+                f"Device '{device}' is being transferred to another account and refuses every call until that is done."
+            )
         missing = _missing(needs, record.scopes)
         if missing:
             raise AuthorizationError(

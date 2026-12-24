@@ -140,7 +140,8 @@ def test_a_two_way_sync_from_the_dashboard(make_dash, workspace):
         return done, mixed
 
     done, mixed = scenario(dash, steps)
-    assert ">Synced<" in done.text and "Synced: 1 to local · 1 to local" in done.text
+    row = re.sub(r"(<[^>]+>|\s)+", " ", done.text)[-1500:]  # names the reason when a sync ends another way
+    assert ">Synced<" in done.text and "Synced: 1 to local · 1 to local" in done.text, row
     assert (left / "made-there.txt").read_text(encoding="utf-8") == "there"
     assert (mirror / "made-here.txt").read_text(encoding="utf-8") == "here"
     assert mixed.status_code == 422 and "do not apply to a two-way sync" in mixed.text

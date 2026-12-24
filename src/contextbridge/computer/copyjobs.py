@@ -493,6 +493,17 @@ class CopyJobs:
         self._finish(job, "cancelled")
         return job
 
+    def stop_device(self, device: str, account: str) -> None:
+        """End every copy and sync of ``account`` that involves ``device``, for good: it is changing accounts."""
+        for job in self._jobs.values():
+            if job.account != account or device not in (job.source_device, job.destination_device):
+                continue
+            if job.state in ("completed", "cancelled"):
+                continue
+            job.cancel_requested = True  # a running one stops at its next step; every call to the device is refused
+            if job.finished:
+                self._finish(job, "cancelled", f"{device} was transferred to another account.")
+
     async def wait(self, job: CopyJob, seconds: float) -> CopyJob:
         if seconds > 0 and not job.finished:
             with contextlib.suppress(TimeoutError):
@@ -684,8 +695,11 @@ class CopyJobs:
     def _sync_key(self, job: CopyJob, source_root: str, destination_root: str) -> str:
         """The record of this pair of folders, by the devices' permanent ids rather than their names."""
         key = getattr(self.router, "device_key", lambda device, account: device)
+        # A user's record is also theirs alone: a device they pass on takes no sync history with it.
+        whose = "" if job.account == ADMIN else f"{job.account}/"
         return SyncStates.key(
-            key(job.source_device, job.account), source_root, key(job.destination_device, job.account), destination_root
+            whose + key(job.source_device, job.account), source_root,
+            whose + key(job.destination_device, job.account), destination_root,
         )
 
     async def _plan(self, job: CopyJob) -> None:

@@ -835,6 +835,41 @@ class OAuthStore:
         if superseded_revision:
             self._notify_revoked(superseded_revision)
 
+    def drop_device(self, device_id: str, account: str) -> int:
+        """Take a device that is leaving ``account`` out of everything it approved. Returns how many grants had it.
+
+        The grants stay valid for their other devices. Without this an id would come back to life in them if
+        the device ever returned to the account.
+        """
+        now, dropped = time.time(), 0
+        superseded: list[tuple[str, str, int]] = []
+        with self.update() as state:
+            for record in state["codes"].values():
+                if grant_account(record) == account and device_id in record.get("devices", []):
+                    record["devices"] = [d for d in record["devices"] if d != device_id]
+                    record.get("device_scopes", {}).pop(device_id, None)
+            for grant_id, grant in state["grants"].items():
+                if grant["revoked_at"] is not None or grant_account(grant) != account:
+                    continue
+                grant.get("reauth_wanted", {}).pop(device_id, None)
+                per_device = self.device_scopes(grant)
+                if device_id not in per_device:
+                    continue
+                dropped += 1
+                lost = per_device.pop(device_id)
+                if any(s.startswith("browser:") or s in _ACCESS_SCOPES for s in lost):
+                    revision = self.grant_revision(grant)
+                    grant["revision"] = revision + 1
+                    superseded.append((str(grant["client_id"]), str(grant_id), revision))
+                grant["device_scopes"], grant["devices"] = per_device, sorted(per_device)
+                history = grant.setdefault("history", [])
+                history.insert(0, {
+                    "at": now, "by": "owner", "text": f"removed {self.label(device_id)}: transferred to another account",
+                })
+                del history[MAX_HISTORY:]
+        self._notify_revoked(superseded)
+        return dropped
+
     def request_reauth(self, grant_id: str, scopes: list[str], wanted: dict[str, list[str]] | None = None) -> None:
         """Ask the client to authorize again for ``scopes``.
 

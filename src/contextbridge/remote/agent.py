@@ -96,6 +96,7 @@ from .tls import PinMismatch, client_context, normalize_fingerprint, verify_pin
 
 SEEN_REQUEST_IDS = 10_000
 MAX_BACKOFF_SECONDS = 60.0
+RELEASE_RETRY_SECONDS = 0.2
 DRIVE_POLL_SECONDS = 5.0  # how often an agent with filesystem.drives looks for drives that came or went
 STARTED_NOTIFY_TIMEOUT_SECONDS = 10.0
 _MAX_ERROR_TEXT = 2000
@@ -437,6 +438,7 @@ class Agent:
         self.audit = audit
         federation = build_federation(config.mcp_servers, config.policy)
         self.engine = Engine(config.policy, on_exit=self._on_exit, federation=federation)
+        self.engine.uploads.device = identity.device_id
         if config.policy.direct_enabled:
             from ..computer.direct import DirectService
 
@@ -454,6 +456,10 @@ class Agent:
         self._calls = asyncio.Semaphore(config.max_concurrent_calls)
         self._browser_calls = asyncio.Semaphore(max(1, config.policy.browser.max_instances))
         self._seen: OrderedDict[str, None] = OrderedDict()
+        self._running = 0  # calls executing now
+        self._releases = 0  # how many "release" messages arrived; a call accepted before one never starts after it
+        self._releasing = 0  # those still being carried out: no call starts
+        self._release_lock = asyncio.Lock()
         self._last_seq = 0
         self._gateway_features: frozenset[str] = frozenset()
         self._advertised: list[dict[str, Any]] | None = None  # the federated tools the gateway last heard
@@ -556,6 +562,8 @@ class Agent:
                         self._accept_call(msg, ws)
                     elif msg["type"] == "revoke_owner":
                         self._accept_revoke_owner(msg)
+                    elif msg["type"] == "release":
+                        self._accept_release(msg, ws)
                     elif msg["type"] == "error":
                         text = f"gateway closed the session: {msg.get('code')}: {msg.get('message')}"
                         if msg.get("code") in FATAL_ERRORS:
@@ -671,6 +679,39 @@ class Agent:
 
         self._spawn(tear_down())
 
+    def _accept_release(self, msg: dict[str, Any], session: ClientConnection) -> None:
+        op = msg.get("op")
+        if not isinstance(op, str) or not 0 < len(op) <= 64:
+            return
+        # Before anything else arrives: from here on no call starts, whether it is new or was waiting its turn.
+        self._releases += 1
+        self._releasing += 1
+        self._spawn(self._release(op, session))
+
+    async def _release(self, op: str, session: ClientConnection) -> None:
+        """End everything callers run on this device, then say so. Keeps trying while this session lasts."""
+        self._log("device_release_started")
+        problem = ""
+        try:
+            async with self._release_lock:
+                while self._ws is session:
+                    quiet = self._running == 0  # nothing starts now, so then what release() ends is all there is
+                    try:
+                        done = await asyncio.to_thread(self.engine.release)
+                    except Exception as exc:  # noqa: BLE001 -- not confirmed, so tried again
+                        done = False
+                        if str(exc) != problem:
+                            problem = str(exc)
+                            self._log("device_release_failed", reason=f"{type(exc).__name__}: {exc}"[:300])
+                    if quiet and done:
+                        with contextlib.suppress(ConnectionClosed, OSError):
+                            await self._send({"type": "released", "op": op}, session=session)
+                            self._log("device_released")
+                        return
+                    await asyncio.sleep(RELEASE_RETRY_SECONDS)
+        finally:
+            self._releasing -= 1
+
     def _accept_call(self, msg: dict[str, Any], session: ClientConnection) -> None:
         request_id = msg.get("request_id")
         seq = msg.get("seq")
@@ -702,6 +743,7 @@ class Agent:
         self, request_id: str, tool: Any, args: Any, session: ClientConnection, scopes: Any = None,
         transfer_owner: Any = None, caller: Any = None
     ) -> None:
+        releases = self._releases
         client = f"gateway:{self.identity.gateway_id}"
         tool_name = tool if isinstance(tool, str) else "<invalid>"
         try:
@@ -762,7 +804,14 @@ class Agent:
                          owner_claim=transfer_owner if owner is not None else None, **_caller(tool, caller))
         semaphore = self._browser_calls if tool in BROWSER_TOOLS else self._calls
         async with semaphore:
+            if self._releasing or self._releases != releases:
+                reason = "This device is being transferred to another account; the call did not start."
+                with contextlib.suppress(AuditError):
+                    call.emit("denied", reason=reason)
+                await self._reply(request_id, session, ok=False, kind="denied", message=reason, started=False)
+                return
             binding = bind_call(call)
+            self._running += 1
             try:
                 result = await asyncio.to_thread(self.engine.execute, tool, args)
             except Exception as exc:
@@ -783,6 +832,7 @@ class Agent:
                 await self._reply(request_id, session, ok=False, kind=kind, message=message, started=call.started)
                 return
             finally:
+                self._running -= 1
                 unbind_call(binding)
         with contextlib.suppress(AuditError):
             call.emit("completed", success=call_succeeded(tool, result), **outcome_fields(result))

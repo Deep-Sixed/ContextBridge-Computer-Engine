@@ -431,7 +431,7 @@ class OfflineHub:
     """A hub whose enrolled devices are all offline, so only the gateway's own computer can relay."""
 
     def __init__(self, records: dict[str, list[str]]) -> None:
-        self.records = {n: SimpleNamespace(name=n, scopes=s, active=True) for n, s in records.items()}
+        self.records = {n: SimpleNamespace(name=n, scopes=s, active=True, transfer=None) for n, s in records.items()}
         self.registry = SimpleNamespace(by_name=lambda name, owner="admin": self.records.get(name), refresh=lambda: None)
         self.online: set[str] = set()
 

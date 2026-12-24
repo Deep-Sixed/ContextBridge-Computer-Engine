@@ -194,6 +194,9 @@ def create_remote_server(
     store.add_revoke_listener(_on_grants_revoked)
     if router.hub is not None:
         router.hub.watch_oauth_store(store, _on_grants_revoked)
+        router.hub.on_device_released = lambda device: store.drop_device(device.device_id, device.owner)
+        if router.copies is not None:
+            router.hub.on_transfer_started = lambda device: router.copies.stop_device(device.name, device.owner)
     elif router.local is not None and (router.local.browser is not None or router.local.access is not None):
         # Without a hub monitor, the local browser's own housekeeping thread, and the thread that watches a
         # desktop access session, look for grants revoked by the command line. Each reads through its own store,
@@ -207,7 +210,9 @@ def create_remote_server(
         settings,
         store,
         audit,
-        offered_devices=lambda account=ADMIN: [row["device"] for row in router.describe(account=account)],
+        offered_devices=lambda account=ADMIN: [
+            row["device"] for row in router.describe(account=account) if "transfer" not in row
+        ],
     )
     server = create_computer_server(
         None,
@@ -276,7 +281,7 @@ def create_remote_server(
             )
 
         # The admin's, behind the same passphrase and authenticator check as the pages above.
-        provider.extra_routes.extend(dashboard(accounts=pages.accounts if pages is not None else None).routes())
+        provider.extra_routes.extend(dashboard(accounts=pages.accounts if pages is not None else None, hub=router.hub).routes())
         if pages is not None:
             provider.extra_routes.extend(
                 pages.serve_dashboards(lambda user: dashboard(user["id"], email=user["email"], user_pages=pages))

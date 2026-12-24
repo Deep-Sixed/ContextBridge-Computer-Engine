@@ -45,6 +45,7 @@ from .protocol import (
     FEATURE_BROWSER_REVOKE,
     FEATURE_DESKTOP_CONSENT,
     FEATURE_HOST_SCOPES,
+    FEATURE_RELEASE,
     FEATURE_TRANSFER_OWNER,
     GATEWAY_FEATURES,
     HANDSHAKE_TIMEOUT_SECONDS,
@@ -114,6 +115,10 @@ class RemoteFailed(RuntimeError):
         self.started = started
 
 
+def _in_transfer(name: str) -> str:
+    return f"Device '{name}' is being transferred to another account and refuses every call until that is done."
+
+
 class FailureLimiter:
     """Counts failed enrollments and sign-ins per client address over a sliding window.
 
@@ -177,6 +182,15 @@ class _Pending:
 
 
 @dataclass
+class _Release:
+    """One attempt to have the agent end everything it runs, for the device's transfer ``transfer_id``."""
+
+    transfer_id: str
+    op: str = field(default_factory=lambda: secrets.token_hex(16))
+    confirmed: bool = False
+
+
+@dataclass
 class AgentConnection:
     device: DeviceRecord
     ws: ServerConnection
@@ -200,6 +214,8 @@ class AgentConnection:
         """Whether the agent declared that it checks every call's scopes itself (milestone 1.1b)."""
         return FEATURE_HOST_SCOPES in self.features
 
+    release: _Release | None = None  # set while the device changes accounts: no call is sent
+
     async def send(self, message: dict[str, Any]) -> None:
         async with self._send_lock:
             await self.ws.send(encode(message))
@@ -207,6 +223,8 @@ class AgentConnection:
     async def send_call(self, message: dict[str, Any]) -> None:
         # seq is assigned under the send lock, so frames leave in seq order.
         async with self._send_lock:
+            if self.release is not None:  # begun while this call waited for its turn
+                raise RemoteDenied(_in_transfer(self.device.name))
             message["seq"] = next(self._seq)
             await self.ws.send(encode(message))
 
@@ -251,6 +269,10 @@ class AgentHub:
         # Called when the tools a device offers change: it connects, disconnects, or reports new MCP tools.
         self._tools_listeners: list[Callable[[], None]] = []
         self._grant_watcher: GrantWatcher | None = None
+        # Told about a device that is changing accounts: when it is first blocked, and once its agent has let go
+        # but before the new owner has it. If the second fails, the device stays blocked and it is tried again.
+        self.on_transfer_started: Callable[[DeviceRecord], None] | None = None
+        self.on_device_released: Callable[[DeviceRecord], None] | None = None
         self.port: int | None = None
 
     def watch_oauth_store(
@@ -271,6 +293,85 @@ class AgentHub:
     async def _send_revoke_owner(self, conn: AgentConnection, owner: str) -> None:
         with contextlib.suppress(ConnectionClosed, OSError):
             await conn.send({"type": "revoke_owner", "owner": owner})
+
+    # ------------------------------------------------------------ transfers
+
+    def check_transfers(self) -> None:
+        """Take every transfer of a connected device one step on: ask its agent to let go, or finish.
+
+        Runs on every monitor pass, so a transfer that waited for its agent to connect, or that a restart
+        interrupted, goes on by itself. Call it after starting or cancelling one to act at once.
+        """
+        for conn in list(self._connections.values()):
+            record = self.registry.get(conn.device.device_id)
+            transfer = record.transfer if record is not None and record.active else None
+            if transfer is None:
+                conn.release = None
+            elif conn.release is None or conn.release.transfer_id != transfer["id"]:
+                self._begin_release(conn, record)
+            elif conn.release.confirmed:
+                self._finish_transfer(conn, record)
+
+    def _begin_release(self, conn: AgentConnection, record: DeviceRecord) -> None:
+        conn.release = release = _Release(record.transfer["id"])
+        for pending in conn.pending.values():
+            if not pending.future.done():
+                pending.future.set_exception(
+                    RemoteFailed(_in_transfer(record.name), started=bool(pending.call and pending.call.started))
+                )
+
+        async def ask() -> None:
+            with contextlib.suppress(ConnectionClosed, OSError):
+                await conn.send({"type": "release", "op": release.op})
+
+        if FEATURE_RELEASE in conn.features:  # otherwise it waits for an upgraded agent; transfer_status says so
+            task = asyncio.create_task(ask())
+            self._background.add(task)
+            task.add_done_callback(self._background.discard)
+        if self.on_transfer_started is not None:
+            self.on_transfer_started(record)
+        self._tools_changed()
+
+    def _on_released(self, conn: AgentConnection, msg: dict[str, Any]) -> None:
+        release = conn.release
+        if release is None or not isinstance(msg.get("op"), str) or not secrets.compare_digest(
+            msg["op"].encode(), release.op.encode()
+        ):
+            self._log("device_release_ignored", device=conn.device.name, device_id=conn.device.device_id)
+            return  # it answers an attempt that was cancelled or replaced
+        release.confirmed = True
+        try:
+            self.registry.refresh()
+            self.check_transfers()
+        except (RegistryError, OSError) as exc:  # the monitor tries again
+            print(f"[computer] could not finish a device transfer yet: {exc}", file=sys.stderr, flush=True)
+
+    def _finish_transfer(self, conn: AgentConnection, record: DeviceRecord) -> None:
+        """The agent has let go: take the device out of every grant, then hand it over."""
+        try:
+            if self.on_device_released is None:
+                raise RegistryError("this gateway has no accounts to transfer it to")
+            self.on_device_released(record)
+            moved = self.registry.complete_transfer(record.device_id, record.transfer["id"])
+        except (ValueError, OSError) as exc:  # RegistryError and OAuthStateError are ValueErrors
+            print(f"[computer] could not finish the transfer of {record.name}: {exc}", file=sys.stderr, flush=True)
+            return
+        conn.device, conn.release = moved, None
+        self._log("device_transferred", device=moved.name, device_id=moved.device_id, account=moved.owner,
+                  previous=record.owner)
+        self._tools_changed()
+
+    def transfer_status(self, record: DeviceRecord) -> str:
+        """What a device's transfer is waiting for: ``offline``, ``unsupported`` or ``releasing``."""
+        conn = self._connections.get(record.device_id)
+        if conn is None:
+            return "offline"
+        return "releasing" if FEATURE_RELEASE in conn.features else "unsupported"
+
+    def can_release(self, device_id: str) -> bool | None:
+        """Whether a device's agent can confirm a transfer; None while it is offline."""
+        conn = self._connections.get(device_id)
+        return None if conn is None else FEATURE_RELEASE in conn.features
 
     # ------------------------------------------------------------ lifecycle
 
@@ -314,7 +415,7 @@ class AgentHub:
         """
         for conn in list(self._connections.values()):
             record = self.registry.get(conn.device.device_id)
-            if record is not None and record.active and record.owner == account:
+            if record is not None and record.active and record.owner == account and record.transfer is None:
                 if devices is None or record.name in devices:
                     yield record, conn
 
@@ -355,6 +456,8 @@ class AgentHub:
             last = self._last_seen_wall.get(device.device_id)
             if last is not None:
                 row["last_seen"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(last))
+            if device.transfer is not None:
+                row["transfer"] = self.transfer_status(device)
             if conn is not None:
                 row["connected_since"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(conn.connected_at))
                 row["tools"] = sorted(conn.tools)
@@ -370,7 +473,11 @@ class AgentHub:
     async def call(self, name: str, tool: str, args: dict[str, Any], call: CallAudit | None) -> dict[str, Any]:
         if call is not None and not call.account:
             raise RemoteDenied(f"Call to '{tool}' on device '{name}' refused: it does not say whose it is.")
-        conn = self.connection(name, call.account if call is not None else ADMIN)
+        account = call.account if call is not None else ADMIN
+        record = self.registry.by_name(name, account)
+        if record is not None and record.transfer is not None:
+            raise RemoteDenied(_in_transfer(name))
+        conn = self.connection(name, account)
         if conn is None:
             raise DeviceUnavailable(f"Device '{name}' is offline.")
         if tool not in conn.tools and tool not in conn.federated:
@@ -425,6 +532,8 @@ class AgentHub:
             raise DeviceUnavailable(f"Device '{name}' disconnected.") from None
         finally:
             conn.pending.pop(request_id, None)
+            if future.done() and not future.cancelled():
+                future.exception()  # seen, even if the call failed before anyone waited for the answer
         if reply.get("ok") is True and isinstance(reply.get("result"), dict):
             return reply["result"]
         problem = reply.get("error") if isinstance(reply.get("error"), dict) else {}
@@ -715,6 +824,8 @@ class AgentHub:
                         device_id=conn.device.device_id,
                         drives=conn.policy.get("connected_drives"),
                     )
+            elif kind == "released":
+                self._on_released(conn, msg)
             elif kind == "event" and msg.get("event") == "exited":
                 fields = {k: msg.get(k) for k in ("session_id", "pid", "command", "exit_code", "timed_out")}
                 self._log("exited", tool="session", device=conn.device.name, success=msg.get("success"), **fields)
@@ -785,6 +896,7 @@ class AgentHub:
             await asyncio.sleep(MONITOR_INTERVAL_SECONDS)
             try:
                 self._check_connections()
+                self.check_transfers()
                 if self._grant_watcher is not None:
                     self._grant_watcher.poll()
             except Exception as exc:  # noqa: BLE001 -- the monitor must outlive any one bad pass
