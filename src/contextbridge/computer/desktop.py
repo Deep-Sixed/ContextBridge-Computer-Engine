@@ -233,6 +233,7 @@ WTS_CONNECT_STATES = (
     "active", "connected", "connect_query", "shadow", "disconnected", "idle", "listen", "reset", "down", "init",
 )
 WTS_PROTOCOLS = {0: "console", 1: "ica", 2: "rdp"}
+_WTS_USER_NAME, _WTS_DOMAIN_NAME = 5, 7
 _WTS_CONNECT_STATE = 8
 _WTS_CLIENT_PROTOCOL_TYPE = 16
 _WTS_SESSION_INFO_EX = 25
@@ -446,6 +447,17 @@ def _windows_session() -> dict[str, Any]:
         dpi_aware=physical, build=version.build,
         ui_automation=importlib.util.find_spec("comtypes") is not None,
     )
+
+
+def windows_session_user(session_id: int) -> str | None:  # pragma: no cover - Windows
+    """The signed-in user of ``session_id`` as DOMAIN\\name, for the audit log and to tell sessions apart."""
+    import ctypes
+
+    parts = []
+    for info_class in (_WTS_DOMAIN_NAME, _WTS_USER_NAME):
+        raw = _wts_query(ctypes.windll.wtsapi32, session_id, info_class)
+        parts.append((raw or b"").decode("utf-16-le", "replace").split("\0", 1)[0])
+    return "\\".join(p for p in parts if p) or None if parts[1] else None
 
 
 def describe_windows_session(
