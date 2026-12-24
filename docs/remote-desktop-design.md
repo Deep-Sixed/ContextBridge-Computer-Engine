@@ -1,6 +1,6 @@
 # Remote desktop for people (design)
 
-Status: **design for review, revision 1.** Nothing here is implemented or authorized. Implementation, permission changes, agent upgrades and deployment each need separate approval, milestone by milestone.
+Status: **design for review, revision 2.** Decisions D1 and D2 are accepted by the owner (2026-12-24), which authorized R0 only. R0 has run on Thanatos except for a stream over a real network; see [R0 results](#r0-results). Nothing is implemented. Implementation, permission changes, agent upgrades and deployment each need separate approval, milestone by milestone.
 
 ## Goal
 
@@ -100,7 +100,7 @@ WebRTC between browser and device, used when both are on the same LAN or tailnet
 | Something small moving, like typing | 5.2 ms | 6.8 ms | 3.4 Mbit/s |
 | Scrolling a page of text | 5.3 ms | 7.2 ms | 3.9 Mbit/s |
 
-The first keyframe was 650 KB. So processor encoding looks affordable without a GPU. This says nothing yet about real screens, Windows capture, delay across the network or how the text looks. R0 measures those.
+The first keyframe was 650 KB. So processor encoding looked affordable without a GPU. [R0](#r0-results) then measured real capture on Windows.
 
 ### Keeping it responsive
 
@@ -217,6 +217,40 @@ One pull request per milestone, each with its own approval.
 
 If the LAN target is missed by more than half, stop and choose option B or C instead.
 
+## R0 results
+
+Measured on Thanatos on 2026-12-24 (Windows 10, 6-core i7-6850K, RTX 4070 Ti, one 1920×1080 monitor), with throwaway scripts and PyAV 19.1.0, while someone was using the computer. The whole screen was captured with `ddagrab`; a 900×560 test window changed colour on each click and scrolled text. Everything ran on Thanatos itself: the stream went over a loopback WebSocket to headless Edge, which decoded it with WebCodecs and looked for the new colour.
+
+**From click to changed picture,** 25 clicks each:
+
+| Encoder | Rate | Still: median / 95th | Scrolling: median / 95th | Capture and encode, share of one core |
+|---|---|---|---|---|
+| Processor (`libx264`) | 30 fps | 57 / 73 ms | 61 / 91 ms | 87% |
+| GPU (`h264_nvenc`) | 30 fps | 50 / 71 ms | 62 / 85 ms | 19% |
+| Processor | 60 fps | 51 / 62 ms | 67 / 108 ms | 183% |
+| GPU | 60 fps | 50 / 60 ms | 46 / 69 ms | 32% |
+
+This excludes the network, real mouse input and the viewer's own monitor. Bitrate was 7 to 8 Mbit/s, which is the 8 Mbit/s it was allowed.
+
+**Text sharpness** (one frame of scrolling 10-point text): brightness, which carries the letter shapes, was 34.8 dB PSNR on the processor and 39.3 dB on the GPU. Colour was about 25 dB on both. That is the limit of H.264's half-resolution colour, not the encoder: ClearType's coloured edges lose their tint. Nobody has judged it by eye yet.
+
+**The network.** Thanatos reaches its gateway through Cloudflare, so in this deployment **no relay stays on the LAN**, even with the viewer in the same room. Measured round trips: Thanatos to its Cloudflare site 23 ms, the gateway to its own 15 ms. The two sites differ (Newark and Toronto), and the distance between them was not measured; assuming 5 to 20 ms, home to gateway and back is about 45 to 60 ms. A click and its picture make that trip twice, so the relay would add roughly 90 to 120 ms, for an **estimated 140 to 180 ms in total**. A direct LAN connection would add about one round trip between the two computers (8 ms on average from Thanatos to the P70).
+
+**What this means:**
+
+1. **Option A stays viable.** Capture, encoding and decoding take well under the 100 ms target, and the processor target (one core at 30 fps) is met, narrowly.
+2. **The GPU encoder should be the default** where there is one: a quarter of the processor time, and sharper text.
+3. **30 fps is the right start.** 60 fps on the processor needs about two cores.
+4. **D5 must be decided before R1, not later.** Without streaming through Cloudflare, R1 has no route to Thanatos at all.
+5. **The direct connection matters more than planned.** It roughly halves the delay at home and keeps the picture away from Cloudflare. Recommended: move R4 ahead of R2 (D6).
+
+**Found on the way:**
+
+- One process cannot capture the same screen twice at once. A restarted stream must release the old capture first; the separate worker process does this by exiting.
+- Thanatos's agent runs as administrator, so its worker would too. Input would then reach administrator windows, but a flaw in the worker would be worse. R1 should start the worker without those rights where it can.
+
+**Not done:** a stream over the LAN or through the real gateway (it needs a listener or gateway change, which R0 does not include), a full screen of motion, real mouse input, a second monitor, and `ddagrab`'s behaviour on an unchanged screen.
+
 ## Acceptance criteria (R1 and R2)
 
 1. With `remote_desktop` absent, the device refuses a session even when the gateway asks for one, and the dashboard shows no Connect button.
@@ -240,17 +274,20 @@ The rules that need no screen (tickets, leases, limits, key release, coordinates
 
 Recording; sound, microphone and camera; controllers and USB; file drag-and-drop (the Files page does this); sharing a session with someone else; blanking the local screen; creating a virtual display for a computer with no monitor; macOS; phone apps.
 
-## Decisions needed
+## Decisions
+
+D1 and D2 are accepted. The rest are open.
 
 | | Question | Recommended |
 |---|---|---|
-| **D1** | Reverse phase 2's "no remote desktop, no streaming", for a signed-in person only? | Yes |
-| **D2** | Build it in (A), or manage Sunshine (B) or Parsec (C)? | A, with R0 as the test of whether it is good enough |
+| **D1** | Reverse phase 2's "no remote desktop, no streaming", for a signed-in person only? | **Accepted** (2026-12-24) |
+| **D2** | Build it in (A), or manage Sunshine (B) or Parsec (C)? | **A accepted** (2026-12-24), with R0 as the test of whether it is good enough |
 | **D3** | Allow unattended control at all? | Yes, off by default and set on the device |
 | **D4** | Build the SYSTEM service for locked screens and UAC? | Decide after R2 has been used; it is the largest risk here |
-| **D5** | Allow streams through Cloudflare? | Off by default; the owner opts in per device after reading what Cloudflare can see |
+| **D5** | Allow streams through Cloudflare? | Off by default; the owner opts in per device after reading what Cloudflare can see. **Needed before R1** (see R0 results) |
+| **D6** | Build the direct connection (R4) before mouse and keyboard (R2)? | Yes |
 
-Approving **D1 and D2** authorizes nothing but R0.
+Accepting D1 and D2 authorized nothing but R0. R1 needs its own approval.
 
 ## To verify
 
