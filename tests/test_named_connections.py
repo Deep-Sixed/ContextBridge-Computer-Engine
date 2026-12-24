@@ -113,7 +113,7 @@ def test_a_gateway_relink_preselects_its_principal_and_a_direct_client_nothing(d
             client_id=client["client_id"], client_name=client["client_name"], client_scopes=(SCOPE_READ,),
             params=None, form_token="t", expires_at=0, client=client,
         )
-        return provider._connection_rows(pending, None)
+        return provider._connection_rows(pending, None, "admin")
 
     store_approve(dash.store, hosted("chatgpt", client_id="omni-1"))
     store_approve(dash.store, direct(client_id="gpt-1"))

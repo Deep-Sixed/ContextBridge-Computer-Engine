@@ -1,6 +1,6 @@
 # Accounts: site admin and user accounts (plan)
 
-Status: PR 1 (accounts and sign-in) is implemented; see "User accounts" in the [README](../README.md#user-accounts) and [how it differs](#pr-1-as-built). PR 2 and PR 3 are proposals. Statements about current behaviour were first checked against `main` at commit `8bb244d` and re-checked at `525d7ea` (2026-12-23); anything described as new still needs building and testing.
+Status: PR 1 (accounts and sign-in) is implemented; see "User accounts" in the [README](../README.md#user-accounts) and [how it differs](#pr-1-as-built). PR 2 is [partly built](#pr-2-as-built-so-far); its remaining items and PR 3 are proposals. Statements about current behaviour were first checked against `main` at commit `8bb244d` and re-checked at `525d7ea` (2026-12-23); anything described as new still needs building and testing.
 
 Today a ContextBridge gateway has exactly one person behind it, the **owner**. `contextbridge-admin owner-init` creates a passphrase and an authenticator (TOTP) secret, and every page that approves something checks for them: the consent page, `/activate`, and the `/devices` dashboard, whose Files page also reads and writes files on every device. Every device and every assistant grant belongs to that one owner.
 
@@ -132,16 +132,20 @@ The order matters for safety. Today, anyone who passes the approval check can ap
 
 #### PR 2 as built so far
 
-Built first, because everything else depends on it. **User accounts still cannot approve or reach any device**, and nothing in the product gives a device to one.
+Built first, because everything else depends on it. Then what users need to use their own devices.
 
 - **State.** Devices have an `owner` and grants an `account`. The admin is written as `admin` in both, not as the admin's account id, because there is exactly one. Grants and pending approvals name devices by id. Both files are upgraded with the marker described under Migration.
 - **Enforcement.** Every call says whose it is, and a device name is looked up only among that account's devices. The gateway refuses a call that does not say. This covers assistants, the local token, copies, syncs, direct transfers, uploads and the Files page. Tool-call events in the audit log carry the account and the device id.
-- **Clients** belong to the first account that approves them, and the Endpoints page and its bulk revoke cover the admin's only.
+- **Clients** belong to the first account that approves them, and each Endpoints page and its bulk revoke cover one account's only. A user account may have 10, apart from the 50 shared by the admin and clients nobody has approved.
 - **Suspended accounts'** access and refresh tokens are refused, and work again after unsuspending.
 - **`transfer-owners.json` and `sync-state/`** are not emptied. Their old entries are under device names and are no longer matched, except for the gateway's own computer, whose id is unchanged.
+- **Consent** first asks who is approving, and names no device until they have signed in. This also ends today's exposure of the admin's device names on that page, when accounts are on. The admin's passphrase and code are checked once, for that one request.
+- **`/activate`** gives the device to whoever approves it. With accounts on, the installer is no longer told at the start that a name is taken, because that would reveal another account's devices; the approval page says so instead.
+- **Pages.** `/account/devices` is the same dashboard, made for one account on each request. Usage counts calls per account, also after old audit entries are deleted.
+- **The privacy notice** changed, so each user accepts it again.
 - **Waking** is the admin's only. `wake.targets` does not take `account/name` yet.
 
-Still to build in PR 2: consent, `/activate`, the dashboard, Usage and Files for user accounts; per-account client limits; **Open as admin** sessions; quarantine; **Transfer device** with `release`; removing accounts; linking sign-in methods; and showing users' devices in the fleet update.
+Still to build in PR 2: **Open as admin** sessions; quarantine; **Transfer device** with `release`; removing accounts; linking sign-in methods; and showing users' devices in the fleet update.
 
 ### PR 3: installation and onboarding
 

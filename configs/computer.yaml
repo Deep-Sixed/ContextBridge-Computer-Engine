@@ -55,7 +55,8 @@ remote:
   public_url: https://mcp.example.com   # exact public HTTPS origin the tunnel serves; no /mcp path
   state: ../state/oauth.json   # owner credentials, clients, hashed tokens; hidden from every file tool
   allow_scopes: [computer:read]   # the most any remote client can be approved for; add more deliberately
-  allow_devices: [local]   # device names remote clients may be offered; "*" for every enrolled device
+  allow_devices: [local]   # device names remote clients may be offered; "*" for every enrolled device,
+                           # "*/*" for every user account's devices
   allowed_redirect_hosts: [claude.ai, claude.com, chatgpt.com]   # who may register as a client
   # add 127.0.0.1 and "::1" to let desktop MCP clients (local agents) sign in; see README "Local agents and desktop apps"
   access_token_minutes: 60

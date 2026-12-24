@@ -13,7 +13,8 @@ Modeled on the OAuth 2.0 Device Authorization Grant (RFC 8628):
    approved it receives the device id and stores its identity, then connects as usual.
 
 The device key never leaves the machine and is bound to the approval, so whoever holds
-the user code alone cannot enroll anything. Pending activations live in memory only:
+the user code alone cannot enroll anything. With user accounts on, a user may approve instead, signed in to
+their own account: the device then belongs to that account, whose names are apart from everyone else's. Pending activations live in memory only:
 they expire after ten minutes, at most ``MAX_ACTIVATIONS`` exist at once, and each client
 address may start a few per window. Approval shares the consent page's owner lockout.
 """
@@ -28,16 +29,21 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from importlib import resources
-from typing import Any
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlencode
 
 from starlette.requests import Request
-from starlette.responses import JSONResponse, PlainTextResponse, Response
+from starlette.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.routing import Route
 
 from ..computer.audit import AuditError, ComputerAuditLog
 from ..computer.scopes import ALL_SCOPES, SCOPE_READ
 from ..remote.registry import DeviceRegistry, RegistryError, load_public_key, validate_name
+from ..ownership import ADMIN
 from .store import OAuthStore
+
+if TYPE_CHECKING:
+    from .account_pages import AccountPages
 
 ACTIVATION_SECONDS = 600
 POLL_SECONDS = 5
@@ -103,6 +109,7 @@ class ActivationBroker:
         client_address: Callable[[Request], str | None] = lambda request: None,
         page: Callable[..., Response],
         scope_descriptions: dict[str, str],
+        user_pages: AccountPages | None = None,
     ) -> None:
         self.public_url = public_url.rstrip("/")
         self.registry = registry
@@ -112,6 +119,7 @@ class ActivationBroker:
         self._client_address = client_address
         self._page = page
         self._scope_descriptions = scope_descriptions
+        self._user_pages = user_pages
         self._activations: dict[str, Activation] = {}  # by device_code hash
         self._starts: dict[str | None, list[float]] = {}
 
@@ -205,7 +213,9 @@ class ActivationBroker:
             load_public_key(public_key if isinstance(public_key, str) else "")
         except RegistryError as exc:
             return JSONResponse({"error": "invalid_request", "message": str(exc)}, status_code=400)
-        if self.registry.name_taken(name) or any(a.name == name for a in self._activations.values()):
+        # With user accounts on, whose device this will be is not known yet, and saying that a name is taken would
+        # tell one person about another's devices. The approval refuses a name that account already has.
+        if self._user_pages is None and (self.registry.name_taken(name) or any(a.name == name for a in self._activations.values())):
             return JSONResponse(
                 {"error": "name_taken", "message": f"a device named {name!r} is already enrolled or waiting"},
                 status_code=409,
@@ -284,7 +294,7 @@ class ActivationBroker:
                     code=user_code, error="That code is not valid or has expired. Check the installer window.",
                     status=404,
                 )
-            return self._approval_form(activation)
+            return self._approval_form(activation, self._user(request) if form.get("as") != "admin" else None)
 
         if activation is None:
             return self._page("This activation has expired. Run the installer again.", status=400)
@@ -295,21 +305,37 @@ class ActivationBroker:
             self._log("device_activation_denied", device=activation.name, user_code=activation.user_code)
             return self._page(f"Denied. {activation.name} was not added.")
 
-        address = self._client_address(request)
-        failure = self.store.verify_owner(str(form.get("passphrase", "")), str(form.get("totp", "")), client=address)
-        if failure is not None:
-            self._log("device_activation_failed", device=activation.name, reason=failure, peer=address)
-            if failure == "locked":
-                minutes = max(1, round((self.store.locked_until(address) - time.time()) / 60))
-                return self._page(f"Too many failed attempts. Approval is locked for about {minutes} minutes.", status=429)
-            return self._approval_form(activation, error="Wrong passphrase or authenticator code.", status=401)
+        user = None
+        if self._user_pages is not None and form.get("as") == "account":
+            user = self._user(request)
+            if user is None:
+                return self._to_sign_in(activation)
+            if not secrets.compare_digest(str(form.get("csrf", "")).encode(), user[0]["csrf"].encode()):
+                return self._page("Invalid form submission.", status=400)
+        else:
+            address = self._client_address(request)
+            failure = self.store.verify_owner(
+                str(form.get("passphrase", "")), str(form.get("totp", "")), client=address
+            )
+            if failure is not None:
+                self._log("device_activation_failed", device=activation.name, reason=failure, peer=address)
+                if failure == "locked":
+                    minutes = max(1, round((self.store.locked_until(address) - time.time()) / 60))
+                    return self._page(
+                        f"Too many failed attempts. Approval is locked for about {minutes} minutes.", status=429
+                    )
+                return self._approval_form(activation, error="Wrong passphrase or authenticator code.", status=401)
+        account = user[1]["id"] if user else ADMIN
         scopes = [s for s in ALL_SCOPES if s in form.getlist("scope")]
         if not scopes:
-            return self._approval_form(activation, error="Choose at least one permission.", status=400)
+            return self._approval_form(activation, user, error="Choose at least one permission.", status=400)
         try:
-            record = self.registry.register(activation.name, activation.public_key, scopes, activation.info)
+            record = self.registry.register(activation.name, activation.public_key, scopes, activation.info, owner=account)
         except RegistryError as exc:
-            return self._approval_form(activation, error=f"Cannot add this device: {exc}.", status=409)
+            return self._approval_form(
+                activation, user, error=f"Cannot add this device: {exc}. Deny this request, then run the installer "
+                "again with another name.", status=409,
+            )
         activation.status = "approved"
         activation.result = {
             "device_id": record.device_id,
@@ -319,12 +345,23 @@ class ActivationBroker:
             **({"agents_url": self.agents_url} if self.agents_url else {}),
         }
         self._log(
-            "device_enrolled", device=record.name, device_id=record.device_id, scopes=scopes, via="activation",
+            "device_enrolled", device=record.name, device_id=record.device_id, account=account, scopes=scopes, via="activation",
             peer=activation.address, fingerprint=key_fingerprint(activation.public_key),
         )
         return self._page(
             f"Approved. {record.name} is being added; the installer on that machine will finish on its own."
         )
+
+    def _user(self, request: Request) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        return self._user_pages.signed_in(request) if self._user_pages is not None else None
+
+    @staticmethod
+    def _sign_in_url(activation: Activation) -> str:
+        back = f"/activate?{urlencode({'code': activation.user_code})}"
+        return f"/account?{urlencode({'next': back})}"
+
+    def _to_sign_in(self, activation: Activation) -> Response:
+        return RedirectResponse(self._sign_in_url(activation), status_code=303)
 
     def _code_form(self, *, code: str = "", error: str = "", status: int = 200) -> Response:
         body = f"""
@@ -338,7 +375,27 @@ class ActivationBroker:
 </form>"""
         return self._page(body, status=status, raw=True)
 
-    def _approval_form(self, activation: Activation, *, error: str = "", status: int = 200) -> Response:
+    def _approval_form(
+        self, activation: Activation, user: tuple[dict[str, Any], dict[str, Any]] | None = None, *, error: str = "",
+        status: int = 200,
+    ) -> Response:
+        if user is not None:
+            session, account = user
+            confirm = f"""<input type="hidden" name="as" value="account">
+<input type="hidden" name="csrf" value="{html.escape(session["csrf"])}">
+<p>It will belong to <strong>{html.escape(account["email"])}</strong>.</p>"""
+            other = f"""<form method="post" action="/activate"><input type="hidden" name="as" value="admin">
+<input type="hidden" name="user_code" value="{html.escape(activation.user_code)}">
+<button class="link" name="action" value="lookup">Add it as the site admin instead</button></form>"""
+        else:
+            confirm = """<fieldset><legend>Confirm it is you</legend>
+<label>Passphrase <input type="password" name="passphrase" autocomplete="current-password" required></label>
+<label>Authenticator code <input name="totp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]*" required></label>
+</fieldset>"""
+            other = (
+                f'<p>This adds it as the site admin\'s. Were you invited? <a href="{html.escape(self._sign_in_url(activation))}">'
+                "Add it to my account</a> instead.</p>" if self._user_pages is not None else ""
+            )
         scope_rows = "".join(
             f'<label><input type="checkbox" name="scope" value="{html.escape(s)}"'
             f'{" checked" if s == SCOPE_READ else ""}> <code>{html.escape(s)}</code> — '
@@ -370,11 +427,8 @@ and the fingerprint matches the one the installer shows. This request expires in
 <fieldset><legend>What assistants may do on this device</legend>{scope_rows}
 <p class="small">The device's own settings can narrow this further. Each assistant's access is chosen
 separately when it signs in.</p></fieldset>
-<fieldset><legend>Confirm it is you</legend>
-<label>Passphrase <input type="password" name="passphrase" autocomplete="current-password" required></label>
-<label>Authenticator code <input name="totp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]*" required></label>
-</fieldset>
+{confirm}
 <button name="action" value="approve">Approve</button>
 <button name="action" value="deny" formnovalidate>Deny</button>
-</form>"""
+</form>{other}"""
         return self._page(body, status=status, raw=True)

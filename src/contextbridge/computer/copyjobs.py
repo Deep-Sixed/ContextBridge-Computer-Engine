@@ -362,7 +362,7 @@ class CopyJobs:
         self.audit = audit
         self.sync_states = sync_states if sync_states is not None else SyncStates()
         self._jobs: dict[str, CopyJob] = {}
-        self._slots: asyncio.Semaphore | None = None
+        self._slots: dict[str, asyncio.Semaphore] = {}  # each account runs MAX_RUNNING copies of its own
 
     # ---------------------------------------------------------- queries
 
@@ -436,8 +436,9 @@ class CopyJobs:
         if mode == "sync" and not caller.allows(destination_device, SCOPE_READ):
             raise CopyError(f"Syncing needs to read the destination too: not authorized to read on '{destination_device}'.")
         self._prune()
-        if len(self._jobs) >= MAX_JOBS:
-            finished = sorted((j for j in self._jobs.values() if j.finished), key=lambda j: j.finished or 0)
+        mine = [j for j in self._jobs.values() if j.account == caller.account]
+        if len(mine) >= MAX_JOBS:
+            finished = sorted((j for j in mine if j.finished), key=lambda j: j.finished or 0)
             if not finished:
                 raise CopyError("Too many copies are running; wait for some to finish.")
             del self._jobs[finished[0].job_id]
@@ -501,8 +502,7 @@ class CopyJobs:
     # ---------------------------------------------------------- running
 
     def _launch(self, job: CopyJob) -> None:
-        if self._slots is None:
-            self._slots = asyncio.Semaphore(MAX_RUNNING)
+        self._slots.setdefault(job.account, asyncio.Semaphore(MAX_RUNNING))
         job.task = asyncio.get_running_loop().create_task(self._run(job))
 
     def _finish(self, job: CopyJob, state: str, error: str = "") -> None:
@@ -555,9 +555,8 @@ class CopyJobs:
                 await self._discard(job, item, caller)
 
     async def _run(self, job: CopyJob) -> None:
-        assert self._slots is not None
         try:
-            async with self._slots:
+            async with self._slots[job.account]:
                 job.state, job.started = "running", time.time()
                 await self._copy(job)
         except asyncio.CancelledError:

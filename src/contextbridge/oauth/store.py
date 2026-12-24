@@ -45,7 +45,8 @@ LOCKOUT_SECONDS = 15 * 60
 MIN_PASSPHRASE_LENGTH = 12
 UNUSED_CLIENT_SECONDS = 24 * 3600
 MAX_LOCKOUT_ADDRESSES = 1000
-MAX_CLIENTS = 50
+MAX_CLIENTS = 50  # the admin's, and those nobody has approved yet
+MAX_USER_CLIENTS = 10  # each user account's own, apart from those, so no account can use up another's
 MAX_HISTORY = 50  # change-history entries kept per grant
 MAX_ENDED_GRANTS = 5  # ended-grant records kept per client, for the dashboard only
 ENDED_HISTORY = 10  # history entries kept in each ended-grant record
@@ -532,8 +533,13 @@ class OAuthStore:
         return "all_grants_ended"
 
     @classmethod
-    def _make_room(cls, state: dict[str, Any], client_id: str, *, protect: Iterable[str] = ()) -> list[dict[str, Any]]:
-        """Free one slot for ``client_id`` if the table is full, else raise. Returns what was evicted.
+    def _make_room(
+        cls, state: dict[str, Any], client_id: str, *, protect: Iterable[str] = (), account: str = ADMIN
+    ) -> list[dict[str, Any]]:
+        """Free one slot for ``client_id`` if ``account``'s share is full, else raise. Returns what was evicted.
+
+        Only that share's clients count and may be evicted: a user account's own, or for the admin every client
+        no user account has.
 
         Candidates are the clients :meth:`eviction_reason` allows, in this order and oldest registration first
         within each: (1) never approved; (2) approved, whose newest ended grant was superseded (re-authorized
@@ -541,8 +547,9 @@ class OAuthStore:
         clients; it grants nothing. Runs under the store lock, so a concurrent approval, code exchange,
         refresh or revocation is seen as it is now.
         """
-        clients = state["clients"]
-        if client_id in clients or len(clients) < MAX_CLIENTS:
+        clients = {cid: c for cid, c in state["clients"].items() if grant_account(c) == account}
+        limit = MAX_CLIENTS if account == ADMIN else MAX_USER_CLIENTS
+        if client_id in clients or len(clients) < limit:
             return []
         now = time.time()
         protected = frozenset(protect)
@@ -553,9 +560,9 @@ class OAuthStore:
             if reason is not None:
                 candidates.append((order[reason], client.get("registered_at", 0), cid, reason))
         if not candidates:
-            raise OAuthStateError(f"too many registered clients (limit {MAX_CLIENTS}); revoke some first")
+            raise OAuthStateError(f"too many registered clients (limit {limit}); revoke some first")
         _, _, cid, reason = min(candidates)
-        client = clients.pop(cid)
+        client = state["clients"].pop(cid)
         evicted = {
             "client_id": cid, "client_name": client.get("client_name"), "reason": reason, "evicted_at": now,
             "registered_at": client.get("registered_at"), "authorized": bool(client.get("authorized")),
@@ -567,7 +574,8 @@ class OAuthStore:
         if reason != "never_approved":  # never-approved clients never held access: nothing to remember
             kept = state.setdefault("evicted_clients", [])
             kept.insert(0, evicted)
-            del kept[MAX_EVICTED:]
+            for old in [e for e in kept if grant_account(e) == account][MAX_EVICTED:]:
+                kept.remove(old)
         return [evicted]
 
     def clients(self, account: str | None = None) -> list[dict[str, Any]]:
@@ -643,8 +651,10 @@ class OAuthStore:
             if stored is not None and stored.get("account", account) != account:
                 raise OAuthStateError("this client belongs to another account; connect it again to register a new one")
             if stored is None and client and client.get("client_id") == record["client_id"]:
-                evicted = self._make_room(state, record["client_id"], protect=protect)
+                evicted = self._make_room(state, record["client_id"], protect=protect, account=account)
                 stored = state["clients"][record["client_id"]] = {**client, "registered_at": time.time()}
+            elif stored is not None and "account" not in stored:  # it moves to this account's share
+                evicted = self._make_room(state, record["client_id"], protect=protect, account=account)
             state["codes"][token_hash(code)] = record
             if stored is not None:
                 stored["authorized"] = True
@@ -879,23 +889,28 @@ class OAuthStore:
                 )
                 del grant["history"][MAX_HISTORY:]
 
-    def profile_names(self) -> dict[str, str]:
-        """The owner's display names for gateway profiles, by :func:`gateways.profile_key`."""
-        return {str(k): str(v["name"]) for k, v in self.state.get("gateway_profiles", {}).items()}
+    def profile_names(self, account: str = ADMIN) -> dict[str, str]:
+        """``account``'s display names for gateway profiles, by :func:`gateways.profile_key`."""
+        return {
+            str(k).rpartition("/")[2]: str(v["name"]) for k, v in self.state.get("gateway_profiles", {}).items()
+            if grant_account(v) == account
+        }
 
-    def set_profile_name(self, key: str, name: str) -> str:
+    def set_profile_name(self, key: str, name: str, account: str = ADMIN) -> str:
         """Name a gateway profile, or go back to its own name with an empty one. Returns what was stored.
 
         Kept apart from grants, so it outlives re-links; display only, nothing about access reads it.
         """
         name = clean_label(name)
+        key = key if account == ADMIN else f"{account}/{key}"
         with self.update() as state:
             profiles = state.setdefault("gateway_profiles", {})
             profiles.pop(key, None)
             if name:
-                if len(profiles) >= MAX_PROFILES:
-                    del profiles[min(profiles, key=lambda k: profiles[k].get("at", 0))]
-                profiles[key] = {"name": name, "at": time.time()}
+                mine = [k for k, v in profiles.items() if grant_account(v) == account]
+                if len(mine) >= MAX_PROFILES:
+                    del profiles[min(mine, key=lambda k: profiles[k].get("at", 0))]
+                profiles[key] = {"name": name, "at": time.time(), **({} if account == ADMIN else {"account": account})}
         return name
 
     def cancel_reauth(self, grant_id: str) -> None:
@@ -911,11 +926,12 @@ class OAuthStore:
             grant.setdefault("history", []).insert(0, {"at": now, "by": "owner", "text": "Cancelled the re-authorization request"})
             del grant["history"][MAX_HISTORY:]
 
-    def reauth_request(self, client_id: str) -> tuple[str, dict[str, Any]] | None:
-        """The newest active grant of ``client_id`` that awaits re-authorization (see :meth:`view`), if any."""
+    def reauth_request(self, client_id: str, account: str = ADMIN) -> tuple[str, dict[str, Any]] | None:
+        """``account``'s newest active grant of ``client_id`` that awaits re-authorization (see :meth:`view`), if any."""
         found = [
             (gid, g) for gid, g in self.state["grants"].items()
             if g["client_id"] == client_id and g["revoked_at"] is None and g.get("reauth_requested_at")
+            and grant_account(g) == account
         ]
         if not found:
             return None

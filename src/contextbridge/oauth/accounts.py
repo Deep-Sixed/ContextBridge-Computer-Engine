@@ -7,9 +7,8 @@ Kept in the OAuth state file (version 2) and changed under its lock:
   The admin's passphrase and authenticator stay in ``owner``, checked by ``verify_owner`` as before.
 * ``invites``: single-use links, stored as hashes. A newer link for the same purpose replaces the older.
 
-**A user account grants nothing.** No code that approves a client, activates a device or opens the
-device dashboard reads this module; those pages accept the admin's passphrase and code only. Devices
-get owners, and users get access to their own, in PR 2.
+**A user account reaches its own devices only.** This module says who someone is; which devices are theirs is
+decided where the devices are looked up (``ownership.py``), so nothing here grants access to one.
 
 Raising ``epoch`` ends an account's sessions: a session remembers the epoch it began in, and
 :class:`UserSessions` compares it on every request, so changes made by any path take effect at once.
@@ -32,7 +31,7 @@ MAX_ACCOUNTS = 100
 MAX_INVITES = 100
 MIN_PASSWORD_LENGTH = 12
 MAX_PASSWORD_LENGTH = 256
-NOTICE_VERSION = 1
+NOTICE_VERSION = 2
 """Raise this when the privacy notice's text changes; users then accept it again at their next visit."""
 
 IDLE_SECONDS = 15 * 60

@@ -15,6 +15,8 @@ the decisions:
   consent for 15 minutes. A client may name the devices it wants (``devices``, an
   extension parameter on ``/authorize``); the page then offers only those, and the
   approval is held to them.
+  With user accounts on, the page first asks who is approving. A user signs in with their own account and
+  sees only their own devices; the admin enters the passphrase and code before any device is shown.
 * **Tokens** are opaque, stored hashed, bound to this MCP resource. Access tokens
   are short-lived; refresh tokens rotate on use and presenting a rotated one
   revokes the whole grant.
@@ -29,8 +31,8 @@ import time
 from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from typing import TYPE_CHECKING, Any
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from fastmcp.server.auth import AccessToken, OAuthProvider
 from mcp.server.auth.provider import (
@@ -74,6 +76,9 @@ from ..remote.registry import NAME_PATTERN
 from . import gateways
 from .logo import favicon
 from .store import OAuthStateError, OAuthStore, clean_label, grant_account, grant_label, new_token
+
+if TYPE_CHECKING:
+    from .account_pages import AccountPages
 
 CODE_SECONDS = 300
 PENDING_SECONDS = 600
@@ -124,9 +129,12 @@ class RemoteSettings:
 
     def device_allowed(self, device: str, account: str = ADMIN) -> bool:
         """Whether ``allow_devices`` lets remote clients reach ``account``'s ``device``. A bare name in it is the
-        admin's device; a user's is written ``account/name``."""
-        name = device if account == ADMIN else f"{account}/{device}"
-        return "*" in self.allow_devices or name in self.allow_devices
+        admin's device, a user's is written ``account/name``, and ``*/*`` is every user's."""
+        if "*" in self.allow_devices:
+            return True
+        if account == ADMIN:
+            return device in self.allow_devices
+        return bool(account) and ("*/*" in self.allow_devices or f"{account}/{device}" in self.allow_devices)
 
 
 @dataclass
@@ -142,6 +150,18 @@ class _Pending:
     client: dict[str, Any] = field(default_factory=dict)
     # The devices the client named in its request (``devices``), or None when it named none.
     requested_devices: tuple[str, ...] | None = None
+    # With user accounts on: what the admin's form carries once their passphrase and code were right.
+    admin_proof: str = ""
+
+
+@dataclass(frozen=True)
+class _Approver:
+    """Who is approving a request: only this account's devices and connections are shown or granted."""
+
+    account: str = ADMIN
+    email: str = ""
+    csrf: str = ""  # a signed-in user's session token
+    proof: str = ""  # see _Pending.admin_proof
 
 
 class _InvalidDevices(Exception):
@@ -219,7 +239,7 @@ class ContextBridgeOAuthProvider(OAuthProvider):
         store: OAuthStore,
         audit: ComputerAuditLog,
         *,
-        offered_devices: Callable[[], list[str]],
+        offered_devices: Callable[..., list[str]],
     ) -> None:
         super().__init__(
             base_url=settings.public_url,
@@ -237,6 +257,8 @@ class ContextBridgeOAuthProvider(OAuthProvider):
         self._pending: dict[str, _Pending] = {}
         # More pages served beside consent (device activation), added by create_remote_server.
         self.extra_routes: list[Route] = []
+        # Set when user accounts are on. The consent page then asks who is approving before it shows any device.
+        self.user_pages: AccountPages | None = None
 
     # ------------------------------------------------------------ helpers
 
@@ -259,8 +281,10 @@ class ContextBridgeOAuthProvider(OAuthProvider):
                 ended_grants=[g.get("grant_id") for g in record.get("ended_grants", [])],
             )
 
-    def offered_devices(self) -> list[str]:
-        return [d for d in self._offered_devices() if self.settings.device_allowed(d)]
+    def offered_devices(self, account: str = ADMIN) -> list[str]:
+        """``account``'s devices that remote clients may be offered."""
+        names = self._offered_devices() if account == ADMIN else self._offered_devices(account)
+        return [d for d in names if self.settings.device_allowed(d, account)]
 
     def _client_address(self, request: Request) -> str | None:
         """The caller's address as the configured proxy header reports it, or None to share one lockout."""
@@ -380,7 +404,16 @@ class ContextBridgeOAuthProvider(OAuthProvider):
             pending = self._pending.get(request.query_params.get("request", ""))
             if pending is None or pending.expires_at <= time.time():
                 return _page("This authorization request has expired. Start again from your AI client.", status=400)
-            return self._form(request.query_params["request"], pending)
+            request_id = request.query_params["request"]
+            if self.user_pages is None:
+                return self._form(request_id, pending)
+            who = request.query_params.get("as")
+            if who == "admin":
+                return self._admin_sign_in(request_id, pending)
+            if who == "account":
+                user = self._user(request)
+                return self._form(request_id, pending, user) if user else self._to_sign_in(request_id)
+            return self._who_is_approving(request_id, pending)
 
         form = await request.form()
         request_id = str(form.get("request", ""))
@@ -399,33 +432,34 @@ class ContextBridgeOAuthProvider(OAuthProvider):
                 status_code=302,
             )
 
-        address = self._client_address(request)
-        failure = self.store.verify_owner(
-            str(form.get("passphrase", "")), str(form.get("totp", "")), client=address
-        )
-        if failure is not None:
-            self._log("oauth_consent_failed", client=pending.client_id, reason=failure, peer=address)
-            if failure == "locked":
-                minutes = max(1, round((self.store.locked_until(address) - time.time()) / 60))
-                return _page(f"Too many failed attempts. Approval is locked for about {minutes} minutes.", status=429)
-            return self._form(request_id, pending, error="Wrong passphrase or authenticator code.", status=401)
+        if self.user_pages is not None and form.get("as") == "account":
+            approver = self._user(request)
+            if approver is None:
+                return self._to_sign_in(request_id)
+            if not secrets.compare_digest(str(form.get("csrf", "")).encode(), approver.csrf.encode()):
+                return _page("Invalid form submission.", status=400)
+        else:
+            approver, refused = self._approving_admin(request, form, request_id, pending)
+            if refused is not None:
+                return refused
+        account = approver.account
 
         scopes = [s for s in form.getlist("scope") if s in self._grantable(pending)]
-        devices = [d for d in form.getlist("device") if d in self._consent_devices(pending)]
+        devices = [d for d in form.getlist("device") if d in self._consent_devices(pending, account)]
         if not scopes or not devices:
-            return self._form(request_id, pending, error="Choose at least one permission and one device.", status=400)
-        label = self._chosen_label(pending, form)
+            return self._form(request_id, pending, approver, error="Choose at least one permission and one device.", status=400)
+        label = self._chosen_label(pending, form, account)
         approved_from = describe_browser(request.headers.get("user-agent", ""))
         if not label:
             return self._form(
-                request_id, pending, status=400,
+                request_id, pending, approver, status=400,
                 error="Choose which connection this is, or name a new one, so the other one is not replaced.",
             )
 
         # A re-authorization the owner asked for from the dashboard: keep its per-device choices
         # (within what was just approved) and replace the grant it was asked for.
         supersedes, device_scopes = None, None
-        wanted = self._reauth(pending)
+        wanted = self._reauth(pending, account)
         if wanted is not None:
             supersedes, wanted_scopes = wanted[0], wanted[1]
             device_scopes = {d: [s for s in scopes if s in wanted_scopes.get(d, scopes)] for d in devices}
@@ -433,34 +467,109 @@ class ContextBridgeOAuthProvider(OAuthProvider):
         try:
             self._save_code(
                 code, pending, scopes, devices, device_scopes=device_scopes, supersedes=supersedes, label=label,
-                approved_from=approved_from,
+                approved_from=approved_from, account=account,
             )
         except OAuthStateError as exc:  # the client was dropped and every slot now holds an approved one
-            return self._form(request_id, pending, error=f"Cannot approve: {exc}.", status=409)
+            return self._form(request_id, pending, approver, error=f"Cannot approve: {exc}.", status=409)
         del self._pending[request_id]
-        self._log("oauth_consent_granted", client=pending.client_id, scopes=scopes, devices=devices, label=label)
+        self._log(
+            "oauth_consent_granted", client=pending.client_id, account=account, scopes=scopes, devices=devices, label=label
+        )
         return RedirectResponse(
             construct_redirect_uri(str(pending.params.redirect_uri), code=code, state=state), status_code=302
         )
 
-    def _reauth(self, pending: _Pending) -> tuple[str, dict[str, list[str]], str] | None:
-        """(grant id, wanted scopes per device, its name) when the owner asked this client to authorize again."""
-        found = self.store.reauth_request(pending.client_id)
+    def _user(self, request: Request) -> _Approver | None:
+        """The user account signed in to the browser that sent ``request``."""
+        found = self.user_pages.signed_in(request) if self.user_pages is not None else None
+        return _Approver(found[1]["id"], found[1]["email"], found[0]["csrf"]) if found else None
+
+    @staticmethod
+    def _to_sign_in(request_id: str) -> Response:
+        back = f"/consent?{urlencode({'request': request_id, 'as': 'account'})}"
+        return RedirectResponse(f"/account?{urlencode({'next': back})}", status_code=303)
+
+    def _approving_admin(
+        self, request: Request, form: Any, request_id: str, pending: _Pending
+    ) -> tuple[_Approver, Response | None]:
+        """The admin, proven by passphrase and code; or a response saying why not.
+
+        With user accounts on, that comes first and shows the form, which then carries ``admin_proof`` in place
+        of the credentials. It is good for this one request.
+        """
+        proof = str(form.get("proof", ""))
+        if pending.admin_proof and secrets.compare_digest(proof.encode(), pending.admin_proof.encode()):
+            return _Approver(proof=pending.admin_proof), None
+        address = self._client_address(request)
+        failure = self.store.verify_owner(
+            str(form.get("passphrase", "")), str(form.get("totp", "")), client=address
+        )
+        if failure is None:
+            if self.user_pages is None:
+                return _Approver(), None
+            pending.admin_proof = secrets.token_urlsafe(32)
+            admin = _Approver(proof=pending.admin_proof)
+            return admin, self._form(request_id, pending, admin) if form.get("action") == "identify" else None
+        self._log("oauth_consent_failed", client=pending.client_id, reason=failure, peer=address)
+        if failure == "locked":
+            minutes = max(1, round((self.store.locked_until(address) - time.time()) / 60))
+            return _Approver(), _page(
+                f"Too many failed attempts. Approval is locked for about {minutes} minutes.", status=429
+            )
+        show = self._form if self.user_pages is None else self._admin_sign_in
+        return _Approver(), show(request_id, pending, error="Wrong passphrase or authenticator code.", status=401)
+
+    @staticmethod
+    def _request_line(pending: _Pending) -> str:
+        host = urlsplit(str(pending.params.redirect_uri)).netloc
+        return (
+            f"<p><strong>{html.escape(pending.client_name)}</strong> wants to use ContextBridge.\n"
+            f"Approving sends an authorization code to <strong>{html.escape(host)}</strong>.\n"
+            "Only approve a request you started yourself.</p>"
+        )
+
+    def _who_is_approving(self, request_id: str, pending: _Pending) -> Response:
+        """First page when user accounts are on. It names no device: anyone may be looking at it."""
+        def link(who: str) -> str:
+            return html.escape(f"/consent?{urlencode({'request': request_id, 'as': who})}")
+
+        return _page(f"""
+<h1>Who is approving this?</h1>
+{self._request_line(pending)}
+<p><a class="button" href="{link("account")}">Continue with my account</a></p>
+<p><a class="button" href="{link("admin")}">I am the site admin</a></p>""", raw=True)
+
+    def _admin_sign_in(self, request_id: str, pending: _Pending, *, error: str = "", status: int = 200) -> Response:
+        return _page(f"""
+<h1>Site admin</h1>
+{self._request_line(pending)}
+{f'<p class="error">{html.escape(error)}</p>' if error else ""}
+<form method="post" action="/consent" autocomplete="off">
+<input type="hidden" name="request" value="{html.escape(request_id)}">
+<input type="hidden" name="form_token" value="{html.escape(pending.form_token)}">
+{_CONFIRM_OWNER}
+<button name="action" value="identify">Continue</button>
+<button name="action" value="deny" formnovalidate>Deny</button>
+</form>""", status=status, raw=True, form_action=pending.redirect_origin)
+
+    def _reauth(self, pending: _Pending, account: str) -> tuple[str, dict[str, list[str]], str] | None:
+        """(grant id, wanted scopes per device, its name) when ``account`` asked this client to authorize again."""
+        found = self.store.reauth_request(pending.client_id, account)
         if found is None:
             return None
         grant_id, grant = found
         name = grant_label(grant, self.store.get_client(pending.client_id))
         return grant_id, self.store.device_scopes(grant) | dict(grant.get("reauth_wanted") or {}), name
 
-    def _existing_connections(self, pending: _Pending) -> list[dict[str, Any]]:
+    def _existing_connections(self, pending: _Pending, account: str) -> list[dict[str, Any]]:
         # The registration as it was made: the full client table may have dropped the client since, and the
         # owner must still be asked, or the approval would replace a connection without a word.
-        return self.store.connections(pending.client_id, client=pending.client)
+        return self.store.connections(pending.client_id, client=pending.client, account=account)
 
-    def _chosen_label(self, pending: _Pending, form: Any) -> str:
+    def _chosen_label(self, pending: _Pending, form: Any, account: str) -> str:
         """The connection the owner says this is: an existing one (replaced) or a new name. '' if unclear."""
         choice = str(form.get("connection", ""))
-        existing = {c["label"].lower(): c["label"] for c in self._existing_connections(pending)}
+        existing = {c["label"].lower(): c["label"] for c in self._existing_connections(pending, account)}
         if choice == "new":
             # A "new" name that is already taken would replace that connection: make the owner pick it instead.
             name = clean_label(form.get("new_label"))
@@ -471,9 +580,9 @@ class ContextBridgeOAuthProvider(OAuthProvider):
             return clean_label(form.get("new_label")) or clean_label(pending.client_name)
         return ""
 
-    def _connection_rows(self, pending: _Pending, reauth_label: str | None) -> str:
+    def _connection_rows(self, pending: _Pending, reauth_label: str | None, account: str) -> str:
         """Which connection this authorization is for, when the assistant already has one or more."""
-        existing = self._existing_connections(pending)
+        existing = self._existing_connections(pending, account)
         if not existing:
             return (
                 '<fieldset><legend>Name this connection</legend>'
@@ -508,12 +617,13 @@ class ContextBridgeOAuthProvider(OAuthProvider):
     def _save_code(
         self, code: str, pending: _Pending, scopes: list[str], devices: list[str], *,
         device_scopes: dict[str, list[str]] | None = None, supersedes: str | None = None, label: str = "",
-        approved_from: str = "",
+        approved_from: str = "", account: str = ADMIN,
     ) -> None:
         evicted = self.store.save_code(
             code,
             {
                 "client_id": pending.client_id,
+                "account": account,
                 "scopes": scopes,
                 "devices": devices,
                 **({"device_scopes": device_scopes} if device_scopes is not None else {}),
@@ -531,10 +641,10 @@ class ContextBridgeOAuthProvider(OAuthProvider):
         )
         self._log_evicted(evicted, for_client=pending.client_id)
 
-    def _consent_devices(self, pending: _Pending) -> list[str]:
-        """Devices the owner may approve: offered to remote clients and, when the client named
+    def _consent_devices(self, pending: _Pending, account: str) -> list[str]:
+        """Devices ``account`` may approve: offered to remote clients and, when the client named
         devices, among those. A request can narrow the choice, never widen it."""
-        offered = self.offered_devices()
+        offered = self.offered_devices(account)
         if pending.requested_devices is None:
             return offered
         return [d for d in pending.requested_devices if d in offered]
@@ -543,11 +653,15 @@ class ContextBridgeOAuthProvider(OAuthProvider):
         """Scopes the owner may approve: allowed for remote use and registered by the client."""
         return [s for s in ALL_SCOPES if s in self.settings.allow_scopes and s in pending.client_scopes]
 
-    def _form(self, request_id: str, pending: _Pending, *, error: str = "", status: int = 200) -> HTMLResponse:
+    def _form(
+        self, request_id: str, pending: _Pending, approver: _Approver = _Approver(), *, error: str = "", status: int = 200
+    ) -> HTMLResponse:
         # Least privilege by default: only read starts checked; anything more is a deliberate tick.
         # The exception is a re-authorization the owner asked for from the dashboard: what they asked
         # for starts checked, and they still confirm it here with the passphrase and a code.
-        wanted = self._reauth(pending)
+        account = approver.account
+        offered = self._consent_devices(pending, account)
+        wanted = self._reauth(pending, account)
         wanted_scopes = {s for v in wanted[1].values() for s in v} if wanted else {SCOPE_READ}
         wanted_devices = set(wanted[1]) if wanted else set()
         scope_rows = "".join(
@@ -561,14 +675,14 @@ class ContextBridgeOAuthProvider(OAuthProvider):
         device_rows = "".join(
             f'<label><input type="checkbox" name="device" value="{html.escape(d)}"'
             f'{" checked" if d in wanted_devices else ""}> {html.escape(d)}</label>'
-            for d in self._consent_devices(pending)
+            for d in offered
         ) or (
             "<p>None of the devices this client asked for are available to remote clients.</p>"
             if pending.requested_devices is not None else "<p>No devices are available to remote clients.</p>"
         )
         requested_note = ""
         if pending.requested_devices is not None:
-            missing = [d for d in pending.requested_devices if d not in self._consent_devices(pending)]
+            missing = [d for d in pending.requested_devices if d not in offered]
             requested_note = (
                 "<p>The client asked for these devices only"
                 + (f"; not available here: {html.escape(', '.join(missing))}" if missing else "")
@@ -578,24 +692,37 @@ class ContextBridgeOAuthProvider(OAuthProvider):
             "<p>You asked for this from the dashboard. Approving replaces the client's current access; "
             "each device keeps the permissions you chose there.</p>" if wanted else ""
         )
-        redirect_host = urlsplit(str(pending.params.redirect_uri)).netloc
+        kind = gateways.classify(pending.client, self.settings.allowed_redirect_hosts).kind
+        gateway_note = (
+            "<p>This looks like another gateway connecting for one of its users. ContextBridge cannot see who that "
+            "is: approving it means trusting everyone that gateway lets in.</p>"
+            if kind in (gateways.GATEWAY, gateways.POSSIBLE) else ""
+        )
+        if approver.csrf:
+            confirm = (
+                f'<input type="hidden" name="as" value="account"><input type="hidden" name="csrf" '
+                f'value="{html.escape(approver.csrf)}"><p>Approving as <strong>{html.escape(approver.email)}</strong>, '
+                "for your own devices.</p>"
+            )
+        elif approver.proof:
+            confirm = (
+                f'<input type="hidden" name="proof" value="{html.escape(approver.proof)}">'
+                "<p>Approving as the site admin.</p>"
+            )
+        else:
+            confirm = _CONFIRM_OWNER
         body = f"""
 <h1>Allow access to your computers?</h1>
-<p><strong>{html.escape(pending.client_name)}</strong> wants to use ContextBridge.
-Approving sends an authorization code to <strong>{html.escape(redirect_host)}</strong>.
-Only approve a request you started yourself.</p>
-{reauth_note}
+{self._request_line(pending)}
+{gateway_note}{reauth_note}
 {f'<p class="error">{html.escape(error)}</p>' if error else ""}
 <form method="post" action="/consent" autocomplete="off">
 <input type="hidden" name="request" value="{html.escape(request_id)}">
 <input type="hidden" name="form_token" value="{html.escape(pending.form_token)}">
 <fieldset><legend>Permissions</legend>{scope_rows}</fieldset>
 <fieldset><legend>Devices</legend>{requested_note}{device_rows}</fieldset>
-{self._connection_rows(pending, wanted[2] if wanted else None)}
-<fieldset><legend>Confirm it is you</legend>
-<label>Passphrase <input type="password" name="passphrase" autocomplete="current-password" required></label>
-<label>Authenticator code <input name="totp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]*" required></label>
-</fieldset>
+{self._connection_rows(pending, wanted[2] if wanted else None, account)}
+{confirm}
 <button name="action" value="approve">Approve</button>
 <button name="action" value="deny" formnovalidate>Deny</button>
 </form>
@@ -754,6 +881,12 @@ a.button{background:#1a73e8;color:#fff;padding:.5rem 1rem;border-radius:8px;text
 button.danger,button.link.danger{color:#b00020}.notice{color:#1e8e3e;font-weight:600}
 input[name=user_code]{display:block;width:100%;padding:.4rem;font-size:1.4rem;letter-spacing:.15em;text-transform:uppercase}
 """
+
+
+_CONFIRM_OWNER = """<fieldset><legend>Confirm it is you</legend>
+<label>Passphrase <input type="password" name="passphrase" autocomplete="current-password" required></label>
+<label>Authenticator code <input name="totp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]*" required></label>
+</fieldset>"""
 
 
 def _page(

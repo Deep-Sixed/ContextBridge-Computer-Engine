@@ -808,7 +808,8 @@ class ComputerPolicyMiddleware(Middleware):
         fields.pop("device", None)
         try:
             self._audit.record(
-                "requested", request_id=request_id, tool=name, device=device, listener=self._listener, **fields
+                "requested", request_id=request_id, tool=name, device=device, listener=self._listener,
+                account=self._account() or None, **fields
             )
         except AuditError as exc:
             raise ToolError(f"Audit log unavailable; refusing to run '{name}'.") from exc
@@ -882,6 +883,7 @@ class ComputerPolicyMiddleware(Middleware):
                 tool=tool_name,
                 device=device,
                 listener=self._listener,
+                account=self._account() or None,
                 **digest_args(arguments),
             )
         except AuditError as exc:

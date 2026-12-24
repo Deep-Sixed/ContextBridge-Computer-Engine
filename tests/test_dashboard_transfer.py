@@ -51,8 +51,8 @@ def make_dash(make_policy, tmp_path):
         if strip_transfer_tools:  # an agent from before the transfer tools
             original = router.describe
 
-            def describe(devices=None):
-                rows = original(devices)
+            def describe(devices=None, account="admin"):
+                rows = original(devices, account)
                 for row in rows:
                     row["tools"] = [t for t in row.get("tools", []) if t not in TRANSFER_READ_TOOLS | TRANSFER_WRITE_TOOLS]
                 return rows

@@ -28,7 +28,7 @@ from ..computer.server import (
     token_authorizer,
     tool_scopes,
 )
-from ..ownership import Devices
+from ..ownership import ADMIN, Devices
 from ..remote.registry import DeviceRegistry
 from .account_pages import AccountPages
 from .accounts import Accounts
@@ -44,6 +44,7 @@ from .provider import (
     _page,
 )
 from .store import GrantWatcher, OAuthStore
+from .usage import UsageCounter
 
 
 def remote_authorizer(settings: RemoteSettings) -> Authorizer:
@@ -202,7 +203,7 @@ def create_remote_server(
         settings,
         store,
         audit,
-        offered_devices=lambda: [row["device"] for row in router.describe()],
+        offered_devices=lambda account=ADMIN: [row["device"] for row in router.describe(account=account)],
     )
     server = create_computer_server(
         None,
@@ -217,12 +218,13 @@ def create_remote_server(
     )
     pages = None
     if retention_days is not None:
-        # Invited users sign in here. Nothing on these pages, or that a user's session opens, reaches a device.
+        # Invited users sign in here, and approve assistants and add devices as themselves.
         pages = AccountPages(
             Accounts(store), public_url=settings.public_url, retention_days=retention_days, audit=audit,
             client_address=provider._client_address, page=_page, google=google,
         )
         provider.extra_routes.extend(pages.routes())
+        provider.user_pages = pages
     if registry is not None:
         # With an agent listener, new devices can be added from the browser at /activate.
         broker = ActivationBroker(
@@ -234,27 +236,45 @@ def create_remote_server(
             client_address=provider._client_address,
             page=_page,
             scope_descriptions=SCOPE_DESCRIPTIONS,
+            user_pages=pages,
         )
         provider.extra_routes.extend(broker.routes())
-        # The owner's view of devices and grants, behind the same passphrase and authenticator check.
-        dashboard = OwnerDashboard(
-            public_url=settings.public_url,
-            registry=registry,
-            store=store,
-            audit=audit,
-            describe=router.describe,
-            client_address=provider._client_address,
-            page=_page,
-            allow_scopes=settings.allow_scopes,
-            device_allowed=settings.device_allowed,
-            tool_scopes=TOOL_SCOPES,
-            files=DeviceFiles(
-                router, audit, allow_scopes=settings.allow_scopes, device_allowed=settings.device_allowed,
-            ),
-            allowed_redirect_hosts=settings.allowed_redirect_hosts,
-            gateway_checker=gateway_checker,
-            accounts=pages.accounts if pages is not None else None,
-        )
-        provider.extra_routes.extend(dashboard.routes())
+        usage = UsageCounter(getattr(audit, "path", None))
+        checker = gateway_checker or DiscoveryChecker()
+
+        def dashboard(account: str = ADMIN, **options: Any) -> OwnerDashboard:
+            """The view of one account's devices and grants; everything it is given is limited to that account."""
+
+            def allowed(device: str) -> bool:
+                return settings.device_allowed(device, account)
+
+            return OwnerDashboard(
+                public_url=settings.public_url,
+                registry=registry,
+                store=store,
+                audit=audit,
+                describe=lambda: router.describe(account=account),
+                client_address=provider._client_address,
+                page=_page,
+                allow_scopes=settings.allow_scopes,
+                device_allowed=allowed,
+                tool_scopes=TOOL_SCOPES,
+                usage=usage,
+                files=DeviceFiles(
+                    router, audit, allow_scopes=settings.allow_scopes, device_allowed=allowed, account=account,
+                    active=lambda: store.account_active(store.state, account),
+                ),
+                allowed_redirect_hosts=settings.allowed_redirect_hosts,
+                gateway_checker=checker,
+                account=account,
+                **options,
+            )
+
+        # The admin's, behind the same passphrase and authenticator check as the pages above.
+        provider.extra_routes.extend(dashboard(accounts=pages.accounts if pages is not None else None).routes())
+        if pages is not None:
+            provider.extra_routes.extend(
+                pages.serve_dashboards(lambda user: dashboard(user["id"], email=user["email"], user_pages=pages))
+            )
     server.auth = provider
     return server
