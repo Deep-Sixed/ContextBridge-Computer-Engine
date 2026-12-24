@@ -43,7 +43,9 @@ def closest_match(text: str, query: str, *, seconds: float = SEARCH_SECONDS) -> 
     Compares ``query`` with runs of lines one shorter, as long as, and one longer than it,
     each trimmed to the part that lines up with it. When the query has words, only the
     runs sharing the most lines and rare words with it are compared, which keeps a large file fast.
-    Stops at ``seconds`` with the best so far.
+    Stops at ``seconds`` with the best so far, but always compares the likeliest run: ranking the
+    lines of a large file can take that long on a slow machine, and stopping before any comparison
+    would report that the file has nothing similar.
     """
     if not query or not text or len(query) > MAX_QUERY_CHARS:
         return None
@@ -71,6 +73,7 @@ def closest_match(text: str, query: str, *, seconds: float = SEARCH_SECONDS) -> 
     for line, words in zip(lines, line_words):
         equal = _EQUAL_LINE_WEIGHT if line.strip() in query_lines_stripped else 0.0
         shared.append(shared[-1] + equal + sum(1 / lines_with[word] for word in words))
+    compared = False
     for size in dict.fromkeys((query_lines, query_lines - 1, query_lines + 1)):
         if size < 1:
             continue
@@ -79,11 +82,12 @@ def closest_match(text: str, query: str, *, seconds: float = SEARCH_SECONDS) -> 
             end = len(lines)
             firsts = heapq.nlargest(CANDIDATES, firsts, key=lambda i: shared[min(i + size, end)] - shared[i])
         for first in firsts:
-            if time.monotonic() > deadline:
+            if compared and time.monotonic() > deadline:
                 break
             window = "".join(lines[first : first + size])
             if not window or len(window) > max_window:
                 continue
+            compared = True
             matcher.set_seq1(window)
             # quick_ratio bounds the matching characters, which bounds the trimmed score.
             bound = matcher.quick_ratio() * (len(window) + len(query)) / 2
