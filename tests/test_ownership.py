@@ -418,6 +418,45 @@ def test_a_call_that_names_no_account_never_reaches_the_admins_device(tmp_path, 
         unbind_call(binding)
 
 
+def test_a_users_screen_request_goes_to_her_device_and_names_her_assistant(tmp_path, monkeypatch):
+    """Consent names the caller, and accounts decide whose device is asked: one call must carry both."""
+    from types import SimpleNamespace
+
+    from contextbridge.computer.consent import client_key
+    from contextbridge.computer.scopes import SCOPE_DESKTOP_APP_CAPTURE, SCOPE_DESKTOP_CONSENT_REQUEST
+
+    audit = ComputerAuditLog(None, echo=False)
+    registry = DeviceRegistry(tmp_path / "devices.json")
+    scopes = [SCOPE_READ, SCOPE_DESKTOP_APP_CAPTURE, SCOPE_DESKTOP_CONSENT_REQUEST]
+    registry.register(DEVICE, public_key(), scopes)
+    hers = registry.register(DEVICE, public_key(), scopes, owner=RAVEN)
+    hub, seen = AgentHub(registry, audit), []
+    conn = SimpleNamespace(device=hers, tools=frozenset({"request_desktop_access"}), federated={}, features=frozenset())
+    hub._connections[hers.device_id] = conn  # only her device is connected
+
+    async def sent(name, tool, args, call):
+        seen.append((hub.connection(name, call.account), call))
+        return {"decision": "denied"}
+
+    monkeypatch.setattr(hub, "call", sent)
+
+    async def ask(account):
+        server = create_computer_server(
+            None, audit=audit, router=build_router(None, audit=audit, hub=hub), authorize=allow_scopes(*scopes),
+            account=lambda: account, client_name=lambda client: "Raven's ChatGPT",
+        )
+        async with Client(server) as client:
+            await client.call_tool("request_desktop_access", {"device": DEVICE, "reason": "help"})
+
+    asyncio.run(ask(RAVEN))
+    [(reached, call)] = seen
+    assert reached is conn and call.account == RAVEN and call.device_id == hers.device_id
+    assert call.caller_name == "Raven's ChatGPT" and call.caller_key == client_key("local", call.client)
+    with pytest.raises(ToolError):  # the admin's device of that name is offline; hers is never tried instead
+        asyncio.run(ask(ADMIN))
+    assert len(seen) == 1
+
+
 def test_only_the_admin_wakes_the_configured_targets(policy):
     router = DeviceRouter(None, None)
     waker = Waker(router, ComputerAuditLog(None, echo=False),

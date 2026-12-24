@@ -69,7 +69,7 @@ _AUDITED_ARGS = (
     "output_path",
 )
 _DIGESTED_ARGS = ("data", "content", "old_string", "new_string", "input", "old_text", "new_text", "rows", "text")
-_OUTCOME_FIELDS = ("pid", "session_id", "exit_code", "timed_out", "stdout_truncated", "stderr_truncated")
+_OUTCOME_FIELDS = ("pid", "session_id", "exit_code", "timed_out", "stdout_truncated", "stderr_truncated", "decision", "access_id")
 MAX_AUDIT_VALUE = 1000
 
 
@@ -248,6 +248,12 @@ class CallAudit:
 
     device_id: str | None = None
     """On the gateway, the permanent id of ``device``, filled in when the call is routed."""
+
+    caller_name: str | None = None
+    """What the calling client calls itself (its own claim, never verified), for the consent prompt."""
+
+    caller_key: str | None = None
+    """Opaque key of the client itself, the same for all its grants; consent prompt limits count by it."""
 
     def emit(self, event: str, **fields: Any) -> None:
         self.log.record(

@@ -66,6 +66,7 @@ from ..computer.server import (
     SCOPE_REGISTRY_READ,
     SCOPE_DIAGNOSTICS_CRASH,
     SCOPE_DESKTOP_APP_CAPTURE,
+    SCOPE_DESKTOP_CONSENT_REQUEST,
     SCOPE_DESKTOP_LOCK,
     SCOPE_DESKTOP_OBSERVE,
     SCOPE_MEDIA_DISCOVER,
@@ -93,6 +94,9 @@ SCOPE_DESCRIPTIONS = {
     SCOPE_DESKTOP_LOCK: "Lock the screen of authorized desktops (nothing can unlock it remotely)",
     SCOPE_DESKTOP_APP_CAPTURE: (
         "See the windows of the applications this device's owner has chosen, and nothing else on the screen"
+    ),
+    SCOPE_DESKTOP_CONSENT_REQUEST: (
+        "Ask the person at the computer for desktop access (shows a prompt on their screen)"
     ),
     SCOPE_BROWSER_OBSERVE: "Observe pages and tabs inside a managed headless browser on authorized devices",
     SCOPE_BROWSER_ACT: "Navigate and interact with approved websites inside a managed headless browser on authorized devices",

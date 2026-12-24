@@ -276,6 +276,77 @@ def test_saving_the_grid_narrows_and_widens_per_device_and_records_who_and_what(
     assert '"event":"oauth_grant_changed"' in log and '"by":"owner_dashboard"' in log
 
 
+def _save(dash, gid, ticked, *, before_save=None):
+    """Load Endpoints, tick exactly ``ticked`` and save, sending what a browser would."""
+    async def scenario():
+        async with dash.client() as http:
+            await sign_in(http, dash.store)
+            page = (await http.get("/devices/endpoints")).text
+            if before_save:
+                before_save()
+            shown = re.findall(r'name="shown" value="([^"]*)"', page)
+            assert shown
+            return await http.post("/devices/grant-access", data={
+                "csrf": csrf(page), "grant": gid, "shown": shown, "perm": ticked,
+            })
+
+    return asyncio.run(scenario())
+
+
+def test_saving_keeps_permissions_the_device_does_not_allow_and_does_not_report_them(dash):
+    gid = grant(dash.store, devices=("hermes",))
+    # hermes allows only read, so its write shows as "—" and the form cannot send it.
+    dash.store.set_device_scopes(gid, {"hermes": [SCOPE_READ, SCOPE_WRITE]}, changes=["setup"])
+
+    same = _save(dash, gid, ["hermes|computer:read"])
+    assert "No changes to save." in same.text
+    assert "Approved for this assistant, but hermes does not allow write" in same.text
+
+    added = _save(dash, gid, ["hermes|computer:read", "raven|computer:read"])
+    assert "Saved 1 change for ChatGPT" in added.text
+    stored = dash.store.view(dash.store.state["grants"][gid])
+    assert stored["device_scopes"] == {"hermes": [SCOPE_READ, SCOPE_WRITE], "raven": [SCOPE_READ]}
+    assert stored["history"][0]["text"] == "added raven with read"
+
+
+def test_unticking_everything_a_device_shows_removes_it_with_nothing_left_behind(dash):
+    gid = grant(dash.store, devices=("hermes", "raven"))
+    dash.store.set_device_scopes(
+        gid, {"hermes": [SCOPE_READ, SCOPE_WRITE], "raven": [SCOPE_READ]}, changes=["setup"])
+    saved = _save(dash, gid, ["raven|computer:read"])
+    assert "Saved 1 change for ChatGPT" in saved.text
+    stored = dash.store.view(dash.store.state["grants"][gid])
+    assert stored["device_scopes"] == {"raven": [SCOPE_READ]} and stored["devices"] == ["raven"]
+    assert stored["history"][0]["text"] == "removed hermes"
+
+
+@pytest.mark.parametrize("at_load, at_save", [((SCOPE_READ,), (SCOPE_READ, SCOPE_WRITE)),
+                                              ((SCOPE_READ, SCOPE_WRITE), (SCOPE_READ,))])
+def test_a_device_whose_limits_change_while_the_page_is_open_is_saved_as_the_page_showed_it(
+    dash, monkeypatch, at_load, at_save,
+):
+    from contextbridge.oauth.dashboard import OwnerDashboard
+
+    gid = grant(dash.store, devices=("raven",))
+    dash.store.set_device_scopes(gid, {"raven": [SCOPE_READ, SCOPE_WRITE]}, changes=["setup"])
+    limits = {"now": at_load}
+    monkeypatch.setattr(
+        OwnerDashboard, "_capabilities", lambda self: {"raven": {"scopes": set(limits["now"]), "host": "Linux"}})
+    saved = _save(
+        dash, gid, [f"raven|{s}" for s in at_load], before_save=lambda: limits.update(now=at_save))
+    assert "No changes to save." in saved.text
+    assert dash.store.view(dash.store.state["grants"][gid])["device_scopes"] == {"raven": [SCOPE_READ, SCOPE_WRITE]}
+
+
+def test_permission_names_in_histories_are_distinct():
+    from contextbridge.computer.scopes import ALL_SCOPES
+    from contextbridge.oauth.store import _describe_access, scope_name
+
+    assert len({scope_name(s) for s in ALL_SCOPES}) == len(ALL_SCOPES)
+    text = _describe_access({"p70": [SCOPE_READ, "desktop:observe", "media:discover", "browser:observe", "browser:act"]})
+    assert text == "read, desktop, media, browser view, browser act on p70"
+
+
 def test_request_reauthorization_marks_the_grant_and_stops_its_refresh(dash):
     gid = grant(dash.store, devices=("raven",))
     dash.store.set_device_scopes(gid, {"raven": [SCOPE_READ, SCOPE_WRITE]}, changes=["allowed write on raven"])

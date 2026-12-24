@@ -20,6 +20,7 @@ from . import (
     browser,
     capture,
     commands,
+    consent,
     crash,
     dumps,
     desktop,
@@ -38,7 +39,8 @@ from . import (
 from .audit import digest_args, mark_started
 from .commands import ExitCallback, SessionManager
 from .federation import MAX_ARGUMENT_BYTES, FederatedTool, Federation, McpServerConfig
-from .policy import ComputerPolicy, PolicyViolation
+from .policy import ComputerPolicy, PolicyError, PolicyViolation
+from .scopes import SCOPE_DESKTOP_APP_CAPTURE, SCOPE_DESKTOP_CONSENT_REQUEST
 from .system import system_info
 
 # Binary transfer (see transfer.py): downloads need read, uploads write. An agent that predates them does
@@ -57,12 +59,20 @@ BROWSER_SCREENSHOT_TOOL = "browser_take_screenshot"
 BROWSER_OBSERVE_TOOLS = frozenset({"browser_snapshot", BROWSER_SCREENSHOT_TOOL})
 BROWSER_ACT_TOOLS = frozenset({"browser_navigate", "browser_click", "browser_type", "browser_press_key", "browser_close"})
 BROWSER_TOOLS = BROWSER_OBSERVE_TOOLS | BROWSER_ACT_TOOLS | {BROWSER_TABS_TOOL}
+CAPTURE_TOOL = "capture_screen"
+# Consent from the person at the computer (consent.py): asking for an access session, and giving it back.
+ACCESS_REQUEST_TOOL = "request_desktop_access"
+ACCESS_END_TOOL = "end_desktop_access"
+# Tools tied to one client's access session, offered together.
+ACCESS_TOOLS = frozenset({CAPTURE_TOOL, ACCESS_REQUEST_TOOL, ACCESS_END_TOOL})
+# Scopes no federated tool may use where capture is on: their use depends on that session.
+CONSENT_SCOPES = frozenset({SCOPE_DESKTOP_APP_CAPTURE, SCOPE_DESKTOP_CONSENT_REQUEST})
 # Sends a Wake-on-LAN packet for the gateway's wake_device (wake.py): offered only where the device's policy
 # opts in (wake.relay), and called only by the gateway, with a configured target's values.
 WAKE_RELAY_TOOL = wake.RELAY_TOOL
 # Device tools only the gateway calls; never offered to, or callable by, MCP clients.
 INTERNAL_TOOLS = DIRECT_TOOLS | {WAKE_RELAY_TOOL}
-OWNED_TOOLS = TRANSFER_WRITE_TOOLS | DIRECT_WRITE_TOOLS | BROWSER_TOOLS
+OWNED_TOOLS = TRANSFER_WRITE_TOOLS | DIRECT_WRITE_TOOLS | BROWSER_TOOLS | ACCESS_TOOLS
 READ_TOOLS = frozenset(
     {"list_directory", "read_file", "get_file_info", "search_files", "search_code", "get_system_info"}
 ) | TRANSFER_READ_TOOLS
@@ -73,7 +83,6 @@ COMMAND_TOOLS = frozenset(
 DESKTOP_READ_TOOLS = frozenset({"list_windows", "get_desktop_session"})
 DESKTOP_LOCK_TOOL = "lock_screen"
 DESKTOP_TOOLS = DESKTOP_READ_TOOLS | {DESKTOP_LOCK_TOOL}
-CAPTURE_TOOL = "capture_screen"
 MEDIA_TOOLS = frozenset({"media_inventory"})
 HARDWARE_READ_TOOLS = frozenset({"list_hardware", "list_disks", "list_volumes", "list_drivers", "list_memory", "list_gpus",
                                  "get_disk_health"})
@@ -104,7 +113,7 @@ CRASH_LOG_TOOLS = frozenset({"list_system_crashes", "get_crash_details", "get_sy
 DUMP_TOOL = "analyze_crash_dump"
 CRASH_TOOLS = CRASH_LOG_TOOLS | {CRASH_READ_TOOL, DUMP_TOOL}
 ENGINE_TOOLS = (
-    READ_TOOLS | WRITE_TOOLS | COMMAND_TOOLS | DESKTOP_TOOLS | {CAPTURE_TOOL} | MEDIA_TOOLS
+    READ_TOOLS | WRITE_TOOLS | COMMAND_TOOLS | DESKTOP_TOOLS | ACCESS_TOOLS | MEDIA_TOOLS
     | HARDWARE_READ_TOOLS | HARDWARE_CONTROL_TOOLS | DOCUMENT_READ_TOOLS | DOCUMENT_WRITE_TOOLS
     | SERVICE_TOOLS | {LOG_TOOL} | REGISTRY_TOOLS | TASK_TOOLS | CRASH_TOOLS | BROWSER_TOOLS
     | {PROCESS_LIST_TOOL, PROCESS_KILL_TOOL, DELETE_TOOL, TRASH_READ_TOOL, TRASH_RESTORE_TOOL, TRASH_EMPTY_TOOL}
@@ -122,10 +131,23 @@ def browser_available() -> bool:
     return importlib.util.find_spec("playwright") is not None
 
 
+def check_federation(servers: tuple[McpServerConfig, ...], policy: ComputerPolicy) -> None:
+    """Refuse a federated tool that would show the screen without the access session capture_screen needs."""
+    if policy.desktop.capture == "off":
+        return
+    for server in servers:
+        guarded = sorted({server.scope, *server.tool_scopes.values()} & CONSENT_SCOPES)
+        if guarded:
+            raise PolicyError(f"mcp_servers.{server.name}: {', '.join(guarded)} needs the consent of the person at the "
+                              "computer, which a federated tool can't ask for; use another scope or turn "
+                              "desktop.capture off")
+
+
 def build_federation(servers: tuple[McpServerConfig, ...], policy: ComputerPolicy) -> Federation | None:
     """A :class:`Federation` for this machine's ``mcp_servers`` (not yet started), or None."""
     if not servers:
         return None
+    check_federation(servers, policy)
     return Federation(servers, env=policy.child_env(), reserved=RESERVED_TOOL_NAMES)
 
 
@@ -138,6 +160,8 @@ def call_succeeded(tool: str, result: Any) -> bool:
     federated tools: no error result)."""
     if tool == "run_command" and isinstance(result, dict):
         return result.get("exit_code") == 0 and not result.get("timed_out")
+    if tool == ACCESS_REQUEST_TOOL and isinstance(result, dict):
+        return result.get("decision") == "granted"
     if tool in TASK_WRITE_TOOLS | {REGISTRY_WRITE_TOOL} and isinstance(result, dict):
         return result.get("outcome") == "completed"
     if tool in SERVICE_CONTROL_TOOLS | {SERVICE_CONFIGURE_TOOL} and isinstance(result, dict):
@@ -172,7 +196,7 @@ def available_tools(policy: ComputerPolicy) -> frozenset[str]:
         if policy.windows and desktop.lock_supported():
             names.add(DESKTOP_LOCK_TOOL)
     if policy.desktop.capture == "application" and policy.windows and capture.capture_supported():
-        names.add(CAPTURE_TOOL)
+        names |= ACCESS_TOOLS
     if policy.browser.enabled and browser_available():
         names |= BROWSER_TOOLS - ({BROWSER_SCREENSHOT_TOOL} if not policy.browser.screenshots else set())
     if policy.hardware_discover:
@@ -238,6 +262,7 @@ class Engine:
         federation: Federation | None = None,
         transfer_dir: Any = None,
         browser_worker_cmd: tuple[str, ...] | list[str] | None = None,
+        consent_ui: consent.ConsentUI | None = None,
     ) -> None:
         state = Path(transfer_dir if transfer_dir is not None else transfer.default_state_dir()).resolve()
         self.policy = replace(policy, private_roots=policy.private_roots | {state})
@@ -252,6 +277,14 @@ class Engine:
         if self.policy.browser.enabled and browser_worker_cmd is not None:
             tools = tools | (BROWSER_TOOLS - ({BROWSER_SCREENSHOT_TOOL} if not self.policy.browser.screenshots else set()))
         self.tools = tools
+        self.access: consent.DesktopAccess | None = None
+        if CAPTURE_TOOL in tools:
+            if consent_ui is None:
+                from .consent_windows import WindowsConsentUI
+
+                consent_ui = WindowsConsentUI()
+            self.access = consent.DesktopAccess(
+                self.policy.desktop.consent, self.policy.desktop.applications, consent_ui, state=state)
         self.sessions = SessionManager(policy, on_exit=on_exit) if policy.commands_enabled else None
         self.federation = federation
 
@@ -290,20 +323,29 @@ class Engine:
         """Non-blocking fence preventing new or in-flight browser workers for ``owner_key``."""
         if self.browser is not None:
             self.browser.fence_owner(owner_key)
+        if self.access is not None:
+            self.access.fence(owner_key)
 
     def revoke_owner(self, owner_key: str) -> bool:
-        """Immediately fence and terminate managed browser state owned by ``owner_key``."""
+        """Immediately fence and terminate browser state and desktop access owned by ``owner_key``."""
+        if self.access is not None:
+            self.access.fence(owner_key)
         if self.browser is not None:
             return self.browser.revoke_owner(owner_key)
         return False
 
     def on_gateway_disconnected(self) -> int:
-        """Cancel and stop active/idle managed browser workers when the gateway disconnects."""
+        """Stop managed browser workers and end desktop access when the gateway disconnects; returns how many
+        browser workers were stopped."""
+        if self.access is not None:
+            self.access.end_all("gateway_disconnected")
         if self.browser is not None:
             return self.browser.on_gateway_disconnected()
         return 0
 
     def shutdown(self) -> None:
+        if self.access is not None:
+            self.access.shutdown()
         if self.browser is not None:
             self.browser.shutdown()
         if self.direct is not None:
@@ -661,10 +703,30 @@ def chooser(policy: ComputerPolicy) -> capture.Chooser:
 
 @_handler(CAPTURE_TOOL)
 def _capture_screen(engine: Any, monitor: int | None = None, window: str | None = None) -> dict[str, Any]:
-    if engine.policy.desktop.capture != "application":
+    access = _access(engine)
+    session = access.require()
+    result = capture.capture_screen(chooser(engine.policy), max_pixels=engine.policy.desktop.max_capture_pixels,
+                                    monitor=monitor, window=window)
+    access.still_live(session)  # stopped while the capture was being made: it doesn't leave the device
+    return result
+
+
+def _access(engine: Any) -> consent.DesktopAccess:
+    if engine.policy.desktop.capture != "application" or engine.access is None:
         raise PolicyViolation("screen capture is disabled on this computer")
-    return capture.capture_screen(chooser(engine.policy), max_pixels=engine.policy.desktop.max_capture_pixels,
-                                  monitor=monitor, window=window)
+    return engine.access
+
+
+@_handler(ACCESS_REQUEST_TOOL)
+def _request_desktop_access(
+    engine: Any, mode: str = "view", level: str = "application", minutes: int = 15, reason: str = ""
+) -> dict[str, Any]:
+    return _access(engine).request(mode=mode, level=level, minutes=minutes, reason=reason)
+
+
+@_handler(ACCESS_END_TOOL)
+def _end_desktop_access(engine: Any) -> dict[str, Any]:
+    return _access(engine).end_own()
 
 
 @_handler(DESKTOP_LOCK_TOOL)
