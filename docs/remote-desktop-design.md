@@ -345,6 +345,31 @@ The rules that need no screen or tailnet (tickets, leases, identity checks, limi
 
 **For R2, added to the above:** no key or button stays down after a disconnect mid-drag; with `mode: view` the device itself drops input; a click on a scaled second monitor left of the primary one lands on the right pixel; an AI's consent prompt cannot be allowed from the viewer.
 
+## R1 test results
+
+**In progress.** 2026-12-24, a temporary gateway and agent on Thanatos (Windows 10, RTX 4070 Ti), separate from production; the viewer was headless Edge on the P70; Tailscale Serve set up by the owner.
+
+| # | Test | Result |
+|---|---|---|
+| 1 | 1080p at 30 fps, direct | **Passed** from Thanatos: 18,432 frames in 614 s (30.0 fps), longest gap 151 ms, with a 900×560 window scrolling. Not yet run with the P70 as the device |
+| 2 | Delay, direct | Capture to drawn: 17 ms median, 20 ms 95th percentile. The wait from a screen change to the next capture, at most about 33 ms, is not included |
+| 3 | DERP | Not run |
+| 4 | Status line | Bitrate (11.9 shown, 12.0 counted) and FPS (30.0 and 30.0) agree. Direct route agrees with `tailscale status`. Latency was not compared with an independent measurement |
+| 5 | Nothing through Cloudflare | The stream's processes connected only to `127.0.0.1`. Without Serve, connecting failed with the reason and nothing else was tried. Not yet run with Tailscale stopped |
+| 6 | Text readable | Not run |
+| 7 | Other calls during a stream | Not run |
+| 8–10, 12–14, 16, 17 | Access and failure rules | In CI, with Tailscale and the prompt faked |
+| 11 | Deny is a refusal | **Passed** on the device. A locked screen and no answer are in CI only |
+| 18 | Audit | Records on both sides agree with the viewer (18,433 frames, route, reason) and hold no text or pictures |
+| 15 | What ends a session | **Passed** on the device: Stop, the dashboard's Disconnect, the viewer leaving. Not run: locking |
+
+Load on Thanatos: capture and encoding 28% of one core, the agent 4%.
+
+**Found and fixed during the tests:**
+
+- The person at the computer did not notice the banner, a slim grey bar. It is now larger and red.
+- A refusal was forgotten when the agent restarted. It is now saved.
+
 ## Out of scope
 
 Recording; sound, microphone and camera; controllers and USB; file drag-and-drop (the Files page does this); sharing a session with someone else; blanking the local screen; creating a virtual display for a computer with no monitor; macOS; phone apps.
