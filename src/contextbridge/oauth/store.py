@@ -870,6 +870,30 @@ class OAuthStore:
         self._notify_revoked(superseded)
         return dropped
 
+    def remove_account(self, account: str) -> int:
+        """Delete a user account and everything it approved, in one write. Returns how many grants worked until now.
+
+        Its tokens, codes, assistants, their history and its links are gone, so nothing can bring them back, not
+        even inviting the same person again: that makes a new account with a new id.
+        """
+        if account == ADMIN:
+            raise OAuthStateError("the site admin's account cannot be removed")
+        with self.update() as state:
+            if state.get("accounts", {}).get(account, {}).get("kind") != "user":
+                raise OAuthStateError("there is no such user account")
+            del state["accounts"][account]
+            gone = {gid: g for gid, g in state["grants"].items() if grant_account(g) == account}
+            state["grants"] = {gid: g for gid, g in state["grants"].items() if gid not in gone}
+            for kept in ("codes", "clients", "gateway_profiles"):
+                if kept in state:
+                    state[kept] = {k: v for k, v in state[kept].items() if grant_account(v) != account}
+            if "evicted_clients" in state:
+                state["evicted_clients"] = [c for c in state["evicted_clients"] if grant_account(c) != account]
+            state["invites"] = {k: v for k, v in state.get("invites", {}).items() if v.get("account") != account}
+        ended = [(str(g["client_id"]), str(gid), self.grant_revision(g)) for gid, g in gone.items() if g["revoked_at"] is None]
+        self._notify_revoked(ended)
+        return len(ended)
+
     def request_reauth(self, grant_id: str, scopes: list[str], wanted: dict[str, list[str]] | None = None) -> None:
         """Ask the client to authorize again for ``scopes``.
 

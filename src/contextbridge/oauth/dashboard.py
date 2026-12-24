@@ -60,7 +60,7 @@ from ..computer.audit import AuditError, ComputerAuditLog
 from ..computer.copyjobs import CopyError
 from ..computer.scopes import ALL_SCOPES, SCOPE_READ
 from ..ownership import ADMIN
-from ..remote.registry import DeviceRegistry, RegistryError
+from ..remote.registry import DeviceRecord, DeviceRegistry, RegistryError
 from . import explorer, gateways
 from . import store as store_limits
 from .accounts import AccountError, Accounts
@@ -166,6 +166,7 @@ class OwnerDashboard:
         gateway_checker: gateways.DiscoveryChecker | None = None,
         accounts: Accounts | None = None,
         hub: AgentHub | None = None,
+        forget_account: Callable[[str], None] | None = None,
         account: str = ADMIN,
         email: str = "",
         user_pages: AccountPages | None = None,
@@ -190,6 +191,7 @@ class OwnerDashboard:
         self.gateway_checks = gateway_checker or gateways.DiscoveryChecker()
         self.accounts = accounts
         self.hub = hub
+        self._forget_account = forget_account  # deletes what else is kept about a removed account
         self.gateway_name = socket.gethostname().split(".")[0].lower()
         self._sessions: dict[str, dict[str, Any]] = {}
         secure = urlsplit(self.public_url).scheme == "https"
@@ -428,6 +430,13 @@ connected to that one. Check which process listens on the agent port and serves 
         "offline": "Waiting for the device to come online and confirm",
         "unsupported": "Its agent is too old to confirm; run the installer on it again to upgrade it",
         "releasing": "Ending what is running on it",
+        "released": "Nothing is running on it; finishing",
+    }
+    _QUARANTINE_WAITS = {
+        "offline": "Offline. What was running on it is ended when it next connects",
+        "unsupported": "Its agent is too old to confirm that what was running on it has ended",
+        "releasing": "Ending what is running on it",
+        "released": "Nothing is running on it for its old owner",
     }
 
     def _recipients(self) -> list[dict[str, Any]]:
@@ -576,20 +585,35 @@ cd C:\\ContextBridge; py -3 -m venv .venv
         self._log("device_revoked_by_owner", device=name, device_id=record.device_id, via="dashboard")
         return self._devices_page(request, session, notice=f"Removed {name}.")
 
+    def _to_hand_over(
+        self, session: dict[str, Any], request: Request, form: Any
+    ) -> tuple[DeviceRecord | None, Callable[..., Response]]:
+        """The device a transfer form names, and the page it came from: one of the admin's by its name, or a
+        quarantined one by its id. A user's device is never found this way."""
+        if form.get("device_id"):
+            wanted = next((d for d in self.registry.quarantined() if d.device_id == form.get("device_id")), None)
+            return wanted, lambda **kw: self._accounts_page(request, session, **kw)
+        return (
+            self.registry.by_name(str(form.get("device", "")), self.account),
+            lambda **kw: self._devices_page(request, session, **kw),
+        )
+
     async def _give(self, request: Request) -> Response:
-        """Transfer one of the admin's devices to a user account."""
+        """Transfer one of the admin's devices, or a quarantined one, to another account."""
         session, form = await self._authorized_form(request)
         if session is None:
             return self._signed_out()
-        name = str(form.get("device", ""))
-        record = self.registry.by_name(name, self.account)
+        record, page = self._to_hand_over(session, request, form)
         if record is None:
-            return self._devices_page(request, session, error=f"No active device named {name!r}.", status=404)
+            return page(error="There is no such device.", status=404)
+        name, orphan = record.name, record.quarantine is not None
         people = self._recipients()
+        if orphan:
+            people = [{"id": ADMIN, "email": "Site admin (you)"}, *people]
         chosen = next((a for a in people if a["id"] == form.get("to")), None)
         if form.get("confirm") != "yes" or chosen is None:
             if not people:
-                return self._devices_page(request, session, error="There is no active user account to give it to.", status=409)
+                return page(error="There is no active user account to give it to.", status=409)
             able = self.hub.can_release(record.device_id) if self.hub is not None else None
             warn = {
                 None: "It is offline now, so the transfer waits until it connects again.",
@@ -597,46 +621,47 @@ cd C:\\ContextBridge; py -3 -m venv .venv
                        "waits, and the device refuses every call, until you do.",
             }.get(able, "")
             options = "".join(f'<option value="{esc(a["id"])}">{esc(a["email"])}</option>' for a in people)
-            body = centered(f"""<h5>Transfer {esc(name)}?</h5>
-<p class="sm muted">The device stays connected and keeps its files, but it leaves your account. You and your assistants
-can no longer reach it. To get it back, its new owner must remove it and you add it again.</p>
+            about = """<p class="sm muted">The device stays connected and keeps its files, but it leaves your account. You and
+your assistants can no longer reach it. To get it back, its new owner must remove it and you add it again.</p>
 <p class="sm muted">Commands, browsers and uploads running on it for you are stopped. Its new owner starts with no
-assistant connected to it.</p>
+assistant connected to it.</p>""" if not orphan else """<p class="sm muted">Its owner's account was removed, but this may still be
+that person's computer, with their files on it. Its new owner can reach those files, and the person is not told. Transfer it
+only if they agreed, or if the computer is not theirs.</p>"""
+            which = hidden("device_id", record.device_id) if orphan else hidden("device", name)
+            back = "/devices/accounts" if orphan else "/devices"
+            body = centered(f"""<h5>Transfer {esc(name)}?</h5>{about}
 {f'<div class="note note-warn" role="note">{esc(warn)}</div>' if warn else ""}
-<form method="post" action="/devices/give" class="stack gap4">{self._csrf(session)}{hidden("device", name)}
+<form method="post" action="/devices/give" class="stack gap4">{self._csrf(session)}{which}
 {hidden("confirm", "yes")}<div class="field"><label for="to">New owner</label>
 <select class="input" id="to" name="to" required><option value="">Choose an account</option>{options}</select></div>
-<div class="actions"><a class="btn btn-secondary" href="/devices">Cancel</a>
+<div class="actions"><a class="btn btn-secondary" href="{back}">Cancel</a>
 <button class="btn btn-primary">Transfer</button></div></form>""")
             return self._render(request, body, title=f"Transfer {name}")
         assert self.hub is not None
         try:
-            moving = self.registry.start_transfer(record.device_id, owner=self.account, to=chosen["id"])
+            moving = self.registry.start_transfer(record.device_id, owner=record.owner, to=chosen["id"])
         except RegistryError as exc:
-            return self._devices_page(request, session, error=f"Not transferred: {exc}.", status=409)
+            return page(error=f"Not transferred: {exc}.", status=409)
         self._log("device_transfer_started", device=name, device_id=moving.device_id, to=chosen["id"])
         self.hub.check_transfers()
-        return self._devices_page(
-            request, session, notice=f"Transferring {name} to {chosen['email']}. It leaves this list once it has confirmed.",
-        )
+        return page(notice=f"Transferring {name} to {chosen['email']}. It leaves this list once it has confirmed.")
 
     async def _keep(self, request: Request) -> Response:
         """Cancel a transfer that has not finished."""
         session, form = await self._authorized_form(request)
         if session is None:
             return self._signed_out()
-        name = str(form.get("device", ""))
-        record = self.registry.by_name(name, self.account)
+        record, page = self._to_hand_over(session, request, form)
         try:
             if record is None:
-                raise RegistryError("it is no longer yours")
-            self.registry.cancel_transfer(record.device_id, owner=self.account)
+                raise RegistryError("the transfer has already finished")
+            self.registry.cancel_transfer(record.device_id, owner=record.owner)
         except RegistryError as exc:
-            return self._devices_page(request, session, error=f"Not cancelled: {exc}.", status=409)
-        self._log("device_transfer_cancelled", device=name, device_id=record.device_id)
+            return page(error=f"Not cancelled: {exc}.", status=409)
+        self._log("device_transfer_cancelled", device=record.name, device_id=record.device_id)
         if self.hub is not None:
             self.hub.check_transfers()
-        return self._devices_page(request, session, notice=f"Cancelled. {name} stays yours.")
+        return page(notice=f"Cancelled. {record.name} stays {'quarantined' if record.quarantine else 'yours'}.")
 
     def _confirm(
         self, request: Request, session: dict[str, Any], *, title: str, text: str, action: str,
@@ -2417,11 +2442,13 @@ goes through the device's own policy and is recorded in the audit log.</p></div>
  <span class="small fainter">{counts}</span></div>
  <span class="tag {'tag-neutral' if suspended else 'tag-accent'}">{'Suspended' if suspended else 'Active'}</span>
  {button("reset", account["id"], "Reset password") if account["password"] else ""}
- {button("unsuspend", account["id"], "Unsuspend") if suspended else button("suspend", account["id"], "Suspend")}</div>""")
+ {button("unsuspend", account["id"], "Unsuspend") if suspended else button("suspend", account["id"], "Suspend")}
+ {button("remove", account["id"], "Remove")}</div>""")
         invites = "".join(f"""
 <div class="item"><div class="grow stack" style="gap:2px"><span class="name">{esc(row["email"])}</span>
  <span class="small muted">Invited · expires {_stamp(row["expires_at"])} UTC</span></div>
  {button("cancel", row["key"], "Cancel invite")}</div>""" for row in self.accounts.pending_invites())
+        held = "".join(self._quarantined_row(session, record, button) for record in self.registry.quarantined())
         shown = f"""<div class="panel pad stack gap2"><span class="panel-title">{esc(link[0])}</span>
  <input class="input mono" readonly value="{esc(link[1])}" aria-label="Link">
  <span class="small muted">Shown once. Anyone who opens this link can use it, so send it privately to that person
@@ -2434,8 +2461,42 @@ own devices, and you cannot reach theirs. To give someone one of yours, use Tran
  <input class="input" id="invite" type="email" name="target" maxlength="254" autocomplete="off" required></div>
  <button class="btn btn-primary">Create invite link</button></form>
 <section class="panel"><div class="list-head"><span class="panel-title">Accounts</span></div>{"".join(rows)}</section>
-{f'<section class="panel"><div class="list-head"><span class="panel-title">Waiting</span></div>{invites}</section>' if invites else ""}"""
+{f'<section class="panel"><div class="list-head"><span class="panel-title">Waiting</span></div>{invites}</section>' if invites else ""}
+{f'<section class="panel"><div class="list-head"><span class="panel-title">Quarantined devices</span></div>{held}<div class="foot">Their owner was removed. They refuse every call until you transfer or delete them.</div></section>' if held else ""}"""
         return self._screen(request, session, "accounts", content, notice=notice, error=error, status=status)
+
+    def _quarantined_row(self, session: dict[str, Any], record: DeviceRecord, button: Callable[..., str]) -> str:
+        """One device whose owner was removed. The person is not named: nothing about them is kept."""
+        state = self.hub.transfer_status(record) if self.hub is not None else "offline"
+        waits = (self._TRANSFER_WAITS if record.transfer else self._QUARANTINE_WAITS)[state]
+        host = str(record.info.get("hostname") or "")
+        act = "keep" if record.transfer else "give"
+        move = f"""<form method="post" action="/devices/{act}">{self._csrf(session)}{hidden("device_id", record.device_id)}
+ <button class="btn btn-quiet">{"Cancel transfer" if record.transfer else "Transfer"}</button></form>"""
+        since = _stamp((record.quarantine or {}).get("at"))
+        return f"""
+<div class="item"><div class="grow stack" style="gap:2px"><span class="name">{esc(record.name)}</span>
+ <span class="small muted">{f"{esc(host)} · " if host and host != record.name else ""}since {since} UTC</span>
+ <span class="small fainter">{esc(waits)}.</span></div>
+ <span class="tag tag-neutral">{"Being transferred" if record.transfer else "Quarantined"}</span>
+ {move}{button("delete-device", record.device_id, "Delete")}</div>"""
+
+    def _remove_account(self, target: str) -> str:
+        """Block the account's devices, then delete it. Stopped in between, the devices stay blocked: do it again."""
+        assert self.accounts is not None
+        if (self.accounts.get(target) or {}).get("kind") != "user":
+            raise AccountError("there is no such user account")
+        devices = self.registry.quarantine_account(target)
+        for device in devices:
+            self._log("device_quarantined", device=device.name, device_id=device.device_id, account=target)
+        if self.hub is not None:
+            self.hub.check_transfers()
+        ended = self.store.remove_account(target)
+        self._log("account_removed", account=target, devices=len(devices), grants=ended)
+        if self._forget_account is not None:
+            self._forget_account(target)
+        kept = f" {len(devices)} device{'s are' if len(devices) != 1 else ' is'} quarantined below." if devices else ""
+        return f"The account was removed.{kept}"
 
     async def _accounts(self, request: Request) -> Response:
         session = self._session(request)
@@ -2468,9 +2529,38 @@ own devices, and you cannot reach theirs. To give someone one of yours, use Tran
                 self.accounts.set_suspended(target, action == "suspend")
                 self._log(f"account_{action}ed", account=target)
                 notice = "Suspended and signed out." if action == "suspend" else "The account can sign in again."
+            elif action == "remove":
+                account = self.accounts.get(target)
+                if account is None or account["kind"] != "user":
+                    raise AccountError("there is no such user account")
+                if form.get("confirm") != "yes":
+                    return self._confirm(
+                        request, session, title=f"Remove {account['email']}?",
+                        text="They are signed out for good and every assistant they connected loses access. Their devices "
+                             "are quarantined: they refuse every call until you transfer or delete them. This cannot be "
+                             "undone, not even by inviting them again. To pause an account, suspend it instead.",
+                        action="/devices/accounts/change", fields={"action": action, "target": target}, verb="Remove account",
+                        back="/devices/accounts",
+                    )
+                notice = self._remove_account(target)
+            elif action == "delete-device":
+                record = next((d for d in self.registry.quarantined() if d.device_id == target), None)
+                if record is None:
+                    raise AccountError("there is no such quarantined device")
+                if form.get("confirm") != "yes":
+                    return self._confirm(
+                        request, session, title=f"Delete {record.name}?",
+                        text=f"{record.name} is disconnected and can no longer connect. Nothing on the computer itself is "
+                             "deleted. To use it again, run the installer on it.",
+                        action="/devices/accounts/change", fields={"action": action, "target": target}, verb="Delete",
+                        back="/devices/accounts",
+                    )
+                self.registry.revoke(record.device_id)
+                self._log("device_revoked_by_owner", device=record.name, device_id=record.device_id, via="dashboard")
+                notice = f"Deleted {record.name}."
             else:
                 raise AccountError("unknown action")
-        except (AccountError, OAuthStateError) as exc:
+        except (AccountError, OAuthStateError, RegistryError) as exc:
             return self._accounts_page(request, session, error=f"Not done: {exc}.", status=400)
         return self._accounts_page(request, session, notice=notice, link=link)
 

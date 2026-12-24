@@ -6,6 +6,7 @@ import asyncio
 import json
 import time
 from contextlib import asynccontextmanager
+from functools import partial
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -366,6 +367,15 @@ def test_copies_stay_within_one_account(tmp_path, workspace, policy):
                 await copy(RAVEN, target=DEVICE),
             ]
             hers_job = results[-1]
+            (hers / "work" / "a").mkdir()
+            (hers / "work" / "a" / "x.txt").write_text("x")
+            sync = await jobs.wait(jobs.start(
+                caller(RAVEN), partial(asyncio.sleep, 0, caller(RAVEN)), source_device=DEVICE, source_path="work/a",
+                destination_device=DEVICE, destination_path="work/b", mode="sync",
+            ), 20)
+            assert sync.state == "completed", sync.error
+            [kept] = jobs.sync_states._memory.values()
+            assert kept["account"] == RAVEN  # so removing her account can delete it
             for other in (caller(ADMIN, sees_all_jobs=True), caller(DANA, sees_all_jobs=True)):
                 with pytest.raises(CopyError, match="No copy"):
                     jobs.get(other, hers_job.job_id)

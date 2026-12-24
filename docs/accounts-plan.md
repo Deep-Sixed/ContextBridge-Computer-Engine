@@ -91,7 +91,7 @@ The order matters for safety. Today, anyone who passes the approval check can ap
 - Accounts are off until `remote.accounts.enabled` is set, so a standalone gateway shows nothing new.
 - Invite links are `<public_url>/account/invite?token=…`, not a separate `invite.` hostname, so they need no extra DNS or tunnel route. The access log leaves the token out.
 - PR 1 rewrites only `oauth.json`, in one rename, so it needs no `migration.json` marker. PR 2, which changes two files, adds it.
-- Adding Google to a password account, or a password to a Google account, is not built. Neither is removing an account: suspend it. Both belong with PR 2, which decides what happens to the account's devices.
+- Adding Google to a password account, or a password to a Google account, is not built.
 - Old audit entries are pruned at startup and then daily.
 
 ### PR 2: ownership and enforcement
@@ -144,9 +144,10 @@ Built first, because everything else depends on it. Then what users need to use 
 - **Pages.** `/account/devices` is the same dashboard, made for one account on each request. Usage counts calls per account, also after old audit entries are deleted.
 - **The privacy notice** changed, so each user accepts it again.
 - **Transfer device** works as step by step above, from the admin's Devices page and for the admin's own devices only; a user cannot transfer theirs. The gateway asks again on every new connection, with a fresh operation id, and takes the device out of the old owner's grants and unused authorization codes before the new owner gets it. Three additions to the plan: sessions that already ended are forgotten too, because the new owner could otherwise read their output; an active screen access session ends; and the name is reserved in the new account meanwhile. MCP servers the agent runs are the device's, not a caller's, and are not restarted.
+- **Removing an account** quarantines its devices first and then deletes the account, its clients, grants, codes, links and sync records in one write, so an interruption leaves the devices blocked and removal can be repeated. A quarantined device lets go of what was running through the same `release`. It can be transferred to a user or to the admin, or deleted. The transfer page warns that it may still be the person's own computer, and the privacy notice says this can happen. Log entries and daily counts stay under the account's id.
 - **Waking** is the admin's only. `wake.targets` does not take `account/name` yet.
 
-Still to build in PR 2: **Open as admin** sessions; quarantine; removing accounts; linking sign-in methods; and showing users' devices in the fleet update.
+Still to build in PR 2: **Open as admin** sessions; linking sign-in methods; and showing users' devices in the fleet update.
 
 ### PR 3: installation and onboarding
 

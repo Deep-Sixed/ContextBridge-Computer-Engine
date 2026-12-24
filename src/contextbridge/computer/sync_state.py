@@ -98,3 +98,14 @@ class SyncStates:
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp, path)
+
+    def forget(self, account: str) -> None:
+        """Delete the records of a removed user account's syncs: they list its files."""
+        with self._lock:
+            self._memory = {k: v for k, v in self._memory.items() if v.get("account") != account}
+            for path in list(self.directory.glob("*.json")) if self.directory is not None else []:
+                try:
+                    if json.loads(path.read_text(encoding="utf-8")).get("account") == account:
+                        path.unlink()
+                except (OSError, ValueError, AttributeError):
+                    continue

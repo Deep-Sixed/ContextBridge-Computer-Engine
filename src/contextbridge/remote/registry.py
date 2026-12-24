@@ -91,9 +91,19 @@ class DeviceRecord:
     transfer: dict[str, Any] | None = None
     """While the device moves to another account: ``{"id", "to", "started_at"}``. It refuses every call until then."""
 
+    quarantine: dict[str, Any] | None = None
+    """Its owner's account was removed: ``{"id", "at"}``. It refuses every call until it has a new owner."""
+
     @property
     def active(self) -> bool:
         return self.revoked_at is None
+
+    @property
+    def blocked(self) -> str | None:
+        """Why the device refuses every call, whoever makes it; None when it serves its owner."""
+        if self.transfer is not None:
+            return "is being transferred to another account and refuses every call until that is done"
+        return "is quarantined: its owner's account was removed, and it refuses every call" if self.quarantine else None
 
     def verify(self, signature: bytes, payload: bytes) -> bool:
         try:
@@ -299,7 +309,7 @@ class DeviceRegistry:
             owner=owner,
         )
         raw = asdict(record)
-        del raw["transfer"]  # stored only while there is one
+        del raw["transfer"], raw["quarantine"]  # stored only while there is one
         if state["version"] < 2:
             del raw["owner"]  # an older gateway that is still running would not accept the field
         state["devices"][record.device_id] = raw
@@ -344,7 +354,29 @@ class DeviceRegistry:
                 raise RegistryError("that transfer is no longer in progress")
             raw["owner"] = transfer["to"]
             del raw["transfer"]
+            raw.pop("quarantine", None)
             return DeviceRecord(**raw)
+
+    def quarantine_account(self, account: str) -> list[DeviceRecord]:
+        """Block every active device of a user account that is being removed, and keep any on its way to it.
+
+        They stay enrolled, still under that account's id, which no one is given again. Returns them.
+        """
+        if account == ADMIN:
+            raise RegistryError("the site admin's devices cannot be quarantined")
+        found = []
+        with self._locked() as state:
+            for raw in state["devices"].values():
+                if (raw.get("transfer") or {}).get("to") == account:
+                    del raw["transfer"]
+                if raw.get("owner", ADMIN) == account and raw["revoked_at"] is None:
+                    raw.pop("transfer", None)
+                    raw.setdefault("quarantine", {"id": secrets.token_hex(16), "at": _iso(_now())})
+                    found.append(DeviceRecord(**raw))
+        return found
+
+    def quarantined(self) -> list[DeviceRecord]:
+        return sorted((d for d in self.devices() if d.active and d.quarantine), key=lambda d: (d.name, d.device_id))
 
     def name_taken(self, name: str) -> bool:
         """Whether one of the admin's active devices or a pending enrollment already uses ``name``."""

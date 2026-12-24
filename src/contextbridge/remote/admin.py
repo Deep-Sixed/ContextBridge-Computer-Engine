@@ -31,7 +31,7 @@ from ..computer.scopes import LEGACY_SCOPES
 from ..computer.server import ALL_SCOPES, AgentListenerConfig, RemoteListenerConfig
 from ..oauth import totp
 from ..oauth.store import MIN_PASSPHRASE_LENGTH, OAuthStateError, OAuthStore
-from ..ownership import Devices
+from ..ownership import ADMIN, Devices
 from .registry import DEFAULT_ENROLLMENT_MINUTES, DeviceRegistry, RegistryError
 from .tls import cert_fingerprint, generate_self_signed
 
@@ -111,9 +111,12 @@ def cmd_devices(listener: AgentListenerConfig, args: argparse.Namespace) -> None
     if not devices and not registry.pending_enrollments():
         print("no devices enrolled")
     for device in sorted(devices, key=lambda d: (d.revoked_at is not None, d.name)):
-        status = f"revoked {device.revoked_at}" if device.revoked_at else "active"
+        status = f"revoked {device.revoked_at}" if device.revoked_at else (
+            "being transferred" if device.transfer else "quarantined" if device.quarantine else "active"
+        )
         host = device.info.get("hostname", "?")
-        print(f"{device.name:<20} {device.device_id:<22} {status:<30} {','.join(device.scopes)}  host={host}")
+        print(f"{device.name:<20} {device.device_id:<22} {status:<30} {','.join(device.scopes)}  host={host}"
+              + ("" if device.owner == ADMIN else f"  owner={device.owner}"))
     for pending in registry.pending_enrollments():
         print(f"{pending['name']:<20} {'(pending enrollment)':<22} expires {pending['expires_at']:<22}")
 

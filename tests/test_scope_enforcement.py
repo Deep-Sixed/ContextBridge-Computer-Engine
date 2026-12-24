@@ -244,7 +244,7 @@ class _FakeHub:
     """A hub with one online remote device whose registry record carries ``scopes``."""
 
     def __init__(self, scopes):
-        record = SimpleNamespace(device_id="dev_pc", scopes=list(scopes), active=True, transfer=None)
+        record = SimpleNamespace(device_id="dev_pc", scopes=list(scopes), active=True, blocked=None)
         conn = SimpleNamespace(tools=frozenset({"read_file"}), federated={})
         self.registry = SimpleNamespace(refresh=lambda: None, by_name=lambda name, owner="admin": record if name == "pc" else None)
         self.connection = lambda name, account="admin": conn if name == "pc" else None

@@ -494,7 +494,7 @@ class CopyJobs:
         return job
 
     def stop_device(self, device: str, account: str) -> None:
-        """End every copy and sync of ``account`` that involves ``device``, for good: it is changing accounts."""
+        """End every copy and sync of ``account`` that involves ``device``, for good: it is leaving that account."""
         for job in self._jobs.values():
             if job.account != account or device not in (job.source_device, job.destination_device):
                 continue
@@ -502,7 +502,7 @@ class CopyJobs:
                 continue
             job.cancel_requested = True  # a running one stops at its next step; every call to the device is refused
             if job.finished:
-                self._finish(job, "cancelled", f"{device} was transferred to another account.")
+                self._finish(job, "cancelled", f"{device} no longer belongs to this account.")
 
     async def wait(self, job: CopyJob, seconds: float) -> CopyJob:
         if seconds > 0 and not job.finished:
@@ -715,7 +715,7 @@ class CopyJobs:
         try:
             dst_info = await self._call(job, job.destination_device, "get_file_info", {"path": job.destination_path})
         except CallFailed as exc:
-            if exc.kind == "unavailable" or "No such file" not in str(exc):
+            if "No such file" not in str(exc):  # a remote device's own error also counts as "unavailable"
                 raise
             dst_info = None
         previous: dict[str, Any] = {}
@@ -913,6 +913,7 @@ class CopyJobs:
         meta = {
             "source": {"device": job.source_device, "path": job.source_root},
             "destination": {"device": job.destination_device, "path": dst_root},
+            **({} if job.account == ADMIN else {"account": job.account}),
         }
         self.sync_states.save(key, meta, files)
 
@@ -941,7 +942,7 @@ class CopyJobs:
         try:
             b_info = await self._call(job, B, "get_file_info", {"path": job.destination_path})
         except CallFailed as exc:
-            if exc.kind == "unavailable" or "No such file" not in str(exc):
+            if "No such file" not in str(exc):  # a remote device's own error also counts as "unavailable"
                 raise
             b_info = None
         if b_info is not None:
@@ -1145,7 +1146,8 @@ class CopyJobs:
             if rel in copied or rel in job.known:
                 files[rel] = {"src": list(signature(a[rel])), "dst": list(signature(b[rel])),
                               "sha256": copied.get(rel) or job.known.get(rel)}
-        meta = {"source": {"device": A, "path": a_root}, "destination": {"device": B, "path": b_root}, "direction": "two_way"}
+        meta = {"source": {"device": A, "path": a_root}, "destination": {"device": B, "path": b_root}, "direction": "two_way",
+                **({} if job.account == ADMIN else {"account": job.account})}
         folders = {"/".join(p) for p in a_dirs} & {"/".join(p) for p in b_dirs}
         self.sync_states.save(key, meta, files, folders=sorted(folders))
 

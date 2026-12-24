@@ -115,8 +115,8 @@ class RemoteFailed(RuntimeError):
         self.started = started
 
 
-def _in_transfer(name: str) -> str:
-    return f"Device '{name}' is being transferred to another account and refuses every call until that is done."
+def _refuses(record: DeviceRecord) -> str:
+    return f"Device '{record.name}' {record.blocked}."
 
 
 class FailureLimiter:
@@ -183,9 +183,10 @@ class _Pending:
 
 @dataclass
 class _Release:
-    """One attempt to have the agent end everything it runs, for the device's transfer ``transfer_id``."""
+    """One attempt to have the agent end everything it runs, for the device's transfer or quarantine ``why``."""
 
-    transfer_id: str
+    why: str
+    refusal: str
     op: str = field(default_factory=lambda: secrets.token_hex(16))
     confirmed: bool = False
 
@@ -224,7 +225,7 @@ class AgentConnection:
         # seq is assigned under the send lock, so frames leave in seq order.
         async with self._send_lock:
             if self.release is not None:  # begun while this call waited for its turn
-                raise RemoteDenied(_in_transfer(self.device.name))
+                raise RemoteDenied(self.release.refusal)
             message["seq"] = next(self._seq)
             await self.ws.send(encode(message))
 
@@ -269,9 +270,10 @@ class AgentHub:
         # Called when the tools a device offers change: it connects, disconnects, or reports new MCP tools.
         self._tools_listeners: list[Callable[[], None]] = []
         self._grant_watcher: GrantWatcher | None = None
-        # Told about a device that is changing accounts: when it is first blocked, and once its agent has let go
-        # but before the new owner has it. If the second fails, the device stays blocked and it is tried again.
-        self.on_transfer_started: Callable[[DeviceRecord], None] | None = None
+        # Told about a device when it is first blocked (transferred or quarantined), and about a transferred one
+        # once its agent has let go but before the new owner has it. If the second fails, the device stays
+        # blocked and it is tried again.
+        self.on_device_blocked: Callable[[DeviceRecord], None] | None = None
         self.on_device_released: Callable[[DeviceRecord], None] | None = None
         self.port: int | None = None
 
@@ -297,27 +299,29 @@ class AgentHub:
     # ------------------------------------------------------------ transfers
 
     def check_transfers(self) -> None:
-        """Take every transfer of a connected device one step on: ask its agent to let go, or finish.
+        """Take every blocked, connected device one step on: ask its agent to let go, or finish its transfer.
+
+        A quarantined device only lets go; it then waits for the admin.
 
         Runs on every monitor pass, so a transfer that waited for its agent to connect, or that a restart
         interrupted, goes on by itself. Call it after starting or cancelling one to act at once.
         """
         for conn in list(self._connections.values()):
             record = self.registry.get(conn.device.device_id)
-            transfer = record.transfer if record is not None and record.active else None
-            if transfer is None:
+            why = (record.transfer or record.quarantine) if record is not None and record.active else None
+            if why is None:
                 conn.release = None
-            elif conn.release is None or conn.release.transfer_id != transfer["id"]:
-                self._begin_release(conn, record)
-            elif conn.release.confirmed:
+            elif conn.release is None or conn.release.why != why["id"]:
+                self._begin_release(conn, record, why["id"])
+            elif conn.release.confirmed and record.transfer is not None:
                 self._finish_transfer(conn, record)
 
-    def _begin_release(self, conn: AgentConnection, record: DeviceRecord) -> None:
-        conn.release = release = _Release(record.transfer["id"])
+    def _begin_release(self, conn: AgentConnection, record: DeviceRecord, why: str) -> None:
+        conn.release = release = _Release(why, _refuses(record))
         for pending in conn.pending.values():
             if not pending.future.done():
                 pending.future.set_exception(
-                    RemoteFailed(_in_transfer(record.name), started=bool(pending.call and pending.call.started))
+                    RemoteFailed(release.refusal, started=bool(pending.call and pending.call.started))
                 )
 
         async def ask() -> None:
@@ -328,8 +332,8 @@ class AgentHub:
             task = asyncio.create_task(ask())
             self._background.add(task)
             task.add_done_callback(self._background.discard)
-        if self.on_transfer_started is not None:
-            self.on_transfer_started(record)
+        if self.on_device_blocked is not None:
+            self.on_device_blocked(record)
         self._tools_changed()
 
     def _on_released(self, conn: AgentConnection, msg: dict[str, Any]) -> None:
@@ -362,10 +366,12 @@ class AgentHub:
         self._tools_changed()
 
     def transfer_status(self, record: DeviceRecord) -> str:
-        """What a device's transfer is waiting for: ``offline``, ``unsupported`` or ``releasing``."""
+        """How far a blocked device is: ``offline``, ``unsupported``, ``releasing`` or ``released``."""
         conn = self._connections.get(record.device_id)
         if conn is None:
             return "offline"
+        if conn.release is not None and conn.release.confirmed:
+            return "released"
         return "releasing" if FEATURE_RELEASE in conn.features else "unsupported"
 
     def can_release(self, device_id: str) -> bool | None:
@@ -415,7 +421,7 @@ class AgentHub:
         """
         for conn in list(self._connections.values()):
             record = self.registry.get(conn.device.device_id)
-            if record is not None and record.active and record.owner == account and record.transfer is None:
+            if record is not None and record.active and record.owner == account and record.blocked is None:
                 if devices is None or record.name in devices:
                     yield record, conn
 
@@ -475,8 +481,8 @@ class AgentHub:
             raise RemoteDenied(f"Call to '{tool}' on device '{name}' refused: it does not say whose it is.")
         account = call.account if call is not None else ADMIN
         record = self.registry.by_name(name, account)
-        if record is not None and record.transfer is not None:
-            raise RemoteDenied(_in_transfer(name))
+        if record is not None and record.blocked is not None:
+            raise RemoteDenied(_refuses(record))
         conn = self.connection(name, account)
         if conn is None:
             raise DeviceUnavailable(f"Device '{name}' is offline.")

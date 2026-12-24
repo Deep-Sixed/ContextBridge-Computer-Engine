@@ -88,6 +88,10 @@ deleted after about {retention_days} days.</p>
 <p><b>What the operator can see and do.</b> They see your account and your call counts. A later version lets them open
 a time-limited session on your devices, for example to fix a problem. You will see each one on your page, and can
 require your approval first.</p>
+<p><b>If your account is removed.</b> Your email address, sign-in details and approved assistants are deleted at once. Log
+entries and daily counts stay, under a number instead of your name, the log for the time above. Your devices refuse every
+call, but stay enrolled until the operator deletes them or gives them to another account, which could then reach them.
+Uninstall ContextBridge from a computer that is yours to rule that out.</p>
 <p><b>What no setting can prevent.</b> Whoever controls the server itself is not bound by these controls and could read
 or alter its data and logs.</p></div>"""
 
