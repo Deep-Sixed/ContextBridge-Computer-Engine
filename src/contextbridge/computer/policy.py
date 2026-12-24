@@ -11,7 +11,7 @@ import fnmatch
 import os
 import re
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
@@ -367,6 +367,17 @@ class CrashPolicy:
 
 
 @dataclass(frozen=True)
+class DesktopConsentPolicy:
+    """``desktop.consent``: how the person at the computer is asked. Nothing here can turn the prompt off."""
+
+    allowed_modes: tuple[str, ...] = ("per_action", "per_session")
+    prompt_timeout_seconds: int = 60
+    max_minutes: int = 60
+    prompt_cooldown_minutes: int = 10
+    max_prompts_per_hour: int = 4
+
+
+@dataclass(frozen=True)
 class DesktopPolicy:
     """``desktop`` beyond ``observe`` (docs/phase-2-desktop-design.md). Everything is off by default."""
 
@@ -375,6 +386,7 @@ class DesktopPolicy:
     sensitive_processes: tuple[str, ...] = ()  # added to the built-in list; names without .exe, lower case
     sensitive_titles: tuple[str, ...] = ()  # added to the built-in list; lower case
     max_capture_pixels: int = 3_686_400
+    consent: DesktopConsentPolicy = field(default_factory=DesktopConsentPolicy)
 
 
 @dataclass(frozen=True)
@@ -877,12 +889,51 @@ def _program_name(path: str) -> str:
     return name[:-4] if name.endswith(".exe") else name
 
 
+# (default is the class's) lowest and highest value of each number under desktop.consent
+_CONSENT_RANGES = {"prompt_timeout_seconds": (10, 300), "prompt_cooldown_minutes": (1, 1440),
+                   "max_prompts_per_hour": (1, 60)}
+
+
+def _load_desktop_consent(section: Any) -> DesktopConsentPolicy:
+    if section is None:
+        return DesktopConsentPolicy()
+    if not isinstance(section, dict):
+        raise PolicyError("desktop.consent must be a mapping")
+    unknown = sorted(set(section) - {"allowed_modes", "max_minutes", "confirm_each_action", *_CONSENT_RANGES})
+    if unknown:
+        raise PolicyError(f"desktop.consent: unknown setting(s) {', '.join(unknown)}")
+    if section.get("confirm_each_action") not in (None, False):
+        raise PolicyError("desktop.consent.confirm_each_action is not available yet (phase 2 milestone 2.5); leave it out")
+    values: dict[str, Any] = {}
+    if "allowed_modes" in section:
+        modes = section["allowed_modes"]
+        if not isinstance(modes, list) or not all(isinstance(m, str) for m in modes):
+            raise PolicyError("desktop.consent.allowed_modes must be a list")
+        for mode in modes:
+            if mode in ("persistent", "unrestricted"):
+                raise PolicyError(f"desktop.consent.allowed_modes: {mode} is not available yet (phase 2 milestone 2.5)")
+            if mode not in ("per_action", "per_session"):
+                raise PolicyError(f"desktop.consent.allowed_modes: unknown mode {mode!r}")
+        values["allowed_modes"] = tuple(dict.fromkeys(modes))
+    if "max_minutes" in section:
+        if isinstance(section["max_minutes"], bool) or section["max_minutes"] not in (15, 30, 60):
+            raise PolicyError("desktop.consent.max_minutes must be 15, 30 or 60")
+        values["max_minutes"] = section["max_minutes"]
+    for name, (low, high) in _CONSENT_RANGES.items():
+        if name in section:
+            value = section[name]
+            if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+                raise PolicyError(f"desktop.consent.{name} must be a whole number from {low} to {high}")
+            values[name] = value
+    return DesktopConsentPolicy(**values)
+
+
 def _load_desktop(section: dict[str, Any], windows: bool) -> DesktopPolicy:
     """``desktop`` settings beyond ``observe``; a refused program or one in a folder the agent can write to is a
     configuration error."""
     from .capture import writable_location
 
-    known = {"observe", "capture", "applications", "sensitive_windows", "max_capture_pixels", *DESKTOP_LATER}
+    known = {"observe", "capture", "applications", "sensitive_windows", "max_capture_pixels", "consent", *DESKTOP_LATER}
     unknown = sorted(set(section) - known)
     if unknown:
         raise PolicyError(f"desktop: unknown setting(s) {', '.join(unknown)}")
@@ -950,7 +1001,8 @@ def _load_desktop(section: dict[str, Any], windows: bool) -> DesktopPolicy:
     if isinstance(pixels, bool) or not isinstance(pixels, int) or not 10_000 <= pixels <= MAX_CAPTURE_PIXELS:
         raise PolicyError(f"desktop.max_capture_pixels must be a whole number from 10000 to {MAX_CAPTURE_PIXELS}")
     return DesktopPolicy(capture=capture, applications=tuple(applications), sensitive_processes=tuple(processes),
-                         sensitive_titles=tuple(titles), max_capture_pixels=pixels)
+                         sensitive_titles=tuple(titles), max_capture_pixels=pixels,
+                         consent=_load_desktop_consent(section.get("consent")))
 
 
 def _load_services(admin: dict[str, Any], windows: bool) -> ServicePolicy:

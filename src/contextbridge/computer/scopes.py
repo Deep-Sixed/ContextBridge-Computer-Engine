@@ -19,6 +19,8 @@ SCOPE_DESKTOP_APP_CAPTURE = "desktop:app_capture"
 # Locking the screen changes the person's session, so it has a scope of its own rather than riding on
 # desktop:observe.
 SCOPE_DESKTOP_LOCK = "desktop:lock"
+# Showing the consent prompt on someone's screen (milestone 2.3c); what may then be seen needs its own scopes.
+SCOPE_DESKTOP_CONSENT_REQUEST = "desktop:consent_request"
 # Native browser automation (disabled by default; never added to LEGACY_SCOPES).
 SCOPE_BROWSER_OBSERVE = "browser:observe"
 SCOPE_BROWSER_ACT = "browser:act"
@@ -27,8 +29,8 @@ SCOPE_BACKUP_READ = "backup:read"
 ALL_SCOPES = (
     SCOPE_READ, SCOPE_WRITE, SCOPE_EXECUTE, SCOPE_PROCESS, SCOPE_DESKTOP_OBSERVE, SCOPE_MEDIA_DISCOVER,
     SCOPE_ADMIN_WRITE, SCOPE_LOGS_READ, SCOPE_LOGS_SECURITY, SCOPE_REGISTRY_READ, SCOPE_DIAGNOSTICS_CRASH,
-    SCOPE_DESKTOP_LOCK, SCOPE_DESKTOP_APP_CAPTURE, SCOPE_BROWSER_OBSERVE, SCOPE_BROWSER_ACT,
-    SCOPE_BACKUP_READ,
+    SCOPE_DESKTOP_LOCK, SCOPE_DESKTOP_APP_CAPTURE, SCOPE_DESKTOP_CONSENT_REQUEST, SCOPE_BROWSER_OBSERVE,
+    SCOPE_BROWSER_ACT, SCOPE_BACKUP_READ,
 )
 
 # The scopes that existed before phase 1 (docs/phase-1-system-admin-design.md). Every default that once

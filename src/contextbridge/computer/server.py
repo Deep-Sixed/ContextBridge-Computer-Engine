@@ -89,7 +89,9 @@ from .browser import BrowserError
 from .commands import CommandError
 from .copyjobs import Caller, CallerSource, CopyError, CopyJobs
 from .direct import DIRECT_TOOLS
+from .consent import client_key
 from .dispatch import (
+    ACCESS_TOOLS,
     BROWSER_TOOLS,
     COMMAND_TOOLS,
     DELETE_TOOL,
@@ -111,6 +113,7 @@ from .dispatch import (
     InvalidArguments,
     available_tools,
     build_federation,
+    check_federation,
     call_succeeded,
 )
 from .federation import (
@@ -140,6 +143,7 @@ from .scopes import (
     SCOPE_BROWSER_ACT,
     SCOPE_BROWSER_OBSERVE,
     SCOPE_DESKTOP_APP_CAPTURE,
+    SCOPE_DESKTOP_CONSENT_REQUEST,
     SCOPE_DESKTOP_LOCK,
     SCOPE_DESKTOP_OBSERVE,
     SCOPE_EXECUTE,
@@ -563,12 +567,14 @@ class ComputerPolicyMiddleware(Middleware):
         authorize: Authorizer,
         devices: DeviceGrant = all_devices,
         listener: str = "local",
+        client_name: Callable[[str], str | None] | None = None,
     ) -> None:
         self._router = router
         self._audit = audit
         self._authorize = authorize
         self._devices = devices
         self._listener = listener
+        self._client_name = client_name
 
     def _check(
         self, name: str, device: str | None, arguments: Mapping[str, Any] | None = None
@@ -685,6 +691,15 @@ class ComputerPolicyMiddleware(Middleware):
             return isinstance(grant_id, str) and bool(grant_id)
         return self._authorize is not token_authorizer
 
+    def _access_owner(self, client: str) -> str:
+        """Owner key for desktop access sessions: the caller's OAuth grant, so revoking or narrowing it ends the
+        session, or the client itself when it uses a configured token."""
+        token = self._current_token()
+        claims = (getattr(token, "claims", None) or {}) if token is not None else {}
+        if claims.get("grant"):
+            return self._browser_owner(client)
+        return transfer_owner_key(self._listener, client)
+
     def _browser_owner(self, client: str) -> str:
         """Per-(listener, client, grant, revision) owner key for managed browser isolation and revocation."""
         token = self._current_token()
@@ -775,6 +790,8 @@ class ComputerPolicyMiddleware(Middleware):
             owner = (
                 self._browser_owner(client)
                 if name in BROWSER_TOOLS
+                else self._access_owner(client)
+                if name in ACCESS_TOOLS
                 else transfer_owner_key(self._listener, client)
             )
             if updates:
@@ -793,6 +810,9 @@ class ComputerPolicyMiddleware(Middleware):
 
         call = CallAudit(self._audit, request_id, name, client, device=device, scopes=authorized,
                          transfer_owner=owner)
+        if name in ACCESS_TOOLS:
+            call.caller_key = client_key(self._listener, client)
+            call.caller_name = (self._client_name(client) if self._client_name is not None else None) or client
         binding = bind_call(call)
         try:
             result = await call_next(context)
@@ -965,11 +985,13 @@ def create_computer_server(
     listener: str = "local",
     name: str = "ContextBridge Computer",
     caller: CallerFactory | None = None,
+    client_name: Callable[[str], str | None] | None = None,
 ) -> FastMCP:
     """Build the MCP server. ``policy`` configures the ``local`` device (None for a gateway without one).
 
     Pass ``router`` (from :func:`build_router`) to serve the same devices, sessions included,
-    from several servers; ``policy`` and ``hub`` are then taken from it.
+    from several servers; ``policy`` and ``hub`` are then taken from it. ``client_name`` gives
+    what a client calls itself, shown in the consent prompt (its id otherwise).
     """
     if router is None:
         router = build_router(policy, audit=audit, hub=hub)
@@ -1249,13 +1271,39 @@ def create_computer_server(
         device before the image leaves it. monitor is an index from get_desktop_session (default: the primary
         monitor); window is an id from list_windows and must belong to a chosen application. Returns the image
         plus capture_id, origin and scale: a screen point is origin + image point / scale. Windows only. Needs
-        desktop.capture: application and the desktop:app_capture scope."""
+        desktop.capture: application, the desktop:app_capture scope, and a live access session: call
+        request_desktop_access first, or the capture is refused with consent_required."""
         args: dict[str, Any] = {}
         if monitor is not None:
             args["monitor"] = monitor
         if window is not None:
             args["window"] = window
         return capture_result(await run(device, "capture_screen", args))
+
+    @server.tool(annotations=_ADDITIVE)
+    async def request_desktop_access(
+        reason: str,
+        minutes: Literal[15, 30, 60] = 15,
+        mode: Literal["view"] = "view",
+        level: Literal["application"] = "application",
+        device: str = LOCAL_DEVICE,
+    ) -> dict[str, Any]:
+        """Ask the person at the computer to let you see their screen. A prompt appears there saying that an AI
+        is asking, with your reason (plain text, up to 200 characters, shown as written by the AI); capture_screen
+        works only after they click Allow, and only for the applications the device's owner chose. Waits for the
+        answer, about a minute at most. decision is granted (with access_id and expires_at), denied, or
+        no_one_answered (nobody there, or the screen is locked). If your client stopped waiting, call again: a
+        session already granted is returned without a new prompt. After a refusal don't keep asking: further
+        requests are refused with prompt_limited for a while. Windows only. Needs desktop:consent_request and
+        desktop:app_capture."""
+        args = {"mode": mode, "level": level, "minutes": minutes, "reason": reason}
+        return await run(device, "request_desktop_access", args)
+
+    @server.tool(annotations=_ADDITIVE)
+    async def end_desktop_access(device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """End the desktop access the person at the computer granted you, as soon as you no longer need it. Needs
+        desktop:observe."""
+        return await run(device, "end_desktop_access", {})
 
     @server.tool(annotations=_ADDITIVE)
     async def lock_screen(device: str = LOCAL_DEVICE) -> dict[str, Any]:
@@ -2319,6 +2367,8 @@ def _run_gateway(
             load_policy(cfg, protected=tuple(protected), hidden=tuple(hidden)) if "filesystem" in cfg else None
         )
         mcp_servers = load_mcp_servers(cfg, base=base)
+        if policy is not None:
+            check_federation(mcp_servers, policy)
         wake_targets = load_wake_targets(cfg)
     except PolicyError as exc:
         raise SystemExit(f"{config_path}: {exc}") from None

@@ -62,6 +62,13 @@ desktop:
   # sensitive_windows:
   #   - process: KeePassXC
   #   - title_contains: Online Banking
+  # Every capture also needs the person at the computer to click Allow on a prompt (request_desktop_access,
+  # scope desktop:consent_request). These are the defaults; nothing here can turn the prompt off.
+  # consent:
+  #   prompt_timeout_seconds: 60    # an unanswered prompt is a refusal
+  #   max_minutes: 60               # the longest access a client may ask for: 15, 30 or 60
+  #   prompt_cooldown_minutes: 10   # after Deny or Stop, that client can't ask again for this long
+  #   max_prompts_per_hour: 4       # per client
 
 # Phase 3: inventory only; recording and playback are not supported.
 media:

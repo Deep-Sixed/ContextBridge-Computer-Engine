@@ -51,19 +51,27 @@ def _run_loginctl(args: list[str]) -> str | None:
     return result.stdout if result.returncode == 0 else None
 
 
-def choose_x11_session(sessions: list[tuple[str, dict[str, str]]]) -> tuple[str, dict[str, str]] | None:
+def _x_server(display: str | None) -> str | None:
+    """The X server a plain local DISPLAY names, without its screen (":10.0" and ":10" are the same server)."""
+    return display.partition(".")[0] if display and _X_DISPLAY.match(display) else None
+
+
+def choose_x11_session(sessions: list[tuple[str, dict[str, str]]],
+                       display: str | None = None) -> tuple[str, dict[str, str]] | None:
     """The user's X11 desktop session to read windows from: a signed-in (not closing) user session with a plain
-    local X display, the active one first."""
+    local X display, the active one first. With ``display``, only a session on that X server."""
     usable = [(sid, props) for sid, props in sessions
               if props.get("Type") == "x11" and props.get("Class", "user") == "user"
-              and props.get("State") in ("active", "online") and _X_DISPLAY.match(props.get("Display", ""))]
+              and props.get("State") in ("active", "online") and _X_DISPLAY.match(props.get("Display", ""))
+              and (display is None or _x_server(props["Display"]) == _x_server(display))]
     usable.sort(key=lambda item: (item[1].get("Active") != "yes", item[1].get("State") != "active"))
     return usable[0] if usable else None
 
 
-def find_session_display(run: Any = None, uid: int | None = None) -> tuple[dict[str, Any] | None, set[str]]:
+def find_session_display(run: Any = None, uid: int | None = None,
+                         display: str | None = None) -> tuple[dict[str, Any] | None, set[str]]:
     """This user's X11 desktop session from logind, as ({display, source, ...} or None, types of the user's
-    graphical sessions).
+    graphical sessions). With ``display``, only the session on that X server.
 
     An agent started at boot keeps the environment it started with, so it never sees the DISPLAY of a desktop
     signed in to later; logind knows it. Only the agent's own user's sessions are considered."""
@@ -79,7 +87,7 @@ def find_session_display(run: Any = None, uid: int | None = None) -> tuple[dict[
             sessions.append((sid, parse_loginctl(text)))
     kinds = {props.get("Type", "") for _, props in sessions
              if props.get("Class", "user") == "user" and props.get("Type") in ("x11", "wayland")}
-    chosen = choose_x11_session(sessions)
+    chosen = choose_x11_session(sessions, display)
     if chosen is None:
         return None, kinds
     sid, props = chosen
@@ -233,6 +241,7 @@ WTS_CONNECT_STATES = (
     "active", "connected", "connect_query", "shadow", "disconnected", "idle", "listen", "reset", "down", "init",
 )
 WTS_PROTOCOLS = {0: "console", 1: "ica", 2: "rdp"}
+_WTS_USER_NAME, _WTS_DOMAIN_NAME = 5, 7
 _WTS_CONNECT_STATE = 8
 _WTS_CLIENT_PROTOCOL_TYPE = 16
 _WTS_SESSION_INFO_EX = 25
@@ -448,6 +457,17 @@ def _windows_session() -> dict[str, Any]:
     )
 
 
+def windows_session_user(session_id: int) -> str | None:  # pragma: no cover - Windows
+    """The signed-in user of ``session_id`` as DOMAIN\\name, for the audit log and to tell sessions apart."""
+    import ctypes
+
+    parts = []
+    for info_class in (_WTS_DOMAIN_NAME, _WTS_USER_NAME):
+        raw = _wts_query(ctypes.windll.wtsapi32, session_id, info_class)
+        parts.append((raw or b"").decode("utf-16-le", "replace").split("\0", 1)[0])
+    return "\\".join(p for p in parts if p) or None if parts[1] else None
+
+
 def describe_windows_session(
     *, session_id: int, console_session_id: int, window_station: str | None, interactive: bool,
     connect_state: str | None, protocol: str | None, locked: bool | None, input_desktop: str | None,
@@ -615,6 +635,13 @@ def _linux_session() -> dict[str, Any]:
         if found is not None:
             environ.update(DISPLAY=found["display"], XDG_SESSION_TYPE="x11", XDG_SESSION_ID=found["session"])
             login = _linux_login_session(found["session"])
+    elif not login and environ.get("DISPLAY"):
+        # A systemd user unit can inherit the desktop's DISPLAY but never its XDG_SESSION_ID. Ask logind which
+        # session has that display, or a locked or remote session would be reported as usable with nothing known.
+        own, _ = find_session_display(display=environ["DISPLAY"])
+        if own is not None:
+            environ["XDG_SESSION_ID"] = own["session"]
+            login = _linux_login_session(own["session"])
     result = describe_linux_session(environ, login, modules=modules, tools=tools)
     if found is not None:
         result["display_from"] = f"{found['source']} ({found['display']})"

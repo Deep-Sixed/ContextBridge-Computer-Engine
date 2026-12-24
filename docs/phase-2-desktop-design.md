@@ -236,7 +236,7 @@ The call returns `granted` (with an access id and its expiry), `view_only` (the 
 - **Only what can be granted is offered.** For a view request, the "control" button is absent. "Deny" is focused by default, and Enter alone does nothing: a deliberate click or Tab-and-Space is needed.
 - **The AI cannot answer its own prompt.** While a prompt is open:
   - every ContextBridge input tool is refused, and the prompt is a sensitive window, never captured;
-  - the prompt also accepts only physical input: on Windows, a click counts only if `GetCurrentInputMessageSource` reports hardware, not injected input; on Linux X11, events from the XTEST virtual device are ignored.
+  - only physical input can allow: on Windows, a click on Allow counts only if `GetCurrentInputMessageSource` reports hardware, not injected input; on Linux X11, events from the XTEST virtual device are ignored. Refusing is always safe, so Deny, "Don't ask again today" and closing the prompt accept any input. Remote-control programs inject their clicks, so a person using one can refuse but not allow, and the prompt tells them why.
 - **Nobody there means no.** Each of these is a refusal, never consent:
   - no answer within `prompt_timeout_seconds`;
   - a locked session;
@@ -404,6 +404,17 @@ Two findings from that run:
 - **The lock flag was read from the wrong offset** in 2.2. Every active session was reported as locked, which would have refused every capture. It is fixed in Deep-Sixed/ContextBridge-Computer-Engine#145.
 - **An elevated agent can't choose programs.** Thanatos's agent runs as an elevated administrator, and administrators can add files to `C:\Windows\System32` and Program Files, so the writability check refuses every program there. This works as designed: an agent that can replace a program can't promise to show only that program. Running application-level capture on such a machine needs either a non-elevated agent for the desktop, or an explicit owner opt-out. The opt-out is not built.
 
+### Milestone 2.3c implementation notes (consent for viewing)
+
+- **Device owner.** ContextBridge doesn't store the owner's name, so the prompt says "on behalf of this device's owner".
+- **The Allow rule is stricter than specified.** The window's message loop takes each click or key from the queue and checks its source itself; button notifications are ignored. So `BM_CLICK` and UI Automation's `Invoke` don't answer the prompt either. The prompt is still not a boundary, for the reasons above.
+- **One access session per device at a time.** A second client is refused with `prompt_limited`.
+- **Asking again while access is live** returns the same session without a prompt or more time, because many clients stop waiting for a tool call after about a minute.
+- **Stop starts the same cooldown as Deny.** The stop key combination is fixed (Ctrl+Alt+Shift+S) and ends the access session; `stop_hotkey` and its own cool-down stay in 2.4.
+- **Prompt limits count per client,** not per grant, and are kept in the agent's state folder.
+- **Older peers fail closed.** Both sides announce `desktop_consent_v1`; without it the access tools, `capture_screen` included, are refused.
+- **Federated tools.** Where `desktop.capture` is on, an MCP server whose tools map to `desktop:app_capture` or `desktop:consent_request` is a configuration error (acceptance criterion 27).
+
 Milestone 2.3 is split like 1.7. **2.3a** is `capture_screen` at application level, which the design fully decides. **2.3b** is `read_screen_text` and `get_ui_elements`; their engines are decided (open question 3), and they wait for **2.3c**, consent for viewing, which comes first.
 
 - **Scope and policy.** Adds `desktop:app_capture` to `ALL_SCOPES` (never to `LEGACY_SCOPES`) and `desktop.capture: off | application`, `applications`, `sensitive_windows` and `max_capture_pixels`.
@@ -446,7 +457,7 @@ Milestone 2.3 is split like 1.7. **2.3a** is `capture_screen` at application lev
 18. Application-level input is refused when the foreground window isn't a chosen application, when a click or scroll target lies outside one, and for keys that leave the application. When focus moves to another program during `type_text`, the call stops within one batch and reports `indeterminate` with the count sent.
 19. Every capture and input call outside a live access session, or beyond what it covers (control in a view session, the desktop in an application session, after expiry or after Stop), is refused with `consent_required`. A session ends when the screen locks.
 20. The consent prompt always contains the fixed AI disclosure ("an AI assistant", "not a person"). The client's name appears only after "calls itself". The AI's reason is bounded, stripped of control characters and labelled as the AI's. No device setting removes the prompt or its wording; only an owner-accepted standing authorization waives it.
-21. Injected input cannot answer the prompt. A click sent by ContextBridge's own input tools (and by `SendInput` from any process, on Windows) is ignored, and ContextBridge input tools are refused while it is open. A physical click works.
+21. Injected input cannot allow anything; it can only refuse. A click on Allow sent by ContextBridge's own input tools (and by `SendInput` from any process, on Windows) is ignored, and ContextBridge input tools are refused while it is open. A physical click works.
 22. Each consent decision is audited with the session's signed-in user, the button pressed, the mode, level, applications and duration, and the client.
 23. Without `desktop:consent_request` no prompt is shown. After a Deny the same client is refused (`prompt_limited`) for the cooldown, and no client exceeds `max_prompts_per_hour`.
 24. A standing authorization can be created, changed or revoked only through the authenticated dashboard. No MCP tool or agent call can, and Persistent or Unrestricted needs both acknowledgment boxes and a fresh authenticator code. A mode outside the device's `consent.allowed_modes` is refused on the device even if the gateway sends it.
@@ -461,7 +472,7 @@ Milestone 2.3 is split like 1.7. **2.3a** is `capture_screen` at application lev
 - Reading or writing the clipboard. If wanted later, that is a separate scope; copied passwords are the reason.
 - Camera, microphone and audio (`media:discover` stays inventory only).
 - Unlocking a session, entering credentials, and interacting with the secure desktop.
-- Remote desktop replacement (continuous control like RDP or VNC).
+- Remote desktop replacement (continuous control like RDP or VNC). A separate proposal, for a signed-in person and never for an AI client, is in [`remote-desktop-design.md`](remote-desktop-design.md).
 - Reconnecting a disconnected RDP session to the console (`tscon`). It needs administrator rights, which the agent does not hold (phase 1 principle 7). It could be proposed later as an owner-run action.
 
 ## Open questions

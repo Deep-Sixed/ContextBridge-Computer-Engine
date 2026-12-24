@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from ..computer.scopes import SCOPE_DESKTOP_APP_CAPTURE, SCOPE_DESKTOP_CONSENT_REQUEST
 from . import totp
 
 try:
@@ -60,11 +61,18 @@ def token_hash(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def scope_name(scope: str) -> str:
+    """A permission in words, matching the dashboard's columns. Scopes that share a verb stay distinct:
+    ``desktop:observe`` is "desktop" and ``browser:observe`` is "browser view"."""
+    known = {"desktop:observe": "desktop", "media:discover": "media", "browser:observe": "browser view"}
+    return known.get(scope) or scope.removeprefix("computer:").replace(":", " ")
+
+
 def _describe_access(device_scopes: dict[str, list[str]]) -> str:
-    """'read, write on friday; read on hermes' -- scopes shown without their 'computer:' prefix."""
+    """'read, write on friday; read on hermes' -- permissions as ``scope_name`` words them."""
     groups: dict[tuple[str, ...], list[str]] = {}
     for device, scopes in sorted(device_scopes.items()):
-        groups.setdefault(tuple(s.split(":", 1)[-1] for s in scopes), []).append(device)
+        groups.setdefault(tuple(scope_name(s) for s in scopes), []).append(device)
     return "; ".join(f"{', '.join(k) or 'nothing'} on {', '.join(v)}" for k, v in groups.items()) or "no devices"
 
 
@@ -118,6 +126,9 @@ def check_passphrase(passphrase: str, stored: str) -> bool:
     return hmac.compare_digest(actual, base64.b64decode(digest))
 
 
+_ACCESS_SCOPES = frozenset({SCOPE_DESKTOP_APP_CAPTURE, SCOPE_DESKTOP_CONSENT_REQUEST})
+
+
 class GrantWatcher:
     """Reports grants that ended since the last :meth:`poll`, including through another process's change to
     the state file (``contextbridge-admin``)."""
@@ -153,12 +164,12 @@ class OAuthStore:
 
     @staticmethod
     def grant_revision(grant: dict[str, Any]) -> int:
-        """Monotonic grant revision (0 for legacy grants without one); incremented on browser scope narrowing."""
+        """Monotonic grant revision (0 for legacy grants without one); incremented when browser or desktop access is narrowed."""
         raw = grant.get("revision", 0)
         return raw if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0 else 0
 
     def add_revoke_listener(self, listener: Callable[[list[tuple[str, str, int]]], None]) -> None:
-        """Called with ``[(client_id, grant_id, revision), ...]`` after grants are revoked or browser-narrowed."""
+        """Called with ``[(client_id, grant_id, revision), ...]`` after grants are revoked or narrowed."""
         self._revoke_listeners.append(listener)
 
     def _notify_revoked(self, triples: list[tuple[str, str, int]]) -> None:
@@ -694,11 +705,11 @@ class OAuthStore:
                 raise OAuthStateError("that access was already revoked")
             previous = self.device_scopes(grant)
             kept = {d: list(s) for d, s in device_scopes.items() if s}
-            # Bump grant revision and permanently fence the old revision if any device lost a browser scope.
+            # Bump grant revision and permanently fence the old revision if any device lost a scope that keeps
+            # something running there: a managed browser, or an access session someone granted.
             for device, old_scopes in previous.items():
-                old_browser = {s for s in old_scopes if s.startswith("browser:")}
-                new_browser = {s for s in kept.get(device, ()) if s.startswith("browser:")}
-                if old_browser - new_browser:
+                lost = set(old_scopes) - set(kept.get(device, ()))
+                if any(s.startswith("browser:") or s in _ACCESS_SCOPES for s in lost):
                     old_rev = self.grant_revision(grant)
                     grant["revision"] = old_rev + 1
                     superseded_revision = [(str(grant["client_id"]), str(grant_id), old_rev)]

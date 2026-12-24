@@ -685,6 +685,13 @@ class DesktopDoctor(Doctor):
                              f"desktop.capture is application, for {len(chosen)} chosen program(s)" + (
                                  f": {', '.join(chosen)}" if chosen else ""),
                              None if chosen else "list the programs under desktop.applications; with none, every capture is refused"))
+            consent = config.policy.desktop.consent
+            missing = sorted({"desktop:app_capture", "desktop:consent_request"} - set(config.scopes))
+            self.add(Finding("policy", WARN if missing else OK,
+                             "every capture needs the person at the computer to allow it on a prompt first "
+                             f"(up to {consent.max_minutes} minutes at a time)" + (
+                                 f", but scopes does not include {', '.join(missing)}, so no client can ask" if missing else ""),
+                             f"add {', '.join(missing)} to scopes in the agent config" if missing else None))
         else:
             self.add(Finding("policy", INFO, "desktop.capture is off, so capture_screen is not offered"))
         return self.findings

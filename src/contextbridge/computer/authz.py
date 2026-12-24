@@ -22,6 +22,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from .dispatch import (
+    ACCESS_END_TOOL,
+    ACCESS_REQUEST_TOOL,
     BACKUP_READ_TOOLS,
     BROWSER_ACT_TOOLS,
     BROWSER_OBSERVE_TOOLS,
@@ -70,6 +72,7 @@ from .scopes import (
     SCOPE_BROWSER_ACT,
     SCOPE_BROWSER_OBSERVE,
     SCOPE_DESKTOP_APP_CAPTURE,
+    SCOPE_DESKTOP_CONSENT_REQUEST,
     SCOPE_DESKTOP_LOCK,
     SCOPE_DESKTOP_OBSERVE,
     SCOPE_LOGS_READ,
@@ -104,6 +107,8 @@ _BASE_SCOPE: dict[str, str] = {
     **{name: SCOPE_DESKTOP_OBSERVE for name in DESKTOP_TOOLS},
     # Screen content needs its own scope, which no existing grant has (phase 2, milestone 2.3).
     CAPTURE_TOOL: SCOPE_DESKTOP_APP_CAPTURE,
+    # Giving access back only takes something away (milestone 2.3c).
+    ACCESS_END_TOOL: SCOPE_DESKTOP_OBSERVE,
     # Locking changes the person's session, so it needs its own scope, which no existing grant has.
     DESKTOP_LOCK_TOOL: SCOPE_DESKTOP_LOCK,
     # Native Python Playwright browser scopes (independent of computer:execute; never in LEGACY_SCOPES).
@@ -153,6 +158,8 @@ _MULTI_SCOPE: dict[str, tuple[str, ...]] = {
     REGISTRY_WRITE_TOOL: (SCOPE_ADMIN_WRITE, SCOPE_EXECUTE),
     # A scheduled task runs a program.
     **{name: (SCOPE_ADMIN_WRITE, SCOPE_EXECUTE) for name in TASK_WRITE_TOOLS},
+    # Putting a prompt on someone's screen, plus what it asks for: viewing only, until milestone 2.4.
+    ACCESS_REQUEST_TOOL: (SCOPE_DESKTOP_CONSENT_REQUEST, SCOPE_DESKTOP_APP_CAPTURE),
     # Dump analysis reads memory, and its findings include what the crash records show (addendum).
     DUMP_TOOL: (SCOPE_DIAGNOSTICS_CRASH, SCOPE_LOGS_READ),
 }
@@ -287,7 +294,7 @@ def host_allows(scopes: Iterable[str], ceiling: Collection[str]) -> bool:
 
 # Tools added after devices began checking scopes themselves that need only a legacy scope: no gateway that
 # sends no authorized scopes ever offered them, so a device never runs them for one.
-EXPLICIT_LEGACY_SCOPE_TOOLS = frozenset({"get_desktop_session"})
+EXPLICIT_LEGACY_SCOPE_TOOLS = frozenset({"get_desktop_session", ACCESS_END_TOOL})
 
 
 def needs_explicit_authorization(tool: str, needs: tuple[str, ...] | None = None) -> bool:
