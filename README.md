@@ -117,6 +117,7 @@ The computer route serves files, search, commands, processes, and documents on t
 | `list_windows`, `get_desktop_session` | `desktop.observe: true` (see [Desktop and media inventory](#desktop-and-media-inventory)) |
 | `lock_screen` | `desktop.observe: true`, on Windows, and `desktop:lock` in the device's `scopes` |
 | `request_desktop_access`, `capture_screen`, `end_desktop_access` | `desktop.capture: application`, on Windows (see [Screen capture](#screen-capture)). `capture_screen` also needs the person at the computer to have allowed it |
+| `read_screen_text`, `get_ui_elements` | as `capture_screen`, plus the optional `desktop` packages (see [Reading text and controls](#reading-text-and-controls)) |
 | `media_inventory` | `media.discover: true` |
 | `list_hardware`, `list_disks`, `list_volumes` | `hardware.discover` is not `false` (on by default; read-only) |
 | `enable_device`, `disable_device` | `hardware.control: true`, on Windows or Linux (see [Hardware and storage discovery](#hardware-and-storage-discovery)) |
@@ -210,7 +211,7 @@ These tools are off by default. None of them captures the screen, sends input, r
 - **`get_desktop_session`** (`desktop.observe: true`, scope `desktop:observe`) describes the session the device's agent runs in, without reading the screen:
   - on Windows: the session number, whether it is interactive (not session 0), console or remote desktop, connected or disconnected, locked, and whether the secure desktop (sign-in, Ctrl+Alt+Del or a UAC prompt) is showing, plus the monitors' sizes, positions and DPI;
   - on Linux: X11 or Wayland, the desktop environment, and from `loginctl` whether the session is active, remote or locked;
-  - `usable`, with a `reason` when it is false, and `backends`: whether screen capture, input, text recognition (OCR) and accessibility could work there. None of them is enabled yet (`enabled: false`); they come with the later phase 2 milestones.
+  - `usable`, with a `reason` when it is false, and `backends`: whether screen capture, input, text recognition (OCR) and accessibility could work there. `enabled` says whether a tool uses that backend on this device now; input comes with a later phase 2 milestone.
 - **`lock_screen`** (`desktop.observe: true`, scope `desktop:lock`, Windows only for now) locks the agent's session, as Windows+L does. Nothing in ContextBridge unlocks a session or types into the sign-in screen. A session that is already locked is left alone (`already_locked: true`). Locking is asynchronous: the lock screen appears a moment after the call returns. `desktop:lock` is separate from `desktop:observe` because locking interrupts the person at the computer: a client that can see window titles cannot lock the screen. No existing grant or device has it, so the device's `scopes` list in its agent config and the client's grant must both name it. A device runs these two tools only for a gateway that sends the scopes it authorized for each call.
 - **`media_inventory`** (`media.discover: true`, scope `media:discover`) returns device-count hints, never opening a device: on Linux the number of `/dev/video*` nodes, on Windows the number of audio input and output devices. Counts it cannot get are `null`, and a count is not proof that a device works.
 
@@ -241,6 +242,25 @@ desktop:
 - **Audit.** The audit log records the target, the chosen programs shown and the number of sensitive windows hidden, never the image.
 - **Known limits.** Windows that DWM doesn't draw (on another virtual desktop, or a suspended app) are ignored. A pop-up that appears in the instant between the window check and the pixel copy is caught by re-checking after the copy, and the capture is retried.
 
+#### Reading text and controls
+
+Two more tools show the same chosen programs without an image. They follow every rule above: the `desktop:app_capture` scope, the person's permission, the chosen programs and the sensitive windows. Both need optional packages on the device, and are not offered without them:
+
+```powershell
+.venv\Scripts\python -m pip install -e ".[desktop]"
+```
+
+Then restart the agent. `contextbridge-doctor desktop` and `get_desktop_session` say what is missing. Fleet updates don't install or upgrade optional packages.
+
+- **`read_screen_text`** reads the text on a monitor or in one window, with Windows' built-in text recognition. It works on the already blanked picture, so it can't read anything `capture_screen` wouldn't show. It returns lines with their positions, and the `language` used, which comes from the signed-in user's Windows languages. Recognition can misread characters.
+- **`get_ui_elements`** lists the buttons, fields, menus, list items and links of one window, from Windows' accessibility interface (UI Automation). `window` is required.
+  - Windows knows about controls the screen doesn't show. Those are left out: anything scrolled away, covered by another window, or drawn by a program that isn't chosen. A control that is partly visible is listed with its full name.
+  - What a field contains is never returned, only its name; a password field is marked `password`.
+  - A dialog or an open menu is a window of its own, with its own id.
+  - Element ids are valid for 30 seconds, for the input tools to come.
+- **Limits.** One call returns at most `desktop.max_text_chars` characters (20000 by default), and `get_ui_elements` at most 500 controls, each name cut to 200 characters, in about 10 seconds. `truncated` says there was more.
+- **Audit.** The log records the window or monitor, the programs, and how many lines or controls were returned, never the text or the names.
+
 #### Asking the person at the computer
 
 A client calls `request_desktop_access` with a `reason` (up to 200 characters) and `minutes` (15, 30 or 60). A prompt opens on the computer's screen. It always says that an AI, not a person, is asking to see the screen; which chosen programs it would see and for how long; what the client calls itself; and the client's reason, marked as written by the AI. The person can click **Deny**, **Don't ask again today** or **Allow viewing**.
@@ -268,7 +288,7 @@ desktop:
 
 **Upgrading.** Before this, a client with `desktop:app_capture` could capture without asking. Now both the gateway and the agent need this version, the device's `scopes` and the client's grant need `desktop:consent_request`, and the client has to ask first. A newer gateway refuses `capture_screen` on an older agent, and a newer agent refuses it from an older gateway.
 
-Reading on-screen text (`read_screen_text`) and accessibility trees (`get_ui_elements`) come next (milestone 2.3b), and input after that. `docs/phase-2-desktop-design.md` describes them.
+Mouse and keyboard input come next (milestone 2.4). `docs/phase-2-desktop-design.md` describes them.
 
 ### Hardware and storage discovery
 
@@ -898,7 +918,7 @@ No process is killed, and the only file deleted is the drill's own. The exit sta
 
 Then the test checks each of these:
 - **Drill:** passes on both devices, including `--write`.
-- **Every tool:** every computer tool works on both devices, apart from `list_windows`, `get_desktop_session`, `lock_screen`, `request_desktop_access`, `capture_screen`, `end_desktop_access` and `media_inventory`, which the test's device policies leave off.
+- **Every tool:** every computer tool works on both devices, apart from `list_windows`, `get_desktop_session`, `lock_screen`, `request_desktop_access`, `capture_screen`, `read_screen_text`, `get_ui_elements`, `end_desktop_access` and `media_inventory`, which the test's device policies leave off.
 - **Remote client:** a Claude/ChatGPT-style OAuth client reads from both devices and is refused anything it wasn't granted.
 - **Restart:** after a gateway restart, the agent reconnects on its own and the OAuth token still works.
 - **Audit:** both machines' audit logs show the same requests.
@@ -952,7 +972,7 @@ Also delivered outside the numbered phases: [browser activation](#activating-a-d
 
 `docs/` holds two kinds of document: guides and references for what exists (`vps-gateway.md`, `local-health-check.md`, `binary-transfer.md`, `p2p-transfers.md`, `phase-1-acceptance.md`), and designs and plans (`gateway-federation.md`, `disk-backup-design.md`, the `phase-1-*` and `phase-2-*` design files, `capability-roadmap.pdf`, `computer-use-linux-review.pdf`). Parts of the designs are already built, and a status line at the top of a design can lag behind the code. The filesystem and computer routes implement the roadmap's filesystem operations; the filesystem route now also offers asynchronous file and content search. The computer route covers search, commands, processes, remote devices, documents (PDF, Word, Excel) and native recoverable delete. Synchronization remains unimplemented. The documents refer to Friday (Linux) and Thanatos (Windows).
 
-- `docs/phase-2-desktop-plan.md` plans desktop interaction. Its first step, `list_windows`, is implemented, and so are milestone 2.2 of `docs/phase-2-desktop-design.md` (`get_desktop_session`, `lock_screen` and `contextbridge-doctor desktop`; see [Desktop and media inventory](#desktop-and-media-inventory)) and the capture and viewing-consent parts of 2.3 (`capture_screen`, `request_desktop_access`, `end_desktop_access`; see [Screen capture](#screen-capture)); the rest is not. Its phase numbers are its own and don't match the [Roadmap](#roadmap) above.
+- `docs/phase-2-desktop-plan.md` plans desktop interaction. Its first step, `list_windows`, is implemented, and so are milestone 2.2 of `docs/phase-2-desktop-design.md` (`get_desktop_session`, `lock_screen` and `contextbridge-doctor desktop`; see [Desktop and media inventory](#desktop-and-media-inventory)) and 2.3 (`capture_screen`, `read_screen_text`, `get_ui_elements`, `request_desktop_access`, `end_desktop_access`; see [Screen capture](#screen-capture)); the rest is not. Its phase numbers are its own and don't match the [Roadmap](#roadmap) above.
 - `docs/disk-backup-design.md` proposes governed disk backup and recovery (`backup_*` tools). Only its first milestone, the disk identification in [`list_disks`](#hardware-and-storage-discovery), is implemented.
 - `docs/capability-roadmap.pdf` lists the capabilities ContextBridge targets, with an implementation checklist. The checklist is a blank tracker, not a status report. It is generated by `scripts/build-roadmap-pdf.py`.
 - `docs/vps-gateway.md` runs the gateway on a Linux VPS behind Cloudflare Tunnel, with agents connecting from any network without Tailscale, and migrates an existing gateway's devices and client approvals to it.

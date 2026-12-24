@@ -43,7 +43,7 @@ def _windows(**changes):
         session_id=2, console_session_id=2, window_station="WinSta0", interactive=True, connect_state="active",
         protocol="console", locked=False, input_desktop="Default",
         monitors=[{"left": 0, "top": 0, "width": 1920, "height": 1080, "primary": True}],
-        dpi_aware=False, build=22631, ui_automation=False,
+        dpi_aware=False, build=22631, ui_automation=False, ocr=True,
     )
     values.update(changes)
     return describe_windows_session(**values)
@@ -135,7 +135,8 @@ def test_windows_usable_console_session():
     assert result["backends"]["lock"] == {"available": True, "engine": "LockWorkStation", "enabled": True}
     assert result["backends"]["ocr"]["available"] is True
     assert result["backends"]["accessibility"] == {
-        "available": False, "reason": "comtypes is not installed", "engine": "ui_automation", "enabled": False,
+        "available": False, "reason": f"comtypes is not installed; {desktop.INSTALL_READING}",
+        "engine": "ui_automation", "enabled": False,
     }
 
 
@@ -183,6 +184,7 @@ def test_windows_remote_desktop_and_console_fallback():
 
 def test_windows_old_builds_have_no_ocr():
     assert _windows(build=9600)["backends"]["ocr"]["available"] is False
+    assert "contextbridge[desktop]" in _windows(ocr=False)["backends"]["ocr"]["reason"]
 
 
 def test_windows_lock_state():

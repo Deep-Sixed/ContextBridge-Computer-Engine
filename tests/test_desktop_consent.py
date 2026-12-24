@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from contextbridge.computer import capture
+from contextbridge.computer import capture, reading
 from contextbridge.computer import consent as C
 from contextbridge.computer.audit import (
     CallAudit,
@@ -76,6 +76,8 @@ USABLE = {"usable": True, "interactive": True, "state": "active", "locked": Fals
 def windows_with_programs_the_agent_cannot_replace(monkeypatch):
     monkeypatch.setattr(capture, "writable_location", lambda path: None)
     monkeypatch.setattr(capture, "capture_supported", lambda: True)
+    monkeypatch.setattr(reading, "ocr_installed", lambda: True)
+    monkeypatch.setattr(reading, "ui_automation_installed", lambda: True)
 
 
 class FakeBanner:

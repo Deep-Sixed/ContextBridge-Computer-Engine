@@ -15,6 +15,7 @@ may be shown) is plain Python, kept apart from the Windows calls so it is tested
 from __future__ import annotations
 
 import base64
+import contextlib
 import io
 import math
 import os
@@ -22,7 +23,7 @@ import secrets
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -129,37 +130,41 @@ class Chooser:
     def _norm(self, path: str) -> str:
         return path.lower() if self.case_insensitive else path
 
+    def _sensitive_program(self, executable: str) -> bool:
+        stem = os.path.basename(executable.replace("\\", "/")).lower()
+        return stem.removesuffix(".exe") in self.sensitive_processes
+
+    def program_chosen(self, executable: str | None) -> bool:
+        return (executable is not None and self._norm(executable) in self.applications
+                and not self._sensitive_program(executable))
+
     def sensitive(self, window: Window) -> bool:
-        if window.executable:
-            stem = os.path.basename(window.executable.replace("\\", "/"))
-            if stem.lower().endswith(".exe"):
-                stem = stem[:-4]
-            if stem.lower() in self.sensitive_processes:
-                return True
+        if window.executable and self._sensitive_program(window.executable):
+            return True
         title = window.title.lower()
         return any(t in title for t in self.sensitive_titles)
 
     def chosen(self, window: Window) -> bool:
-        return (window.executable is not None and self._norm(window.executable) in self.applications
-                and not self.sensitive(window))
+        return self.program_chosen(window.executable) and not self.sensitive(window)
 
 
 def drawn(windows: Iterable[Window]) -> list[Window]:
     return [w for w in windows if not w.cloaked and not w.minimized]
 
 
-def visible_chosen(windows_top_down: Sequence[Window], chooser: Chooser, area: Rect) -> list[Rect]:
+def visible_chosen(windows_top_down: Sequence[Window], chooser: Chooser, area: Rect,
+                   only: int | None = None) -> list[Rect]:
     """The parts of ``area`` where the topmost window is a chosen, non-sensitive one: disjoint rectangles.
 
     ``windows_top_down`` is the z-order, topmost first, as ``EnumWindows`` returns it. Painted bottom to top: a
     chosen window adds its frame, any other window (and a sensitive chosen one) removes its whole outer
-    rectangle from what came before."""
+    rectangle from what came before. ``only`` keeps one chosen window's parts: every other window just hides."""
     shown: list[Rect] = []
     for window in reversed(drawn(windows_top_down)):
         cover = window.outer.intersect(area)
         if not cover.empty:
             shown = [part for rect in shown for part in subtract(rect, cover)]
-        if chooser.chosen(window):
+        if (only is None or window.handle == only) and chooser.chosen(window):
             frame = window.frame.intersect(window.outer).intersect(area)
             if not frame.empty:
                 shown.append(frame)
@@ -230,7 +235,7 @@ def encode(image: Any, max_pixels: int, max_bytes: int = MAX_IMAGE_BYTES) -> tup
 
 @dataclass
 class CaptureRecord:
-    """What a capture_id stands for, kept on the device for later milestones (bound coordinates, 2.4)."""
+    """What a capture_id stands for, kept on the device for later milestones (bound input, 2.4)."""
 
     capture_id: str
     area: Rect
@@ -238,6 +243,7 @@ class CaptureRecord:
     window: int | None
     window_frame: Rect | None
     taken: float = field(default_factory=time.monotonic)
+    elements: dict[str, tuple[int, ...]] = field(default_factory=dict)  # element id -> UI Automation runtime id
 
 
 class Captures:
@@ -282,6 +288,8 @@ class Screen:
     windows: Callable[[], list[Window]]
     pixels: Callable[[Rect], bytes]  # BGRA, top-down rows
     session: Callable[[], dict[str, Any]]
+    program: Callable[[int], str | None] = lambda pid: None  # a process's executable, or None when it can't be read
+    top_level: Callable[[int], int] = lambda handle: 0  # the top-level window a child window is in
 
 
 def _snapshot_key(windows: Sequence[Window], chooser: Chooser) -> tuple:
@@ -289,38 +297,86 @@ def _snapshot_key(windows: Sequence[Window], chooser: Chooser) -> tuple:
                  for w in windows)
 
 
-def capture(screen: Screen, chooser: Chooser, *, max_pixels: int, monitor: int | None = None,
-            window: str | None = None, captures: Captures = CAPTURES) -> dict[str, Any]:
-    """Capture a monitor (``monitor``, an index into get_desktop_session's list, primary by default) or one chosen
-    window (``window``, an id from list_windows), showing only the chosen applications."""
-    if monitor is not None and window is not None:
-        raise ValueError("give monitor or window, not both")
+def require_usable(screen: Screen, chooser: Chooser) -> None:
     if not chooser.applications:
         raise CaptureError("desktop.applications is empty, so there is nothing application-level capture may show")
     session = screen.session()
     if not session.get("usable"):
         raise CaptureError(f"capture_unavailable: {session.get('reason') or 'the desktop cannot be read'}")
 
+
+def chosen_window(windows: Sequence[Window], chooser: Chooser, window: str) -> Window:
+    """The drawn, chosen, non-sensitive window with the id ``window``, or an error saying why not."""
+    try:
+        handle = int(window, 0)
+    except ValueError:
+        raise ValueError(f"window {window!r} is not a window id from list_windows") from None
+    target = next((w for w in drawn(windows) if w.handle == handle), None)
+    if target is None:
+        raise CaptureError(f"window {window} is not open, or is minimized")
+    if chooser.sensitive(target):
+        raise CaptureError(f"window {window} is a sensitive window and is never captured")
+    if not chooser.chosen(target):
+        raise CaptureError(f"window {window} does not belong to a chosen application")
+    return target
+
+
+def desktop_bounds(screen: Screen) -> Rect | None:
+    """The rectangle around every monitor, or None when there are none."""
+    monitors = screen.monitors()
+    if not monitors:
+        return None
+    return Rect(min(m.left for m in monitors), min(m.top for m in monitors),
+                max(m.right for m in monitors), max(m.bottom for m in monitors))
+
+
+@dataclass(frozen=True)
+class Shot:
+    """A picture of ``area`` with everything that may not be shown already filled."""
+
+    area: Rect
+    image: Any  # RGB, one pixel per screen pixel
+    in_view: list[Window]
+    hidden: int  # sensitive windows blanked
+    monitor: int | None
+    window: Window | None
+
+    @property
+    def applications(self) -> list[str]:
+        return sorted({w.executable for w in self.in_view if w.executable})
+
+    def audited(self) -> dict[str, Any]:
+        """What the audit log says about this picture; never its contents."""
+        return {
+            "level": "application",
+            "target": f"window {self.window.handle}" if self.window else f"monitor {self.monitor or 0}",
+            **({"window_title": self.window.title[:256]} if self.window else {}),
+            "applications": self.applications, "sensitive_hidden": self.hidden,
+        }
+
+    def described(self) -> dict[str, Any]:
+        return {"windows": [{"id": str(w.handle), "application": w.executable} for w in self.in_view],
+                "sensitive_hidden": self.hidden}
+
+    def remember(self, captures: Captures, scale: float) -> CaptureRecord:
+        return captures.add(self.area, scale, self.window.handle if self.window else None,
+                            self.window.frame if self.window else None)
+
+
+def take(screen: Screen, chooser: Chooser, *, monitor: int | None = None, window: str | None = None) -> Shot:
+    """Picture a monitor (``monitor``, an index into get_desktop_session's list, primary by default) or one chosen
+    window (``window``, an id from list_windows), showing only the chosen applications."""
+    if monitor is not None and window is not None:
+        raise ValueError("give monitor or window, not both")
+    require_usable(screen, chooser)
+
     for _ in range(SNAPSHOT_TRIES):
         before = screen.windows()[:MAX_WINDOWS]
         target_window = None
         if window is not None:
-            try:
-                handle = int(window, 0)
-            except ValueError:
-                raise ValueError(f"window {window!r} is not a window id from list_windows") from None
-            target_window = next((w for w in drawn(before) if w.handle == handle), None)
-            if target_window is None:
-                raise CaptureError(f"window {window} is not open, or is minimized")
-            if chooser.sensitive(target_window):
-                raise CaptureError(f"window {window} is a sensitive window and is never captured")
-            if not chooser.chosen(target_window):
-                raise CaptureError(f"window {window} does not belong to a chosen application")
+            target_window = chosen_window(before, chooser, window)
             area = target_window.frame.intersect(target_window.outer)
-            monitors = screen.monitors()
-            bounds = Rect(min(m.left for m in monitors), min(m.top for m in monitors),
-                          max(m.right for m in monitors), max(m.bottom for m in monitors)) if monitors else area
-            area = area.intersect(bounds)
+            area = area.intersect(desktop_bounds(screen) or area)
         else:
             monitors = screen.monitors()
             index = 0 if monitor is None else monitor
@@ -342,18 +398,18 @@ def capture(screen: Screen, chooser: Chooser, *, max_pixels: int, monitor: int |
     image = compose(pixels, area, shown)
     if all_black(image, shown, area):
         raise CaptureError("capture_unavailable: the screen came back black (locked, protected content, or not drawn)")
-    in_view = windows_in_view(after, chooser, shown)
-    hidden = count_hidden(after, chooser, area)
-    data, mime, scale = encode(image, max_pixels)
-    record = captures.add(area, scale, target_window.handle if target_window else None,
-                          target_window.frame if target_window else None)
-    applications = sorted({w.executable for w in in_view if w.executable})
-    mark_started(
-        level="application", capture_id=record.capture_id,
-        target=f"window {target_window.handle}" if target_window else f"monitor {0 if monitor is None else monitor}",
-        **({"window_title": target_window.title[:256]} if target_window else {}),
-        applications=applications, sensitive_hidden=hidden,
-    )
+    return Shot(area, image, windows_in_view(after, chooser, shown), count_hidden(after, chooser, area), monitor,
+                target_window)
+
+
+def capture(screen: Screen, chooser: Chooser, *, max_pixels: int, monitor: int | None = None,
+            window: str | None = None, captures: Captures = CAPTURES) -> dict[str, Any]:
+    """The capture_screen result: :func:`take`, encoded."""
+    shot = take(screen, chooser, monitor=monitor, window=window)
+    area = shot.area
+    data, mime, scale = encode(shot.image, max_pixels)
+    record = shot.remember(captures, scale)
+    mark_started(capture_id=record.capture_id, **shot.audited())
     return {
         "capture_id": record.capture_id,
         "level": "application",
@@ -363,8 +419,7 @@ def capture(screen: Screen, chooser: Chooser, *, max_pixels: int, monitor: int |
         # Screen point = origin + image point / scale (physical pixels, virtual-screen coordinates).
         "origin": {"x": area.left, "y": area.top},
         "scale": round(scale, 6),
-        "windows": [{"id": str(w.handle), "application": w.executable} for w in in_view],
-        "sensitive_hidden": hidden,
+        **shot.described(),
         "expires_in_seconds": int(captures.ttl),
     }
 
@@ -401,6 +456,8 @@ def _windows_screen() -> Screen:  # pragma: no cover - exercised on Windows
     HWND = wintypes.HWND
     user32.IsWindowVisible.argtypes = [HWND]
     user32.IsIconic.argtypes = [HWND]
+    user32.GetAncestor.argtypes = [HWND, wintypes.UINT]
+    user32.GetAncestor.restype = HWND
     user32.GetWindowRect.argtypes = [HWND, ctypes.POINTER(wintypes.RECT)]
     user32.GetWindowThreadProcessId.argtypes = [HWND, ctypes.POINTER(wintypes.DWORD)]
     user32.GetWindowTextLengthW.argtypes = [HWND]
@@ -516,19 +573,30 @@ def _windows_screen() -> Screen:  # pragma: no cover - exercised on Windows
                 gdi32.DeleteDC(memory_dc)
             user32.ReleaseDC(None, screen_dc)
 
-    return Screen(monitors=monitors, windows=windows, pixels=pixels, session=desktop._windows_session)
+    def top_level(handle: int) -> int:
+        return int(user32.GetAncestor(handle, 2) or 0)  # GA_ROOT
+
+    return Screen(monitors=monitors, windows=windows, pixels=pixels, session=desktop._windows_session,
+                  program=lambda pid: executable(pid, {}), top_level=top_level)
 
 
-def capture_screen(chooser: Chooser, *, max_pixels: int, monitor: int | None = None,
-                   window: str | None = None) -> dict[str, Any]:
+@contextlib.contextmanager
+def real_screen(tool: str) -> Iterator[Screen]:
+    """This computer's screen, in physical pixels for the calling thread."""
     if not capture_supported():
-        raise CaptureError("capture_screen is supported on Windows only")
+        raise CaptureError(f"{tool} is supported on Windows only")
     from .desktop import per_monitor_dpi
 
     with per_monitor_dpi() as physical:  # pragma: no cover - Windows
         if not physical:
             raise CaptureError("capture needs Windows 10 version 1703 or later (per-monitor DPI awareness)")
-        return capture(_windows_screen(), chooser, max_pixels=max_pixels, monitor=monitor, window=window)
+        yield _windows_screen()
+
+
+def capture_screen(chooser: Chooser, *, max_pixels: int, monitor: int | None = None,
+                   window: str | None = None) -> dict[str, Any]:
+    with real_screen("capture_screen") as screen:
+        return capture(screen, chooser, max_pixels=max_pixels, monitor=monitor, window=window)
 
 
 # ------------------------------------------------------------------------------------- chosen programs' folders

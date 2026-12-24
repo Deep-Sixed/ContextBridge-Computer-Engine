@@ -377,6 +377,7 @@ class DesktopPolicy:
     sensitive_processes: tuple[str, ...] = ()  # added to the built-in list; names without .exe, lower case
     sensitive_titles: tuple[str, ...] = ()  # added to the built-in list; lower case
     max_capture_pixels: int = 3_686_400
+    max_text_chars: int = 20_000  # of read_screen_text, and of the names in get_ui_elements
     consent: DesktopConsentPolicy = field(default_factory=DesktopConsentPolicy)
 
 
@@ -865,9 +866,10 @@ DESKTOP_REFUSED_LINUX = frozenset({
     "urxvt", "rxvt", "ptyxis", "kgx", "terminology",
 })
 DESKTOP_LATER = {
-    "act": "2.4", "approval": "2.5", "indicator": "2.4", "stop_hotkey": "2.4", "max_text_chars": "2.3b",
+    "act": "2.4", "approval": "2.5", "indicator": "2.4", "stop_hotkey": "2.4",
 }
 MAX_CAPTURE_PIXELS = 7680 * 4320
+MAX_TEXT_CHARS = 200_000
 
 
 def _program_name(path: str) -> str:
@@ -919,7 +921,8 @@ def _load_desktop(section: dict[str, Any], windows: bool) -> DesktopPolicy:
     configuration error."""
     from .capture import writable_location
 
-    known = {"observe", "capture", "applications", "sensitive_windows", "max_capture_pixels", "consent", *DESKTOP_LATER}
+    known = {"observe", "capture", "applications", "sensitive_windows", "max_capture_pixels", "max_text_chars", "consent",
+             *DESKTOP_LATER}
     unknown = sorted(set(section) - known)
     if unknown:
         raise PolicyError(f"desktop: unknown setting(s) {', '.join(unknown)}")
@@ -986,8 +989,11 @@ def _load_desktop(section: dict[str, Any], windows: bool) -> DesktopPolicy:
     pixels = section.get("max_capture_pixels", DesktopPolicy.max_capture_pixels)
     if isinstance(pixels, bool) or not isinstance(pixels, int) or not 10_000 <= pixels <= MAX_CAPTURE_PIXELS:
         raise PolicyError(f"desktop.max_capture_pixels must be a whole number from 10000 to {MAX_CAPTURE_PIXELS}")
+    chars = section.get("max_text_chars", DesktopPolicy.max_text_chars)
+    if isinstance(chars, bool) or not isinstance(chars, int) or not 1_000 <= chars <= MAX_TEXT_CHARS:
+        raise PolicyError(f"desktop.max_text_chars must be a whole number from 1000 to {MAX_TEXT_CHARS}")
     return DesktopPolicy(capture=capture, applications=tuple(applications), sensitive_processes=tuple(processes),
-                         sensitive_titles=tuple(titles), max_capture_pixels=pixels,
+                         sensitive_titles=tuple(titles), max_capture_pixels=pixels, max_text_chars=chars,
                          consent=_load_desktop_consent(section.get("consent")))
 
 

@@ -61,6 +61,9 @@ desktop:
   # sensitive_windows:
   #   - process: KeePassXC
   #   - title_contains: Online Banking
+  # The same setting offers read_screen_text and get_ui_elements, for the same programs, once their optional
+  # packages are installed: pip install contextbridge[desktop]
+  # max_text_chars: 20000           # the most text one of those calls returns
   # Every capture also needs the person at the computer to click Allow on a prompt (request_desktop_access,
   # scope desktop:consent_request). These are the defaults; nothing here can turn the prompt off.
   # consent:

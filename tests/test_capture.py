@@ -378,7 +378,8 @@ def test_linux_shells_and_terminals_are_refused():
     ({"act": "application"}, "milestone 2.4"),
     ({"approval": "per_session"}, "milestone 2.5"),
     ({"stop_hotkey": "ctrl+alt+s"}, "milestone 2.4"),
-    ({"max_text_chars": 100}, "milestone 2.3b"),
+    ({"max_text_chars": 100}, "from 1000 to"),
+    ({"max_text_chars": True}, "from 1000 to"),
     ({"capture_everything": True}, "unknown setting"),
     ({"observe": "yes"}, "true or false"),
     ({"applications": "excel"}, "must be a list"),
@@ -626,8 +627,10 @@ def test_doctor_reports_the_capture_policy(tmp_path, monkeypatch):
     session = describe_windows_session(
         session_id=1, console_session_id=1, window_station="WinSta0", interactive=True, connect_state="active",
         protocol="console", locked=False, input_desktop="Default", monitors=[], dpi_aware=True, build=22631,
-        ui_automation=False)
+        ui_automation=False, ocr=False)
     doctor = D.DesktopDoctor(str(config), startups=[], describe=lambda: session)
     doctor.examine()
     capture_finding = [f for f in doctor.findings if f.check == "policy" and "desktop.capture" in f.summary]
     assert capture_finding[0].status == D.WARN and "desktop.applications" in capture_finding[0].fix
+    said = " ".join(f.summary for f in doctor.findings)
+    assert "read_screen_text is not offered" in said and "get_ui_elements is not offered: comtypes" in said

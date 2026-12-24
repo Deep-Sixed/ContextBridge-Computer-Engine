@@ -30,6 +30,17 @@ dependencies = [
 test = ["pytest>=8"]
 docs = ["reportlab>=4.0"]
 browser = ["playwright>=1.50,<2"]
+# read_screen_text (Windows.Media.Ocr) and get_ui_elements (UI Automation); nothing to install elsewhere
+desktop = [
+    "comtypes>=1.5,<2; sys_platform == 'win32'",
+    "winrt-runtime>=4.1,<5; sys_platform == 'win32'",
+    "winrt-Windows.Foundation>=4!10.0; sys_platform == 'win32'",
+    "winrt-Windows.Foundation.Collections>=4!10.0; sys_platform == 'win32'",
+    "winrt-Windows.Globalization>=4!10.0; sys_platform == 'win32'",
+    "winrt-Windows.Graphics.Imaging>=4!10.0; sys_platform == 'win32'",
+    "winrt-Windows.Media.Ocr>=4!10.0; sys_platform == 'win32'",
+    "winrt-Windows.Storage.Streams>=4!10.0; sys_platform == 'win32'",
+]
 
 [project.scripts]
 contextbridge-computer = "contextbridge.computer.server:main"
