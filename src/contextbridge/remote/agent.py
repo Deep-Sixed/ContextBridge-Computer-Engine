@@ -479,9 +479,11 @@ class Agent:
                                                      "(pip install contextbridge[remote-desktop])")
             return
         from ..computer.consent_windows import WindowsConsentUI
+        from ..computer.transfer import default_state_dir
 
         self.remote_desktop = remote_desktop.RemoteDesktop(
-            self.config.policy.remote_desktop, WindowsConsentUI(), device=self.config.name, report=self._send, log=log)
+            self.config.policy.remote_desktop, WindowsConsentUI(), device=self.config.name, report=self._send, log=log,
+            state=default_state_dir())
 
     def stop(self) -> None:
         self._stopping.set()

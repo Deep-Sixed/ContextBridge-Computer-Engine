@@ -385,7 +385,7 @@ def test_no_allow_means_no_session(tmp_path, workspace, monkeypatch, answer, say
             await wait_for(lambda: s.service._session is None and s.ui.prompts)
             await asyncio.sleep(0.2)
             assert says in (await s.http.get(page)).text
-            assert (s.service._cooldown_until > time.perf_counter()) is (answer == DENY)
+            assert (s.service._refused_until > time.time()) is (answer == DENY)
 
     run(scenario())
 
@@ -680,6 +680,19 @@ def test_deny_today_lasts_until_midnight(tmp_path, workspace, monkeypatch):
             s.ui.answer = DENY_TODAY
             await ask(s, await signed_in(s))
             await wait_for(lambda: s.service._session is None and s.ui.prompts)
-            assert 0 < s.service._cooldown_until - time.perf_counter() <= 86400 + 3600
+            assert 0 < s.service._refused_until - time.time() <= 86400 + 3600
 
     run(scenario())
+
+
+def test_a_refusal_outlives_a_restart_of_the_agent(tmp_path):
+    def service():
+        return R.RemoteDesktop(RemoteDesktopPolicy("view"), FakeUI(), device="d", report=None, state=tmp_path)
+
+    assert service()._refused_until == 0
+    service()._refuse_until(time.time() + 300)
+    assert 290 < service()._refused_until - time.time() <= 300
+    saved = tmp_path / "remote-desktop-refused.json"
+    for damaged in ("", "{}", '{"until": 9e12}', '{"until": NaN}'):
+        saved.write_text(damaged)
+        assert 0 < service()._refused_until - time.time() <= R.COOLDOWN_SECONDS

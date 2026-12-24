@@ -239,6 +239,7 @@ class RemoteDesktop:
         tailnet: Callable[[], dict[str, Any]] = tailnet_serve.status,
         worker_command: Sequence[str] | None = None,
         clock: Callable[[], float] = time.perf_counter,  # the clock frames are stamped with
+        state: Path | None = None,  # where a refusal is remembered, so restarting the agent doesn't forget it
     ) -> None:
         self.policy, self.ui, self.device = policy, ui, device
         self._report, self._log, self._served, self._tailnet, self._clock = report, log, served, tailnet, clock
@@ -247,7 +248,8 @@ class RemoteDesktop:
             str(min(8000, policy.max_bitrate_mbit * 1000))))
         self._session: Session | None = None
         self._used: deque[str] = deque(maxlen=1024)
-        self._cooldown_until = 0.0
+        self._refusal = state / "remote-desktop-refused.json" if state is not None else None
+        self._refused_until = self._load_refusal()  # wall clock
         self._tasks: set[asyncio.Task[Any]] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._site: tailnet_serve.Served | None = None
@@ -290,8 +292,8 @@ class RemoteDesktop:
             return refuse("the request was malformed")
         if self._session is not None:
             return refuse("another remote desktop session is open on this device")
-        if now < self._cooldown_until:
-            left = max(1, math.ceil((self._cooldown_until - now) / 60))
+        if (wait := self._refused_until - time.time()) > 0:
+            left = max(1, math.ceil(wait / 60))
             return refuse(f"the person at the device stopped or refused the last session; try again in {left} "
                           f"minute{'' if left == 1 else 's'}")
         limit = self.policy.max_minutes
@@ -299,6 +301,28 @@ class RemoteDesktop:
         session = Session(session_id, bytes.fromhex(ticket), min(wanted, limit), now + LEASE_SECONDS)
         self._session = session
         self._spawn(self._run(session))
+
+    def _load_refusal(self) -> float:
+        """Until when the person refused, as saved. A time that can't be right (past the longest refusal, a day, or
+        unreadable) counts as a fresh refusal: a damaged file must not open the way to a new prompt."""
+        if self._refusal is None:
+            return 0.0
+        try:
+            until = float(json.loads(self._refusal.read_text(encoding="utf-8"))["until"])
+        except FileNotFoundError:
+            return 0.0
+        except (OSError, ValueError, KeyError, TypeError):
+            return time.time() + COOLDOWN_SECONDS
+        return until if until <= time.time() + 26 * 3600 else time.time() + COOLDOWN_SECONDS
+
+    def _refuse_until(self, until: float) -> None:
+        self._refused_until = max(self._refused_until, until)
+        if self._refusal is not None:
+            with contextlib.suppress(OSError):  # it still holds in memory
+                self._refusal.parent.mkdir(parents=True, exist_ok=True)
+                temporary = self._refusal.with_suffix(".tmp")
+                temporary.write_text(json.dumps({"until": self._refused_until}), encoding="utf-8")
+                os.replace(temporary, self._refusal)
 
     def end(self, why: str) -> None:
         """End the session, if any; the first reason counts. On the event loop only."""
@@ -378,7 +402,7 @@ class RemoteDesktop:
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(banner.close)
             if session.reason in ("stop_button", "hotkey", "denied"):
-                self._cooldown_until = max(self._cooldown_until, self._clock() + COOLDOWN_SECONDS)
+                self._refuse_until(time.time() + COOLDOWN_SECONDS)
             self._session = None
             summary = self._summary(session)
             self._log("remote_desktop_ended", session=session.session_id, reason=session.reason, **summary)
@@ -404,7 +428,7 @@ class RemoteDesktop:
             raise Refused(session.reason)
         if answer == DENY_TODAY:
             tomorrow = (datetime.now() + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-            self._cooldown_until = self._clock() + (tomorrow - datetime.now()).total_seconds()
+            self._refuse_until(tomorrow.timestamp())
         if answer in (DENY, DENY_TODAY, DISMISSED):
             session.reason = "denied"
             raise Refused("denied")
