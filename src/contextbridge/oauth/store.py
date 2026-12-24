@@ -61,11 +61,18 @@ def token_hash(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def scope_name(scope: str) -> str:
+    """A permission in words, matching the dashboard's columns. Scopes that share a verb stay distinct:
+    ``desktop:observe`` is "desktop" and ``browser:observe`` is "browser view"."""
+    known = {"desktop:observe": "desktop", "media:discover": "media", "browser:observe": "browser view"}
+    return known.get(scope) or scope.removeprefix("computer:").replace(":", " ")
+
+
 def _describe_access(device_scopes: dict[str, list[str]]) -> str:
-    """'read, write on friday; read on hermes' -- scopes shown without their 'computer:' prefix."""
+    """'read, write on friday; read on hermes' -- permissions as ``scope_name`` words them."""
     groups: dict[tuple[str, ...], list[str]] = {}
     for device, scopes in sorted(device_scopes.items()):
-        groups.setdefault(tuple(s.split(":", 1)[-1] for s in scopes), []).append(device)
+        groups.setdefault(tuple(scope_name(s) for s in scopes), []).append(device)
     return "; ".join(f"{', '.join(k) or 'nothing'} on {', '.join(v)}" for k, v in groups.items()) or "no devices"
 
 
