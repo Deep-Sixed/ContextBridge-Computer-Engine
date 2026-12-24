@@ -938,6 +938,10 @@ def _instructions(policy: ComputerPolicy | None, remote: bool) -> str:
     if policy is not None:
         roots = ", ".join(str(p) for p in policy.roots)
         writable = ", ".join(str(p) for p in policy.writable_roots) or "none (read-only)"
+        if policy.drives != "off":
+            roots += ", plus external drives while connected"
+            if policy.drives == "write":
+                writable += ", plus external drives while connected"
         if policy.command_mode == "allowlist":
             cmds = "allowlist only: " + ", ".join(sorted(policy.command_allow)) + " (no shell operators)"
         else:
@@ -1324,7 +1328,12 @@ def create_computer_server(
     async def list_disks(device: str = LOCAL_DEVICE) -> dict[str, Any]:
         """List physical disks (model, bus, SSD or HDD, size, partition style, health) and their
         partitions, including disks with no drive letter or mount point, such as a blank disk.
-        Shows what exists whether or not the file tools may read it. Read-only."""
+        Shows what exists whether or not the file tools may read it. disk_id is a stable, opaque ID that
+        tells same-model disks apart (names and numbers can change between boots); it is null when
+        identity is ambiguous or unavailable, and such a disk must not be chosen for anything that
+        writes to it. system_disk says whether the running system uses the disk (null: cannot tell).
+        Partitions report encryption (BitLocker, LUKS) and snapshot_support. Serial numbers are not
+        reported. Read-only."""
         return await run(device, "list_disks", {})
 
     @server.tool(annotations=_READ_ONLY)

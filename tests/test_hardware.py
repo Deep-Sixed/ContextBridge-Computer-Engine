@@ -730,3 +730,39 @@ def test_windows_disk_health_treats_zero_temperature_as_unreported(policy, on_wi
     ])
     (disk,) = hardware.get_disk_health(policy)["disks"]
     assert disk["temperature_c"] is None and disk["assessment"] == "ok" and disk["power_on_hours"] == 59210
+
+
+def _win_health_row(**counters):
+    return {"number": "0", "model": "WDC WD1000DHTZ", "media_type": "HDD", "bus": "SATA", "health": "Healthy",
+            "status": ["OK"], "counters_unavailable": False, "temperature_c": 0, "wear_percent": 0,
+            "power_on_hours": None, "read_errors_uncorrected": None, "write_errors_uncorrected": None, **counters}
+
+
+@pytest.mark.parametrize(("counters", "assessment", "errors", "note"), [
+    # The same drive, seconds apart: a blank read must not pass for a healthy one.
+    ({}, "unknown", None, "no reliability counters"),
+    ({"temperature_c": 34, "power_on_hours": 105185, "read_errors_uncorrected": 7}, "warning", 7, None),
+    # SSDs that give hours or a temperature but never an error count.
+    ({"power_on_hours": 5550}, "ok", None, "no error counts"),
+    ({"temperature_c": 44}, "ok", None, "no error counts"),
+    ({"read_errors_uncorrected": 0}, "ok", 0, None),
+    ({"counters_unavailable": True}, "unknown", None, "administrator"),
+    ({"health": "Unhealthy"}, "failing", None, "no reliability counters"),
+    ({"health": "Warning"}, "warning", None, "no reliability counters"),
+])
+def test_windows_disk_health_does_not_call_missing_counters_healthy(
+    policy, on_windows, monkeypatch, counters, assessment, errors, note,
+):
+    fake_powershell(monkeypatch, [_win_health_row(**counters)])
+    report = hardware.get_disk_health(policy)
+    (disk,) = report["disks"]
+    assert disk["assessment"] == report["worst"] == assessment
+    assert disk["uncorrected_errors"] == errors
+    assert note in disk["note"] if note else "note" not in disk
+
+
+def test_windows_disk_health_reads_blank_counters_again(policy, on_windows, monkeypatch):
+    calls = fake_powershell(monkeypatch, [])
+    hardware.get_disk_health(policy)
+    script = calls[0]["script"]
+    assert "if (Test-Blank $c)" in script and script.count("Get-StorageReliabilityCounter") == 2

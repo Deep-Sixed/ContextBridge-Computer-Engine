@@ -32,7 +32,9 @@ MCP like every other device tool, and the dashboard's Files page is one client o
 - **Integrity.** Each chunk may carry its own SHA-256 and is refused before writing if it does not match.
   The whole file's SHA-256, given at begin or at commit, must match what arrived. On a mismatch the
   staging file is deleted and the destination is left as it was. Downloads pin `expect_modified_ns`, so a
-  file that changes during a transfer fails instead of mixing versions.
+  file that changes during a transfer fails instead of mixing versions. `modified_ns` has 19 digits, more
+  than a double holds, so the value is also accepted as a JavaScript client rounds it (by at most a few
+  hundred nanoseconds); any other difference is a change.
 - **Owned by whoever began them.** A device can't tell callers apart: the gateway sends it only the tool,
   its arguments and the authorized scopes. So the gateway records which client ran `upload_begin` and
   refuses `upload_chunk`, `upload_status`, `upload_commit` and `upload_cancel` from any other client. This
