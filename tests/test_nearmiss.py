@@ -79,9 +79,8 @@ def test_a_long_diff_is_cut_short():
     assert miss is None or len(describe(query, miss)) < 3000
 
 
-@pytest.mark.parametrize("mutate", ["word", "tabs", "crlf"])
-def test_large_file_finds_the_right_lines_quickly(mutate):
-    # 25,000 lines from a 12-word vocabulary: words alone can't tell the runs apart.
+def _large_file(mutate: str) -> tuple[str, str]:
+    """25,000 lines from a 12-word vocabulary, so words alone can't tell the runs apart, and a near miss of line 18001."""
     rng = random.Random(1)
     words = ["alpha", "beta", "gamma", "delta", "value", "return", "event", "handler", "if", "else", "for", "in"]
     lines = ["    " + " ".join(rng.choice(words) for _ in range(8)) + "\n" for _ in range(25000)]
@@ -91,7 +90,28 @@ def test_large_file_finds_the_right_lines_quickly(mutate):
         "tabs": query.replace("    ", "\t"),
         "crlf": query.replace("\n", "\r\n"),
     }[mutate]
+    return "".join(lines), query
+
+
+@pytest.mark.parametrize("mutate", ["word", "tabs", "crlf"])
+def test_large_file_finds_the_right_lines_quickly(mutate):
+    text, query = _large_file(mutate)
     started = time.monotonic()
-    miss = closest_match("".join(lines), query)
+    miss = closest_match(text, query)
     assert time.monotonic() - started < 5
     assert miss.line == 18001 and miss.similarity >= 0.9
+
+
+@pytest.mark.parametrize("mutate", ["word", "tabs", "crlf"])
+def test_the_likeliest_run_is_compared_even_when_time_is_up(mutate):
+    """On a slow machine, ranking a large file's lines can use up the time limit by itself.
+    Giving up then would say nothing similar is in the file, with the answer ranked first."""
+    text, query = _large_file(mutate)
+    miss = closest_match(text, query, seconds=-1)
+    assert miss is not None and miss.line == 18001 and miss.similarity >= 0.9
+
+
+def test_time_is_still_limited_when_nothing_matches():
+    started = time.monotonic()
+    assert closest_match("abc def\n" * 50000, "?" * 4000, seconds=-1) is None
+    assert time.monotonic() - started < 5
