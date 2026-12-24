@@ -39,7 +39,7 @@ import hashlib
 import secrets
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -85,6 +85,7 @@ class Caller:
     listener: str = "gateway"
     sees_all_jobs: bool = False  # every copy of its own account, whichever client started it
     account: str = ADMIN  # device names are this account's (ownership.py)
+    context: Mapping[str, Any] = field(default_factory=dict)  # added to every audit event of its calls
 
 
 CallerSource = Callable[[], Awaitable["Caller | None"]]
@@ -128,6 +129,7 @@ async def authorized_call(
 
     from .server import AuthorizationError, _device_errors, _invoke
 
+    context = {**caller.context, **context}
     started = time.monotonic()
     request_id = uuid.uuid4().hex[:16]
     common = {"request_id": request_id, "tool": tool, "device": device, "client": caller.client,

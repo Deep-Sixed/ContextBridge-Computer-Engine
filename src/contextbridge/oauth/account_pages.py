@@ -85,9 +85,10 @@ when you signed in and the network address you failed to sign in from; your devi
 information, the assistants you approve and the changes you make to that, daily call counts, and a log of every call:
 the tool, device, time, and paths or commands as sent, but file contents only as a size and a hash. Log entries are
 deleted after about {retention_days} days.</p>
-<p><b>What the operator can see and do.</b> They see your account and your call counts. A later version lets them open
-a time-limited session on your devices, for example to fix a problem. You will see each one on your page, and can
-require your approval first.</p>
+<p><b>What the operator can see and do.</b> They see your account, your devices' names and when they were
+online, the assistants you approved, and your call counts. They can open a time-limited session to see, or also change,
+the files your devices share, for example to fix a problem. You see each session and its reason on your page, can end it,
+and can require your approval first.</p>
 <p><b>If your account is removed.</b> Your email address, sign-in details and approved assistants are deleted at once. Log
 entries and daily counts stay, under a number instead of your name, the log for the time above. Your devices refuse every
 call, but stay enrolled until the operator deletes them or gives them to another account, which could then reach them.

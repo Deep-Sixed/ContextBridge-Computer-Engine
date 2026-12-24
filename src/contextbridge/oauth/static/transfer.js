@@ -116,8 +116,8 @@
   }
 
   async function call(ctx, path, { body, query, signal }) {
-    // A user's pages live under /account, with their own session; the requests go where the page came from.
-    const base = location.pathname.startsWith("/account/") ? "/account" : "";
+    // A user's pages live under /account and an admin session's under /admin; the requests go where the page came from.
+    const base = (location.pathname.match(/^\/(?:account|admin)(?=\/)/) || [""])[0];
     const url = base + path + (query ? "?" + new URLSearchParams(query) : "");
     const response = await fetch(url, {
       method: "POST",

@@ -145,9 +145,10 @@ Built first, because everything else depends on it. Then what users need to use 
 - **The privacy notice** changed, so each user accepts it again.
 - **Transfer device** works as step by step above, from the admin's Devices page and for the admin's own devices only; a user cannot transfer theirs. The gateway asks again on every new connection, with a fresh operation id, and takes the device out of the old owner's grants and unused authorization codes before the new owner gets it. Three additions to the plan: sessions that already ended are forgotten too, because the new owner could otherwise read their output; an active screen access session ends; and the name is reserved in the new account meanwhile. MCP servers the agent runs are the device's, not a caller's, and are not restarted.
 - **Removing an account** quarantines its devices first and then deletes the account, its clients, grants, codes, links and sync records in one write, so an interruption leaves the devices blocked and removal can be repeated. A quarantined device lets go of what was running through the same `release`. It can be transferred to a user or to the admin, or deleted. The transfer page warns that it may still be the person's own computer, and the privacy notice says this can happen. Log entries and daily counts stay under the account's id.
+- **Open as admin** opens the Files page, which is all the admin console can do on a device today. Commands, screens and the managed browser are not offered, so there is nothing to tick for them yet; when the console gets one of these, decisions 6 and 7 apply to it. Changing files needs its own tick. The session has its own cookie, so the dashboard's 15-minute sign-in can be renewed without ending it, and both are needed for every page. The account page shows devices, assistants and past sessions; call counts per device and assistant are not built, and neither is a view of individual calls.
 - **Waking** is the admin's only. `wake.targets` does not take `account/name` yet.
 
-Still to build in PR 2: **Open as admin** sessions; linking sign-in methods; and showing users' devices in the fleet update.
+Still to build in PR 2: linking sign-in methods; and showing users' devices in the fleet update.
 
 ### PR 3: installation and onboarding
 

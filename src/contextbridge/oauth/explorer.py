@@ -64,6 +64,8 @@ class DeviceFiles:
         device_allowed: Any = lambda device: True,
         account: str = ADMIN,
         active: Callable[[], bool] = lambda: True,
+        client: str = "",
+        context: dict[str, Any] | None = None,
     ) -> None:
         self.router = router
         self.audit = audit
@@ -71,7 +73,9 @@ class DeviceFiles:
         self.device_allowed = device_allowed  # for one of ``account``'s devices
         self.account = account
         self._active = active  # whether the account may act now; asked again before each chunk of a copy
-        self.client = CLIENT if account == ADMIN else USER_CLIENT
+        self.client = client or (CLIENT if account == ADMIN else USER_CLIENT)
+        # An admin session sees only its own copies, not those of the account it visits (admin_access.py).
+        self._sees_all, self._context = not client, dict(context or {})
 
     def readable(self, device: str) -> bool:
         """Whether the dashboard may read on ``device`` at all (config and the device's own grant)."""
@@ -97,7 +101,8 @@ class DeviceFiles:
     @property
     def caller(self) -> Caller:
         """The dashboard as a caller: its account, limited by config and each device's grant; sees all its copies."""
-        return Caller(self.client, self._allowed, LISTENER, sees_all_jobs=True, account=self.account)
+        return Caller(self.client, self._allowed, LISTENER, sees_all_jobs=self._sees_all, account=self.account,
+                      context=self._context)
 
     async def caller_source(self) -> Caller | None:
         return self.caller if self._active() else None
@@ -112,7 +117,7 @@ class DeviceFiles:
 
     def _quiet(self, event: str, **fields: Any) -> None:
         try:
-            self.audit.record(event, **fields)
+            self.audit.record(event, **{**fields, "client": self.client, "account": self.account, **self._context})
         except AuditError:
             pass
 

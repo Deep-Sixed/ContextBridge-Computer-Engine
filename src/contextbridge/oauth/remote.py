@@ -15,6 +15,7 @@ from fastmcp import FastMCP
 
 from ..computer.audit import ComputerAuditLog
 from ..computer.copyjobs import Caller, CallerSource
+from ..computer.scopes import SCOPE_READ, SCOPE_WRITE
 from ..computer.server import (
     TOOL_SCOPES,
     AuthorizationError,
@@ -33,6 +34,8 @@ from ..remote.registry import DeviceRegistry
 from .account_pages import AccountPages
 from .accounts import Accounts
 from .activation import ActivationBroker
+from .admin_access import AdminFiles, serve_admin_files
+from .admin_records import AdminSessions
 from .dashboard import OwnerDashboard
 from .gateways import DiscoveryChecker
 from .explorer import DeviceFiles
@@ -252,13 +255,17 @@ def create_remote_server(
         usage = UsageCounter(getattr(audit, "path", None))
         checker = gateway_checker or DiscoveryChecker()
 
-        def dashboard(account: str = ADMIN, **options: Any) -> OwnerDashboard:
+        sessions = AdminSessions(store)
+
+        def dashboard(
+            account: str = ADMIN, *, files: DeviceFiles | None = None, kind: type[OwnerDashboard] = OwnerDashboard, **options: Any
+        ) -> Any:
             """The view of one account's devices and grants; everything it is given is limited to that account."""
 
             def allowed(device: str) -> bool:
                 return settings.device_allowed(device, account)
 
-            return OwnerDashboard(
+            return kind(
                 public_url=settings.public_url,
                 registry=registry,
                 store=store,
@@ -270,7 +277,7 @@ def create_remote_server(
                 device_allowed=allowed,
                 tool_scopes=TOOL_SCOPES,
                 usage=usage,
-                files=DeviceFiles(
+                files=files or DeviceFiles(
                     router, audit, allow_scopes=settings.allow_scopes, device_allowed=allowed, account=account,
                     active=lambda: store.account_active(store.state, account),
                 ),
@@ -280,12 +287,44 @@ def create_remote_server(
                 **options,
             )
 
-        # The admin's, behind the same passphrase and authenticator check as the pages above.
-        provider.extra_routes.extend(dashboard(accounts=pages.accounts if pages is not None else None, hub=router.hub,
-            forget_account=router.copies.sync_states.forget if router.copies is not None else None).routes())
-        if pages is not None:
-            provider.extra_routes.extend(
-                pages.serve_dashboards(lambda user: dashboard(user["id"], email=user["email"], user_pages=pages))
+        def reachable(device: str, account: str) -> bool:
+            return settings.device_allowed(device, account) and router.device_allows(device, SCOPE_READ, account)
+
+        def as_admin(record: dict[str, Any] | None) -> AdminFiles:
+            """The pages of one admin session; everything they reach is checked against it as it is at that moment."""
+            session_id, account = (record["id"], record["account"]) if record else ("", "")
+            user = pages.accounts.user(account) if pages is not None else None
+
+            def allowed(device: str) -> bool:
+                now, found = sessions.live(session_id), registry.by_name(device, account)
+                return (
+                    now is not None and found is not None and found.device_id in now["devices"]
+                    and settings.device_allowed(device, account)
+                )
+
+            write = {SCOPE_WRITE} if record and record["write"] else set()
+            files = DeviceFiles(
+                router, audit, allow_scopes=tuple(s for s in settings.allow_scopes if s in {SCOPE_READ, *write}),
+                device_allowed=allowed, account=account, active=lambda: sessions.live(session_id) is not None,
+                client=f"admin_session:{session_id}",
+                context={"admin_session": session_id, "admin_reason": record["reason"] if record else ""},
             )
+            return dashboard(
+                account, files=files, kind=AdminFiles, console=console, record=record, email=user["email"] if user else "",
+            )
+
+        # The admin's, behind the same passphrase and authenticator check as the pages above.
+        console = dashboard(
+            accounts=pages.accounts if pages is not None else None, hub=router.hub,
+            forget_account=router.copies.sync_states.forget if router.copies is not None else None,
+            admin_sessions=sessions if pages is not None else None,
+            devices_of=lambda account: router.describe(account=account), reachable=reachable,
+        )
+        provider.extra_routes.extend(console.routes())
+        if pages is not None:
+            provider.extra_routes.extend(serve_admin_files(console, as_admin))
+            provider.extra_routes.extend(pages.serve_dashboards(
+                lambda user: dashboard(user["id"], email=user["email"], user_pages=pages, admin_sessions=sessions)
+            ))
     server.auth = provider
     return server

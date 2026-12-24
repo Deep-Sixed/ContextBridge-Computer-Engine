@@ -23,6 +23,7 @@ from collections import OrderedDict
 from collections.abc import Callable
 from typing import Any
 
+from .admin_records import end_all as end_admin_sessions
 from .store import OAuthStore, hash_passphrase, new_token, token_hash
 
 INVITE_SECONDS = 7 * 86400
@@ -266,6 +267,8 @@ class Accounts:
             found = self._user(state, account_id)
             found["suspended_at"] = time.time() if suspended else None
             found["epoch"] += 1
+            if suspended:
+                end_admin_sessions(state, account_id, by="suspended")
 
 
 class Attempts:

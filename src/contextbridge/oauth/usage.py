@@ -53,7 +53,8 @@ def _call_day(line: bytes) -> tuple[str, str] | None:
     except ValueError:
         return None
     if isinstance(entry, dict) and entry.get("event") == "requested" and isinstance(entry.get("ts"), str):
-        return entry["ts"][:10], str(entry.get("account") or ADMIN)
+        # What the admin does on a user's device in an admin session is not the user's usage.
+        return entry["ts"][:10], ADMIN if entry.get("admin_session") else str(entry.get("account") or ADMIN)
     return None
 
 

@@ -884,7 +884,7 @@ class OAuthStore:
             del state["accounts"][account]
             gone = {gid: g for gid, g in state["grants"].items() if grant_account(g) == account}
             state["grants"] = {gid: g for gid, g in state["grants"].items() if gid not in gone}
-            for kept in ("codes", "clients", "gateway_profiles"):
+            for kept in ("codes", "clients", "gateway_profiles", "admin_sessions"):
                 if kept in state:
                     state[kept] = {k: v for k, v in state[kept].items() if grant_account(v) != account}
             if "evicted_clients" in state:
