@@ -274,6 +274,35 @@ def test_states_say_only_what_is_unusual():
     assert reading_windows.states(**{**quiet, "toggled": 2}) == {}
 
 
+def test_boxes_are_turned_back_by_the_detected_tilt():
+    straighten = reading_windows.straighten
+    assert straighten(80, 60, 360, 100, 0.0, (1400, 240), 2.0) == Rect(40, 30, 180, 50)
+    # Measured on Windows 11: text drawn around (1569, 1010) of a 1920x1080 picture came back around (1549, 1034).
+    box = straighten(1480, 1025, 1619, 1044, -2.4, (1920, 1080), 1.0)
+    assert abs((box.left + box.right) / 2 - 1569) <= 3 and abs((box.top + box.bottom) / 2 - 1010) <= 3
+    assert straighten(-5, -5, 20, 10, 0.0, (100, 50), 1.0) == Rect(0, 0, 20, 10)
+
+
+def test_every_try_shares_one_deadline(started):
+    from dataclasses import replace
+
+    moving, deadlines = iter(range(100)), []
+    real = replace(screen([]), program=lambda pid: EXCEL, windows=lambda: [win(1, (next(moving), 0, 150, 100))])
+
+    class Clocked(FakeTree):
+        def root(self, window):
+            deadlines.append(time.monotonic())
+            time.sleep(0.05)
+            return super().root(window)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(reading, "WALK_SECONDS", 0.01)
+        with pytest.raises(CaptureError, match="kept changing"):
+            read_elements(real, CHOOSER, lambda fn: fn(Clocked(node("root"), {"root": [node("late")]})), window="1",
+                          max_chars=10_000, captures=Captures())
+    assert len(deadlines) == 3 and deadlines[-1] - deadlines[0] < 1
+
+
 def test_role_names():
     assert [reading_windows.role_name(t) for t in (50000, 50004, 50030, 50040, 50041, 0)] == [
         "button", "edit", "document", "app_bar", "custom", "custom"]
@@ -418,15 +447,21 @@ def real_packages(monkeypatch):
 def test_real_windows_recognizes_text(real_packages):
     from PIL import Image, ImageDraw, ImageFont
 
-    image = Image.new("RGB", (700, 120), "white")
-    ImageDraw.Draw(image).text((40, 30), "Quarterly total 1284", "black", ImageFont.truetype("arial.ttf", 16))
+    # Windows misjudges the tilt of this picture; positions must be right all the same.
+    image, font = Image.new("RGB", (1920, 1080), "white"), ImageFont.truetype("arial.ttf", 16)
+    drawn = {f"Quarterly total 128{i}": at for i, at in enumerate([(900, 400), (1500, 1000), (300, 700)])}
+    for text, at in drawn.items():
+        ImageDraw.Draw(image).text(at, text, "black", font)
     try:
         language, lines = reading_windows.recognize(image)
     except CaptureError as exc:
         pytest.skip(str(exc))  # no recognition language on this machine
-    assert language and [line.text for line in lines] == ["Quarterly total 1284"]
-    box = lines[0].box
-    assert 35 <= box.left <= 45 and 25 <= box.top <= 40 and 150 < box.width < 220 and 8 < box.height < 30
+    found = {line.text: line.box for line in lines}
+    assert language and set(found) == set(drawn)
+    for text, at in drawn.items():
+        left, top, right, bottom = ImageDraw.Draw(image).textbbox(at, text, font)
+        box = found[text]
+        assert abs((box.left + box.right) - (left + right)) <= 8 and abs((box.top + box.bottom) - (top + bottom)) <= 8
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows UI Automation")

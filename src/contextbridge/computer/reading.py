@@ -154,10 +154,10 @@ class Walked:
 
 def walk(tree: Tree, window: int, visible: Sequence[Rect], *, may_read: Callable[[int], bool],
          top_level: Callable[[int], int], max_chars: int, check: Callable[[], None] = lambda: None,
-         clock: Callable[[], float] = time.monotonic) -> Walked:
+         clock: Callable[[], float] = time.monotonic, deadline: float | None = None) -> Walked:
     """The controls of ``window`` that have some part in ``visible``, parents first."""
     out = Walked()
-    deadline = clock() + WALK_SECONDS
+    deadline = clock() + WALK_SECONDS if deadline is None else deadline
     programs: dict[int, bool] = {}
     visited = used = 0
     # Each entry is a level: the children still to look at, and the index of their closest listed ancestor.
@@ -215,12 +215,14 @@ def read_elements(screen: Screen, chooser: Chooser, reader: Reader, *, window: s
     def may_read(pid: int) -> bool:
         return chooser.program_chosen(screen.program(pid))
 
+    deadline = time.monotonic() + WALK_SECONDS  # for every try together
     for _ in range(SNAPSHOT_TRIES):
         target, visible = view()
         if not visible:
             raise CaptureError(f"capture_unavailable: no part of window {window} is visible")
         found = reader(lambda tree, handle=target.handle, parts=tuple(visible): walk(
-            tree, handle, parts, may_read=may_read, top_level=screen.top_level, max_chars=max_chars, check=check))
+            tree, handle, parts, may_read=may_read, top_level=screen.top_level, max_chars=max_chars, check=check,
+            deadline=deadline))
         # Reading takes a moment: what was visible must still be, or it is read again.
         after, still_visible = view()
         if (after.outer, after.frame, still_visible) == (target.outer, target.frame, visible):

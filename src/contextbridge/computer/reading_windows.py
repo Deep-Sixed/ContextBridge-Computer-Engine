@@ -7,6 +7,7 @@ may release the last reference to an object later, from another thread, and that
 
 from __future__ import annotations
 
+import math
 import sys
 import threading
 from collections.abc import Callable, Iterator
@@ -50,6 +51,23 @@ def recognize(image: Any) -> tuple[str, list[Line]]:  # pragma: no cover - Windo
     return _on_thread(lambda: _recognize(image), OCR_SECONDS + 5, "text recognition")
 
 
+def straighten(left: float, top: float, right: float, bottom: float, angle: float, size: tuple[int, int],
+               scale: float) -> Rect:
+    """Where a recognized box really is, in pixels of the picture before it was scaled.
+
+    The recognizer turns the picture about its centre by the tilt it detects (``angle``, clockwise degrees), and
+    gives positions in the turned one. Text on a screen isn't tilted, but it sometimes detects a degree or two,
+    which moves a box far from the centre by tens of pixels. So the box's middle is turned back."""
+    middle_x, middle_y = size[0] / 2, size[1] / 2
+    x, y = (left + right) / 2 - middle_x, (top + bottom) / 2 - middle_y
+    turn = math.radians(angle)
+    x, y = x * math.cos(turn) - y * math.sin(turn) + middle_x, x * math.sin(turn) + y * math.cos(turn) + middle_y
+    half_width, half_height = (right - left) / 2, (bottom - top) / 2
+    return Rect(max(0, round((x - half_width) / scale)), max(0, round((y - half_height) / scale)),
+                min(round(size[0] / scale), round((x + half_width) / scale)),
+                min(round(size[1] / scale), round((y + half_height) / scale)))
+
+
 def _recognize(image: Any) -> tuple[str, list[Line]]:  # pragma: no cover - Windows
     from PIL import Image
     from winrt.runtime import ApartmentType, init_apartment
@@ -80,14 +98,15 @@ def _recognize(image: Any) -> tuple[str, list[Line]]:  # pragma: no cover - Wind
     if operation.wait(OCR_SECONDS) != AsyncStatus.COMPLETED:
         operation.cancel()
         raise CaptureError("capture_unavailable: text recognition did not finish")
+    result = operation.get_results()
+    angle = result.text_angle or 0.0
     lines = []
-    for line in operation.get_results().lines:
+    for line in result.lines:
         boxes = [word.bounding_rect for word in line.words]
         if boxes:
-            lines.append(Line(line.text, Rect(
-                int(min(b.x for b in boxes) / scale), int(min(b.y for b in boxes) / scale),
-                int(max(b.x + b.width for b in boxes) / scale + 0.5),
-                int(max(b.y + b.height for b in boxes) / scale + 0.5))))
+            lines.append(Line(line.text, straighten(
+                min(b.x for b in boxes), min(b.y for b in boxes), max(b.x + b.width for b in boxes),
+                max(b.y + b.height for b in boxes), angle, image.size, scale)))
     return engine.recognizer_language.language_tag, lines
 
 
