@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import subprocess
 import sys
 import time
 from contextlib import asynccontextmanager
@@ -384,7 +385,7 @@ def test_no_allow_means_no_session(tmp_path, workspace, monkeypatch, answer, say
             await wait_for(lambda: s.service._session is None and s.ui.prompts)
             await asyncio.sleep(0.2)
             assert says in (await s.http.get(page)).text
-            assert (s.service._cooldown_until > time.monotonic()) is (answer == DENY)
+            assert (s.service._cooldown_until > time.perf_counter()) is (answer == DENY)
 
     run(scenario())
 
@@ -474,7 +475,7 @@ def test_a_stalled_viewer_holds_few_frames_and_catches_up(tmp_path, workspace, m
             assert len(flow.sent) + flow.granted <= R.MAX_WINDOW and s.service._outgoing.qsize() < 20
             held = len(flow.sent)
             assert flow.kbit < 8000
-            old = time.monotonic_ns() // 1000
+            old = time.perf_counter_ns() // 1000
             for _ in range(held + 2):  # answer what was held, then the picture is current again
                 raw = await asyncio.wait_for(ws.recv(), 5)
                 while isinstance(raw, str):
@@ -496,6 +497,19 @@ def test_killing_the_worker_ends_it_and_the_agent_stays(tmp_path, workspace, mon
             assert s.gw.hub.connection(DEVICE) is not None
 
     run(scenario())
+
+
+def test_the_worker_ends_when_the_agent_is_gone():
+    worker = subprocess.Popen(pattern(), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        worker.stdin.write(b"r 3\n")
+        worker.stdin.flush()
+        assert worker.stdout.read(R.HEADER.size)
+        worker.stdin.close()
+        worker.stdout.close()
+        worker.wait(10)
+    finally:
+        worker.kill()
 
 
 def test_what_a_viewer_sends_never_becomes_input(tmp_path, workspace, monkeypatch):
@@ -666,6 +680,6 @@ def test_deny_today_lasts_until_midnight(tmp_path, workspace, monkeypatch):
             s.ui.answer = DENY_TODAY
             await ask(s, await signed_in(s))
             await wait_for(lambda: s.service._session is None and s.ui.prompts)
-            assert 0 < s.service._cooldown_until - time.monotonic() <= 86400 + 3600
+            assert 0 < s.service._cooldown_until - time.perf_counter() <= 86400 + 3600
 
     run(scenario())

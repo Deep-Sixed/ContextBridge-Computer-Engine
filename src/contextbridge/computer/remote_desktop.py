@@ -238,7 +238,7 @@ class RemoteDesktop:
         served: Callable[[int], tailnet_serve.Served] = tailnet_serve.served,
         tailnet: Callable[[], dict[str, Any]] = tailnet_serve.status,
         worker_command: Sequence[str] | None = None,
-        clock: Callable[[], float] = time.monotonic,
+        clock: Callable[[], float] = time.perf_counter,  # the clock frames are stamped with
     ) -> None:
         self.policy, self.ui, self.device = policy, ui, device
         self._report, self._log, self._served, self._tailnet, self._clock = report, log, served, tailnet, clock

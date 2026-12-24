@@ -7,8 +7,9 @@ stdout, and it ends when stdin closes. Nothing it captures is written anywhere e
 Commands, one per line: ``f <n>`` may send n more frames; ``k`` next frame a keyframe; ``b <kbit>`` new bitrate;
 ``r <n>`` forget earlier credit, then n frames starting with a keyframe (a viewer reconnected).
 
-Each record on stdout is ``HEADER`` (payload length, kind, capture time in microseconds on the system's monotonic
-clock) and the payload: an H.264 Annex B frame, or a JSON status.
+Each record on stdout is ``HEADER`` (payload length, kind, capture time in microseconds by
+``time.perf_counter``, which every process on the computer shares; Windows' ``time.monotonic`` moves in 16 ms steps
+before Python 3.13) and the payload: an H.264 Annex B frame, or a JSON status.
 
 ``source`` is ``screen``, or ``pattern`` for a generated moving picture, used by tests.
 """
@@ -171,7 +172,7 @@ def run(source: str, fps: int, commands: Commands, write: Callable[[int, int, by
             pictures = frames(source, fps)
             while commands.wait():
                 frame = next(pictures)
-                taken = time.monotonic_ns() // 1000
+                taken = time.perf_counter_ns() // 1000
                 if encoder is None or encoder.size != (frame.width, frame.height):
                     encoder = Encoder(frame.width, frame.height, fps, commands.kbit)
                 key = commands.take() or not capturing
