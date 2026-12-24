@@ -1,6 +1,6 @@
 # Disk backup and recovery (design)
 
-Status: **revision 3**, which adds the rule for repositories on external drives (D7, proposed). Decisions D1 to D6 are accepted by the owner. Milestone S1 is implemented and merged (Deep-Sixed/ContextBridge-Computer-Engine#173); nothing later is implemented or authorized. Implementation, permission changes, agent upgrades and deployment each need separate approval, milestone by milestone.
+Status: **revision 3**, which adds the rule for repositories on external drives (D7). Decisions D1 to D7 are accepted by the owner. Milestone S1 is implemented and merged (Deep-Sixed/ContextBridge-Computer-Engine#173); nothing later is implemented or authorized. Implementation, permission changes, agent upgrades and deployment each need separate approval, milestone by milestone.
 
 ## Goal
 
@@ -130,7 +130,7 @@ Each is a separate PR needing its own authorization.
 
 | | Scope | Done when |
 |---|---|---|
-| **S0** | This design | Done: D1 to D5 accepted |
+| **S0** | This design | Done: D1 to D7 accepted |
 | **S1** | `list_disks`: stable IDs, full Linux tree, encryption and snapshot support. Read-only | Done: merged in Deep-Sixed/ContextBridge-Computer-Engine#173. Nested storage was tested with constructed `lsblk` output, and BitLocker state not on a protected volume |
 | **S2** | Manual `wbadmin` / `wimlib` evaluation on one Windows machine, then `backup_plan`, `backup_list`, `backup_get` | An evaluation image has **booted** on a spare disk or VM |
 | **S3** | Windows `backup_create`, `status`, `cancel`, `verify`, and the privileged helper | Acceptance criteria below |
@@ -156,7 +156,7 @@ A disk the running system uses is always restored offline, from recovery media.
 
 ## Decisions
 
-D1 to D6 were accepted by the owner on 2026-12-23. Accepting them does not authorize S2. D7 is proposed.
+D1 to D6 were accepted by the owner on 2026-12-23. D7 was accepted on 2026-12-24. Accepting them does not authorize S2, or building the marker.
 
 | | Question | Decision |
 |---|---|---|
@@ -166,7 +166,7 @@ D1 to D6 were accepted by the owner on 2026-12-23. Accepting them does not autho
 | D4 | Remote restore and clone | Left out; revisit at S6 |
 | D5 | Does revoking an assistant stop its running backup? | Yes, matching `copy_file` |
 | D6 | Is S1 authorized? | Yes; implemented and accepted |
-| D7 | How are repositories on external drives kept hidden? | Proposed: a marker file every agent honors, before `backup_create` is offered (S3) |
+| D7 | How are repositories on external drives kept hidden? | A marker file every agent honors, built before `backup_create` is offered (S3) |
 
 ## To verify before S2
 
