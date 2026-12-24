@@ -122,6 +122,7 @@ from .federation import (
     result_text,
 )
 from .files import FileOperationError
+from .backup import BackupError
 from .hardware import HardwareError
 from .logs import LogError
 from .registry import RegistryError
@@ -135,6 +136,7 @@ from .scopes import (
     ALL_SCOPES,
     LEGACY_SCOPES,
     SCOPE_ADMIN_WRITE,
+    SCOPE_BACKUP_READ,
     SCOPE_BROWSER_ACT,
     SCOPE_BROWSER_OBSERVE,
     SCOPE_DESKTOP_APP_CAPTURE,
@@ -494,7 +496,7 @@ async def _invoke(router: DeviceRouter, device: str, tool: str, args: dict[str, 
         raise ToolError(f"Audit log unavailable; operation refused: {exc}") from exc
     except (
         FileNotFoundError, FileOperationError, CommandError, UnicodeDecodeError, InvalidArguments, FederationError,
-        HardwareError, ServiceError, LogError, RegistryError, TaskError, CrashError, DesktopUnavailable, WakeError,
+        BackupError, HardwareError, ServiceError, LogError, RegistryError, TaskError, CrashError, DesktopUnavailable, WakeError,
         BrowserError,
     ) as exc:
         raise ToolError(str(exc)) from exc
@@ -1425,6 +1427,34 @@ def create_computer_server(
         return await run(device, "read_logs", {
             "log": log, "since": since, "until": until, "min_level": min_level, "source": source, "limit": limit,
         })
+
+    # ------------------------------------------------------------ disk backups (docs/disk-backup-design.md)
+
+    @server.tool(annotations=_READ_ONLY)
+    async def backup_plan(source: str, repository: str, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """Check whether a whole disk could be backed up to one of the owner's repositories now. source is a
+        disk_id and repository a path, both as backup_list returns them. ready is true when nothing stands in
+        the way; otherwise blockers says what does (such as needs_elevation, same_disk, no_snapshot or
+        not_enough_space), and warnings what to know first, such as an image of an unlocked encrypted drive
+        holding its files unencrypted. Changes nothing, and no tool can start a backup yet. Needs the
+        backup:read scope. Read-only."""
+        return await run(device, "backup_plan", {"source": source, "repository": repository})
+
+    @server.tool(annotations=_READ_ONLY)
+    async def backup_list(device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """List the disk backups in the repositories the computer's owner configured, newest first, with each
+        repository's state and free space, and sources, the disks that may be backed up. Recognizes Windows
+        system images. status is incomplete when files are missing and otherwise unverified: only a restore
+        shows that a backup works. The backups' contents cannot be read with any tool. Needs the backup:read
+        scope. Read-only."""
+        return await run(device, "backup_list", {})
+
+    @server.tool(annotations=_READ_ONLY)
+    async def backup_get(backup_id: str, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """Get one backup from backup_list: the computer it is of, when it was made, its volumes and their
+        image sizes, and includes_system, whether it was made with everything Windows needs to start. Never
+        its contents. Needs the backup:read scope. Read-only."""
+        return await run(device, "backup_get", {"backup_id": backup_id})
 
     # ------------------------------------------------------------ registry (milestone 1.4, Windows)
 

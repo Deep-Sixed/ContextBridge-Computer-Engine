@@ -17,6 +17,7 @@ from typing import Any
 from pydantic import ValidationError, validate_call
 
 from . import (
+    backup,
     browser,
     capture,
     commands,
@@ -103,10 +104,13 @@ CRASH_READ_TOOL = "get_reboot_history"
 CRASH_LOG_TOOLS = frozenset({"list_system_crashes", "get_crash_details", "get_system_reliability"})
 DUMP_TOOL = "analyze_crash_dump"
 CRASH_TOOLS = CRASH_LOG_TOOLS | {CRASH_READ_TOOL, DUMP_TOOL}
+# Disk backups (backup.py): offered only where the device's policy names a repository.
+BACKUP_READ_TOOLS = frozenset({"backup_plan", "backup_list", "backup_get"})
 ENGINE_TOOLS = (
     READ_TOOLS | WRITE_TOOLS | COMMAND_TOOLS | DESKTOP_TOOLS | {CAPTURE_TOOL} | MEDIA_TOOLS
     | HARDWARE_READ_TOOLS | HARDWARE_CONTROL_TOOLS | DOCUMENT_READ_TOOLS | DOCUMENT_WRITE_TOOLS
     | SERVICE_TOOLS | {LOG_TOOL} | REGISTRY_TOOLS | TASK_TOOLS | CRASH_TOOLS | BROWSER_TOOLS
+    | BACKUP_READ_TOOLS
     | {PROCESS_LIST_TOOL, PROCESS_KILL_TOOL, DELETE_TOOL, TRASH_READ_TOOL, TRASH_RESTORE_TOOL, TRASH_EMPTY_TOOL}
     | INTERNAL_TOOLS
 )
@@ -205,6 +209,8 @@ def available_tools(policy: ComputerPolicy) -> frozenset[str]:
         names |= CRASH_TOOLS - {DUMP_TOOL}
         if policy.crash.dump_analysis and dumps.supported(policy):
             names.add(DUMP_TOOL)
+    if policy.backup.repositories:
+        names |= BACKUP_READ_TOOLS
     return frozenset(names)
 
 
@@ -778,6 +784,21 @@ def _read_logs(
     return logs.read_logs(
         engine.policy, log, since=since, until=until, min_level=min_level, source=source, limit=limit,
     )
+
+
+@_handler("backup_plan")
+def _backup_plan(engine: Any, source: str, repository: str) -> dict[str, Any]:
+    return backup.backup_plan(engine.policy, source, repository)
+
+
+@_handler("backup_list")
+def _backup_list(engine: Any) -> dict[str, Any]:
+    return backup.backup_list(engine.policy)
+
+
+@_handler("backup_get")
+def _backup_get(engine: Any, backup_id: str) -> dict[str, Any]:
+    return backup.backup_get(engine.policy, backup_id)
 
 
 @_handler("read_registry")

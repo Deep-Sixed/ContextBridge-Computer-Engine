@@ -67,6 +67,8 @@ _AUDITED_ARGS = (
     "insert_pdf",
     "insert_at",
     "output_path",
+    "repository",
+    "backup_id",
 )
 _DIGESTED_ARGS = ("data", "content", "old_string", "new_string", "input", "old_text", "new_text", "rows", "text")
 _OUTCOME_FIELDS = ("pid", "session_id", "exit_code", "timed_out", "stdout_truncated", "stderr_truncated")

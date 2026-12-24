@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .dispatch import (
+    BACKUP_READ_TOOLS,
     BROWSER_ACT_TOOLS,
     BROWSER_OBSERVE_TOOLS,
     BROWSER_TABS_TOOL,
@@ -65,6 +66,7 @@ from .scopes import (
     ALL_SCOPES,
     LEGACY_SCOPES,
     SCOPE_ADMIN_WRITE,
+    SCOPE_BACKUP_READ,
     SCOPE_BROWSER_ACT,
     SCOPE_BROWSER_OBSERVE,
     SCOPE_DESKTOP_APP_CAPTURE,
@@ -135,6 +137,8 @@ _BASE_SCOPE: dict[str, str] = {
     # Crash records (milestone 1.7a): boot history under computer:read, crash records under logs:read.
     CRASH_READ_TOOL: SCOPE_READ,
     **{name: SCOPE_LOGS_READ for name in CRASH_LOG_TOOLS},
+    # Disk backups (docs/disk-backup-design.md): a scope no existing grant has.
+    **{name: SCOPE_BACKUP_READ for name in BACKUP_READ_TOOLS},
     **{name: SCOPE_READ for name in DIRECT_READ_TOOLS},
     **{name: SCOPE_WRITE for name in DIRECT_WRITE_TOOLS},
 }

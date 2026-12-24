@@ -28,7 +28,8 @@ filesystem:
   # Built-in deny list (always applied unless you set `deny`): .ssh, .env*, *.pem, *.key, *.kdbx, .npmrc,
   # .pypirc, Firefox's key4.db and cookies.sqlite, PowerShell's ConsoleHost_history.txt, *identity.json
   # (device keys), plus on Windows NTUSER.DAT*, DPAPI/credential stores (Protect, Credentials, Vault),
-  # browser secrets (Login Data, Cookies, Local State), *.ppk, .azure.
+  # browser secrets (Login Data, Cookies, Local State), *.ppk, .azure. To add names and keep that list:
+  # deny_extra: ["Private", "*.bak"]
 
 commands:
   mode: allowlist
@@ -112,3 +113,10 @@ wake:
 # diagnostics:
 #   crash:
 #     enabled: true
+
+# Disk backups (backup_plan, backup_list, backup_get; scope backup:read). Read-only: nothing can make, restore or
+# delete a backup yet. Repositories are hidden from every file tool. See "Disk backups" in the README.
+# backup:
+#   repositories: [D:\WindowsImageBackup]
+#   sources: []                    # disk_id values from list_disks
+#   min_free_bytes: 10737418240
