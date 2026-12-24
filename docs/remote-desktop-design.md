@@ -356,7 +356,7 @@ The rules that need no screen or tailnet (tickets, leases, identity checks, limi
 | 3 | DERP | Not run |
 | 4 | Status line | Bitrate (11.9 shown, 12.0 counted) and FPS (30.0 and 30.0) agree. Direct route agrees with `tailscale status`. Latency was not compared with an independent measurement |
 | 5 | Nothing through Cloudflare | The stream's processes connected only to `127.0.0.1`. Without Serve, connecting failed with the reason and nothing else was tried. Not yet run with Tailscale stopped |
-| 6 | Text readable | Not run |
+| 6 | Text readable | **Passed.** The owner looked at 8 to 14 point text, light and dark, in Edge on the P70's 1080p screen and judged it easy to read |
 | 7 | Other calls during a stream | Not run |
 | 8–10, 12–14, 16, 17 | Access and failure rules | In CI, with Tailscale and the prompt faked |
 | 11 | Deny is a refusal | **Passed** on the device. A locked screen and no answer are in CI only |
