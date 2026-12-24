@@ -353,11 +353,11 @@ The rules that need no screen or tailnet (tickets, leases, identity checks, limi
 |---|---|---|
 | 1 | 1080p at 30 fps, direct | **Passed** from Thanatos: 18,432 frames in 614 s (30.0 fps), longest gap 151 ms, with a 900×560 window scrolling. Not yet run with the P70 as the device |
 | 2 | Delay, direct | Capture to drawn: 17 ms median, 20 ms 95th percentile. The wait from a screen change to the next capture, at most about 33 ms, is not included |
-| 3 | DERP | Not run |
-| 4 | Status line | Bitrate (11.9 shown, 12.0 counted) and FPS (30.0 and 30.0) agree. Direct route agrees with `tailscale status`. Latency was not compared with an independent measurement |
+| 3 | DERP | **Passed.** With direct traffic blocked, the stream opened over DERP (NYC): 27.0 fps on average over 66 s, 8.5 Mbit/s, about 60 ms capture to drawn. When the block was lifted it went direct within seconds, in the same connection, and the label changed. Longest gap in the whole run: 410 ms. Readability over DERP was not judged by eye |
+| 4 | Status line | Bitrate (11.9 shown, 12.0 counted) and FPS (30.0 and 30.0) agree. Direct and DERP agree with `tailscale status`. Latency was not compared with an independent measurement |
 | 5 | Nothing through Cloudflare | The stream's processes connected only to `127.0.0.1`. Without Serve, connecting failed with the reason and nothing else was tried. Not yet run with Tailscale stopped |
 | 6 | Text readable | **Passed.** The owner looked at 8 to 14 point text, light and dark, in Edge on the P70's 1080p screen and judged it easy to read |
-| 7 | Other calls during a stream | Not run |
+| 7 | Other calls during a stream | **Passed.** 20 file listings through the test gateway during the DERP stream: none failed, 47 ms median, 111 ms slowest |
 | 8–10, 12–14, 16, 17 | Access and failure rules | In CI, with Tailscale and the prompt faked |
 | 11 | Deny is a refusal | **Passed** on the device. A locked screen and no answer are in CI only |
 | 18 | Audit | Records on both sides agree with the viewer (18,433 frames, route, reason) and hold no text or pictures |
