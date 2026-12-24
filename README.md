@@ -252,7 +252,7 @@ Two more tools show the same chosen programs without an image. They follow every
 
 Then restart the agent. `contextbridge-doctor desktop` and `get_desktop_session` say what is missing. Fleet updates don't install or upgrade optional packages.
 
-- **`read_screen_text`** reads the text on a monitor or in one window, with Windows' built-in text recognition. It works on the already blanked picture, so it can't read anything `capture_screen` wouldn't show. It returns lines with their positions, and the `language` used, which comes from the signed-in user's Windows languages. Recognition can misread characters.
+- **`read_screen_text`** reads the text on a monitor or in one window, with Windows' built-in text recognition. It works on the already blanked picture, so it can't read anything `capture_screen` wouldn't show. It returns lines with their positions, and the `language` used, which comes from the signed-in user's Windows languages. Recognition can misread or miss words.
 - **`get_ui_elements`** lists the buttons, fields, menus, list items and links of one window, from Windows' accessibility interface (UI Automation). `window` is required.
   - Windows knows about controls the screen doesn't show. Those are left out: anything scrolled away, covered by another window, or drawn by a program that isn't chosen. A control that is partly visible is listed with its full name.
   - What a field contains is never returned, only its name; a password field is marked `password`.
