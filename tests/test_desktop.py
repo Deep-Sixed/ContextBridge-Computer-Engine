@@ -261,6 +261,44 @@ def test_desktop_session_describes_the_session_an_agent_started_at_boot_will_use
     assert session["backends"]["windows"]["available"] is True
 
 
+def _session_with_display(monkeypatch, table, **environ):
+    """get_desktop_session for an agent whose environment has a DISPLAY, with logind answering from ``table``."""
+    from contextbridge.computer import desktop
+    find = desktop.find_session_display
+    monkeypatch.delenv("XDG_SESSION_ID", raising=False)
+    monkeypatch.delenv("XDG_SESSION_TYPE", raising=False)
+    _linux(monkeypatch, **environ)
+    monkeypatch.setattr(desktop, "find_session_display", find)
+    monkeypatch.setattr(desktop, "_run_loginctl", _loginctl(table))
+    monkeypatch.setattr(desktop, "_linux_login_session",
+                        lambda sid: desktop.parse_loginctl(table.get(sid, "")) if sid else {})
+    return desktop.get_desktop_session(authorized=True)
+
+
+@pytest.mark.parametrize("environ", [{}, {"XDG_SESSION_ID": "gone"}])
+def test_desktop_session_finds_the_login_session_of_an_inherited_display(monkeypatch, environ):
+    # Found on "Friday" on 2026-12-24: restarted after sign-in, the agent's systemd unit had DISPLAY=:10.0 but no
+    # XDG_SESSION_ID, so session_id, remote, active and locked were all null and usable was true regardless.
+    session = _session_with_display(monkeypatch, FRIDAY, DISPLAY=":10.0", **environ)
+    assert (session["session_id"], session["remote"], session["active"], session["locked"]) == ("c2", True, True, None)
+    assert session["session_type"] == "x11" and "display_from" not in session
+
+    locked = {**FRIDAY, "c2": FRIDAY["c2"] + "LockedHint=yes\n"}
+    session = _session_with_display(monkeypatch, locked, DISPLAY=":10.0", **environ)
+    assert session["locked"] is True and session["usable"] is False and session["reason"] == "the session is locked"
+
+
+def test_desktop_session_never_borrows_another_displays_session(monkeypatch):
+    table = {("show-user", "1000", "--property=Sessions", "--value"): "c1 c2\n",
+             "c1": "Type=x11\nClass=user\nState=active\nActive=yes\nRemote=no\nDisplay=:1\nLockedHint=yes\n",
+             "c2": "Type=x11\nClass=user\nState=online\nActive=no\nRemote=yes\nDisplay=:10\nLockedHint=no\n"}
+    session = _session_with_display(monkeypatch, table, DISPLAY=":10")
+    assert session["session_id"] == "c2" and session["active"] is False and session["locked"] is False
+    for other in (":7", "host:10"):  # no session has it; a forwarded display is not a local session
+        session = _session_with_display(monkeypatch, table, DISPLAY=other)
+        assert session["session_id"] is None and session["locked"] is None
+
+
 def test_startx_session_recorded_as_tty_is_described_as_x11():
     from contextbridge.computer.desktop import describe_linux_session
 
