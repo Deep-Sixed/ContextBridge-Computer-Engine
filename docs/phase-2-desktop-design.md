@@ -415,6 +415,17 @@ Two findings from that run:
 - **Older peers fail closed.** Both sides announce `desktop_consent_v1`; without it the access tools, `capture_screen` included, are refused.
 - **Federated tools.** Where `desktop.capture` is on, an MCP server whose tools map to `desktop:app_capture` or `desktop:consent_request` is a configuration error (acceptance criterion 27).
 
+### Milestone 2.3b implementation notes (text and controls)
+
+- **Where it is.** `reading.py` holds the rules and `reading_windows.py` the engines. Both tools need `desktop:app_capture` and a live access session, and are offered only where their packages (the `desktop` extra) are installed.
+- **`read_screen_text`** recognizes the composed picture, after everything hidden has been filled, so confinement and redaction are the capture's own. The picture is doubled in size first when it is at most 4 megapixels, which reads small text better. Positions are given in screen pixels from `origin` (scale 1). Windows straightens a picture it judges tilted and gives positions in the straightened one; it misjudged plain screen text by 2.6 degrees on a test machine, so positions are turned back by the angle it reports.
+- **`get_ui_elements` returns only what the person can see.** The accessibility tree also holds covered and scrolled-away content, and content of other processes. A control is listed only when part of it lies in a visible part of the window, by the same z-order geometry as the capture. A subtree is skipped when its process isn't a chosen program, or when it belongs to another top-level window (a dialog or menu, which has its own id and sensitive-window check). The window is checked again after reading, and read again if it moved or its visible part changed.
+- **Field contents are not returned.** A field's value can hold far more than is on screen. `read_screen_text` gives the visible part. Names are bounded to 200 characters; a partly visible control gives its whole name.
+- **Bounds.** 500 controls listed, 5000 looked at, 60 levels, 10 seconds for all tries together, 2 seconds for one answer from the window's program, and `max_text_chars` (1000 to 200000, default 20000) in all.
+- **Ids.** Element ids are kept with the capture id for 30 seconds, with the control's UI Automation runtime id. 2.4 binds input to them.
+- **Threads.** Each call runs on its own thread in COM's multithreaded apartment. comtypes generates its interfaces in memory (`gen_dir = None`), so nothing is written to disk.
+- **Audit.** Counts only, never text or names.
+
 Milestone 2.3 is split like 1.7. **2.3a** is `capture_screen` at application level, which the design fully decides. **2.3b** is `read_screen_text` and `get_ui_elements`; their engines are decided (open question 3), and they wait for **2.3c**, consent for viewing, which comes first.
 
 - **Scope and policy.** Adds `desktop:app_capture` to `ALL_SCOPES` (never to `LEGACY_SCOPES`) and `desktop.capture: off | application`, `applications`, `sensitive_windows` and `max_capture_pixels`.

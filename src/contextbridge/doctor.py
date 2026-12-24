@@ -692,8 +692,12 @@ class DesktopDoctor(Doctor):
                              f"(up to {consent.max_minutes} minutes at a time)" + (
                                  f", but scopes does not include {', '.join(missing)}, so no client can ask" if missing else ""),
                              f"add {', '.join(missing)} to scopes in the agent config" if missing else None))
+            for tool, name in (("read_screen_text", "ocr"), ("get_ui_elements", "accessibility")):
+                backend = ((session or {}).get("backends") or {}).get(name) or {}
+                if backend.get("available") is False:
+                    self.add(Finding("policy", INFO, f"{tool} is not offered: {backend.get('reason')}"))
         else:
-            self.add(Finding("policy", INFO, "desktop.capture is off, so capture_screen is not offered"))
+            self.add(Finding("policy", INFO, "desktop.capture is off, so capture_screen, read_screen_text and get_ui_elements are not offered"))
         return self.findings
 
 

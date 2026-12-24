@@ -75,6 +75,8 @@ NOT_EXERCISED = {
     "get_desktop_session": "the device policies leave desktop observation off",
     "lock_screen": "locks the desktop; Windows only, and the device policies leave desktop observation off",
     "capture_screen": "needs an interactive Windows desktop; the device policies leave desktop capture off",
+    "read_screen_text": "needs an interactive Windows desktop; desktop capture is off",
+    "get_ui_elements": "needs an interactive Windows desktop; desktop capture is off",
     "request_desktop_access": "shows a prompt on an interactive Windows desktop; desktop capture is off",
     "end_desktop_access": "ends access from request_desktop_access; desktop capture is off",
     "media_inventory": "the device policies leave media discovery off",

@@ -1,7 +1,7 @@
 """Consent from the person at the computer, for viewing (phase 2, milestone 2.3c; docs/phase-2-desktop-design.md).
 
 ``request_desktop_access`` shows a prompt on the computer's own screen that says an AI is asking, and
-``capture_screen`` works only while the access session a person granted there is live. This module holds the
+``capture_screen``, ``read_screen_text`` and ``get_ui_elements`` work only while the access session a person granted there is live. This module holds the
 rules: what the prompt says, who may ask and how often, what a session covers and what ends it. The windows
 themselves are in :mod:`.consent_windows`, behind :class:`ConsentUI`, so the rules are tested on every platform.
 

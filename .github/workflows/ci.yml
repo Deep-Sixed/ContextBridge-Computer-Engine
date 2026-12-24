@@ -35,7 +35,7 @@ jobs:
         shell: bash
         env:
           FASTMCP_PIN: ${{ matrix.fastmcp }}
-        run: python -m pip install -e ".[test]" ${FASTMCP_PIN:+"fastmcp==$FASTMCP_PIN"}
+        run: python -m pip install -e ".[test,desktop]" ${FASTMCP_PIN:+"fastmcp==$FASTMCP_PIN"}
       - run: python -m pip show fastmcp mcp
       - name: Test
         # faulthandler dumps every thread's stack if a test runs over 4 minutes, so a hang is diagnosable.

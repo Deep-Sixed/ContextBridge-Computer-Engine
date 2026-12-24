@@ -29,6 +29,7 @@ from . import (
     hardware,
     logs,
     media,
+    reading,
     registry,
     services,
     tasks,
@@ -60,11 +61,15 @@ BROWSER_OBSERVE_TOOLS = frozenset({"browser_snapshot", BROWSER_SCREENSHOT_TOOL})
 BROWSER_ACT_TOOLS = frozenset({"browser_navigate", "browser_click", "browser_type", "browser_press_key", "browser_close"})
 BROWSER_TOOLS = BROWSER_OBSERVE_TOOLS | BROWSER_ACT_TOOLS | {BROWSER_TABS_TOOL}
 CAPTURE_TOOL = "capture_screen"
+# The same content as text and as controls (reading.py); each is offered only where its engine is installed.
+TEXT_TOOL = "read_screen_text"
+ELEMENTS_TOOL = "get_ui_elements"
+SCREEN_TOOLS = frozenset({CAPTURE_TOOL, TEXT_TOOL, ELEMENTS_TOOL})
 # Consent from the person at the computer (consent.py): asking for an access session, and giving it back.
 ACCESS_REQUEST_TOOL = "request_desktop_access"
 ACCESS_END_TOOL = "end_desktop_access"
-# Tools tied to one client's access session, offered together.
-ACCESS_TOOLS = frozenset({CAPTURE_TOOL, ACCESS_REQUEST_TOOL, ACCESS_END_TOOL})
+# Tools tied to one client's access session.
+ACCESS_TOOLS = SCREEN_TOOLS | {ACCESS_REQUEST_TOOL, ACCESS_END_TOOL}
 # Scopes no federated tool may use where capture is on: their use depends on that session.
 CONSENT_SCOPES = frozenset({SCOPE_DESKTOP_APP_CAPTURE, SCOPE_DESKTOP_CONSENT_REQUEST})
 # Sends a Wake-on-LAN packet for the gateway's wake_device (wake.py): offered only where the device's policy
@@ -132,7 +137,7 @@ def browser_available() -> bool:
 
 
 def check_federation(servers: tuple[McpServerConfig, ...], policy: ComputerPolicy) -> None:
-    """Refuse a federated tool that would show the screen without the access session capture_screen needs."""
+    """Refuse a federated tool that would show the screen without the access session the built-in tools need."""
     if policy.desktop.capture == "off":
         return
     for server in servers:
@@ -196,7 +201,11 @@ def available_tools(policy: ComputerPolicy) -> frozenset[str]:
         if policy.windows and desktop.lock_supported():
             names.add(DESKTOP_LOCK_TOOL)
     if policy.desktop.capture == "application" and policy.windows and capture.capture_supported():
-        names |= ACCESS_TOOLS
+        names |= ACCESS_TOOLS - {TEXT_TOOL, ELEMENTS_TOOL}
+        if reading.text_supported():
+            names.add(TEXT_TOOL)
+        if reading.elements_supported():
+            names.add(ELEMENTS_TOOL)
     if policy.browser.enabled and browser_available():
         names |= BROWSER_TOOLS - ({BROWSER_SCREENSHOT_TOOL} if not policy.browser.screenshots else set())
     if policy.hardware_discover:
@@ -683,11 +692,12 @@ def _list_windows(engine: Any) -> dict[str, Any]:
 @_handler("get_desktop_session")
 def _get_desktop_session(engine: Any) -> dict[str, Any]:
     result = desktop.get_desktop_session(authorized=engine.policy.desktop_observe)
-    backend = (result.get("backends") or {}).get("capture")
-    if isinstance(backend, dict):
-        backend["enabled"] = CAPTURE_TOOL in engine.tools
-        if backend["enabled"]:
-            backend["level"] = engine.policy.desktop.capture
+    for name, tool in (("capture", CAPTURE_TOOL), ("ocr", TEXT_TOOL), ("accessibility", ELEMENTS_TOOL)):
+        backend = (result.get("backends") or {}).get(name)
+        if isinstance(backend, dict):
+            backend["enabled"] = tool in engine.tools
+            if backend["enabled"]:
+                backend["level"] = engine.policy.desktop.capture
     return result
 
 
@@ -708,6 +718,27 @@ def _capture_screen(engine: Any, monitor: int | None = None, window: str | None 
     result = capture.capture_screen(chooser(engine.policy), max_pixels=engine.policy.desktop.max_capture_pixels,
                                     monitor=monitor, window=window)
     access.still_live(session)  # stopped while the capture was being made: it doesn't leave the device
+    return result
+
+
+@_handler(TEXT_TOOL)
+def _read_screen_text(engine: Any, monitor: int | None = None, window: str | None = None) -> dict[str, Any]:
+    access = _access(engine)
+    session = access.require()
+    result = reading.read_screen_text(chooser(engine.policy), max_chars=engine.policy.desktop.max_text_chars,
+                                      monitor=monitor, window=window)
+    access.still_live(session)
+    return result
+
+
+@_handler(ELEMENTS_TOOL)
+def _get_ui_elements(engine: Any, window: str) -> dict[str, Any]:
+    access = _access(engine)
+    session = access.require()
+    result = reading.get_ui_elements(chooser(engine.policy), window=window,
+                                     max_chars=engine.policy.desktop.max_text_chars,
+                                     check=lambda: access.still_live(session))
+    access.still_live(session)
     return result
 
 

@@ -253,7 +253,7 @@ def _win_session(**changes):
     values = dict(session_id=1, console_session_id=1, window_station="WinSta0", interactive=True,
                   connect_state="active", protocol="console", locked=False, input_desktop="Default",
                   monitors=[{"left": 0, "top": 0, "width": 2560, "height": 1440, "primary": True, "dpi": 144}],
-                  dpi_aware=False, build=22631, ui_automation=False)
+                  dpi_aware=False, build=22631, ui_automation=False, ocr=False)
     values.update(changes)
     return describe_windows_session(**values)
 

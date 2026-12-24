@@ -248,6 +248,7 @@ _PER_MONITOR_AWARE_V2 = -4
 # Ctrl+Alt+Del screen; a UAC prompt; a screen saver) means capture and input would not work.
 _DEFAULT_DESKTOP = "default"
 LOGINCTL_CANDIDATES = ("/usr/bin/loginctl", "/bin/loginctl")
+INSTALL_READING = "install the desktop extra: pip install contextbridge[desktop]"
 TESSERACT_CANDIDATES = ("/usr/bin/tesseract", "/usr/local/bin/tesseract")
 _SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")  # never an option
 _LOGINCTL_PROPERTIES = ("Type", "Class", "State", "Active", "Remote", "LockedHint", "Desktop", "Display", "Service")
@@ -401,6 +402,8 @@ def _windows_session() -> dict[str, Any]:
     ]
     user32.CloseDesktop.argtypes = [wintypes.HANDLE]
 
+    from . import reading
+
     session = wintypes.DWORD()
     if not kernel32.ProcessIdToSessionId(kernel32.GetCurrentProcessId(), ctypes.byref(session)):
         raise DesktopUnavailable("cannot tell which session this agent runs in")
@@ -445,7 +448,7 @@ def _windows_session() -> dict[str, Any]:
         session_id=session_id, console_session_id=console_id, window_station=station_name, interactive=interactive,
         connect_state=state, protocol=protocol, locked=locked, input_desktop=input_desktop, monitors=monitors,
         dpi_aware=physical, build=version.build,
-        ui_automation=importlib.util.find_spec("comtypes") is not None,
+        ui_automation=reading.ui_automation_installed(), ocr=reading.ocr_installed(),
     )
 
 
@@ -463,7 +466,7 @@ def windows_session_user(session_id: int) -> str | None:  # pragma: no cover - W
 def describe_windows_session(
     *, session_id: int, console_session_id: int, window_station: str | None, interactive: bool,
     connect_state: str | None, protocol: str | None, locked: bool | None, input_desktop: str | None,
-    monitors: list[dict[str, Any]], dpi_aware: bool, build: int, ui_automation: bool,
+    monitors: list[dict[str, Any]], dpi_aware: bool, build: int, ui_automation: bool, ocr: bool,
 ) -> dict[str, Any]:
     """The get_desktop_session result for Windows, from what the session queries found (kept apart so the rules
     are testable on any platform)."""
@@ -502,9 +505,11 @@ def describe_windows_session(
         "backends": {
             "capture": _backend(usable, usable_reason, engine="gdi", enabled=False),
             "input": _backend(usable, usable_reason, engine="sendinput", enabled=False),
-            "ocr": _backend(build >= 10240, "Windows.Media.Ocr needs Windows 10 or later", engine="windows.media.ocr",
-                            enabled=False),
-            "accessibility": _backend(ui_automation, "comtypes is not installed", engine="ui_automation", enabled=False),
+            "ocr": _backend(build >= 10240 and ocr, "Windows.Media.Ocr needs Windows 10 or later" if build < 10240 else
+                            f"the text recognition packages are not installed; {INSTALL_READING}",
+                            engine="windows.media.ocr", enabled=False),
+            "accessibility": _backend(ui_automation, f"comtypes is not installed; {INSTALL_READING}",
+                                      engine="ui_automation", enabled=False),
             "lock": _backend(interactive, usable_reason if not interactive else None, engine="LockWorkStation",
                              enabled=True),
         },
