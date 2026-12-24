@@ -260,6 +260,41 @@ def test_downloads_notice_a_file_changing_mid_transfer(engine, workspace):
         engine.execute("file_checksum", {"path": "work/moving.bin", "expect_modified_ns": first["modified_ns"]})
 
 
+# st_mtime_ns -> what a client that keeps JSON numbers as doubles sends back (seen on real devices).
+ROUNDED = [
+    (1790211379926726233, 1790211379926726100),  # shortest form, rounded down
+    (1794960146986666700, 1794960146986666800),  # shortest form, rounded up
+    (1797489898701444863, 1797489898701444900),
+    (1797489898701444863, 1797489898701444864),  # the double's exact value
+    (1796793392565168600, 1796793392565168600),  # survives unchanged
+]
+
+
+@pytest.mark.parametrize(("actual", "sent"), ROUNDED)
+def test_a_modified_time_rounded_to_a_double_is_the_same_version(actual, sent):
+    assert transfer._same_version(actual, actual)
+    assert transfer._same_version(sent, actual)
+
+
+@pytest.mark.parametrize("other", [1790211379926726232, 1790211379926726300, 1790211379926726400, 1790211379926725900])
+def test_any_other_modified_time_is_a_different_version(other):
+    assert not transfer._same_version(other, 1790211379926726233)
+
+
+def test_reads_accept_a_rounded_modified_time_and_still_notice_a_change(engine, workspace):
+    target = workspace / "work" / "rounded.bin"
+    target.write_bytes(b"x" * 10)
+    os.utime(target, ns=(1794960146986666700, 1794960146986666700))
+    pinned = int(float(target.stat().st_mtime_ns))
+    assert pinned != target.stat().st_mtime_ns
+    for tool in ("file_checksum", "read_file_bytes"):
+        assert engine.execute(tool, {"path": "work/rounded.bin", "expect_modified_ns": pinned})["size"] == 10
+    os.utime(target, ns=(1794960146986666700 + 1000, 1794960146986666700 + 1000))
+    for tool in ("file_checksum", "read_file_bytes"):
+        with pytest.raises(TransferError, match="changed since"):
+            engine.execute(tool, {"path": "work/rounded.bin", "expect_modified_ns": pinned})
+
+
 # ------------------------------------------------------------------ overwriting
 
 

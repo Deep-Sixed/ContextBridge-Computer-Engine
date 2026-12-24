@@ -46,6 +46,7 @@ import shutil
 import sys
 import threading
 import time
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -133,13 +134,26 @@ def _require_file(path: Path, raw: str) -> None:
 # ------------------------------------------------------------------ reading
 
 
+def _same_version(expected: int, actual: int) -> bool:
+    """Whether ``expected`` is the modification time ``actual`` as a client sends it back.
+
+    A time in nanoseconds has 19 digits, more than a double holds, so a client that keeps JSON
+    numbers as doubles (JavaScript does) returns it rounded. Besides the exact value, only the two
+    ways such a client writes that double are accepted: its shortest form and its exact value.
+    """
+    if expected == actual:
+        return True
+    rounded = float(actual)
+    return expected in (int(Decimal(repr(rounded))), int(rounded))
+
+
 def file_checksum(policy: ComputerPolicy, path: str, *, expect_modified_ns: int | None = None) -> dict[str, Any]:
     """Size, modification time and SHA-256 of a file of any type, read in bounded blocks."""
     resolved = policy.resolve(path)
     _require_file(resolved, path)
     mark_started(path=str(resolved))
     before = resolved.stat()
-    if expect_modified_ns is not None and before.st_mtime_ns != expect_modified_ns:
+    if expect_modified_ns is not None and not _same_version(expect_modified_ns, before.st_mtime_ns):
         raise TransferError(f"{path} changed since the transfer began.")
     digest, size = _hash_file(resolved)
     after = resolved.stat()
@@ -174,7 +188,7 @@ def read_file_bytes(
     mark_started(path=str(resolved), offset=offset)
     with resolved.open("rb") as fh:
         st = os.fstat(fh.fileno())
-        if expect_modified_ns is not None and st.st_mtime_ns != expect_modified_ns:
+        if expect_modified_ns is not None and not _same_version(expect_modified_ns, st.st_mtime_ns):
             raise TransferError(f"{path} changed since the transfer began.")
         if offset > st.st_size:
             raise TransferError(f"offset {offset} is past the end of {path} ({st.st_size} bytes).")
