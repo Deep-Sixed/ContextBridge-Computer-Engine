@@ -41,6 +41,11 @@ checkout, Python, and service, because every machine here was installed a little
         checkout: C:/ContextBridge
         python: C:/ContextBridge/.venv/Scripts/python.exe
         windows_task: ContextBridge Agent
+        other_agents:                         # more agents run from the same checkout, by their gateway names
+          p70-desktop: {windows_task: ContextBridge Desktop Agent}
+
+A second agent on a machine may not be able to run commands at all, so the machine's own agent restarts it, after
+coming back on the new code itself.
 
 Exit status: 0 all up to date, 1 a step failed (later machines were not touched), 2 could not start.
 """
@@ -110,12 +115,22 @@ class Gateway:
 
 
 @dataclass
+class OtherAgent:
+    """Another agent on a device, run from the same installation and restarted by the device's own agent."""
+
+    name: str
+    systemd_user_unit: str | None = None
+    windows_task: str | None = None
+
+
+@dataclass
 class Device:
     name: str
     checkout: str
     python: str
     systemd_user_unit: str | None = None
     windows_task: str | None = None
+    other_agents: list[OtherAgent] = field(default_factory=list)
 
 
 @dataclass
@@ -129,6 +144,32 @@ def _need(section: dict[str, Any], key: str, where: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise FleetError(f"{where}: '{key}' is required")
     return value.strip()
+
+
+def _starter(entry: dict[str, Any], where: str) -> tuple[str | None, str | None]:
+    """The systemd user unit or the scheduled task that starts an agent: exactly one of them."""
+    unit, task = entry.get("systemd_user_unit"), entry.get("windows_task")
+    if bool(unit) == bool(task):
+        raise FleetError(f"{where}: set exactly one of 'systemd_user_unit' or 'windows_task'")
+    return unit or None, task or None
+
+
+def _other_agents(entry: dict[str, Any], main: tuple[str | None, str | None], where: str) -> list[OtherAgent]:
+    others = entry.get("other_agents") or {}
+    if not isinstance(others, dict):
+        raise FleetError(f"{where}.other_agents must be a mapping of gateway names")
+    agents = []
+    for name, other in others.items():
+        at = f"{where}.other_agents.{name}"
+        if not isinstance(other, dict):
+            raise FleetError(f"{at} must be a mapping")
+        unit, task = _starter(other, at)
+        if bool(unit) != bool(main[0]):
+            raise FleetError(f"{at}: must be started the same way as the device's own agent")
+        if (unit, task) in [main, *((a.systemd_user_unit, a.windows_task) for a in agents)]:
+            raise FleetError(f"{at}: '{unit or task}' already starts another agent here")
+        agents.append(OtherAgent(str(name), unit, task))
+    return agents
 
 
 def load_fleet(path: str | Path) -> Fleet:
@@ -157,12 +198,15 @@ def load_fleet(path: str | Path) -> Fleet:
         where = f"{path}: devices.{name}"
         if not isinstance(entry, dict):
             raise FleetError(f"{where} must be a mapping")
-        unit, task = entry.get("systemd_user_unit"), entry.get("windows_task")
-        if bool(unit) == bool(task):
-            raise FleetError(f"{where}: set exactly one of 'systemd_user_unit' or 'windows_task'")
+        unit, task = _starter(entry, where)
         devices.append(
-            Device(str(name), _need(entry, "checkout", where), _need(entry, "python", where), unit or None, task or None)
+            Device(str(name), _need(entry, "checkout", where), _need(entry, "python", where), unit, task,
+                   _other_agents(entry, (unit, task), where))
         )
+    names = [n for d in devices for n in (d.name, *(o.name for o in d.other_agents))]
+    twice = sorted({n for n in names if names.count(n) > 1})
+    if twice:
+        raise FleetError(f"{path}: {', '.join(twice)} is listed more than once")
     return Fleet(gateway, devices)
 
 
@@ -387,19 +431,19 @@ class DeviceUpdate:
             raise FleetError(f"{self.device.name}: command failed ({result.get('exit_code')}): {detail}")
         return str(result.get("stdout") or "").strip()
 
-    async def check_running_install(self) -> None:
-        """Refuse to go on unless the device's service or task runs from the installation about to be updated."""
+    async def check_running_install(self, agent: Device | OtherAgent) -> None:
+        """Refuse to go on unless ``agent``'s service or task runs from the installation about to be updated."""
         d = self.device
-        if d.systemd_user_unit:
-            starter = f"service '{d.systemd_user_unit}'"
+        if agent.systemd_user_unit:
+            starter = f"service '{agent.systemd_user_unit}'"
             out = await self.run_command(
-                [["systemctl", "--user", "show", "--value", "-p", "ExecStart", d.systemd_user_unit]], timeout=60
+                [["systemctl", "--user", "show", "--value", "-p", "ExecStart", agent.systemd_user_unit]], timeout=60
             )
             program = exec_start_program(out)
         else:
-            starter = f"task '{d.windows_task}'"
+            starter = f"task '{agent.windows_task}'"
             command = (
-                f"Get-ScheduledTask -TaskName {_ps_quote(d.windows_task or '')} -ErrorAction SilentlyContinue | "
+                f"Get-ScheduledTask -TaskName {_ps_quote(agent.windows_task or '')} -ErrorAction SilentlyContinue | "
                 "ForEach-Object { $_.Actions } | Where-Object { $_.Execute } | Select-Object -First 1 | "
                 "ForEach-Object { [Environment]::ExpandEnvironmentVariables($_.Execute) }; exit 0"
             )
@@ -425,7 +469,8 @@ class DeviceUpdate:
         d = self.device
         if not self.row.get("online"):
             raise FleetError(f"{d.name}: offline; start its agent and run this again")
-        await self.check_running_install()
+        for agent in (d, *d.other_agents):
+            await self.check_running_install(agent)
         git = ["git", "-C", d.checkout]
         head = await self.run_command([[*git, "rev-parse", "HEAD"]])
         head = head.splitlines()[-1].strip()
@@ -457,6 +502,8 @@ class DeviceUpdate:
             say("    reinstalling the package")
             await self.run_command([[*pip, d.checkout]])
         await self.restart()
+        for other in d.other_agents:
+            await self.restart_other(other)
 
     async def restart(self) -> None:
         d = self.device
@@ -469,16 +516,7 @@ class DeviceUpdate:
             )
         else:
             task = d.windows_task or ""
-            check = (
-                f"$t = Get-ScheduledTask -TaskName {_ps_quote(task)}; "
-                "if (-not ($t.Triggers | Where-Object { $_.Repetition.Interval })) { exit 3 }"
-            )
-            result = await self.call("run_command", {"device": d.name, "command": check, "timeout_seconds": 60})
-            if result.get("exit_code") != 0:
-                raise FleetError(
-                    f"{d.name}: task '{task}' has no repeating trigger to start the agent again after a stop; "
-                    "reinstall it with scripts/install-agent.ps1 or restart it by hand"
-                )
+            await self.check_relaunch(task)
             say(f"    restarting task '{task}' (its every-minute trigger starts it again)")
             try:  # This call ends the agent that runs it, so its reply never arrives.
                 await self.call(
@@ -491,6 +529,49 @@ class DeviceUpdate:
         head = (await self.run_command([["git", "-C", d.checkout, "rev-parse", "HEAD"]])).splitlines()[-1].strip()
         if head != self.target:
             raise FleetError(f"{d.name}: back online but at {head[:7]}, not {self.target[:7]}")
+
+    async def check_relaunch(self, task: str) -> None:
+        """Refuse to stop a scheduled task that nothing would start again."""
+        check = (
+            f"$t = Get-ScheduledTask -TaskName {_ps_quote(task)}; "
+            "if (-not ($t.Triggers | Where-Object { $_.Repetition.Interval })) { exit 3 }"
+        )
+        result = await self.call("run_command", {"device": self.device.name, "command": check, "timeout_seconds": 60})
+        if result.get("exit_code") != 0:
+            raise FleetError(
+                f"{self.device.name}: task '{task}' has no repeating trigger to start the agent again after a stop; "
+                "reinstall it with scripts/install-agent.ps1 or restart it by hand"
+            )
+
+    async def restart_other(self, other: OtherAgent) -> None:
+        """Restart another agent on this machine through the machine's own agent, which is already back.
+
+        One that is not connected is restarted all the same, since it may be running the old code, but nothing can
+        confirm that it came back."""
+        d = self.device
+        starter = other.systemd_user_unit or other.windows_task or ""
+        row = (await list_devices(self.call)).get(other.name) or {}
+        before = _connected_since(row) if row.get("online") else None
+        say(f"    restarting {other.name} ('{starter}') through {d.name}")
+        try:
+            if other.systemd_user_unit:
+                await self.run_command([["systemctl", "--user", "restart", starter]], timeout=60)
+            else:
+                await self.check_relaunch(starter)
+                stop = f"Stop-ScheduledTask -TaskName {_ps_quote(starter)} -ErrorAction Stop"
+                result = await self.call("run_command", {"device": d.name, "command": stop, "timeout_seconds": 60})
+                if result.get("exit_code") != 0:
+                    detail = str(result.get("stderr") or "").strip()[:500]
+                    raise FleetError(f"{d.name}: could not stop task '{starter}': {detail}")
+            if before is None:
+                say(f"    {other.name} was not connected, so its return was not checked")
+                return
+            await wait_for_reconnect(self.call, other.name, after=before)
+        except FleetError as exc:
+            # The checkout is already at the target, so running the update again would not restart it.
+            raise FleetError(
+                f"{exc}\n{d.name} is updated, but {other.name} may still run the old code: restart '{starter}' by hand"
+            ) from exc
 
 
 async def list_devices(call: Call) -> dict[str, dict[str, Any]]:
@@ -561,8 +642,9 @@ async def update_fleet(url: str, token: str, fleet: Fleet, revision: str, *, dry
                 await wait_for_reconnect(call, d.name, after=restarted_at.replace(microsecond=0), inclusive=True)
         rows = await list_devices(call)
         for d in devices:
-            if d.name not in rows:
-                raise FleetError(f"{d.name}: not enrolled on this gateway")
+            for name in (d.name, *(o.name for o in d.other_agents)):
+                if name not in rows:
+                    raise FleetError(f"{name}: not enrolled on this gateway")
             await DeviceUpdate(call, d, rows[d.name], fleet.gateway, target, dry_run=dry_run).run()
     finally:
         await client.__aexit__(None, None, None)

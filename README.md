@@ -681,8 +681,33 @@ copy configs\agent.windows.yaml configs\agent.yaml     # then set name, gateway.
 - **`-AtLogOn`:** starts at sign-in instead, and needs no elevation. The agent must then run without a window, so the script refuses a venv whose `pythonw.exe` opens a console, as venvs made by uv do: closing that window would stop the agent. Create the venv with `py -3 -m venv .venv` as above.
 - **`-Elevated`:** runs the task with your full administrator token (run level Highest) instead of the standard one, so commands can change system settings, services and protected files. It needs an elevated shell and an account in the Administrators group, and combines with either trigger. Reinstalling without it goes back to a standard token. Pass `-ExpectElevated` to `check-agent.ps1` so the health check expects it.
 - **Either way:** a second trigger repeats every minute from installation on, so an agent that exits is relaunched within a minute; a running one is left alone. To keep the agent stopped, disable the task (`Disable-ScheduledTask`); stopping it lasts only until the next repeat.
-- **Logs:** go to `audit\agent.log`, plus the agent's audit log.
+- **Logs:** go to `audit\agent.log` (or `-LogFile`), plus the agent's audit log.
 - **Removal:** `-Uninstall`.
+
+**Two agents on one Windows machine.** An agent installed with `-Elevated` can't offer [screen capture](#screen-capture): it could replace any program you chose, so it refuses them all. A second agent without administrator rights can. It is a device of its own, run from the same checkout, and `configs\agent.desktop.windows.yaml` sets one up that can see chosen programs and do nothing else.
+
+What it protects, and what it doesn't:
+- **A client given only the desktop device** sees the programs you listed, after someone at the computer allows it. It has no files or commands.
+- **A client that also has the machine's elevated agent is not confined.** Through that agent it could replace a listed program, change this agent's config, or take a screenshot with a command. For such a client the prompt and the blanking are a courtesy, not a boundary.
+
+To set it up, on the gateway host:
+
+```sh
+contextbridge-admin --config <gateway config> pair thanatos-desktop --scopes desktop:observe,desktop:app_capture,desktop:consent_request
+```
+
+Check that `remote.allow_scopes` and `remote.allow_devices` in the gateway's config include them. Then on the machine, in the ContextBridge folder:
+
+```powershell
+copy configs\agent.desktop.windows.yaml configs\agent.desktop.local.yaml     # then set name, gateway and applications
+mkdir state\desktop-empty
+.venv\Scripts\python -m contextbridge.remote.agent enroll --config configs\agent.desktop.local.yaml --code ABCD-EFGH-IJKL-MNOP
+.\scripts\install-agent.ps1 -Config configs\agent.desktop.local.yaml -TaskName 'ContextBridge Desktop Agent' -LogFile audit\desktop-agent.log -AtLogOn
+```
+
+- **Nothing may be shared.** Give each agent its own `identity`, `audit_log`, `state_dir`, task name and log file. `state_dir` holds upload records, desktop prompt limits and browser profiles. Without it, all of an account's agents use one folder (`%LOCALAPPDATA%\ContextBridge\transfers`, or `~/.local/state/contextbridge/transfers` on Linux). It must be a folder used for nothing else.
+- **Updates.** List the second agent under the machine's `other_agents` in the fleet file (see `configs/fleet.example.yaml`). It can't run commands, so `contextbridge-update-fleet` restarts it through the machine's own agent. Otherwise it keeps running the old code until its task restarts.
+- **Checks.** With two agents, `contextbridge-doctor` needs `--config`, and `check-agent.ps1` needs `-TaskName` for the second one. It lists the other agent as a warning.
 
 **What changes on Windows:**
 - **Process trees.** Every command runs inside a Windows Job Object. A timeout, `force_terminate`, or `kill` ends the command and everything it started. When a command exits, anything it left running in the background is ended too. If the agent itself is stopped, even by Task Scheduler, every process it started goes with it. Commands run without a console window.
