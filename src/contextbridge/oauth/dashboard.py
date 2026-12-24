@@ -60,7 +60,7 @@ from . import store as store_limits
 from .accounts import AccountError, Accounts
 from .dashboard_view import STYLE, centered, esc, hidden, icon, shell
 from .logo import logo
-from .store import MIN_PASSPHRASE_LENGTH, OAuthStateError, OAuthStore, assistant_key, clean_label, grant_label
+from .store import MIN_PASSPHRASE_LENGTH, OAuthStateError, OAuthStore, assistant_key, clean_label, grant_label, scope_name
 from .usage import UsageCounter
 
 SESSION_SECONDS = 15 * 60
@@ -116,10 +116,6 @@ def _is_loopback_url(url: str) -> bool:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
-
-
-def _short(scope: str) -> str:
-    return scope.split(":", 1)[-1]
 
 
 def _stamp(when: Any) -> str:
@@ -686,13 +682,16 @@ cd C:\\ContextBridge; py -3 -m venv .venv
 
         def row(device: str, granted: bool) -> str:
             cap = caps.get(device, {"scopes": set(), "host": "not connected"})
-            cells = []
+            # What the owner could tick, so saving can tell "unticked" from "never offered".
+            shown = " ".join(s for s in scopes if s in cap["scopes"])
+            cells = [hidden("shown", f"{device}|{shown}")]
             for s in scopes:
                 label = SCOPE_LABELS[s][0]
                 if s not in cap["scopes"]:
+                    dormant = "Approved for this assistant, but " if s in current.get(device, []) else ""
                     cells.append(
-                        f'<div class="cell"><span class="deny" title="{esc(device)} does not allow '
-                        f'{esc(_short(s))}">—</span></div>'
+                        f'<div class="cell"><span class="deny" title="{esc(dormant)}{esc(device)} does not allow '
+                        f'{esc(scope_name(s))}">—</span></div>'
                     )
                     continue
                 beyond = s not in token
@@ -904,24 +903,34 @@ policies and audit log.</p></div></header>
             # Only what the device itself allows and remote use permits; anything else is ignored.
             if device in caps and scope in caps[device]["scopes"]:
                 wanted.setdefault(device, set()).add(scope)
-        # A device the page could not show (not offered to remote clients right now) keeps what it had.
-        for device, kept in before.items():
-            if device not in caps:
-                wanted[device] = set(kept)
+        # A permission the page showed as "—" had no checkbox, so leaving it out says nothing: it keeps what
+        # it had. The page says what it offered, because a device's limits can change before the save.
+        offered = {d: set(v["scopes"]) for d, v in caps.items()}
+        for value in form.getlist("shown"):
+            device, _, scopes = str(value).partition("|")
+            offered[device] = set(scopes.split())
+        ticked = {str(value) for value in form.getlist("perm")}
+        for device, held in before.items():
+            could_untick = set(held) & offered.get(device, set())
+            kept = {s for s in could_untick if f"{device}|{s}" in ticked}
+            # Unticking everything a device showed removes the device, with nothing left behind.
+            if could_untick and not kept and not wanted.get(device):
+                continue
+            wanted.setdefault(device, set()).update(kept, set(held) - could_untick)
         after = {d: [s for s in ALL_SCOPES if s in v] for d, v in wanted.items() if v}
         changes = []
         for device in sorted(set(before) | set(after)):
             old, new = set(before.get(device, [])), set(after.get(device, []))
             if not old and new:
-                changes.append(f"added {device} with {', '.join(_short(s) for s in ALL_SCOPES if s in new)}")
+                changes.append(f"added {device} with {', '.join(scope_name(s) for s in ALL_SCOPES if s in new)}")
             elif old and not new:
                 changes.append(f"removed {device}")
             else:
                 for s in ALL_SCOPES:
                     if s in new and s not in old:
-                        changes.append(f"allowed {_short(s)} on {device}")
+                        changes.append(f"allowed {scope_name(s)} on {device}")
                     elif s in old and s not in new:
-                        changes.append(f"removed {_short(s)} on {device}")
+                        changes.append(f"removed {scope_name(s)} on {device}")
         if not changes:
             return self._endpoints_page(request, session, open_grant=grant_id, notice="No changes to save.")
         try:
@@ -953,7 +962,7 @@ policies and audit log.</p></div></header>
                 request, session, open_grant=grant_id, notice="Its token already covers everything ticked."
             )
         try:
-            self.store.request_reauth(grant_id, [_short(s) for s in wanted], found["device_scopes"])
+            self.store.request_reauth(grant_id, [scope_name(s) for s in wanted], found["device_scopes"])
         except OAuthStateError as exc:
             return self._endpoints_page(request, session, error=str(exc), status=409)
         self._log("oauth_reauth_requested", client=found["client_id"], grant=grant_id, scopes=wanted, by="owner_dashboard")
@@ -1147,7 +1156,7 @@ has to register again.</span></div><span class="chev">{icon("caret")}</span></su
         ended = _stamp(grant.ended_at)
         by = self._REVOKED_BY.get(grant.by or "", "")
         access = "; ".join(
-            f"{', '.join(_short(s) for s in scopes) or 'nothing'} on {device}"
+            f"{', '.join(scope_name(s) for s in scopes) or 'nothing'} on {device}"
             for device, scopes in sorted(grant.device_scopes.items())
         ) or "no devices"
         history = "".join(
