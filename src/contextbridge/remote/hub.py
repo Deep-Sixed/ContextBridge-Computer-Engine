@@ -36,12 +36,13 @@ from ..computer.authz import (
     needs_explicit_authorization,
     required_scopes,
 )
-from ..computer.dispatch import BROWSER_TOOLS, ENGINE_TOOLS, OWNED_TOOLS, RESERVED_TOOL_NAMES
+from ..computer.dispatch import ACCESS_TOOLS, BROWSER_TOOLS, ENGINE_TOOLS, OWNED_TOOLS, RESERVED_TOOL_NAMES
 from ..computer.federation import FederatedTool, tools_from_wire
 from ..computer.policy import PolicyViolation
 from ..oauth.store import GrantWatcher
 from .protocol import (
     FEATURE_BROWSER_REVOKE,
+    FEATURE_DESKTOP_CONSENT,
     FEATURE_HOST_SCOPES,
     FEATURE_TRANSFER_OWNER,
     GATEWAY_FEATURES,
@@ -389,6 +390,12 @@ class AgentHub:
             raise RemoteDenied(
                 f"Device '{name}' runs an agent that does not support browser grant-revocation teardown; upgrade it."
             )
+        if tool in ACCESS_TOOLS and FEATURE_DESKTOP_CONSENT not in conn.features:
+            # An older agent would capture without asking the person at the computer.
+            raise RemoteDenied(
+                f"Device '{name}' runs an agent that does not ask the person at the computer first; upgrade it to "
+                f"use '{tool}'."
+            )
         request_id = call.request_id if call is not None else uuid.uuid4().hex[:16]
         future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         conn.pending[request_id] = _Pending(future, call)
@@ -396,7 +403,8 @@ class AgentHub:
             # With what this gateway authorized; the device re-checks the call against it and its own ceiling.
             await conn.send_call(
                 {"type": "call", "request_id": request_id, "tool": tool, "args": args, "scopes": list(scopes),
-                 **({"transfer_owner": call.transfer_owner} if tool in OWNED_TOOLS else {})}
+                 **({"transfer_owner": call.transfer_owner} if tool in OWNED_TOOLS else {}),
+                 **({"caller": {"key": call.caller_key, "name": call.caller_name}} if tool in ACCESS_TOOLS else {})}
             )
             reply = await asyncio.wait_for(future, self.call_timeout_seconds)
         except TimeoutError:
@@ -576,7 +584,9 @@ class AgentHub:
             ws=ws,
             # Only tools this gateway knows: anything else fails closed (not listed, every call denied).
             tools=frozenset(t for t in reported if t in ENGINE_TOOLS and
-                            (t not in OWNED_TOOLS or FEATURE_TRANSFER_OWNER in features_from_wire(caps.get("features")))),
+                            (t not in OWNED_TOOLS or FEATURE_TRANSFER_OWNER in features_from_wire(caps.get("features")))
+                            and (t not in ACCESS_TOOLS
+                                 or FEATURE_DESKTOP_CONSENT in features_from_wire(caps.get("features")))),
             info=_clean_info(caps.get("info")),
             policy=caps.get("policy") if isinstance(caps.get("policy"), dict) else {},
             federated=tools_from_wire(caps.get("federated"), reserved=RESERVED_TOOL_NAMES, unknown_scope=unknown_scope),

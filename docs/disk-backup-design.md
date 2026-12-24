@@ -1,6 +1,6 @@
 # Disk backup and recovery (design)
 
-Status: **revision 2**. Decisions D1 to D5 are accepted by the owner. Milestone S1 is implemented and merged (Deep-Sixed/ContextBridge-Computer-Engine#173); nothing later is implemented or authorized. Implementation, permission changes, agent upgrades and deployment each need separate approval, milestone by milestone.
+Status: **revision 3**, which adds the rule for repositories on external drives (D7). Decisions D1 to D7 are accepted by the owner. Milestone S1 is implemented and merged (Deep-Sixed/ContextBridge-Computer-Engine#173); nothing later is implemented or authorized. Implementation, permission changes, agent upgrades and deployment each need separate approval, milestone by milestone.
 
 ## Goal
 
@@ -93,6 +93,11 @@ backup:
 
 - A repository on the same **physical** disk as the source is refused, since one failure would lose both. Another partition of that disk does not count as separate.
 - **Repositories are hidden from every file tool automatically**, reads included (`read_file`, `read_file_bytes`, `copy_file`, search), even inside a readable root. Otherwise an assistant holding only `computer:read` could download an image and read every denied file from it.
+- **A repository is recognized by what it is, not only by its path** (D7). `filesystem.drives` opens whatever drive is plugged in, and a path is not enough to keep a repository closed: with `E:\Backups` hidden, the same drive returning as `F:` is opened, and another computer with `drives` on never had it in its config. So:
+  - Creating a repository puts a marker file in its folder. Every agent hides a folder holding the marker, and everything below it, under any letter or mount point and whether or not its own config lists the folder.
+  - File tools cannot create, change, move or remove a marker, nor move or delete a folder above one.
+  - If a drive cannot be checked for markers, `filesystem.drives` does not open it.
+  - Once agents honor it, the owner can also place a marker by hand to protect images made with Clonezilla or Rescuezilla. No agent does yet.
 - `run_command` is not contained by this. On an unrestricted, elevated agent a caller with `computer:execute` can already read raw disks. The consent screen describes `backup:create` as "Copy everything on approved disks, including files hidden from assistants".
 - Images of BitLocker or LUKS volumes made while unlocked can hold **decrypted** data. The plan says so, and the owner is responsible for encrypting the repository.
 - Recovery keys are never read, returned or logged.
@@ -125,7 +130,7 @@ Each is a separate PR needing its own authorization.
 
 | | Scope | Done when |
 |---|---|---|
-| **S0** | This design | Done: D1 to D5 accepted |
+| **S0** | This design | Done: D1 to D7 accepted |
 | **S1** | `list_disks`: stable IDs, full Linux tree, encryption and snapshot support. Read-only | Done: merged in Deep-Sixed/ContextBridge-Computer-Engine#173. Nested storage was tested with constructed `lsblk` output, and BitLocker state not on a protected volume |
 | **S2** | Manual `wbadmin` / `wimlib` evaluation on one Windows machine, then `backup_plan`, `backup_list`, `backup_get` | An evaluation image has **booted** on a spare disk or VM |
 | **S3** | Windows `backup_create`, `status`, `cancel`, `verify`, and the privileged helper | Acceptance criteria below |
@@ -141,7 +146,7 @@ A disk the running system uses is always restored offline, from recovery media.
 2. Each scope missing at each layer (token, grant, device registry, host) denies the call.
 3. A source not in `sources`, a repository not listed, and a repository on the source's physical disk are each refused.
 4. Swapping or renumbering disks between plan and create ends the job before any write.
-5. No file tool can list, read, hash, search, copy, move or delete anything in a repository inside a readable root, including through a symlink, junction or short name.
+5. No file tool can list, read, hash, search, copy, move or delete anything in a repository inside a readable root, including through a symlink, junction or short name. The same holds when the repository's drive returns under another letter or mount point, and when it is plugged into another device with `filesystem.drives` on.
 6. Killing the agent mid-job leaves no backup listed as complete, and the snapshot is gone after the next start.
 7. A full destination, an unplugged destination and a cancellation each end with a clear outcome and no partial backup.
 8. One flipped byte in an image fails `backup_verify`.
@@ -151,7 +156,7 @@ A disk the running system uses is always restored offline, from recovery media.
 
 ## Decisions
 
-Accepted by the owner on 2026-12-23. Accepting them does not authorize S2.
+D1 to D6 were accepted by the owner on 2026-12-23. D7 was accepted on 2026-12-24. Accepting them does not authorize S2, or building the marker.
 
 | | Question | Decision |
 |---|---|---|
@@ -161,6 +166,7 @@ Accepted by the owner on 2026-12-23. Accepting them does not authorize S2.
 | D4 | Remote restore and clone | Left out; revisit at S6 |
 | D5 | Does revoking an assistant stop its running backup? | Yes, matching `copy_file` |
 | D6 | Is S1 authorized? | Yes; implemented and accepted |
+| D7 | How are repositories on external drives kept hidden? | A marker file every agent honors, built before `backup_create` is offered (S3) |
 
 ## To verify before S2
 

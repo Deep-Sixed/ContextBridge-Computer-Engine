@@ -60,9 +60,11 @@ from ..computer.authz import (
 )
 from ..computer.dispatch import (
     BROWSER_TOOLS,
+    ACCESS_TOOLS,
     OWNED_TOOLS,
     Engine,
     build_federation,
+    check_federation,
     call_succeeded,
 )
 from ..computer.federation import McpServerConfig, load_mcp_servers
@@ -74,6 +76,7 @@ from .protocol import (
     AGENT_FEATURES,
     FATAL_ERRORS,
     FEATURE_BROWSER_REVOKE,
+    FEATURE_DESKTOP_CONSENT,
     FEATURE_CALL_SCOPES,
     FEATURE_POLICY_UPDATES,
     FEATURE_TOOL_UPDATES,
@@ -208,6 +211,7 @@ def load_agent_config(path: str | Path) -> AgentConfig:
     if not isinstance(max_calls, int) or max_calls < 1:
         raise PolicyError("max_concurrent_calls must be a positive integer")
     servers = load_mcp_servers(cfg, base=base)
+    check_federation(servers, policy)
     scopes = load_host_scopes(cfg.get("scopes"))
     return AgentConfig(
         config_path, name, url, fingerprint, ca_file, identity, audit, policy, max_calls, servers, scopes
@@ -408,6 +412,20 @@ def _activation_reply(response: Any) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------- agent
+
+
+def _caller(tool: str, caller: Any) -> dict[str, str]:
+    """The client a desktop access call names; anything malformed is left out (the prompt says "Unnamed client",
+    and limits count by the owner key instead)."""
+    if tool not in ACCESS_TOOLS or not isinstance(caller, dict):
+        return {}
+    found = {}
+    key, name = caller.get("key"), caller.get("name")
+    if isinstance(key, str) and len(key) == 64 and all(c in "0123456789abcdef" for c in key):
+        found["caller_key"] = key
+    if isinstance(name, str):
+        found["caller_name"] = name[:200]
+    return found
 
 
 class Agent:
@@ -668,7 +686,8 @@ class Agent:
             self._seen[request_id] = None
             if len(self._seen) > SEEN_REQUEST_IDS:
                 self._seen.popitem(last=False)
-            self._spawn(self._run_call(request_id, msg.get("tool"), msg.get("args"), session, msg.get("scopes"), msg.get("transfer_owner")))
+            self._spawn(self._run_call(request_id, msg.get("tool"), msg.get("args"), session, msg.get("scopes"), msg.get("transfer_owner"),
+                                       msg.get("caller")))
             return
         self._log("denied", request_id=str(request_id)[:64], tool=str(msg.get("tool"))[:64], reason=reason)
         if isinstance(request_id, str):
@@ -681,7 +700,7 @@ class Agent:
 
     async def _run_call(
         self, request_id: str, tool: Any, args: Any, session: ClientConnection, scopes: Any = None,
-        transfer_owner: Any = None
+        transfer_owner: Any = None, caller: Any = None
     ) -> None:
         client = f"gateway:{self.identity.gateway_id}"
         tool_name = tool if isinstance(tool, str) else "<invalid>"
@@ -722,6 +741,12 @@ class Agent:
                     self.audit.record("denied", request_id=request_id, tool=tool, client=client, reason=reason)
                 await self._reply(request_id, session, ok=False, kind="denied", message=reason, started=False)
                 return
+            if tool in ACCESS_TOOLS and FEATURE_DESKTOP_CONSENT not in self._gateway_features:
+                reason = "This gateway does not support asking the person at the computer; upgrade the gateway."
+                with contextlib.suppress(AuditError):
+                    self.audit.record("denied", request_id=request_id, tool=tool, client=client, reason=reason)
+                await self._reply(request_id, session, ok=False, kind="denied", message=reason, started=False)
+                return
             owner = transfer_owner_key(self.identity.gateway_id, self.identity.device_id, transfer_owner)
 
         loop = asyncio.get_running_loop()
@@ -734,7 +759,7 @@ class Agent:
             future.result(timeout=STARTED_NOTIFY_TIMEOUT_SECONDS)
 
         call = CallAudit(self.audit, request_id, tool, client, on_started=notify_gateway, transfer_owner=owner,
-                         owner_claim=transfer_owner if owner is not None else None)
+                         owner_claim=transfer_owner if owner is not None else None, **_caller(tool, caller))
         semaphore = self._browser_calls if tool in BROWSER_TOOLS else self._calls
         async with semaphore:
             binding = bind_call(call)
