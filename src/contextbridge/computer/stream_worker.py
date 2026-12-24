@@ -16,6 +16,7 @@ before Python 3.13) and the payload: an H.264 Annex B frame, or a JSON status.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import struct
 import sys
@@ -108,6 +109,65 @@ def frames(source: str, fps: int) -> Iterator[Any]:
         yield frame
 
 
+class Capture:
+    """Takes pictures on a thread of its own, so the next one is captured while the last is encoded: done in turn, the
+    two don't fit in a frame's time on an older computer. Only the newest picture is kept."""
+
+    def __init__(self, source: str, fps: int) -> None:
+        self._source, self._fps = source, fps
+        self._changed = threading.Condition()
+        self._newest: tuple[Any, int] | None = None
+        self._error: BaseException | None = None
+        self._stop = False
+        self._thread = threading.Thread(target=self._run, name="capture", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        pictures = None
+        try:
+            with _physical_pixels(self._source):
+                pictures = frames(self._source, self._fps)
+                while not self._stop:
+                    frame = next(pictures)
+                    taken = time.perf_counter_ns() // 1000
+                    with self._changed:
+                        self._newest = (frame, taken)
+                        self._changed.notify_all()
+        except BaseException as exc:  # noqa: BLE001 -- raised again by take()
+            with self._changed:
+                self._error = exc
+                self._changed.notify_all()
+        finally:
+            if pictures is not None:
+                pictures.close()
+
+    def take(self) -> tuple[Any, int]:
+        """The newest picture not taken yet, and when it was captured. Waits for one; raises what ended the capture."""
+        with self._changed:
+            self._changed.wait_for(lambda: self._newest is not None or self._error is not None)
+            if self._newest is None:
+                assert self._error is not None
+                raise self._error
+            newest, self._newest = self._newest, None
+            return newest
+
+    def close(self) -> None:
+        """Windows allows one capture of a screen per process, so this one must be gone before the next starts."""
+        self._stop = True
+        self._thread.join(5)
+        with self._changed:
+            self._newest = None
+
+
+def _physical_pixels(source: str) -> Any:
+    """Physical pixels on this thread, whatever the display scaling."""
+    if source != "screen":
+        return contextlib.nullcontext()
+    from .desktop import per_monitor_dpi
+
+    return per_monitor_dpi()
+
+
 class Encoder:
     def __init__(self, width: int, height: int, fps: int, kbit: int) -> None:
         self.size = (width, height)
@@ -167,12 +227,10 @@ def run(source: str, fps: int, commands: Commands, write: Callable[[int, int, by
             write(STATUS, 0, json.dumps({"capturing": ok, **fields}).encode())
 
     while commands.wait():
-        pictures = None
+        capture = Capture(source, fps)
         try:
-            pictures = frames(source, fps)
             while commands.wait():
-                frame = next(pictures)
-                taken = time.perf_counter_ns() // 1000
+                frame, taken = capture.take()
                 if encoder is None or encoder.size != (frame.width, frame.height):
                     encoder = Encoder(frame.width, frame.height, fps, commands.kbit)
                 key = commands.take() or not capturing
@@ -189,10 +247,7 @@ def run(source: str, fps: int, commands: Commands, write: Callable[[int, int, by
             status(False, reason=f"{type(exc).__name__}: {exc}"[:200])
             time.sleep(RETRY_SECONDS)
         finally:
-            # Windows allows one capture of a screen per process, so the old one must be gone before the next.
-            if pictures is not None:
-                pictures.close()
-            del pictures
+            capture.close()
 
 
 def main() -> None:
@@ -214,13 +269,7 @@ def main() -> None:
         out.flush()
 
     threading.Thread(target=read, name="commands", daemon=True).start()
-    if source == "screen":  # physical pixels, whatever the display scaling
-        from .desktop import per_monitor_dpi
-
-        with per_monitor_dpi():
-            run(source, fps, commands, write)
-    else:
-        run(source, fps, commands, write)
+    run(source, fps, commands, write)
 
 
 if __name__ == "__main__":

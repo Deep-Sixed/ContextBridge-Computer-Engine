@@ -696,3 +696,25 @@ def test_a_refusal_outlives_a_restart_of_the_agent(tmp_path):
     for damaged in ("", "{}", '{"until": 9e12}', '{"until": NaN}'):
         saved.write_text(damaged)
         assert 0 < service()._refused_until - time.time() <= R.COOLDOWN_SECONDS
+
+
+def test_capture_goes_on_while_a_frame_is_encoded_and_only_the_newest_is_kept(monkeypatch):
+    from contextbridge.computer import stream_worker as W
+
+    def pictures(source, fps):
+        for number in range(8):
+            time.sleep(0.02)
+            yield number
+        raise OSError("the screen is gone")
+
+    monkeypatch.setattr(W, "frames", pictures)
+    capture = W.Capture("pattern", 30)
+    assert capture.take()[0] == 0
+    time.sleep(0.07)  # a slow encode
+    later, taken = capture.take()
+    assert later >= 2 and time.perf_counter_ns() // 1000 - taken < 40_000
+    with pytest.raises(OSError, match="gone"):
+        while True:
+            capture.take()
+    capture.close()
+    assert not capture._thread.is_alive()

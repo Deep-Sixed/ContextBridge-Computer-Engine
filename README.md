@@ -278,7 +278,7 @@ The picture goes straight from the device to the owner's browser over Tailscale 
 
 **Set up each device once:**
 
-1. In the agent's environment: `pip install "contextbridge[remote-desktop]"`.
+1. In the agent's environment: `pip install "contextbridge[remote-desktop]"`. An NVIDIA, Intel or AMD graphics chip is used when it can be; a recent NVIDIA driver is needed for the first (537 was too old in testing), otherwise the next one or the processor does the work.
 2. In `agent.yaml`: `remote_desktop: {mode: view}`, then restart the agent.
 3. On the device: `tailscale serve --bg --https=8443 http://127.0.0.1:8796`. This needs HTTPS certificates enabled for the tailnet, and it puts the device's Tailscale name in the public certificate log. Never use `tailscale funnel` for it: a device refuses to open sessions while Funnel publishes that address.
 4. Check it with `contextbridge-doctor desktop`.
