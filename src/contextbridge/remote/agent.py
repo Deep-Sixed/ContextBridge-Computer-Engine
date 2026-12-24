@@ -167,6 +167,9 @@ class AgentConfig:
     scopes: frozenset[str] = frozenset(LEGACY_SCOPES)
     """The device's own scope ceiling (``scopes`` in agent.yaml): no call needing a scope outside it runs
     here, whatever the gateway authorized. Defaults to the legacy scopes."""
+    state_dir: Path | None = None
+    """Where this agent keeps its upload records, desktop prompt limits and browser profiles (``state_dir``).
+    None: the account's shared default, right for one agent per account; a second one needs its own."""
 
     @property
     def tls(self) -> bool:
@@ -183,6 +186,21 @@ def _resolve(base: Path, value: Any, key: str) -> Path:
         raise PolicyError(f"{key} is required")
     path = Path(value).expanduser()
     return path if path.is_absolute() else base / path
+
+
+def _load_state_dir(value: Any, base: Path, policy: ComputerPolicy, own_files: tuple[Path, ...]) -> Path | None:
+    """``state_dir``: a folder used for nothing else. It becomes private to the account and is hidden from the file
+    tools, so one holding a filesystem root, or this agent's config, audit log or identity, is an error."""
+    if value is None:
+        return None
+    state = _resolve(base, value, "state_dir").resolve()
+    if state.exists() and not state.is_dir():
+        raise PolicyError(f"state_dir: {state} is not a directory")
+    folded = os.path.normcase(state)
+    for kept in (*policy.roots, *(p.resolve() for p in own_files)):
+        if Path(os.path.normcase(kept)).is_relative_to(folded):
+            raise PolicyError(f"state_dir: {state} also holds {kept}; give it a folder of its own")
+    return state
 
 
 def load_agent_config(path: str | Path) -> AgentConfig:
@@ -213,8 +231,9 @@ def load_agent_config(path: str | Path) -> AgentConfig:
     servers = load_mcp_servers(cfg, base=base)
     check_federation(servers, policy)
     scopes = load_host_scopes(cfg.get("scopes"))
+    state_dir = _load_state_dir(cfg.get("state_dir"), base, policy, (config_path, audit, identity))
     return AgentConfig(
-        config_path, name, url, fingerprint, ca_file, identity, audit, policy, max_calls, servers, scopes
+        config_path, name, url, fingerprint, ca_file, identity, audit, policy, max_calls, servers, scopes, state_dir
     )
 
 
@@ -436,7 +455,8 @@ class Agent:
         self.identity = identity
         self.audit = audit
         federation = build_federation(config.mcp_servers, config.policy)
-        self.engine = Engine(config.policy, on_exit=self._on_exit, federation=federation)
+        self.engine = Engine(
+            config.policy, on_exit=self._on_exit, federation=federation, transfer_dir=config.state_dir)
         if config.policy.direct_enabled:
             from ..computer.direct import DirectService
 

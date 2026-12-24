@@ -21,6 +21,9 @@
     through its Windows job objects, every process the agent started; the next repeat starts it again, so
     disable the task (Disable-ScheduledTask) to keep it stopped.
 
+    A second agent on the same machine (one without administrator rights just for the desktop, say) needs its own
+    -Config, -TaskName and -LogFile; see "Two agents on one Windows machine" in the README.
+
     Enroll the device first:  .\scripts\run-agent.ps1 enroll -Code ABCD-EFGH-IJKL-MNOP
 
 .EXAMPLE
@@ -30,6 +33,8 @@
 .EXAMPLE
     .\scripts\install-agent.ps1 -Elevated
 .EXAMPLE
+    .\scripts\install-agent.ps1 -Config .\configs\agent.desktop.yaml -TaskName 'ContextBridge Desktop Agent' -LogFile .\audit\desktop-agent.log -AtLogOn
+.EXAMPLE
     .\scripts\install-agent.ps1 -Uninstall
 #>
 [CmdletBinding()]
@@ -37,6 +42,8 @@ param(
     [string]$Config = (Join-Path $PSScriptRoot '..\configs\agent.yaml'),
     [string]$Python = '',
     [string]$TaskName = 'ContextBridge Agent',
+    # Where the agent appends its diagnostics. Default: audit\agent.log in this checkout.
+    [string]$LogFile = '',
     [switch]$AtLogOn,
     [switch]$Elevated,
     [switch]$Uninstall,
@@ -100,8 +107,13 @@ if ($LASTEXITCODE -ne 0) {
     throw "ContextBridge is not installed for $pythonPath. Run: & '$pythonPath' -m pip install -e '$root'"
 }
 
-$logFile = Join-Path $root 'audit\agent.log'
-$arguments = "-m contextbridge.remote.agent run --config `"$configPath`" --log-file `"$logFile`""
+# The file may not exist yet, so Resolve-Path cannot be used. (PowerShell names ignore case: one variable.)
+$LogFile = if ($LogFile) {
+    $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($LogFile)
+} else {
+    Join-Path $root 'audit\agent.log'
+}
+$arguments = "-m contextbridge.remote.agent run --config `"$configPath`" --log-file `"$LogFile`""
 
 $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
 $user = $identity.Name
@@ -157,4 +169,4 @@ Register-ScheduledTask -TaskName $TaskName -InputObject $task -Force | Out-Null
 Start-ScheduledTask -TaskName $TaskName
 Write-Output "Installed and started '$TaskName' as $user (run level $runLevel)."
 Write-Output "Status:  Get-ScheduledTask -TaskName '$TaskName' | Get-ScheduledTaskInfo"
-Write-Output "Logs:    $logFile and the agent audit log named in $configPath"
+Write-Output "Logs:    $LogFile and the agent audit log named in $configPath"

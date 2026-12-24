@@ -18,6 +18,7 @@ from contextbridge.fleet import (
     FleetError,
     Gateway,
     LocalAgent,
+    OtherAgent,
     dependency_spec,
     device_command,
     load_fleet,
@@ -398,3 +399,107 @@ def test_gateway_host_services_are_checked_before_anything_changes(monkeypatch, 
     with pytest.raises(FleetError, match=f"gateway: service '{wrong}' runs /opt/other/venv/bin/x"):
         fleet.update_gateway(gw, NEW, dry_run=True)
     assert all(argv[0] == "systemctl" for argv in ran)
+
+
+# ------------------------------------------------------------------------- a second agent on one machine
+
+DESKTOP = OtherAgent("p70-desktop", windows_task="ContextBridge Desktop Agent")
+P70_TWO = Device("p70", P70.checkout, P70.python, windows_task="ContextBridge Agent", other_agents=[DESKTOP])
+FRIDAY_TWO = Device("friday", FRIDAY.checkout, FRIDAY.python, systemd_user_unit="cb.service",
+                    other_agents=[OtherAgent("friday-2", systemd_user_unit="cb2.service")])
+
+
+class TwoAgents(FakeGateway):
+    """A machine with a second agent, which has no run_command: every command must go to the machine's own agent."""
+
+    def __init__(self, device: Device, *, windows: bool, online: bool = True, other_program: str | None = None) -> None:
+        super().__init__(device, windows=windows, location="C:\\ContextBridge\\src\\x.py" if windows else FRIDAY_EDITABLE)
+        self.other = device.other_agents[0]
+        self.other_online, self.other_program = online, other_program or self.program
+        self.other_restarted = False
+        self.stop_error = ""
+
+    async def __call__(self, tool: str, args: dict[str, Any]) -> dict[str, Any]:
+        if tool == fleet.LIST_DEVICES_TOOL:
+            since = datetime.now(timezone.utc) + (timedelta(seconds=30) if self.other_restarted else -timedelta(hours=1))
+            return {"devices": [self.row(), {"device": self.other.name, "online": self.other_online,
+                                             "connected_since": since.isoformat().replace("+00:00", "Z")}]}
+        assert args["device"] == self.device.name
+        command, starter = args["command"], self.other.windows_task or self.other.systemd_user_unit
+        if starter in command:
+            self.commands.append(command)
+            if "ExecStart" in command:
+                return {"exit_code": 0, "stdout": exec_start(self.other_program), "stderr": ""}
+            if "$_.Execute" in command:
+                return {"exit_code": 0, "stdout": self.other_program, "stderr": ""}
+            if "Stop-ScheduledTask" in command or "restart" in command:
+                assert self.reconnected and self.head == NEW, "the machine's own agent must be back on the new code first"
+                if self.stop_error:
+                    return {"exit_code": 1, "stdout": "", "stderr": self.stop_error}
+                self.other_restarted = True
+            return {"exit_code": 0, "stdout": "", "stderr": ""}
+        return await super().__call__(tool, args)
+
+
+@pytest.mark.parametrize("device, windows, restart", [
+    (P70_TWO, True, "Stop-ScheduledTask -TaskName 'ContextBridge Desktop Agent'"),
+    (FRIDAY_TWO, False, "systemctl --user restart cb2.service"),
+], ids=["windows", "linux"])
+def test_a_second_agent_is_restarted_through_the_first(monkeypatch, capsys, device, windows, restart):
+    fake = TwoAgents(device, windows=windows)
+    run_update(fake, ["src/contextbridge/computer/capture.py"], monkeypatch)
+    assert fake.other_restarted and any(c.startswith(restart) for c in fake.commands)
+    assert f"{fake.other.name} is back" in capsys.readouterr().out
+
+
+def test_a_second_agent_is_left_alone_when_no_code_changes(monkeypatch):
+    fake = TwoAgents(P70_TWO, windows=True)
+    run_update(fake, ["README.md"], monkeypatch)
+    assert fake.head == NEW and not fake.other_restarted
+
+
+def test_a_disconnected_second_agent_is_restarted_but_not_waited_for(monkeypatch, capsys):
+    fake = TwoAgents(P70_TWO, windows=True, online=False)
+    run_update(fake, ["src/x.py"], monkeypatch)
+    assert fake.other_restarted
+    assert "was not connected, so its return was not checked" in capsys.readouterr().out
+
+
+def test_a_second_agent_from_another_installation_stops_before_anything_changes(monkeypatch):
+    fake = TwoAgents(P70_TWO, windows=True, other_program="C:\\Other\\.venv\\Scripts\\pythonw.exe")
+    with pytest.raises(FleetError, match="task 'ContextBridge Desktop Agent' runs"):
+        run_update(fake, ["src/x.py"], monkeypatch)
+    assert fake.head == OLD and not fake.reconnected
+
+
+def test_a_second_agent_that_cannot_be_restarted_says_it_may_run_old_code(monkeypatch):
+    # The checkout has already moved, so a second run would find nothing to do and never restart it.
+    fake = TwoAgents(P70_TWO, windows=True)
+    fake.stop_error = "Access is denied."
+    with pytest.raises(FleetError, match="(?s)Access is denied.*p70-desktop may still run the old code"):
+        run_update(fake, ["src/x.py"], monkeypatch)
+
+
+def _load_devices(tmp_path, devices):
+    path = tmp_path / "fleet.yaml"
+    path.write_text(f"gateway: {{checkout: /a, venv: /v, service: s, user: u}}\ndevices: {devices}\n", encoding="utf-8")
+    return load_fleet(path).devices
+
+
+def test_load_fleet_reads_other_agents(tmp_path):
+    (p70,) = _load_devices(tmp_path, "{p70: {checkout: /x, python: /p, windows_task: A, other_agents: {d: {windows_task: B}}}}")
+    assert p70.other_agents == [OtherAgent("d", None, "B")]
+
+
+@pytest.mark.parametrize("others, message", [
+    ("[d]", "must be a mapping of gateway names"),
+    ("{d: B}", "other_agents.d must be a mapping"),
+    ("{d: {}}", "other_agents.d: set exactly one of"),
+    ("{d: {systemd_user_unit: b}}", "started the same way"),
+    ("{d: {windows_task: A}}", "already starts another agent"),
+    ("{d: {windows_task: B}, e: {windows_task: B}}", "already starts another agent"),
+    ("{p70: {windows_task: B}}", "p70 is listed more than once"),
+])
+def test_load_fleet_rejects_bad_other_agents(tmp_path, others, message):
+    with pytest.raises(FleetError, match=message):
+        _load_devices(tmp_path, f"{{p70: {{checkout: /x, python: /p, windows_task: A, other_agents: {others}}}}}")
