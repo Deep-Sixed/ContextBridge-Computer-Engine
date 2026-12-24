@@ -1,6 +1,6 @@
 # Remote desktop for people (design)
 
-Status: **design, revision 3.** The owner accepted D1 and D2, declined D5 and approved D6 and R1 with a revised scope (2026-12-24): video travels over Tailscale and never through Cloudflare. R0 is measured ([results](#r0-results)). **R1 is approved but not started; R2 may not start until R1 passes its acceptance tests.** Merging, agent upgrades and deployment each need separate approval.
+Status: **design, revision 3.** The owner accepted D1 and D2, declined D5 and approved D6 and R1 with a revised scope (2026-12-24): video travels over Tailscale and never through Cloudflare. R0 is measured ([results](#r0-results)). **R1 is implemented and off by default, but not accepted: its [tests on real computers](#acceptance-criteria-for-r1) have not run. R2 may not start until they pass.** Merging, agent upgrades and deployment each need separate approval.
 
 ## Goal
 
@@ -297,6 +297,18 @@ These runs used the full 8 Mbit/s and exclude the network, real mouse input and 
 **Tailscale, checked afterwards** (read-only): Thanatos and the P70 both run Tailscale 1.106 under the same user, and reach each other directly in 1 to 2 ms. A first contact with the P70's Linux side went through DERP in New York at 34 to 40 ms, then became direct on the fourth ping. HTTPS is enabled on the tailnet, and neither computer uses Serve yet. So about 50 to 65 ms from change to picture is a reasonable expectation on the direct route; R1 measures it.
 
 **Not done:** a stream over a real network, a full screen of motion, real mouse input, a second monitor, and `ddagrab`'s behaviour on an unchanged screen.
+
+## R1 implementation notes
+
+- **Code.** `computer/remote_desktop.py` (rules, listener, streaming), `computer/stream_worker.py` (capture and encoding, its own process), `computer/tailnet_serve.py` (reads Tailscale's state), `computer/static/viewer.*`, `remote/desktop_sessions.py` (the gateway's side) and the dashboard's `/devices/desktop` pages.
+- **Its own message, not a tool.** The gateway and agent exchange `remote_desktop` messages. An agent announces `remote_desktop_v1` only where its policy turns it on, and drops a gateway that sends one otherwise.
+- **The viewer's machine is checked twice:** Serve's login header, and `tailscale status`, which must list the address Serve reports as an untagged machine of the same user. It is looked up again every second, so removing a machine from the tailnet ends its session.
+- **Frames in flight.** Up to 3, or more on a slow route (enough to cover the round trip, at most 10), rather than the fixed 2 first planned: 2 would hold a DERP route well below 30 fps.
+- **An unchanged screen is still sent,** as very small frames, instead of nothing. A viewer that reconnects gets a picture at once, and FPS means the same thing all the time.
+- **The pointer is part of the picture** in R1. Drawing it in the browser matters once there is control, so it moves to R2.
+- **DERP regions** are shown by Tailscale's code, for example `DERP (NYC)`.
+- **The managed browser** always refuses the dashboard's host, which the gateway now tells each agent, and any `*.ts.net` address on port 8443. A viewer served on another port is protected by its ticket only.
+- **Not done:** starting the worker without administrator rights when the agent has them.
 
 ## Acceptance criteria for R1
 

@@ -15,7 +15,7 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .consent import (
     ALLOW,
@@ -28,6 +28,9 @@ from .consent import (
     Prompt,
 )
 from .desktop import DesktopUnavailable, per_monitor_dpi
+
+if TYPE_CHECKING:
+    from .remote_desktop import OwnerPrompt
 
 GUARD_SECONDS = 1.0  # clicks and keys already on their way when the prompt appears are ignored
 IMO_HARDWARE = 1
@@ -288,7 +291,7 @@ class _Window:  # pragma: no cover - Windows
         self.api.user32.UnregisterClassW(self.class_name, self.instance)
 
 
-def _ask(api: _Api, prompt: Prompt, timeout: float, cancelled: Callable[[], bool]) -> str:  # pragma: no cover - Windows
+def _ask(api: _Api, prompt: Prompt | OwnerPrompt, timeout: float, cancelled: Callable[[], bool]) -> str:  # pragma: no cover - Windows
     u = api.user32
     outcome: list[str] = []
     opened = time.monotonic()
@@ -389,8 +392,9 @@ def _ask(api: _Api, prompt: Prompt, timeout: float, cancelled: Callable[[], bool
 class WindowsBanner:  # pragma: no cover - Windows
     """The banner that stays up while an AI can see the screen. It can be dragged, but not covered or hidden."""
 
-    def __init__(self, api: _Api, text: Callable[[], str], on_stop: Callable[[str], None]) -> None:
-        self._api, self._text, self._on_stop = api, text, on_stop
+    def __init__(self, api: _Api, text: Callable[[], str], on_stop: Callable[[str], None],
+                 title: str = BANNER_TITLE) -> None:
+        self._api, self._text, self._on_stop, self._title = api, text, on_stop, title
         self._hwnd: Any = None
         self._ready = threading.Event()
         self._error: Exception | None = None
@@ -451,7 +455,7 @@ class WindowsBanner:  # pragma: no cover - Windows
                 return 2  # HTCAPTION: the banner can be dragged by its text
             return None
 
-        window = _Window(api, BANNER_TITLE, style=WS_POPUP | WS_BORDER,
+        window = _Window(api, self._title, style=WS_POPUP | WS_BORDER,
                          ex_style=WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, on_message=on_message)
         try:
             pad, width, button_width = window.px(10), window.px(460), window.px(80)
@@ -506,7 +510,7 @@ class WindowsConsentUI:  # pragma: no cover - Windows
         self.api.user32.UnregisterHotKey(None, HOTKEY_ID)
         return True
 
-    def ask(self, prompt: Prompt, timeout: float, cancelled: Callable[[], bool]) -> str:
+    def ask(self, prompt: Prompt | OwnerPrompt, timeout: float, cancelled: Callable[[], bool]) -> str:
         """Runs on a thread of its own: the calling worker thread may already own other windows or messages."""
         result: list[Any] = []
 
@@ -526,5 +530,6 @@ class WindowsConsentUI:  # pragma: no cover - Windows
             raise DesktopUnavailable(f"the prompt could not be shown: {result[0]}") from result[0]
         return result[0]
 
-    def show_banner(self, text: Callable[[], str], on_stop: Callable[[str], None]) -> WindowsBanner:
-        return WindowsBanner(self.api, text, on_stop)
+    def show_banner(self, text: Callable[[], str], on_stop: Callable[[str], None], *,
+                    title: str = BANNER_TITLE) -> WindowsBanner:
+        return WindowsBanner(self.api, text, on_stop, title)
