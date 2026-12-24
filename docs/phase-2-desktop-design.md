@@ -472,7 +472,7 @@ Milestone 2.3 is split like 1.7. **2.3a** is `capture_screen` at application lev
 - Reading or writing the clipboard. If wanted later, that is a separate scope; copied passwords are the reason.
 - Camera, microphone and audio (`media:discover` stays inventory only).
 - Unlocking a session, entering credentials, and interacting with the secure desktop.
-- Remote desktop replacement (continuous control like RDP or VNC).
+- Remote desktop replacement (continuous control like RDP or VNC). A separate proposal, for a signed-in person and never for an AI client, is in [`remote-desktop-design.md`](remote-desktop-design.md).
 - Reconnecting a disconnected RDP session to the console (`tscon`). It needs administrator rights, which the agent does not hold (phase 1 principle 7). It could be proposed later as an owner-run action.
 
 ## Open questions
