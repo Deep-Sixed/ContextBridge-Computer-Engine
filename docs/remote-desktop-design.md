@@ -361,7 +361,7 @@ The rules that need no screen or tailnet (tickets, leases, identity checks, limi
 | 8–10, 12–14, 16, 17 | Access and failure rules | In CI, with Tailscale and the prompt faked |
 | 11 | Deny is a refusal | **Passed** on the device. A locked screen and no answer are in CI only |
 | 18 | Audit | Records on both sides agree with the viewer (18,433 frames, route, reason) and hold no text or pictures |
-| 15 | What ends a session | **Passed** on the device: Stop, the dashboard's Disconnect, the viewer leaving. Not run: locking |
+| 15 | What ends a session | **Passed** on the device: Stop, locking, the dashboard's Disconnect, the viewer leaving. After Stop, a new request was refused without a prompt, also after restarting the agent |
 
 Load on Thanatos: capture and encoding 28% of one core, the agent 4%.
 
