@@ -52,8 +52,8 @@ from contextbridge.computer.consent_windows import (
     WM_LBUTTONUP,
     ButtonPresses,
     accepts,
-    allow_label,
     allow_wait,
+    with_countdown,
 )
 from contextbridge.computer.dispatch import ACCESS_TOOLS, Engine, available_tools, call_succeeded
 from contextbridge.computer.policy import DesktopConsentPolicy, PolicyError, PolicyViolation, load_policy
@@ -211,7 +211,7 @@ def test_software_can_refuse_but_never_allow():
 
 def test_allow_counts_down_before_it_can_be_used():
     assert [allow_wait(t) for t in (0, 0.1, 1, 1.1, 2.5, 2.99, 3, 60)] == [3, 3, 2, 2, 1, 1, 0, 0]
-    assert [allow_label(n) for n in (3, 1, 0)] == ["Allow viewing (3)", "Allow viewing (1)", "Allow viewing"]
+    assert [with_countdown("Allow control", n) for n in (3, 1, 0)] == ["Allow control (3)", "Allow control (1)", "Allow control"]
 
 
 def test_half_presses_and_enter_do_not_count():
@@ -751,7 +751,7 @@ def test_real_windows_prompt_ignores_injected_clicks_and_times_out():
         deadline = time.monotonic() + 6
         while time.monotonic() < deadline:
             window = user32.FindWindowW(None, prompt.title)
-            found = [(wait, user32.FindWindowExW(window, None, "Button", allow_label(wait))) for wait in range(4)] \
+            found = [(wait, user32.FindWindowExW(window, None, "Button", with_countdown("Allow viewing", wait))) for wait in range(4)] \
                 if window else []
             for wait, button in found:
                 if not button:
@@ -793,7 +793,7 @@ def test_real_windows_allow_cannot_be_clicked_before_the_wait_is_over(monkeypatc
         while not done.wait(0.05):
             window = user32.FindWindowW(None, prompt.title)
             for wait in range(4) if window else ():
-                button = user32.FindWindowExW(window, None, "Button", allow_label(wait))
+                button = user32.FindWindowExW(window, None, "Button", with_countdown("Allow viewing", wait))
                 if button:
                     seen.append((wait, bool(user32.IsWindowEnabled(button))))
                     user32.PostMessageW(button, WM_LBUTTONDOWN, 1, 0x00050005)

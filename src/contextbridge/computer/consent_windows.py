@@ -34,9 +34,9 @@ if TYPE_CHECKING:
     from .remote_desktop import OwnerPrompt
 
 GUARD_SECONDS = 1.0  # clicks and keys already on their way when the prompt appears are ignored
-ALLOW_DELAY_SECONDS = 3  # "Allow viewing" is off this long, so a click meant for something else can't grant access
+ALLOW_DELAY_SECONDS = 3  # the Allow button is off this long, so a click meant for something else can't grant access
 IMO_HARDWARE = 1
-NEEDS_HARDWARE_TEXT = ("Viewing was not allowed. \u201cAllow viewing\u201d only works with this computer's own mouse or "
+NEEDS_HARDWARE_TEXT = ("It was not allowed. \u201c{}\u201d only works with this computer's own mouse or "
                        "keyboard, not over remote control. The other buttons work either way.")
 BANNER_TITLE = "ContextBridge: an AI can see your screen"
 # Red with white text (0x00BBGGRR): a grey bar went unnoticed by the person it was there to warn.
@@ -86,12 +86,12 @@ def accepts(answer: str, physical: bool) -> bool:
 
 
 def allow_wait(shown_for: float) -> int:
-    """Whole seconds until "Allow viewing" can be used, for a prompt shown that long; 0 when it can."""
+    """Whole seconds until the Allow button can be used, for a prompt shown that long; 0 when it can."""
     return max(0, math.ceil(ALLOW_DELAY_SECONDS - shown_for))
 
 
-def allow_label(wait: int) -> str:
-    return f"Allow viewing ({wait})" if wait else "Allow viewing"
+def with_countdown(label: str, wait: int) -> str:
+    return f"{label} ({wait})" if wait else label
 
 
 class _Api:  # pragma: no cover - Windows
@@ -316,6 +316,8 @@ class _Window:  # pragma: no cover - Windows
 def _ask(api: _Api, prompt: Prompt | OwnerPrompt, timeout: float, cancelled: Callable[[], bool]) -> str:  # pragma: no cover - Windows
     u = api.user32
     outcome: list[str] = []
+    allow_label = getattr(prompt, "allow_label", "Allow viewing")
+    needs_hardware = NEEDS_HARDWARE_TEXT.format(allow_label)
     opened = time.monotonic()  # set again once the prompt is on the screen
     waiting = ALLOW_DELAY_SECONDS  # the seconds the Allow button shows; it is enabled at 0
 
@@ -329,7 +331,7 @@ def _ask(api: _Api, prompt: Prompt | OwnerPrompt, timeout: float, cancelled: Cal
         wait = allow_wait(time.monotonic() - opened)
         if wait != waiting:
             waiting = wait
-            u.SetWindowTextW(allow, allow_label(wait))
+            u.SetWindowTextW(allow, with_countdown(allow_label, wait))
             if not wait:
                 u.EnableWindow(allow, True)
 
@@ -360,7 +362,7 @@ def _ask(api: _Api, prompt: Prompt | OwnerPrompt, timeout: float, cancelled: Cal
                            *((p, window.font(10.5)) for p in prompt.paragraphs)):
             height = window.text_height(text, font, width)
             if text == prompt.paragraphs[-1]:  # may be replaced by the note, so leave room for either
-                height = max(height, window.text_height(NEEDS_HARDWARE_TEXT, font, width))
+                height = max(height, window.text_height(needs_hardware, font, width))
             last_text = window.child("STATIC", text, font, margin, y, width, height, SS_NOPREFIX)
             y += height + gap
         y += window.px(8)
@@ -368,7 +370,7 @@ def _ask(api: _Api, prompt: Prompt | OwnerPrompt, timeout: float, cancelled: Cal
         buttons: list[tuple[Any, str]] = []
         x = margin
         for label, answer, w in (("Deny", DENY, 110), ("Don't ask again today", DENY_TODAY, 190),
-                                 (allow_label(waiting), ALLOW, 150)):
+                                 (with_countdown(allow_label, waiting), ALLOW, 150)):
             if answer == ALLOW:
                 x = margin + width - window.px(w)
             buttons.append((window.child("BUTTON", label, font, x, y, window.px(w), button_height, WS_TABSTOP), answer))
@@ -407,7 +409,7 @@ def _ask(api: _Api, prompt: Prompt | OwnerPrompt, timeout: float, cancelled: Cal
                     if accepts(answers[pressed[0]], pressed[1]):
                         finish(answers[pressed[0]])
                     else:
-                        u.SetWindowTextW(last_text, NEEDS_HARDWARE_TEXT)
+                        u.SetWindowTextW(last_text, needs_hardware)
                     continue
                 if not hardware:
                     continue  # software must not move the focus either: a person's next Space could then allow

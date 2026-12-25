@@ -516,6 +516,12 @@ class DesktopAccess:
             self._end(session, "revoked")
         return session is not None or pending is not None
 
+    @property
+    def prompt_open(self) -> bool:
+        """Whether an AI's request is on the screen now; the owner's remote input is held back meanwhile."""
+        with self._lock:
+            return self._pending is not None
+
     def shutdown(self) -> None:
         with self._lock:
             self._closed = True

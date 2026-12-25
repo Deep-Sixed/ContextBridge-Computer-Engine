@@ -96,14 +96,14 @@ def pattern(fps=30):
 
 
 @asynccontextmanager
-async def setup(tmp_path, workspace, monkeypatch, *, command=None, on=True):
+async def setup(tmp_path, workspace, monkeypatch, *, command=None, on=True, mode="view"):
     """A dashboard on a hub with one connected agent whose remote desktop is on."""
     port, ui, tail = free_port(), FakeUI(), SimpleNamespace(state=tailscale())
     monkeypatch.setattr(R, "supported", lambda: True)
     from contextbridge.computer import consent_windows
 
     monkeypatch.setattr(consent_windows, "WindowsConsentUI", lambda: ui)
-    config = {"remote_desktop": {"mode": "view", "port": port}} if on else {}
+    config = {"remote_desktop": {"mode": mode, "port": port}} if on else {}
     async with gateway(tmp_path) as gw:
         store = OAuthStore(tmp_path / "state" / "oauth.json")
         store.set_owner(PASSPHRASE, totp.new_secret())
@@ -563,7 +563,7 @@ def test_the_device_refuses_control_reuse_and_malformed_requests():
             await asyncio.sleep(0.2)
         service.handle({"op": "open", "session": 5})
         await asyncio.sleep(0.05)
-        assert [m["reason"] for m in said] == ["remote desktop is off on this device (remote_desktop.mode)",
+        assert [m["reason"] for m in said] == ["this device allows viewing only (remote_desktop.mode)",
                                                "the request was malformed", "no serve", "this session was already used"]
 
     asyncio.run(scenario())
@@ -597,7 +597,8 @@ def test_policy_defaults_to_off_and_checks_its_settings(workspace):
     assert load_policy({**base, "remote_desktop": {"mode": False}}).remote_desktop.mode == "off"
     found = load_policy({**base, "remote_desktop": {"mode": "view", "max_fps": 60}})
     assert found.remote_desktop.max_fps == 60 and found.summary()["remote_desktop"] == "view"
-    for bad in ({"mode": "control"}, {"mode": "on"}, {"port": 80}, {"max_minutes": 481}, {"max_fps": True}, {"unattended": True}):
+    assert load_policy({**base, "remote_desktop": {"mode": "control"}}).summary()["remote_desktop"] == "control"
+    for bad in ({"mode": "on"}, {"port": 80}, {"max_minutes": 481}, {"max_fps": True}, {"unattended": True}):
         with pytest.raises(PolicyError, match="remote_desktop"):
             load_policy({**base, "remote_desktop": bad})
 
@@ -701,7 +702,7 @@ def test_a_refusal_outlives_a_restart_of_the_agent(tmp_path):
 def test_capture_goes_on_while_a_frame_is_encoded_and_only_the_newest_is_kept(monkeypatch):
     from contextbridge.computer import stream_worker as W
 
-    def pictures(source, fps):
+    def pictures(source, fps, *_):
         for number in range(8):
             time.sleep(0.02)
             yield number
@@ -725,7 +726,7 @@ def test_each_agent_on_a_computer_remembers_its_own_refusals(tmp_path, workspace
 
     monkeypatch.setattr(R, "supported", lambda: True)
     for name, state in (("own", tmp_path / "own-state"), ("shared", None)):
-        fake = SimpleNamespace(audit=None, _send=None, config=SimpleNamespace(
+        fake = SimpleNamespace(audit=None, _send=None, _ai_is_asking=lambda: False, config=SimpleNamespace(
             name=name, state_dir=state, policy=SimpleNamespace(remote_desktop=RemoteDesktopPolicy("view"))))
         A.Agent._attach_remote_desktop(fake)
         folder = fake.remote_desktop._refusal.parent
