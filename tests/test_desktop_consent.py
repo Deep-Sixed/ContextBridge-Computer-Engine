@@ -52,6 +52,8 @@ from contextbridge.computer.consent_windows import (
     WM_LBUTTONUP,
     ButtonPresses,
     accepts,
+    allow_label,
+    allow_wait,
 )
 from contextbridge.computer.dispatch import ACCESS_TOOLS, Engine, available_tools, call_succeeded
 from contextbridge.computer.policy import DesktopConsentPolicy, PolicyError, PolicyViolation, load_policy
@@ -205,6 +207,11 @@ def test_software_can_refuse_but_never_allow():
     assert accepts("allow", True) and not accepts("allow", False)
     for answer in ("deny", "deny_today"):
         assert accepts(answer, True) and accepts(answer, False)
+
+
+def test_allow_counts_down_before_it_can_be_used():
+    assert [allow_wait(t) for t in (0, 0.1, 1, 1.1, 2.5, 2.99, 3, 60)] == [3, 3, 2, 2, 1, 1, 0, 0]
+    assert [allow_label(n) for n in (3, 1, 0)] == ["Allow viewing (3)", "Allow viewing (1)", "Allow viewing"]
 
 
 def test_half_presses_and_enter_do_not_count():
@@ -741,23 +748,66 @@ def test_real_windows_prompt_ignores_injected_clicks_and_times_out():
     clicked = []
 
     def attack():
-        deadline = time.monotonic() + 4
+        deadline = time.monotonic() + 6
         while time.monotonic() < deadline:
             window = user32.FindWindowW(None, prompt.title)
-            button = user32.FindWindowExW(window, None, "Button", "Allow viewing") if window else None
-            if button:
+            found = [(wait, user32.FindWindowExW(window, None, "Button", allow_label(wait))) for wait in range(4)] \
+                if window else []
+            for wait, button in found:
+                if not button:
+                    continue
                 user32.SendMessageW(button, 0x00F5, 0, 0)  # BM_CLICK
                 user32.PostMessageW(button, WM_LBUTTONDOWN, 1, 0x00050005)
                 user32.PostMessageW(button, WM_LBUTTONUP, 0, 0x00050005)
                 user32.PostMessageW(window, 0x0111, 0, button)  # WM_COMMAND
-                clicked.append(True)
+                clicked.append(wait)
             time.sleep(0.2)
 
     thread = threading.Thread(target=attack)
     thread.start()
-    result = ui.ask(prompt, 3, lambda: False)
+    result = ui.ask(prompt, 5, lambda: False)
     thread.join()
-    assert clicked and result == TIMEOUT
+    assert 0 in clicked and any(clicked) and result == TIMEOUT  # tried both during the wait and after it
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows prompt and banner")
+def test_real_windows_allow_cannot_be_clicked_before_the_wait_is_over(monkeypatch):
+    # Every click here counts as made by hand, so only the wait stands in the way.
+    import ctypes
+
+    from contextbridge.computer.consent_windows import WindowsConsentUI, _Api
+
+    ui = WindowsConsentUI()
+    if not ui.session().get("usable"):
+        pytest.skip("no usable desktop")
+    monkeypatch.setattr(_Api, "from_hardware", lambda self: True)
+    prompt = Prompt("Test client", APPS, 15, "Automated test: this closes by itself")
+    user32 = ctypes.WinDLL("user32")
+    user32.FindWindowW.restype = user32.FindWindowExW.restype = ctypes.c_void_p
+    user32.FindWindowExW.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p]
+    user32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
+    user32.IsWindowEnabled.argtypes = [ctypes.c_void_p]
+    done, seen = threading.Event(), []
+
+    def click():
+        while not done.wait(0.05):
+            window = user32.FindWindowW(None, prompt.title)
+            for wait in range(4) if window else ():
+                button = user32.FindWindowExW(window, None, "Button", allow_label(wait))
+                if button:
+                    seen.append((wait, bool(user32.IsWindowEnabled(button))))
+                    user32.PostMessageW(button, WM_LBUTTONDOWN, 1, 0x00050005)
+                    user32.PostMessageW(button, WM_LBUTTONUP, 0, 0x00050005)
+
+    thread = threading.Thread(target=click)
+    thread.start()
+    started = time.monotonic()
+    result = ui.ask(prompt, 15, lambda: False)
+    took = time.monotonic() - started
+    done.set()
+    thread.join()
+    assert result == ALLOW and took >= 2.9
+    assert {(3, False), (2, False), (1, False)} <= set(seen)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows prompt and banner")
