@@ -258,6 +258,50 @@ class Accounts:
             found["epoch"] += 1
             return found["id"]
 
+    def link_google(self, account_id: str, email: str, sub: str, *, epoch: int) -> None:
+        """Let a password account sign in with Google too. ``epoch`` is the account's when the user asked.
+
+        Only the Google account of the same address: that also proves the address, and whoever holds another
+        Google account cannot be attached by mistake.
+        """
+        with self.store.update() as state:
+            found = self._user(state, account_id)
+            if found["suspended_at"] is not None or found["epoch"] != epoch:
+                raise AccountError("you were signed out meanwhile; sign in and try again")
+            if email.strip().lower() != found["email"]:
+                raise AccountError("that Google account has another email address than this account")
+            other = self._by(state, "google_sub", sub)
+            if found["google_sub"] or (other is not None and other["id"] != account_id):
+                raise AccountError("that Google account or this one is already connected")
+            found["google_sub"], found["email_verified"] = sub, True
+
+    def password_link(self, account_id: str, sub: str, *, epoch: int) -> str:
+        """A single-use link token to add a password to a Google account that just signed in with Google again."""
+        with self.store.update() as state:
+            found = self._user(state, account_id)
+            if found["suspended_at"] is not None or found["epoch"] != epoch:
+                raise AccountError("you were signed out meanwhile; sign in and try again")
+            if found["google_sub"] != sub:
+                raise AccountError("that is not the Google account you sign in with")
+            record = {
+                "purpose": "reset", "account": account_id, "email": found["email"], "expires_at": time.time() + RESET_SECONDS,
+            }
+            return self._issue(state, record, lambda v: v["purpose"] == "reset" and v["account"] == account_id)
+
+    def drop_method(self, account_id: str, method: str, *, expected: str) -> None:
+        """Remove ``google`` or ``password`` as a way to sign in, never the last one, and end the sessions.
+        ``expected`` is the password hash that was just checked."""
+        with self.store.update() as state:
+            found = self._user(state, account_id)
+            if not found["password"] or found["password"] != expected:
+                raise AccountError("the password was changed meanwhile")
+            if method not in ("google", "password") or not found["google_sub"]:
+                raise AccountError("an account needs a way to sign in")
+            found["google_sub" if method == "google" else "password"] = None
+            found["epoch"] += 1
+            # A reset link would bring the password back.
+            state["invites"] = {k: v for k, v in state["invites"].items() if v.get("account") != account_id}
+
     def end_sessions(self, account_id: str) -> None:
         with self.store.update() as state:
             self._user(state, account_id)["epoch"] += 1

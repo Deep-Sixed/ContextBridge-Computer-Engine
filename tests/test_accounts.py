@@ -481,3 +481,116 @@ def test_the_admin_invites_resets_and_suspends(site):
     assert EMAIL not in log and "token=" not in log  # neither addresses nor links reach the audit log
     for name in ("account_invited", "account_created", "account_signed_in", "account_suspended", "account_unsuspended"):
         assert events(site, name), name
+
+
+# ------------------------------------------------------------------ more than one way to sign in
+
+
+async def change_method(http, site, action, *, current=PASSWORD, back=True, **extra):
+    """A change on the Settings page, and the way through Google when it leads there."""
+    page = await http.get(SETTINGS)
+    done = await http.post("/account/methods", data={"csrf": csrf(page.text), "action": action, "current": current, **extra})
+    if "Continue to Google" not in done.text or not back:
+        return done
+    assert done.status_code == 200 and "form-action" in done.headers["content-security-policy"]
+    query = parse_qs(urlsplit(done.headers["refresh"].partition("url=")[2]).query)
+    return await http.get("/account/google/callback", params={"state": query["state"][0], "code": query["nonce"][0]})
+
+
+def test_a_password_account_connects_google_and_can_go_back(site):
+    async def scenario():
+        async with site.client() as http, site.client() as other:
+            await join(http, site)
+            await login(other)
+            wrong = await change_method(http, site, "connect", current="not my password")
+            site.google.claims = {"email": "someone@else.com"}
+            stranger = await change_method(http, site, "connect")
+            before = await with_google(other)
+            site.google.claims = {}
+            linked = await change_method(http, site, "connect")
+            [account] = [a for a in site.accounts.all() if a["kind"] == "user"]
+            async with site.client() as fresh:
+                signed_in = await with_google(fresh)
+                still = await login(fresh)
+                again = await change_method(fresh, site, "connect")
+                guess = await change_method(fresh, site, "disconnect", current="not my password")
+                alone = await fresh.get(SETTINGS)
+                gone = await change_method(fresh, site, "disconnect")
+                stays = await fresh.get(SETTINGS)
+                elsewhere = await other.get(SETTINGS)
+                google_now = await with_google(other)
+                last = await change_method(fresh, site, "drop_password")
+        return wrong, stranger, before, linked, account, signed_in, still, again, guess, alone, gone, stays, elsewhere, google_now, last
+
+    (wrong, stranger, before, linked, account, signed_in, still, again, guess, alone, gone, stays, elsewhere, google_now,
+     last) = asyncio.run(scenario())
+    assert wrong.status_code == 400 and "current password is wrong" in wrong.text
+    assert stranger.status_code == 403 and "another email address" in stranger.text and before.status_code == 403
+    assert "Google is connected" in linked.text and "cb_user" not in linked.headers.get("set-cookie", "")
+    assert account["google_sub"] == "google-raven" and account["email_verified"] and account["password"]
+    assert signed_in.status_code == 200 and still.status_code == 303 and again.status_code == guess.status_code == 400
+    assert "Google or email and password" in alone.text
+    assert gone.status_code == 303 and SIGNED_IN in stays.text and SIGNED_IN not in elsewhere.text  # others signed out
+    assert google_now.status_code == 403 and last.status_code == 400  # never the last way in
+    assert len(events(site, "account_sign_in_method_added")) == len(events(site, "account_sign_in_method_removed")) == 1
+
+
+def test_a_google_account_adds_a_password_after_signing_in_with_google_again(site):
+    async def scenario():
+        async with site.client() as http:
+            await with_google(http, token=site.accounts.invite(EMAIL))
+            site.google.claims = {"sub": "someone-else"}
+            other = await change_method(http, site, "add_password")
+            site.google.claims = {}
+            form = await change_method(http, site, "add_password")
+            token = re.search(r'name="token" value="([^"]+)"', form.text).group(1)
+            new = {"token": token, "new": PASSWORD, "repeat": PASSWORD}
+            saved = await http.post("/account/reset", data=new)
+            twice = await http.post("/account/reset", data=new)
+            signed_in = await login(http)
+            await change_method(http, site, "add_password")
+            pending = site.accounts.reset_link(next(a["id"] for a in site.accounts.all() if a["kind"] == "user"))
+            dropped = await change_method(http, site, "drop_password")
+            return other, form, saved, twice, signed_in, dropped, await login(http), await http.get("/account/reset", params={"token": pending})
+
+    other, form, saved, twice, signed_in, dropped, refused, link = asyncio.run(scenario())
+    assert other.status_code == 403 and "not the Google account you sign in with" in other.text
+    assert "Choose a new password" in form.text and saved.status_code == 303 and twice.status_code == 404
+    assert signed_in.status_code == 303 and dropped.status_code == 303 and refused.status_code == 401
+    assert link.status_code == 404  # an unused reset link must not bring the password back
+
+
+def test_a_change_begun_before_signing_out_everywhere_does_not_finish(site):
+    async def scenario():
+        async with site.client() as http:
+            await join(http, site)
+            leave = await change_method(http, site, "connect", back=False)
+            query = parse_qs(urlsplit(leave.headers["refresh"].partition("url=")[2]).query)
+            account = next(a for a in site.accounts.all() if a["kind"] == "user")
+            site.accounts.end_sessions(account["id"])
+            params = {"state": query["state"][0], "code": query["nonce"][0]}
+            async with site.client() as thief:
+                stolen = await thief.get("/account/google/callback", params=params)
+            leave = await http.post("/account/methods", data={"csrf": "x", "action": "connect", "current": PASSWORD})
+            await login(http)
+            page = await change_method(http, site, "connect", back=False)
+            query = parse_qs(urlsplit(page.headers["refresh"].partition("url=")[2]).query)
+            site.accounts.end_sessions(account["id"])
+            late = await http.get("/account/google/callback", params={"state": query["state"][0], "code": query["nonce"][0]})
+            return stolen, leave, late, site.accounts.get(account["id"])
+
+    stolen, forged, late, account = asyncio.run(scenario())
+    assert stolen.status_code == 400 and forged.status_code == 303 and late.status_code == 403
+    assert "signed out meanwhile" in late.text and account["google_sub"] is None
+
+
+def test_one_google_account_belongs_to_one_account(site):
+    first = site.accounts.create_with_google(token_hash(site.accounts.invite("a@example.com")), "a@example.com", "g1", retention_days=90)
+    second = site.accounts.create_with_password(site.accounts.invite("b@example.com"), "x", retention_days=90)
+    with pytest.raises(AccountError, match="already connected"):
+        site.accounts.link_google(second["id"], "b@example.com", "g1", epoch=second["epoch"])
+    for method in ("google", "password"):
+        with pytest.raises(AccountError):
+            site.accounts.drop_method(first["id"], method, expected="")
+        with pytest.raises(AccountError):
+            site.accounts.drop_method(second["id"], method, expected="x")

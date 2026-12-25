@@ -747,6 +747,10 @@ class AgentHub:
             mcp_tools=sorted(conn.federated) or None,
             info=conn.info,
         )
+        try:
+            self.registry.note_info(device.device_id, conn.info)
+        except (RegistryError, OSError) as exc:  # only for show: it must not cost the device its connection
+            print(f"[computer] could not save what {device.name} runs: {exc}", file=sys.stderr, flush=True)
         self._audit_unknown(conn, unknown_tool_names(reported, ENGINE_TOOLS), kind="builtin")
         self._audit_unknown(conn, unknown_tool_names(unknown_scope, frozenset()), kind="federated_scope")
         self._tools_changed()

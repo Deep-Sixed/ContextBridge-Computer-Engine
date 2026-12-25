@@ -7,6 +7,7 @@ import json
 import time
 from contextlib import asynccontextmanager
 from functools import partial
+from types import SimpleNamespace
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -41,7 +42,7 @@ from contextbridge.computer.server import (
     build_router,
     create_computer_server,
 )
-from contextbridge.computer.wake import Waker, WakeTarget
+from contextbridge.computer.wake import WakeError, WakeTarget
 from contextbridge.oauth import totp
 from contextbridge.oauth.accounts import Accounts
 from contextbridge.oauth.provider import ContextBridgeOAuthProvider, RemoteSettings
@@ -495,12 +496,64 @@ def test_a_users_screen_request_goes_to_her_device_and_names_her_assistant(tmp_p
     assert len(seen) == 1
 
 
-def test_only_the_admin_wakes_the_configured_targets(policy):
-    router = DeviceRouter(None, None)
-    waker = Waker(router, ComputerAuditLog(None, echo=False),
-                  {"pc": WakeTarget("pc", "e0:3f:49:7a:ad:e6", ("local",))})
-    with pytest.raises(PolicyViolation, match="cannot be woken from this account"):
-        asyncio.run(waker.wake(Caller("c", lambda d, s: s == SCOPE_EXECUTE, account=RAVEN), "pc"))
+def test_a_computer_is_woken_only_for_its_account_and_through_its_accounts_relay(tmp_path):
+    """Both accounts have a computer and a relay of the same names; each reaches its own only."""
+    hub, sent = AgentHub(DeviceRegistry(tmp_path / "devices.json"), ComputerAuditLog(tmp_path / "a.jsonl", echo=False)), []
+    ids = {}
+    for account in (ADMIN, RAVEN):
+        for name in ("pc", "nas"):
+            ids[account, name] = hub.registry.register(name, public_key(), [SCOPE_EXECUTE], owner=account).device_id
+
+    hub.registry.register("pc", public_key(), [SCOPE_EXECUTE], owner=DANA)  # not set up to be woken
+
+    async def scenario():
+        async def call(name, tool, args, call):
+            sent.append((call.account, hub.registry.by_name(name, call.account).device_id, tool, args["mac"]))
+            return {"packets_sent": 3}
+
+        hub.call = call
+        router = build_router(None, audit=hub.audit, hub=hub, wake_targets={
+            "pc": WakeTarget("pc", "e0:3f:49:00:00:01", ("nas",)),
+            f"{RAVEN}/pc": WakeTarget("pc", "e0:3f:49:00:00:02", ("nas",), account=RAVEN),
+        })
+        for account in (ADMIN, RAVEN):
+            hub._connections[ids[account, "nas"]] = SimpleNamespace(
+                device=hub.registry.get(ids[account, "nas"]), tools=frozenset({"send_wake_packet"}), federated={},
+                connected_at=0.0, info={}, policy={}, release=None)
+
+        def who(account):
+            return Caller("c", lambda device, scope: scope == SCOPE_EXECUTE, account=account)
+
+        for account in (RAVEN, ADMIN):
+            assert (await router.waker.wake(who(account), "pc"))["state"] == "sent"
+        refused = []
+        for account, device in ((DANA, "pc"), (ADMIN, f"{RAVEN}/pc"), (RAVEN, "nas")):
+            with pytest.raises((WakeError, PolicyViolation)) as error:
+                await router.waker.wake(who(account), device)
+            refused.append(str(error.value))
+        shown = {a: [r["device"] for r in router.describe(account=a) if r.get("wakeable")] for a in (ADMIN, RAVEN, DANA)}
+        listed = {}
+        for account in (ADMIN, RAVEN, DANA):
+            async with as_account(router, hub, account) as client:
+                listed[account] = "wake_device" in {t.name for t in await client.list_tools()}
+        del hub._connections[ids[RAVEN, "nas"]]  # the admin's relay of that name must not stand in for it
+        with pytest.raises(WakeError, match="No relay"):
+            await router.waker.wake(who(RAVEN), "pc")
+        hub.registry.quarantine_account(RAVEN)
+        with pytest.raises(PolicyViolation):
+            await router.waker.wake(who(RAVEN), "pc")
+        return refused, shown, listed
+
+    hub.audit_path = tmp_path / "a.jsonl"
+    refused, shown, listed = asyncio.run(scenario())
+    assert sent == [
+        (RAVEN, ids[RAVEN, "nas"], "send_wake_packet", "e0:3f:49:00:00:02"),
+        (ADMIN, ids[ADMIN, "nas"], "send_wake_packet", "e0:3f:49:00:00:01"),
+    ]
+    assert all("not set up" in text for text in refused)
+    assert shown == {ADMIN: ["pc"], RAVEN: ["pc"], DANA: []} and listed == {ADMIN: True, RAVEN: True, DANA: False}
+    relayed = [e for e in events(tmp_path / "a.jsonl") if e.get("client") == "gateway" and e["event"] == "completed"]
+    assert [e["account"] for e in relayed] == [RAVEN, ADMIN]
 
 
 def test_sync_records_follow_the_device_not_its_name(tmp_path):

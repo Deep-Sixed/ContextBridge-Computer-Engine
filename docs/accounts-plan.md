@@ -1,6 +1,6 @@
 # Accounts: site admin and user accounts (plan)
 
-Status: PR 1 (accounts and sign-in) is implemented; see "User accounts" in the [README](../README.md#user-accounts) and [how it differs](#pr-1-as-built). PR 2 is [partly built](#pr-2-as-built-so-far); its remaining items and PR 3 are proposals. Statements about current behaviour were first checked against `main` at commit `8bb244d` and re-checked at `525d7ea` (2026-12-23); anything described as new still needs building and testing.
+Status: PR 1 (accounts and sign-in) is implemented; see "User accounts" in the [README](../README.md#user-accounts) and [how it differs](#pr-1-as-built). PR 2 is implemented too; see [how it differs](#pr-2-as-built). PR 3 is a proposal. Statements about current behaviour were first checked against `main` at commit `8bb244d` and re-checked at `525d7ea` (2026-12-23); anything described as new still needs building and testing.
 
 Today a ContextBridge gateway has exactly one person behind it, the **owner**. `contextbridge-admin owner-init` creates a passphrase and an authenticator (TOTP) secret, and every page that approves something checks for them: the consent page, `/activate`, and the `/devices` dashboard, whose Files page also reads and writes files on every device. Every device and every assistant grant belongs to that one owner.
 
@@ -91,7 +91,7 @@ The order matters for safety. Today, anyone who passes the approval check can ap
 - Accounts are off until `remote.accounts.enabled` is set, so a standalone gateway shows nothing new.
 - Invite links are `<public_url>/account/invite?token=…`, not a separate `invite.` hostname, so they need no extra DNS or tunnel route. The access log leaves the token out.
 - PR 1 rewrites only `oauth.json`, in one rename, so it needs no `migration.json` marker. PR 2, which changes two files, adds it.
-- Adding Google to a password account, or a password to a Google account, is not built.
+- Adding Google to a password account, or a password to a Google account, came with PR 2.
 - Old audit entries are pruned at startup and then daily.
 
 ### PR 2: ownership and enforcement
@@ -130,7 +130,7 @@ The order matters for safety. Today, anyone who passes the approval check can ap
   - **transfer:** a call waiting during the transfer fails; a `released` carrying a previous attempt's operation id is ignored and the transfer stays pending; a running `start_process` session, a browser instance and an unfinished upload of the old owner are gone before `released` is accepted; afterwards the old owner's access and refresh tokens are refused on that device but still work on their other devices; the new owner has no grant until approving one; a transfer interrupted after step 1 leaves the device refusing calls, and the startup check reconciles it;
   - **suspend and remove:** an unexpired access token and a refresh token are both refused while the account is suspended and work again after unsuspending; after removal they never work again; an admin session on the account's devices ends; quarantine refuses calls without deleting the device.
 
-#### PR 2 as built so far
+#### PR 2 as built
 
 Built first, because everything else depends on it. Then what users need to use their own devices.
 
@@ -146,9 +146,11 @@ Built first, because everything else depends on it. Then what users need to use 
 - **Transfer device** works as step by step above, from the admin's Devices page and for the admin's own devices only; a user cannot transfer theirs. The gateway asks again on every new connection, with a fresh operation id, and takes the device out of the old owner's grants and unused authorization codes before the new owner gets it. Three additions to the plan: sessions that already ended are forgotten too, because the new owner could otherwise read their output; an active screen access session ends; and the name is reserved in the new account meanwhile. MCP servers the agent runs are the device's, not a caller's, and are not restarted.
 - **Removing an account** quarantines its devices first and then deletes the account, its clients, grants, codes, links and sync records in one write, so an interruption leaves the devices blocked and removal can be repeated. A quarantined device lets go of what was running through the same `release`. It can be transferred to a user or to the admin, or deleted. The transfer page warns that it may still be the person's own computer, and the privacy notice says this can happen. Log entries and daily counts stay under the account's id.
 - **Open as admin** opens the Files page, which is all the admin console can do on a device today. Commands, screens and the managed browser are not offered, so there is nothing to tick for them yet; when the console gets one of these, decisions 6 and 7 apply to it. Changing files needs its own tick. The session has its own cookie, so the dashboard's 15-minute sign-in can be renewed without ending it, and both are needed for every page. The account page shows devices, assistants and past sessions; call counts per device and assistant are not built, and neither is a view of individual calls.
-- **Waking** is the admin's only. `wake.targets` does not take `account/name` yet.
+- **Waking** works within one account. `wake.targets` takes `<account id>/<name>`, whose relays are that account's devices.
+- **Sign-in methods.** Connecting Google takes the current password and the Google account of the same address. Adding a password takes a new Google sign-in. The last method cannot be removed.
+- **The fleet update** lists users' devices as skipped, with owner and version, and refuses a fleet file that names a transferred device. For this the gateway now saves an agent's version whenever it connects; before, it kept the one from enrollment.
 
-Still to build in PR 2: linking sign-in methods; and showing users' devices in the fleet update.
+PR 2 is complete, apart from what the points above say is not built.
 
 ### PR 3: installation and onboarding
 

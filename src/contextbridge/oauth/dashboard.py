@@ -2444,7 +2444,7 @@ goes through the device's own policy and is recorded in the audit log.</p></div>
  <span class="small muted">Signs in with the passphrase and an authenticator code</span></div>
  <span class="tag tag-accent">Admin</span></div>""")
                 continue
-            method = "Google" if account["google_sub"] else "email and password"
+            method = " or ".join(filter(None, ["Google" if account["google_sub"] else "", "email and password" if account["password"] else ""]))
             proven = "" if account["email_verified"] else " · email unverified"
             seen = f"Last signed in {ago(_parse(account['last_sign_in']))}" if account["last_sign_in"] else "Never signed in"
             suspended = account["suspended_at"] is not None
@@ -2677,7 +2677,8 @@ To give someone one of your devices, use Transfer on the Devices page.</p></div>
         content = f"""
 <a class="btn btn-ghost btn-sm" href="/devices/accounts" style="align-self:flex-start">{icon("left")}Accounts</a>
 <header class="page-head"><div><h2 style="overflow-wrap:anywhere">{esc(account["email"])}</h2>
-<p>Names, times and counts only. Their files and what their assistants do stay private to them.</p></div></header>{opener}
+<p>Names, times and counts only. Their files and what their assistants do stay private to them.</p>
+<p class="small faint">Account id <span class="mono">{esc(target)}</span>, for <code>remote.allow_devices</code> and <code>wake.targets</code>.</p></div></header>{opener}
 <section class="panel"><div class="list-head"><span class="panel-title">Devices</span></div>{devices or '<div class="item muted sm">No devices.</div>'}</section>
 <section class="panel"><div class="list-head"><span class="panel-title">Assistants</span></div>{"".join(linked) or '<div class="item muted sm">No assistants.</div>'}</section>
 {f'<section class="panel"><div class="list-head"><span class="panel-title">Admin sessions</span></div>{past}</section>' if past else ""}"""

@@ -315,6 +315,15 @@ class DeviceRegistry:
         state["devices"][record.device_id] = raw
         return record
 
+    def note_info(self, device_id: str, info: dict[str, Any]) -> None:
+        """Keep what an agent says about its machine and version now; until here it was that of its enrollment."""
+        known = self.get(device_id)
+        if known is None or not info or known.info == info:
+            return
+        with self._locked() as state:
+            if device_id in state["devices"]:
+                state["devices"][device_id]["info"] = dict(info)
+
     # A device changes accounts in two steps: start_transfer blocks it, and complete_transfer moves it once its
     # agent has confirmed that nothing of the old owner is still running there (AgentHub.check_transfers).
 

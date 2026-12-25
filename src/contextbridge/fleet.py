@@ -20,6 +20,10 @@ the change needs:
   stop and say so, because new dependencies cannot be installed under a running agent there; upgrade that
   machine by hand (``scripts/bootstrap-agent.ps1``).
 
+Only the admin's devices are updated. Users' devices, which the gateway's local token cannot reach, are listed as
+skipped with the version each agent last reported (this needs ``--config``); their owners update them by running
+the installer again.
+
 A remote agent cannot restart itself from a command it is running, because its commands die with it. On Linux the
 restart is handed to the user's systemd (``systemd-run``); on Windows the agent's scheduled task is stopped and its
 every-minute trigger, which ``install-agent.ps1`` registers, starts it again. The fleet file names each machine's
@@ -53,6 +57,7 @@ Exit status: 0 all up to date, 1 a step failed (later machines were not touched)
 from __future__ import annotations
 
 import argparse
+import json
 import ntpath
 import os
 import posixpath
@@ -73,6 +78,7 @@ import yaml
 
 from .computer.server import LIST_DEVICES_TOOL, TOKEN_ENV
 from .failover import DEFAULT_URL, _url_from_config
+from .ownership import ADMIN
 
 CALL_TIMEOUT_SECONDS = 660
 RECONNECT_SECONDS = 180
@@ -599,6 +605,56 @@ async def wait_for_reconnect(
     raise FleetError(f"{name}: did not reconnect within {seconds} seconds")
 
 
+# --------------------------------------------------------------------------------------------- users' devices
+
+
+@dataclass(frozen=True)
+class UserDevice:
+    name: str
+    owner: str  # an account id
+    email: str  # empty once the account was removed
+    version: str
+
+    def describe(self) -> str:
+        whose = f"{self.email} ({self.owner})" if self.email else f"a removed account ({self.owner})"
+        return f"{self.name}: skipped, belongs to {whose}; agent {self.version or 'version unknown'}"
+
+
+def user_devices(config: str | None) -> tuple[list[UserDevice], set[str]]:
+    """(users' active devices, the names of the admin's), read from the gateway's state files."""
+    if not config:
+        return [], set()
+    path = Path(config).expanduser().resolve()
+    cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+
+    def stored(section: str, key: str) -> dict[str, Any]:
+        value = (cfg.get(section) or {}).get(key)
+        file = path.parent / Path(str(value)).expanduser() if value else None
+        return json.loads(file.read_text(encoding="utf-8")) if file is not None and file.is_file() else {}
+
+    try:
+        devices = [d for d in stored("agents", "registry").get("devices", {}).values() if d.get("revoked_at") is None]
+        accounts = stored("remote", "state").get("accounts", {})
+    except (OSError, ValueError, AttributeError) as exc:
+        raise FleetError(f"gateway: cannot read its device list: {exc}") from None
+    theirs = [
+        UserDevice(d["name"], d["owner"], str((accounts.get(d["owner"]) or {}).get("email") or ""),
+                   str((d.get("info") or {}).get("agent_version") or ""))
+        for d in devices if d.get("owner", ADMIN) != ADMIN
+    ]
+    return sorted(theirs, key=lambda d: (d.email, d.owner, d.name)), {d["name"] for d in devices if d.get("owner", ADMIN) == ADMIN}
+
+
+def check_still_ours(fleet: Fleet, theirs: list[UserDevice], ours: set[str], only: list[str] | None) -> None:
+    """Refuse a fleet file that names a device since transferred to a user, before anything changes."""
+    for device in fleet.devices:
+        if only and device.name not in only:
+            continue
+        for name in (device.name, *(o.name for o in device.other_agents)):
+            if name not in ours and any(d.name == name for d in theirs):
+                raise FleetError(f"{name}: belongs to a user account now; take it out of the fleet file")
+
+
 # ------------------------------------------------------------------------------------------------------ main
 
 
@@ -648,7 +704,7 @@ async def update_fleet(url: str, token: str, fleet: Fleet, revision: str, *, dry
             await DeviceUpdate(call, d, rows[d.name], fleet.gateway, target, dry_run=dry_run).run()
     finally:
         await client.__aexit__(None, None, None)
-    say("Dry run complete: nothing was changed." if dry_run else f"Done: every machine is at {target[:7]}.")
+    say("Dry run complete: nothing was changed." if dry_run else f"Done: every machine in the fleet file is at {target[:7]}.")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -674,7 +730,11 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(2)
     url = _url_from_config(args.config) if args.config else (args.url or DEFAULT_URL)
     try:
+        theirs, ours = user_devices(args.config)
+        check_still_ours(fleet, theirs, ours, args.device)
         anyio.run(lambda: update_fleet(url, token, fleet, args.revision, dry_run=args.dry_run, only=args.device))
+        for device in theirs:
+            say(device.describe())
     except FleetError as exc:
         print(f"FAILED: {exc}\nMachines after this one were not touched.", file=sys.stderr)
         sys.exit(1)

@@ -222,8 +222,22 @@ def test_a_bad_target_is_a_configuration_error(section, message):
         load_wake_targets({"wake": section})
 
 
+def test_a_users_computer_is_named_with_its_account():
+    account = "acct_0123456789abcdef"
+    found = load_wake_targets({"wake": {"targets": {
+        "pc": {"mac": FRIDAY_MAC, "relays": ["local"]}, f"{account}/pc": {"mac": FRIDAY_MAC, "relays": ["nas"]}}}})
+    assert [(k, t.device, t.account) for k, t in found.items()] == [("pc", "pc", "admin"), (f"{account}/pc", "pc", account)]
+    for key, relay, message in (
+        (f"{account}/pc", "local", "'local' is the admin's"), (f"{account}/pc", f"{account}/nas", "not a device name"),
+        (f"{account}/local", "nas", "cannot be woken"), ("raven/pc", "nas", "account id"), ("/pc", "nas", "account id"),
+        (f"{account}/", "nas", "name an enrolled"), (f"{account}/a/b", "nas", "name an enrolled"),
+    ):
+        with pytest.raises(PolicyError, match=message):
+            load_wake_targets({"wake": {"targets": {key: {"mac": FRIDAY_MAC, "relays": [relay]}}}})
+
+
 def test_startup_warns_about_targets_that_cannot_be_woken(make_policy):
-    registry = SimpleNamespace(by_name=lambda name: object() if name in ("friday", "thanatos") else None)
+    registry = SimpleNamespace(by_name=lambda name, owner="admin": object() if name in ("friday", "thanatos") else None)
     targets = load_wake_targets({"wake": {"targets": {
         "friday": {"mac": FRIDAY_MAC, "relays": ["thanatos", "local", "p70"]},
         "ghost": {"mac": "aa:bb:cc:dd:ee:00", "relays": ["thanatos"]},
@@ -232,7 +246,7 @@ def test_startup_warns_about_targets_that_cannot_be_woken(make_policy):
     assert any("relay 'local' needs wake.relay" in w for w in warnings)
     assert any("relay 'p70' is not an enrolled device" in w for w in warnings)
     assert any("wake.targets.ghost: no enrolled device" in w for w in warnings)
-    assert wake_warnings(targets, relay_policy(make_policy), SimpleNamespace(by_name=lambda name: object())) == []
+    assert wake_warnings(targets, relay_policy(make_policy), SimpleNamespace(by_name=lambda name, owner="admin": object())) == []
 
 
 # ------------------------------------------------------------------ the gateway's Waker
@@ -249,13 +263,13 @@ class Devices:
             "p70": Engine(relay_policy(make_policy)),
         }
 
-    def device_allows(self, device, scope):
+    def device_allows(self, device, scope, account="admin"):
         return scope in self.records.get(device, ())
 
-    def connected(self, device):
+    def connected(self, device, account="admin"):
         return device in self.online
 
-    def check(self, device, tool, needs):
+    def check(self, device, tool, needs, account="admin"):
         from contextbridge.remote.hub import DeviceUnavailable
 
         if device not in self.records:

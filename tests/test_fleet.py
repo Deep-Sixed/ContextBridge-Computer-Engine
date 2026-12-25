@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ from contextbridge.fleet import (
     Change,
     Device,
     DeviceUpdate,
+    Fleet,
     FleetError,
     Gateway,
     LocalAgent,
@@ -503,3 +505,57 @@ def test_load_fleet_reads_other_agents(tmp_path):
 def test_load_fleet_rejects_bad_other_agents(tmp_path, others, message):
     with pytest.raises(FleetError, match=message):
         _load_devices(tmp_path, f"{{p70: {{checkout: /x, python: /p, windows_task: A, other_agents: {others}}}}}")
+
+
+# --------------------------------------------------------------------------------------------- users' devices
+
+
+def gateway_state(tmp_path):
+    """A gateway config and its state files: the admin has friday, raven has raven and friday, a removed user has old."""
+    raven, gone = "acct_00000000000000aa", "acct_00000000000000bb"
+    rows = [("friday", "admin", "9.9"), ("raven", raven, "0.4.0"), ("friday", raven, ""), ("old", gone, "0.3.0")]
+    devices = {f"dev_{i}": {"name": n, "owner": o, "revoked_at": None, "info": {"agent_version": v} if v else {}}
+               for i, (n, o, v) in enumerate(rows)}
+    devices["dev_x"] = {"name": "sold", "owner": raven, "revoked_at": "2026-01-01T00:00:00Z", "info": {}}
+    (tmp_path / "state").mkdir()
+    (tmp_path / "state" / "devices.json").write_text(json.dumps({"version": 2, "devices": devices}))
+    (tmp_path / "state" / "oauth.json").write_text(json.dumps({"accounts": {raven: {"email": "raven@example.com"}}}))
+    config = tmp_path / "computer.yaml"
+    config.write_text("agents: {registry: state/devices.json}\nremote: {state: state/oauth.json}\n")
+    return str(config)
+
+
+def fleet_of(*names, others=()):
+    return Fleet(GW, [Device(n, "/x", "/x/py", "u.service", None, [OtherAgent(o, "u2", None) for o in others]) for n in names])
+
+
+def test_users_devices_are_listed_as_skipped_with_their_versions(tmp_path, monkeypatch, capsys):
+    config = gateway_state(tmp_path)
+    updated = []
+
+    async def update(url, token, fleet_, revision, *, dry_run, only):
+        updated.extend(d.name for d in fleet_.devices)
+
+    monkeypatch.setattr(fleet, "update_fleet", update)
+    monkeypatch.setattr(fleet, "load_fleet", lambda path: fleet_of("friday"))
+    monkeypatch.setattr(fleet, "_url_from_config", lambda path: "http://x")
+    monkeypatch.setenv(fleet.TOKEN_ENV, "t")
+    before = (tmp_path / "state" / "devices.json").read_text()
+    with pytest.raises(SystemExit) as done:
+        fleet.main(["--fleet", "f", "--config", config, "--dry-run"])
+    out = capsys.readouterr().out
+    assert done.value.code == 0 and updated == ["friday"]  # the admin's, although raven has one of that name
+    assert "raven: skipped, belongs to raven@example.com (acct_00000000000000aa); agent 0.4.0" in out
+    assert "friday: skipped, belongs to raven@example.com" in out and "version unknown" in out
+    assert "old: skipped, belongs to a removed account" in out and "sold" not in out and "9.9" not in out
+    assert (tmp_path / "state" / "devices.json").read_text() == before
+
+
+def test_a_transferred_device_in_the_fleet_file_stops_before_anything_changes(tmp_path):
+    theirs, ours = fleet.user_devices(gateway_state(tmp_path))
+    for found in (fleet_of("friday", "raven"), fleet_of("friday", others=("raven",))):
+        with pytest.raises(FleetError, match="raven: belongs to a user account"):
+            fleet.check_still_ours(found, theirs, ours, None)
+    fleet.check_still_ours(fleet_of("friday", "raven"), theirs, ours, ["friday"])  # not asked for
+    fleet.check_still_ours(fleet_of("friday"), theirs, ours, None)
+    assert fleet.user_devices(None) == ([], set())

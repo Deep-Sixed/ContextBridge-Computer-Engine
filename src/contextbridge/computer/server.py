@@ -159,7 +159,7 @@ from .scopes import (
 )
 from .sync_state import SyncStates
 from .transfer_owners import TransferOwners
-from .wake import WakeError, Waker, WakeTarget, load_wake_targets
+from .wake import WakeError, Waker, WakeTarget, load_wake_targets, target_key
 
 TOKEN_ENV = "CONTEXTBRIDGE_COMPUTER_TOKEN"
 FS_TOKEN_ENV = "CONTEXTBRIDGE_FS_AUTH_TOKEN"
@@ -507,9 +507,9 @@ class DeviceRouter:
                 rows[-1]["mcp_tools"] = sorted(self.local.federated)
         if self.hub is not None:
             rows.extend(self.hub.describe(account))
-        if self.waker is not None and account == ADMIN:  # wake.targets are the admin's devices
+        if self.waker is not None:
             for row in rows:
-                if row["device"] in self.waker.targets:
+                if target_key(row["device"], account) in self.waker.targets:
                     row["wakeable"] = True  # wake_device can wake it when it is offline
         return [row for row in rows if devices is None or row["device"] in devices]
 
@@ -791,7 +791,7 @@ class ComputerPolicyMiddleware(Middleware):
             elif tool.name == WAKE_TOOL:
                 # Listed when some computer the caller may wake (execute there) is set up to be woken.
                 waker = getattr(self._router, "waker", None)
-                if waker is None or account != ADMIN or not waker.wakeable(self._devices_holding(tool_scopes(WAKE_TOOL))):
+                if waker is None or not waker.wakeable(self._devices_holding(tool_scopes(WAKE_TOOL)), account):
                     continue
             elif tool.name not in GATEWAY_TOOLS:
                 if tool.name in BROWSER_TOOLS and not self._has_browser_grant():
@@ -2036,17 +2036,18 @@ def wake_warnings(targets: dict[str, WakeTarget], policy: ComputerPolicy | None,
     """Problems in ``wake.targets`` that leave a target impossible to wake, for the startup log."""
     warnings: list[str] = []
     for target in targets.values():
-        if registry is not None and registry.by_name(target.device) is None:
-            warnings.append(f"wake.targets.{target.device}: no enrolled device has that name.")
+        where = f"wake.targets.{target_key(target.device, target.account)}"
+        if registry is not None and registry.by_name(target.device, target.account) is None:
+            warnings.append(f"{where}: no enrolled device has that name.")
         for relay in target.relays:
             if relay == LOCAL_DEVICE:
                 if policy is None or not policy.wake_relay:
                     warnings.append(
-                        f"wake.targets.{target.device}: relay 'local' needs wake.relay: true (and filesystem) "
+                        f"{where}: relay 'local' needs wake.relay: true (and filesystem) "
                         "in this config."
                     )
-            elif registry is not None and registry.by_name(relay) is None:
-                warnings.append(f"wake.targets.{target.device}: relay '{relay}' is not an enrolled device.")
+            elif registry is not None and registry.by_name(relay, target.account) is None:
+                warnings.append(f"{where}: relay '{relay}' is not an enrolled device.")
     return warnings
 
 

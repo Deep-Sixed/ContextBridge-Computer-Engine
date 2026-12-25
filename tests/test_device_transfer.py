@@ -431,3 +431,19 @@ def test_only_this_devices_uploads_are_dropped(tmp_path, policy, workspace):
         unbind_call(binding)
 
 
+
+
+def test_the_registry_keeps_what_an_agent_runs_now(tmp_path, workspace):
+    async def scenario():
+        async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw):
+            conn = gw.hub.connection(DEVICE)
+            gw.registry.note_info(conn.device.device_id, {"agent_version": "0.0.1"})  # as after an upgrade
+            assert gw.registry.by_name(DEVICE).info == {"agent_version": "0.0.1"}
+            gw.hub._disconnect(conn, "replaced", "reconnect")
+            await wait_for(lambda: gw.registry.by_name(DEVICE).info.get("agent_version") != "0.0.1")
+            stamp = gw.registry._stamp
+            gw.registry.note_info(conn.device.device_id, conn.info)  # nothing new: nothing written
+            return conn.info, DeviceRegistry(gw.registry.path).by_name(DEVICE).info, stamp == gw.registry._stamp
+
+    connected, stored, unwritten = asyncio.run(scenario())
+    assert stored == connected and unwritten

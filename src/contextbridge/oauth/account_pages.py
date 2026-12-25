@@ -69,6 +69,7 @@ class _Flow:
     challenge: Challenge
     invite: str | None = None  # the invite's hash, when creating an account
     next: str = ""  # see safe_next
+    link: tuple[str, str, int] | None = None  # (connect or password, account id, its epoch): not a sign-in
     expires_at: float = field(default_factory=lambda: time.time() + FLOW_SECONDS)
 
 
@@ -80,7 +81,7 @@ def notice(retention_days: int) -> str:
 company or by the makers of ContextBridge.</p>
 <p><b>What passes through it.</b> The commands and file contents you or your assistants send
 to them pass through the operator's server and through Cloudflare, if the operator uses it.</p>
-<p><b>What it stores about you.</b> Your email address; your permanent Google id, or a scrambled form of your password;
+<p><b>What it stores about you.</b> Your email address; your permanent Google id, a scrambled form of your password, or both;
 when you signed in and the network address you failed to sign in from; your devices' names and system
 information, the assistants you approve and the changes you make to that, daily call counts, and a log of every call:
 the tool, device, time, and paths or commands as sent, but file contents only as a size and a hash. Log entries are
@@ -134,6 +135,7 @@ class AccountPages:
             Route("/account/logout", self._logout, methods=["POST"]),
             Route("/account/logout-everywhere", self._logout_everywhere, methods=["POST"]),
             Route("/account/password", self._password, methods=["POST"]),
+            Route("/account/methods", self._methods, methods=["POST"]),
             Route("/account/notice", self._accept_notice, methods=["POST"]),
             Route("/account/invite", self._invite, methods=["GET", "POST"]),
             Route("/account/reset", self._reset, methods=["GET", "POST"]),
@@ -203,10 +205,10 @@ class AccountPages:
         return RedirectResponse("/account", status_code=303)
 
     @staticmethod
-    def _password_field(name: str, label: str, *, new: bool) -> str:
+    def _password_field(name: str, label: str, *, new: bool, field_id: str = "") -> str:
         rule = f'minlength="{MIN_PASSWORD_LENGTH}" ' if new else ""
-        return f"""<div class="field"><label for="{name}">{label}</label>
-<input class="input" id="{name}" type="password" name="{name}" {rule}maxlength="{MAX_PASSWORD_LENGTH}"
+        return f"""<div class="field"><label for="{field_id or name}">{label}</label>
+<input class="input" id="{field_id or name}" type="password" name="{name}" {rule}maxlength="{MAX_PASSWORD_LENGTH}"
  autocomplete="{'new' if new else 'current'}-password" required></div>"""
 
     def _new_password_fields(self) -> str:
@@ -264,7 +266,8 @@ reset link.</p>""", error=error, status=status, google=True)
     def settings(self, session: dict[str, Any], account: dict[str, Any]) -> str:
         """Who is signed in, the ways to sign out, and changing the password."""
         csrf = hidden("csrf", session["csrf"])
-        method = "Google" if account["google_sub"] else "email and password"
+        method = " or ".join(filter(None, ["Google" if account["google_sub"] else "", "email and password" if account["password"] else ""]))
+        google = self._google_panel(csrf, account)
         password = f"""<details class="panel"><summary class="row pad"><div class="grow stack" style="gap:2px">
 <span class="strong" style="font-size:14px">Password</span><span class="sm muted">Changing it signs you out everywhere else.</span></div>
 <span class="btn btn-secondary">Change password</span></summary>
@@ -275,7 +278,84 @@ reset link.</p>""", error=error, status=status, google=True)
 <div class="grow stack" style="gap:2px"><span class="strong" style="font-size:14px;overflow-wrap:anywhere">{esc(account["email"])}</span>
 <span class="small faint">Signs in with {method} · signed out after 15 idle minutes</span></div>
 <form method="post" action="/account/logout-everywhere">{csrf}<button class="btn btn-quiet">Sign out everywhere</button></form>
-<form method="post" action="/account/logout">{csrf}<button class="btn btn-secondary">Sign out</button></form></div>{password}"""
+<form method="post" action="/account/logout">{csrf}<button class="btn btn-secondary">Sign out</button></form></div>{password}{google}"""
+
+    def _google_panel(self, csrf: str, account: dict[str, Any]) -> str:
+        """Settings: connect or disconnect Google, and add or remove a password."""
+
+        def panel(title: str, text: str, action: str, label: str, *, ask: bool = True) -> str:
+            field = self._password_field("current", "Current password", new=False, field_id=f"current-{action}") if ask else ""
+            head = f"""<div class="grow stack" style="gap:2px"><span class="strong" style="font-size:14px">{title}</span>
+<span class="sm muted">{text}</span></div>"""
+            if not ask:
+                return f"""<form method="post" action="/account/methods" class="panel pad row wrap">{csrf}{hidden("action", action)}
+{head}<button class="btn btn-secondary">{label}</button></form>"""
+            return f"""<details class="panel"><summary class="row pad">{head}<span class="btn btn-secondary">{label}</span></summary>
+<form method="post" action="/account/methods" class="stack gap4" style="padding:0 var(--space-6) var(--space-6)">{csrf}
+{hidden("action", action)}{field}<button class="btn btn-primary">{label}</button></form></details>"""
+
+        if account["google_sub"] and account["password"]:
+            return panel("Google", "You can sign in with Google or your password.", "disconnect", "Disconnect Google") + (
+                panel("Google only", "Stop signing in with a password.", "drop_password", "Remove password")
+            )
+        if self.google is None:
+            return ""
+        if account["password"]:
+            return panel("Google", f"Also sign in with the Google account for {esc(account['email'])}.", "connect", "Connect Google")
+        return panel("Password", "Also sign in without Google. You confirm with Google first.", "add_password", "Add a password", ask=False)
+
+    async def _methods(self, request: Request) -> Response:
+        """Add or remove a way to sign in. Being signed in is not enough: it takes the password, or Google again."""
+        found = await self._authorized(request)
+        if found is None:
+            return self._signed_out()
+        session, account, form = found
+        action = str(form.get("action", ""))
+        try:
+            if action == "add_password":
+                if account["password"] or not account["google_sub"] or self.google is None:
+                    raise AccountError("your account already has a password")
+                return self._to_google(login_hint=account["email"], link=("password", account["id"], account["epoch"]))
+            if action not in ("connect", "disconnect", "drop_password") or not account["password"]:
+                raise AccountError("unknown action")
+            if action == "connect" and (self.google is None or account["google_sub"]):
+                raise AccountError("Google is already connected")
+            stored = await self._confirm_password(request, account, form)
+            if action == "connect":
+                return self._to_google(login_hint=account["email"], link=("connect", account["id"], account["epoch"]))
+            self.accounts.drop_method(account["id"], "google" if action == "disconnect" else "password", expected=stored)
+        except AccountError as exc:
+            return self._account(request, session, account, error=f"Not changed: {exc}.", status=400)
+        self._log("account_sign_in_method_removed", account=account["id"], method="google" if action == "disconnect" else "password")
+        changed = self.accounts.user(account["id"])  # as after a new password: this browser stays signed in
+        return self._start_session(self._signed_out(), changed, "password") if changed else self._signed_out()
+
+    async def _confirm_password(self, request: Request, account: dict[str, Any], form: Any) -> str:
+        """Check ``current`` in ``form``, counted like a sign-in. Returns the hash it matched."""
+        outcome, _, stored = await self._check_password(request, account["email"], str(form.get("current", "")))
+        if outcome != "ok":
+            self._failed(request, f"password_change_{outcome}", account=account["id"])
+            raise AccountError(
+                "too many failed attempts; try again later" if outcome == "locked" else "the current password is wrong"
+            )
+        return stored
+
+    def _linked(self, flow: _Flow, email: str, sub: str) -> Response:
+        """Back from Google for a change the signed-in user asked for. This is no sign-in: it starts no session."""
+        assert flow.link is not None
+        kind, account_id, epoch = flow.link
+        settings = "/account/devices/settings" if self._dashboard is not None else "/account"
+        back = f'<p><a class="btn btn-primary" href="{settings}">Back to Settings</a></p>'
+        try:
+            if kind == "password":
+                token = self.accounts.password_link(account_id, sub, epoch=epoch)
+                return self._reset_form(token, email)
+            self.accounts.link_google(account_id, email, sub, epoch=epoch)
+        except AccountError as exc:
+            self._log("account_sign_in_method_refused", account=account_id)
+            return self._card("Not changed", back, error=f"Not changed: {exc}.", status=403)
+        self._log("account_sign_in_method_added", account=account_id, method="google")
+        return self._card("Google is connected", "<p>You can now sign in with Google too.</p>" + back)
 
     async def _accept_notice(self, request: Request) -> Response:
         found = await self._authorized(request)
@@ -343,13 +423,7 @@ reset link.</p>""", error=error, status=status, google=True)
             return self._account(request, session, account, error="Your account signs in with Google.", status=400)
         try:
             new = await self._hash_new(form, account["email"])
-            outcome, _, stored = await self._check_password(request, account["email"], str(form.get("current", "")))
-            if outcome != "ok":
-                self._failed(request, f"password_change_{outcome}", account=account["id"])
-                raise AccountError(
-                    "too many failed attempts; try again later" if outcome == "locked"
-                    else "the current password is wrong"
-                )
+            stored = await self._confirm_password(request, account, form)
             self.accounts.set_password(account["id"], new, expected=stored)
         except AccountError as exc:
             return self._account(request, session, account, error=f"Not changed: {exc}.", status=400)
@@ -426,16 +500,21 @@ reset link.</p>""", error=error, status=status, google=True)
         form = await request.form()
         return self._to_google(after=safe_next(form.get("next"))) if self.google else self._signed_out()
 
-    def _to_google(self, *, invite: str | None = None, login_hint: str = "", after: str = "") -> Response:
+    def _to_google(self, *, invite: str | None = None, login_hint: str = "", after: str = "",
+                   link: tuple[str, str, int] | None = None) -> Response:
         assert self.google is not None
         now = time.time()
         self._flows = {k: f for k, f in self._flows.items() if f.expires_at > now}
         while len(self._flows) >= MAX_FLOWS:
             del self._flows[next(iter(self._flows))]
-        flow = _Flow(secrets.token_urlsafe(32), Challenge(), invite, after)
+        flow = _Flow(secrets.token_urlsafe(32), Challenge(), invite, after, link)
         self._flows[flow.challenge.state] = flow
         url = self.google.authorization_url(flow.challenge, login_hint=login_hint)
-        response = RedirectResponse(url, status_code=303)
+        response: Response = RedirectResponse(url, status_code=303)
+        if link is not None:
+            # From Settings, whose own form may not lead off this site (form-action), so this page goes there.
+            response = self._card("Continue to Google", f'<p><a class="btn btn-primary" href="{esc(url)}">Continue</a></p>')
+            response.headers["Refresh"] = f"0; url={url}"
         self._set_cookie(response, self.flow_cookie, flow.browser, samesite="lax", max_age=FLOW_SECONDS)
         return response
 
@@ -455,6 +534,10 @@ reset link.</p>""", error=error, status=status, google=True)
         except GoogleLoginError as exc:
             self._failed(request, exc.reason)
             return self._sign_in_form(error="Google sign-in did not work. Try again.", status=502)
+        if flow.link is not None:
+            response = self._linked(flow, email, sub)
+            response.delete_cookie(self.flow_cookie, path="/", secure=self._secure, httponly=True, samesite="lax")
+            return response
         if flow.invite is not None:
             try:
                 account = self.accounts.create_with_google(flow.invite, email, sub, retention_days=self.retention_days)

@@ -145,6 +145,7 @@ hardware:
 # Wake-on-LAN (see "Wake-on-LAN" in the README). relay: true lets this computer ("local") send wake packets.
 # targets: the enrolled computers wake_device may wake, each with its wired adapter's MAC address, its subnet's
 # broadcast address, and the devices on its LAN that may send the packet (each with wake.relay: true).
+# A user account's computer is <account id>/<name>, woken only through that account's own devices.
 wake:
   relay: false
   # targets:
