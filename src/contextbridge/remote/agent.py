@@ -68,7 +68,7 @@ from ..computer.dispatch import (
     call_succeeded,
 )
 from ..computer.federation import McpServerConfig, load_mcp_servers
-from ..computer.policy import ComputerPolicy, PolicyError, PolicyViolation, load_policy
+from ..computer.policy import ComputerPolicy, PolicyError, PolicyViolation, load_policy, valid_prompt_limit
 from ..computer.scopes import LEGACY_SCOPES
 from ..hardening import protect_process_secrets
 from ..net import is_loopback
@@ -434,17 +434,19 @@ def _activation_reply(response: Any) -> dict[str, Any]:
 # ---------------------------------------------------------------------- agent
 
 
-def _caller(tool: str, caller: Any) -> dict[str, str]:
+def _caller(tool: str, caller: Any) -> dict[str, Any]:
     """The client a desktop access call names; anything malformed is left out (the prompt says "Unnamed client",
-    and limits count by the owner key instead)."""
+    and limits count by the owner key instead), and so is a prompt limit out of range (the device's own applies)."""
     if tool not in ACCESS_TOOLS or not isinstance(caller, dict):
         return {}
-    found = {}
+    found: dict[str, Any] = {}
     key, name = caller.get("key"), caller.get("name")
     if isinstance(key, str) and len(key) == 64 and all(c in "0123456789abcdef" for c in key):
         found["caller_key"] = key
     if isinstance(name, str):
         found["caller_name"] = name[:200]
+    if valid_prompt_limit(caller.get("prompts_per_hour")):
+        found["prompt_limit"] = caller["prompts_per_hour"]
     return found
 
 

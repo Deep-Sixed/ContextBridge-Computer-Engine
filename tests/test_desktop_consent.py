@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import threading
@@ -355,12 +356,35 @@ def test_dont_ask_again_today_lasts_until_midnight_and_survives_a_restart(env):
 
 def test_prompts_per_hour(env):
     env.ui.answer = TIMEOUT
-    for _ in range(4):
+    for _ in range(6):
         env.call(env.access.request)
-    with pytest.raises(PromptLimited, match="4 times"):
+    with pytest.raises(PromptLimited, match="6 times"):
         env.call(env.access.request)
     env.clock.t += 3601
     env.call(env.access.request)
+
+
+def test_the_limit_chosen_on_the_dashboard_applies_unless_the_device_sets_its_own(tmp_path):
+    def shown(policy, chosen):
+        limits, n = PromptLimits(policy, None), 0
+        with contextlib.suppress(PromptLimited):
+            while n < 100:
+                limits.check("a", chosen)
+                limits.prompted("a")
+                n += 1
+        return n
+
+    default = policy_with(tmp_path, consent={"prompt_cooldown_minutes": 10}).desktop.consent
+    fixed = policy_with(tmp_path, consent={"max_prompts_per_hour": 3}).desktop.consent
+    assert [shown(default, c) for c in (None, 4, 8, 60)] == [6, 4, 8, 60]
+    assert [shown(fixed, c) for c in (None, 4, 60)] == [3, 3, 3]
+
+
+def test_a_chosen_limit_never_shortens_the_block_after_a_refusal():
+    limits = PromptLimits(DesktopConsentPolicy(), None)
+    limits.refused("a")
+    with pytest.raises(PromptLimited, match="refused"):
+        limits.check("a", 60)
 
 
 def test_a_damaged_limits_file_is_ignored(tmp_path):
@@ -518,7 +542,7 @@ def test_scopes():
 
 
 def test_policy_defaults_and_limits(tmp_path):
-    assert policy_with(tmp_path).desktop.consent == DesktopConsentPolicy(("per_action", "per_session"), 60, 60, 10, 4)
+    assert policy_with(tmp_path).desktop.consent == DesktopConsentPolicy(("per_action", "per_session"), 60, 60, 10, 6)
     loaded = policy_with(tmp_path, consent={"max_minutes": 30, "prompt_timeout_seconds": 45, "confirm_each_action": False,
                                             "allowed_modes": ["per_session"]}).desktop.consent
     assert (loaded.max_minutes, loaded.prompt_timeout_seconds, loaded.allowed_modes) == (30, 45, ("per_session",))
@@ -668,6 +692,29 @@ def test_the_prompt_names_the_assistant_not_its_id(tmp_path, workspace, remote_u
     asyncio.run(run())
 
 
+def test_the_dashboards_limit_reaches_the_device_with_the_next_request(tmp_path, workspace, remote_ui):
+    remote_ui.answer = TIMEOUT
+
+    async def run():
+        async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw, **DESKTOP), mcp(gw) as client:
+            async def ask():
+                await client.call_tool("request_desktop_access", {"device": DEVICE, "reason": "Check"})
+
+            device = gw.registry.by_name(DEVICE).device_id
+            gw.registry.set_prompt_limit(device, 4)
+            for _ in range(4):
+                await ask()
+            with pytest.raises(Exception, match="4 times"):
+                await ask()
+            gw.registry.set_prompt_limit(device, 8)  # no restart, and the four already shown still count
+            for _ in range(4):
+                await ask()
+            with pytest.raises(Exception, match="8 times"):
+                await ask()
+
+    asyncio.run(run())
+
+
 def test_losing_the_gateway_ends_the_access(tmp_path, workspace, remote_ui):
     async def run():
         async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw, **DESKTOP):
@@ -716,7 +763,9 @@ def test_malformed_caller_details_are_dropped():
     caller = agent_module._caller
     assert caller("capture_screen", {"key": "a" * 64, "name": "x" * 900}) == {
         "caller_key": "a" * 64, "caller_name": "x" * 200}
-    for bad in (None, [], {"key": "zz", "name": 5}, {"key": "A" * 64}):
+    assert caller("request_desktop_access", {"prompts_per_hour": 8}) == {"prompt_limit": 8}
+    for bad in (None, [], {"key": "zz", "name": 5}, {"key": "A" * 64},
+                *({"prompts_per_hour": n} for n in (0, -1, 61, True, "8", 4.0, None))):
         assert caller("capture_screen", bad) == {}
     assert caller("read_file", {"key": "a" * 64, "name": "x"}) == {}
 

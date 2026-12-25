@@ -114,7 +114,7 @@ desktop:
     max_minutes: 60             # the longest session a person can grant (they pick 15, 30 or 60, up to this)
     confirm_each_action: false  # true: during a control session, each input call also shows what it will do and waits for a click
     prompt_cooldown_minutes: 10 # after Deny, the same client may not prompt again for this long
-    max_prompts_per_hour: 4     # per client
+    max_prompts_per_hour: 6     # per client; if left out, the owner can change it on the dashboard
   sensitive_windows:            # never captured, read or acted on; matched on process name or title
     - process: KeePassXC
     - process: 1Password

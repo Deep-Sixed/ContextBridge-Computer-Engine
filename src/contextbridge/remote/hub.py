@@ -408,7 +408,9 @@ class AgentHub:
             await conn.send_call(
                 {"type": "call", "request_id": request_id, "tool": tool, "args": args, "scopes": list(scopes),
                  **({"transfer_owner": call.transfer_owner} if tool in OWNED_TOOLS else {}),
-                 **({"caller": {"key": call.caller_key, "name": call.caller_name}} if tool in ACCESS_TOOLS else {})}
+                 **({"caller": {"key": call.caller_key, "name": call.caller_name,
+                                "prompts_per_hour": self.registry.prompt_limit(conn.device.device_id)}}
+                    if tool in ACCESS_TOOLS else {})}
             )
             reply = await asyncio.wait_for(future, self.call_timeout_seconds)
         except TimeoutError:

@@ -251,7 +251,7 @@ A client calls `request_desktop_access` with a `reason` (up to 200 characters) a
 - **While access is live,** a banner stays on the screen with the client's name, the time left and a **Stop** button; Ctrl+Alt+Shift+S also stops it. If another program already uses that key combination, the prompt doesn't mention it and only the button works.
 - **What ends it:** Stop, the key combination, the time running out, locking, signing out or disconnecting, `end_desktop_access`, revoking the client's access or taking either scope away, losing the gateway connection, the agent stopping, or the banner disappearing for any reason. A capture under way when access ends is discarded.
 - **One client at a time.** Access belongs to the client that asked, in the desktop session where it was given. Another client has to wait. More time needs a new prompt once the first access ends.
-- **Limits on asking.** After Deny or Stop, that client is refused with `prompt_limited` for 10 minutes, or until midnight after "Don't ask again today". It may show at most 4 prompts an hour. Restarting the agent doesn't reset this.
+- **Limits on asking.** After Deny or Stop, that client is refused with `prompt_limited` for 10 minutes, or until midnight after "Don't ask again today". It may show at most 6 prompts an hour, answered or not. The gateway's owner can choose 4, 6, 8 or the maximum of 60 for each connected device on the dashboard's **Devices** page, from the next request on. A `max_prompts_per_hour` in the device's own config wins over that. Restarting the agent doesn't reset the count.
 - **Audit.** The device's log records each decision (signed-in user, button, programs, minutes, client) and why each access ended.
 
 ```yaml
@@ -262,7 +262,7 @@ desktop:
     prompt_timeout_seconds: 60    # 10 to 300; many clients stop waiting after about a minute
     max_minutes: 60               # 15, 30 or 60
     prompt_cooldown_minutes: 10
-    max_prompts_per_hour: 4
+    # max_prompts_per_hour: 6     # 1 to 60; setting it here means the dashboard can't change it
 ```
 
 **What the prompt can't guarantee.** It tells the person what is happening and asks them, but it is not a security boundary. A client that can also run commands on the computer (`computer:execute`) runs programs as the same user as the prompt, and such a program could interfere with it. Don't give both to a client you wouldn't trust with the screen.

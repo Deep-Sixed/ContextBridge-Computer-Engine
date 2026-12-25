@@ -53,6 +53,7 @@ from starlette.routing import Route
 
 from ..computer.audit import AuditError, ComputerAuditLog
 from ..computer.copyjobs import CopyError
+from ..computer.policy import MAX_PROMPTS_PER_HOUR, valid_prompt_limit
 from ..computer.scopes import ALL_SCOPES, SCOPE_READ
 from ..remote.desktop_sessions import DesktopRefused, DesktopSession, DesktopSessions
 from ..remote.registry import DeviceRegistry, RegistryError
@@ -71,6 +72,7 @@ RECENT_SECONDS = 3 * 60
 THEME_COOKIE = "cb_theme"
 LOCAL_DEVICE = "local"
 TRANSFER_SCRIPT = "/devices/files/transfer.js"
+PROMPT_LIMITS = {4: "4", 6: "6", 8: "8", MAX_PROMPTS_PER_HOUR: f"Max ({MAX_PROMPTS_PER_HOUR})"}
 TRANSFER_JS = (Path(__file__).parent / "static" / "transfer.js").read_text(encoding="utf-8")
 
 SCOPE_LABELS = {
@@ -230,6 +232,7 @@ class OwnerDashboard:
             Route("/devices/login", self._login, methods=["POST"]),
             Route("/devices/logout", self._logout, methods=["POST"]),
             Route("/devices/remove", self._remove, methods=["POST"]),
+            Route("/devices/prompt-limit", self._prompt_limit, methods=["POST"]),
             Route("/devices/revoke-grant", self._revoke_grant, methods=["POST"]),
             Route("/devices/revoke-older", self._revoke_older, methods=["POST"]),
             Route("/devices/label", self._label, methods=["POST"]),
@@ -422,13 +425,51 @@ connected to that one. Check which process listens on the agent port and serves 
  <span class="dot{' on' if online else ''}" aria-hidden="true"></span>
  <div class="grow stack" style="gap:2px"><span class="name">{esc(name)}</span>
  <span class="seen small muted">{esc(self._seen(device, now))}</span>
- {f'<span class="small fainter">{esc(details)}</span>' if details else ""}</div>
+ {f'<span class="small fainter">{esc(details)}</span>' if details else ""}{self._prompt_choice(session, device)}</div>
  <span class="tag {'tag-accent' if online else 'tag-neutral'}">{'Online' if online else 'Offline'}</span>
  {reconnect}{self._desktop_button(session, name)}
  <form method="post" action="/devices/remove">{self._csrf(session)}{hidden("device", name)}
  <button class="btn btn-quiet">Remove</button></form>
 </div>""")
         return "".join(rows) or '<div class="item muted sm">No devices yet. Add one to let your AI clients reach it.</div>'
+
+    # ------------------------------------------------------------ how often an AI may ask to see the screen
+
+    def _prompt_choice(self, session: dict[str, Any], device: dict[str, Any]) -> str:
+        policy = device.get("policy") or {}
+        shown = policy.get("desktop_prompts_per_hour")
+        record = self.registry.by_name(device.get("device", ""))
+        if policy.get("desktop_capture") != "application" or not valid_prompt_limit(shown) or record is None:
+            return ""  # offline, no screen capture, or an agent that predates the choice
+        label = "Screen requests an hour, for each assistant"
+        if policy.get("desktop_prompts_fixed"):
+            return f'<span class="small muted">{label}: {shown}, set on the device</span>'
+        chosen = self.registry.prompt_limit(record.device_id) or shown
+        buttons = "".join(
+            f'<button name="limit" value="{n}" aria-pressed="{"true" if n == chosen else "false"}">{text}</button>'
+            for n, text in PROMPT_LIMITS.items())
+        return (f'<div class="row wrap" style="gap:var(--space-2);margin-top:var(--space-2)">'
+                f'<span class="small muted">{label}</span><form method="post" action="/devices/prompt-limit" class="seg" '
+                f'aria-label="{label}">{self._csrf(session)}{hidden("device", record.name)}{buttons}</form></div>')
+
+    async def _prompt_limit(self, request: Request) -> Response:
+        session, form = await self._authorized_form(request)
+        if session is None:
+            return self._signed_out()
+        name = str(form.get("device", ""))
+        record = self.registry.by_name(name)
+        if record is None:
+            return self._devices_page(request, session, error=f"No active device named {name!r}.", status=404)
+        limit = next((n for n in PROMPT_LIMITS if str(n) == form.get("limit")), None)
+        if limit is None:
+            return self._devices_page(request, session, error="Choose one of the limits shown.", status=400)
+        try:
+            self.registry.set_prompt_limit(record.device_id, limit)
+        except RegistryError as exc:
+            return self._devices_page(request, session, error=str(exc), status=409)
+        self._log("prompt_limit_changed", device=name, device_id=record.device_id, limit=limit, via="dashboard")
+        return self._devices_page(request, session, notice=f"Each assistant can now ask to see {name}'s screen up to "
+                                                           f"{limit} times an hour.")
 
     # ------------------------------------------------------------ remote desktop
 

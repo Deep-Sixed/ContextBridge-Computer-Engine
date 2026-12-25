@@ -250,6 +250,9 @@ class CallAudit:
     caller_key: str | None = None
     """Opaque key of the client itself, the same for all its grants; consent prompt limits count by it."""
 
+    prompt_limit: int | None = None
+    """On a device, how many consent prompts an hour the owner chose for it on the gateway's dashboard."""
+
     def emit(self, event: str, **fields: Any) -> None:
         self.log.record(
             event, request_id=self.request_id, tool=self.tool, device=self.device, client=self.client, **fields
