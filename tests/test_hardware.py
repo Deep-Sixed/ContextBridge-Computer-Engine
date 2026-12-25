@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 
@@ -434,6 +435,23 @@ def test_sysfs_writes_report_the_operating_system_refusing(tmp_path):
     if os.geteuid() != 0:
         with pytest.raises(HardwareError, match="Denied by the operating system"):
             hardware._sysfs_write(target, "1")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="runs Windows PowerShell")
+def test_an_unknown_device_is_named_in_full(make_policy):
+    """Found on live devices: the message stopped at "equal to", before the ID."""
+    device_id = "USB\\VID_0000&PID_0000\\" + "NO-SUCH-DEVICE-" * 8
+    with pytest.raises(HardwareError) as raised:
+        hardware.set_device_enabled(make_policy(hardware={"control": True}), device_id, True)
+    assert str(raised.value) == f"no single device has instance ID {device_id} (see list_hardware)"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="runs Windows PowerShell")
+def test_a_long_powershell_error_is_not_cut_at_the_console_width(policy):
+    with pytest.raises(HardwareError) as raised:
+        hardware._powershell(policy, "throw ('long ' * 40 + 'end')")
+    assert str(raised.value) == "long " * 40 + "end"
+    assert hardware._powershell(policy, "try { throw 'a' } catch { ConvertTo-Json 'caught' }") == "caught"
 
 
 def test_enable_passes_the_id_outside_the_script(make_policy, on_windows, monkeypatch):
