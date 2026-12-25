@@ -503,7 +503,10 @@ class Agent:
 
         self.remote_desktop = remote_desktop.RemoteDesktop(
             self.config.policy.remote_desktop, WindowsConsentUI(), device=self.config.name, report=self._send, log=log,
-            state=self.config.state_dir or default_state_dir())
+            state=self.config.state_dir or default_state_dir(), input_refused=self._ai_is_asking)
+
+    def _ai_is_asking(self) -> bool:
+        return self.engine.access is not None and self.engine.access.prompt_open
 
     def stop(self) -> None:
         self._stopping.set()

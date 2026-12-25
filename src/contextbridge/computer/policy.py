@@ -394,7 +394,7 @@ class RemoteDesktopPolicy:
     """``remote_desktop``: the owner's own live view of this device's screen, over Tailscale (docs/remote-desktop-design.md).
     Off by default. No tool or scope is involved, so no AI client can use it."""
 
-    mode: str = "off"  # off | view; control arrives with milestone R2
+    mode: str = "off"  # off | view | control (view, and the mouse and keyboard)
     port: int = 8796  # the local listener Tailscale Serve points to
     max_minutes: int = 240
     max_fps: int = 30
@@ -1030,10 +1030,8 @@ def _load_remote_desktop(section: Any) -> RemoteDesktopPolicy:
     mode = section.get("mode", "off")
     if mode is False:  # a bare off is false in YAML
         mode = "off"
-    if mode == "control":
-        raise PolicyError("remote_desktop.mode: control is not available yet (milestone R2); use view")
-    if mode not in ("off", "view"):
-        raise PolicyError("remote_desktop.mode must be off or view")
+    if mode not in ("off", "view", "control"):
+        raise PolicyError("remote_desktop.mode must be off, view or control")
 
     def whole(name: str, default: int, low: int, high: int) -> int:
         value = section.get(name, default)

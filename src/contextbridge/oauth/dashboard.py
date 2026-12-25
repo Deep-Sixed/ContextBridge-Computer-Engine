@@ -454,7 +454,8 @@ connected to that one. Check which process listens on the agent port and serves 
 
     def _desktop_form(self, request: Request, session: dict[str, Any], name: str, *, error: str = "",
                       status: int = 200) -> Response:
-        body = centered(f"""<h5>View {esc(name)}'s screen</h5>
+        control = self.desktops is not None and self.desktops.mode(name) == "control"
+        body = centered(f"""<h5>{"Control" if control else "View"} {esc(name)}{"" if control else "'s screen"}</h5>
 <p class="sm muted">Someone at {esc(name)} must allow it with its own mouse or keyboard. This computer must be signed in
 to Tailscale as the same user. The picture travels over Tailscale, never through this gateway.</p>
 {f'<div class="note note-warn" role="alert">{esc(error)}</div>' if error else ""}
