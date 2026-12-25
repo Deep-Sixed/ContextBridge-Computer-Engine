@@ -83,6 +83,14 @@ SCOPE_LABELS = {
     "browser:observe": ("Browser view", "Observe pages and tabs in a managed browser"),
     "browser:act": ("Browser act", "Navigate and interact in a managed browser"),
     "backup:read": ("Backups", "Check for and list disk backups"),
+    "admin:write": ("Admin", "Stop approved services; with Execute, start and configure them"),
+    "logs:read": ("Logs", "Read system and application logs"),
+    "logs:security": ("Security logs", "Read security and sign-in logs"),
+    "registry:read": ("Registry", "Read registry values in allowed locations"),
+    "diagnostics:crash": ("Crash dumps", "Analyze crash dumps"),
+    "desktop:lock": ("Lock", "Lock the screen"),
+    "desktop:app_capture": ("App view", "See the windows of chosen applications"),
+    "desktop:consent_request": ("Ask", "Ask the person at the computer for desktop access"),
 }
 
 
