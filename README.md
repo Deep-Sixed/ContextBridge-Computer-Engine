@@ -615,8 +615,11 @@ Manage devices from the gateway host:
 
 ```sh
 contextbridge-admin --config configs/computer.yaml devices
+contextbridge-admin --config configs/computer.yaml add-scopes thanatos backup:read   # keeps its pairing
 contextbridge-admin --config configs/computer.yaml revoke thanatos   # takes effect on the next call
 ```
+
+`add-scopes` gives an enrolled device more scopes (comma-separated) while it stays connected. That raises only the gateway's cap for the device. The `scopes` list in the device's own agent config must allow them too, which takes an agent restart, and each client still needs them in its grant. A client whose grant already covers them on that device (including grants from before per-device permissions, and static tokens, which cover every device) can use them at once. No command removes a single scope: take it out of the device's own `scopes`, or revoke the device and pair it again.
 
 Pairing is deliberately an admin CLI on the gateway host and not an MCP tool, so holding the MCP token never lets anyone enroll a new machine.
 
@@ -699,7 +702,7 @@ Only one gateway can use a state folder: a second one refuses to start. If the d
 - **Secrets stay hidden.** The local device can never read the TLS private key or the device registry, and an agent can never read its own identity file.
 - **Audit on both sides.**
   - **Shared request ids.** A remote call carries the same `request_id` in the gateway's audit log and the agent's.
-  - **Gateway events.** The gateway's log also records `device_enrolled`, `device_enroll_rejected`, `device_connected`, `device_disconnected`, `device_auth_failed`, `device_duplicate_refused`, `device_revoked`, `device_heartbeat_lost`, and `tailnet_admission_denied`.
+  - **Gateway events.** The gateway's log also records `device_enrolled`, `device_enroll_rejected`, `device_connected`, `device_disconnected`, `device_auth_failed`, `device_duplicate_refused`, `device_scopes_changed`, `device_revoked`, `device_heartbeat_lost`, and `tailnet_admission_denied`.
   - **`started` comes from the agent.** The agent reports `started` only after its own checks pass and its own log has recorded it.
 
 ### Windows devices (Thanatos)

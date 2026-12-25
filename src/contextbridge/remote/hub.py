@@ -827,7 +827,7 @@ class AgentHub:
             print(f"[computer] could not save {self.last_seen_path}: {exc}", file=sys.stderr, flush=True)
 
     def _check_connections(self) -> None:
-        """Drop connections whose device was revoked or stopped sending heartbeats."""
+        """Drop connections whose device was revoked or stopped sending heartbeats; notice changed scopes."""
         try:
             self.registry.refresh()
             readable = True
@@ -844,6 +844,14 @@ class AgentHub:
             elif now - conn.last_seen > self.heartbeat_seconds * 3:
                 self._log("device_heartbeat_lost", device=conn.device.name, device_id=conn.device.device_id)
                 self._disconnect(conn, "heartbeat", "no heartbeat received")
+            elif record.scopes != conn.device.scopes:
+                # Calls already follow the registry; this records the change and tells clients to list tools again.
+                self._log(
+                    "device_scopes_changed", device=record.name, device_id=record.device_id,
+                    before=conn.device.scopes, after=record.scopes,
+                )
+                conn.device = record
+                self._tools_changed()
         if not readable:
             raise RegistryError(f"device registry unreadable: {unreadable}")
 
