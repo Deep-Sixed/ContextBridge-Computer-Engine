@@ -27,6 +27,8 @@ from typing import Any
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+from ..ownership import ADMIN
+
 try:
     import fcntl
 except ImportError:  # Windows: the gateway runs on Linux; agents never touch the registry
@@ -35,7 +37,8 @@ except ImportError:  # Windows: the gateway runs on Linux; agents never touch th
 NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 RESERVED_NAMES = frozenset({"local", "all", "gateway"})
 DEFAULT_ENROLLMENT_MINUTES = 15
-REGISTRY_VERSION = 1
+REGISTRY_VERSION = 2  # 2 adds each device's owner (an account); see oauth/migrate.py
+READABLE_VERSIONS = (1, REGISTRY_VERSION)
 
 
 class RegistryError(ValueError):
@@ -84,10 +87,23 @@ class DeviceRecord:
     created_at: str
     revoked_at: str | None = None
     info: dict[str, Any] = field(default_factory=dict)
+    owner: str = ADMIN  # whose device it is: "admin" or a user's account id (ownership.py)
+    transfer: dict[str, Any] | None = None
+    """While the device moves to another account: ``{"id", "to", "started_at"}``. It refuses every call until then."""
+
+    quarantine: dict[str, Any] | None = None
+    """Its owner's account was removed: ``{"id", "at"}``. It refuses every call until it has a new owner."""
 
     @property
     def active(self) -> bool:
         return self.revoked_at is None
+
+    @property
+    def blocked(self) -> str | None:
+        """Why the device refuses every call, whoever makes it; None when it serves its owner."""
+        if self.transfer is not None:
+            return "is being transferred to another account and refuses every call until that is done"
+        return "is quarantined: its owner's account was removed, and it refuses every call" if self.quarantine else None
 
     def verify(self, signature: bytes, payload: bytes) -> bool:
         try:
@@ -120,7 +136,8 @@ class DeviceRegistry:
             state = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise RegistryError(f"cannot read device registry {self.path}: {exc}") from None
-        if not isinstance(state, dict) or state.get("version") != REGISTRY_VERSION:
+        if not isinstance(state, dict) or state.get("version") not in READABLE_VERSIONS:
+            # Version 1 stays version 1, and everything in it the admin's, until the gateway upgrades it at startup.
             raise RegistryError(f"{self.path} is not a version {REGISTRY_VERSION} device registry")
         return state
 
@@ -149,20 +166,26 @@ class DeviceRegistry:
         return (st.st_ino, st.st_mtime_ns, st.st_size)
 
     @contextlib.contextmanager
-    def _locked(self) -> Iterator[dict[str, Any]]:
-        """Read-modify-write under an exclusive lock shared with other processes."""
+    def locked(self) -> Iterator[None]:
+        """Hold the file's lock, shared with other processes, without reading or writing it."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         lock_path = self.path.with_name(self.path.name + ".lock")
         with open(lock_path, "a") as lock:
             if fcntl is not None:
                 fcntl.flock(lock, fcntl.LOCK_EX)
             try:
-                state = self._read()
-                yield state
-                self._write(state)
+                yield
             finally:
                 if fcntl is not None:
                     fcntl.flock(lock, fcntl.LOCK_UN)
+
+    @contextlib.contextmanager
+    def _locked(self) -> Iterator[dict[str, Any]]:
+        """Read-modify-write under an exclusive lock shared with other processes."""
+        with self.locked():
+            state = self._read()
+            yield state
+            self._write(state)
 
     def refresh(self) -> bool:
         """Reload if the file changed on disk. Returns True when it did."""
@@ -197,9 +220,10 @@ class DeviceRegistry:
         raw = self.state["devices"].get(device_id)
         return DeviceRecord(**raw) if raw else None
 
-    def by_name(self, name: str) -> DeviceRecord | None:
+    def by_name(self, name: str, owner: str = ADMIN) -> DeviceRecord | None:
+        """``owner``'s active device called ``name``. Another account's device of that name is never found."""
         for device in self.devices():
-            if device.name == name and device.active:
+            if device.name == name and device.owner == owner and device.active:
                 return device
         return None
 
@@ -208,7 +232,7 @@ class DeviceRegistry:
     def create_enrollment(
         self, name: str, scopes: list[str], *, minutes: float = DEFAULT_ENROLLMENT_MINUTES
     ) -> tuple[str, float]:
-        """Return a one-time code and its expiry (epoch seconds)."""
+        """Return a one-time code and its expiry (epoch seconds). The device will be the admin's."""
         validate_name(name)
         if not scopes:
             raise RegistryError("a device needs at least one scope")
@@ -217,10 +241,7 @@ class DeviceRegistry:
         expires = _now() + minutes * 60
         with self._locked() as state:
             self._prune(state)
-            if any(d["name"] == name and d["revoked_at"] is None for d in state["devices"].values()):
-                raise RegistryError(f"a device named {name!r} is already enrolled; revoke it first")
-            if any(e["name"] == name for e in state["enrollments"].values()):
-                raise RegistryError(f"an enrollment for {name!r} is already pending")
+            self._check_name_free(state, name, ADMIN)
             state["enrollments"][_code_hash(code)] = {"name": name, "scopes": list(scopes), "expires_at": expires}
         return code, expires
 
@@ -241,26 +262,42 @@ class DeviceRegistry:
             return self._add_device(state, pending["name"], public_key, pending["scopes"], info)
 
     def register(
-        self, name: str, public_key: str, scopes: list[str], info: dict[str, Any] | None = None
+        self, name: str, public_key: str, scopes: list[str], info: dict[str, Any] | None = None, *, owner: str = ADMIN
     ) -> DeviceRecord:
-        """Enroll a device the owner approved in the browser (activation), without a one-time code."""
+        """Enroll a device approved in the browser (activation), without a one-time code; ``owner`` approved it."""
         validate_name(name)
         load_public_key(public_key)
         if not scopes:
             raise RegistryError("a device needs at least one scope")
         with self._locked() as state:
             self._prune(state)
-            if any(d["name"] == name and d["revoked_at"] is None for d in state["devices"].values()):
-                raise RegistryError(f"a device named {name!r} is already enrolled; revoke it first")
-            if any(e["name"] == name for e in state["enrollments"].values()):
-                raise RegistryError(f"an enrollment for {name!r} is already pending")
+            self._check_name_free(state, name, owner)
             if any(d["public_key"] == public_key for d in state["devices"].values()):
                 raise RegistryError("this device key is already enrolled")
-            return self._add_device(state, name, public_key, list(scopes), info)
+            if owner != ADMIN and state["version"] < 2:
+                raise RegistryError("the device registry must be upgraded first; restart the gateway")
+            return self._add_device(state, name, public_key, list(scopes), info, owner)
+
+    @staticmethod
+    def _taken(state: dict[str, Any], name: str, owner: str) -> bool:
+        """Whether ``owner`` has an active device called ``name``, or one of that name on its way to them."""
+        return any(
+            d["name"] == name and d["revoked_at"] is None
+            and owner in (d.get("owner", ADMIN), (d.get("transfer") or {}).get("to"))
+            for d in state["devices"].values()
+        )
+
+    @classmethod
+    def _check_name_free(cls, state: dict[str, Any], name: str, owner: str) -> None:
+        if cls._taken(state, name, owner):
+            raise RegistryError(f"a device named {name!r} is already enrolled; revoke it first")
+        if owner == ADMIN and any(e["name"] == name for e in state["enrollments"].values()):
+            raise RegistryError(f"an enrollment for {name!r} is already pending")
 
     @staticmethod
     def _add_device(
-        state: dict[str, Any], name: str, public_key: str, scopes: list[str], info: dict[str, Any] | None
+        state: dict[str, Any], name: str, public_key: str, scopes: list[str], info: dict[str, Any] | None,
+        owner: str = ADMIN,
     ) -> DeviceRecord:
         record = DeviceRecord(
             device_id="dev_" + secrets.token_hex(8),
@@ -269,36 +306,119 @@ class DeviceRegistry:
             scopes=scopes,
             created_at=_iso(_now()),
             info=dict(info or {}),
+            owner=owner,
         )
-        state["devices"][record.device_id] = asdict(record)
+        raw = asdict(record)
+        del raw["transfer"], raw["quarantine"]  # stored only while there is one
+        if state["version"] < 2:
+            del raw["owner"]  # an older gateway that is still running would not accept the field
+        state["devices"][record.device_id] = raw
         return record
 
+    def note_info(self, device_id: str, info: dict[str, Any]) -> None:
+        """Keep what an agent says about its machine and version now; until here it was that of its enrollment."""
+        known = self.get(device_id)
+        if known is None or not info or known.info == info:
+            return
+        with self._locked() as state:
+            if device_id in state["devices"]:
+                state["devices"][device_id]["info"] = dict(info)
+
+    # A device changes accounts in two steps: start_transfer blocks it, and complete_transfer moves it once its
+    # agent has confirmed that nothing of the old owner is still running there (AgentHub.check_transfers).
+
+    def start_transfer(self, device_id: str, *, owner: str, to: str) -> DeviceRecord:
+        """Block ``owner``'s active device and mark it as going to account ``to``."""
+        with self._locked() as state:
+            self._prune(state)
+            raw = state["devices"].get(device_id)
+            if raw is None or raw["revoked_at"] is not None or raw.get("owner", ADMIN) != owner:
+                raise RegistryError("there is no such device")
+            if raw.get("transfer"):
+                raise RegistryError(f"{raw['name']} is already being transferred")
+            if to == owner:
+                raise RegistryError(f"{raw['name']} already belongs to that account")
+            if state["version"] < 2:
+                raise RegistryError("the device registry must be upgraded first; restart the gateway")
+            if self._taken(state, raw["name"], to):
+                raise RegistryError(f"that account already has a device named {raw['name']!r}")
+            raw["transfer"] = {"id": secrets.token_hex(16), "to": to, "started_at": _iso(_now())}
+            return DeviceRecord(**raw)
+
+    def cancel_transfer(self, device_id: str, *, owner: str) -> DeviceRecord:
+        """Let ``owner`` keep the device."""
+        with self._locked() as state:
+            raw = state["devices"].get(device_id)
+            if raw is None or raw["revoked_at"] is not None or raw.get("owner", ADMIN) != owner or not raw.get("transfer"):
+                raise RegistryError("that device is not being transferred")
+            del raw["transfer"]
+            return DeviceRecord(**raw)
+
+    def complete_transfer(self, device_id: str, transfer_id: str) -> DeviceRecord:
+        """Give the device to its new owner, if ``transfer_id`` is still the transfer in progress."""
+        with self._locked() as state:
+            raw = state["devices"].get(device_id)
+            transfer = (raw or {}).get("transfer")
+            if raw is None or raw["revoked_at"] is not None or not transfer or transfer["id"] != transfer_id:
+                raise RegistryError("that transfer is no longer in progress")
+            raw["owner"] = transfer["to"]
+            del raw["transfer"]
+            raw.pop("quarantine", None)
+            return DeviceRecord(**raw)
+
+    def quarantine_account(self, account: str) -> list[DeviceRecord]:
+        """Block every active device of a user account that is being removed, and keep any on its way to it.
+
+        They stay enrolled, still under that account's id, which no one is given again. Returns them.
+        """
+        if account == ADMIN:
+            raise RegistryError("the site admin's devices cannot be quarantined")
+        found = []
+        with self._locked() as state:
+            for raw in state["devices"].values():
+                if (raw.get("transfer") or {}).get("to") == account:
+                    del raw["transfer"]
+                if raw.get("owner", ADMIN) == account and raw["revoked_at"] is None:
+                    raw.pop("transfer", None)
+                    raw.setdefault("quarantine", {"id": secrets.token_hex(16), "at": _iso(_now())})
+                    found.append(DeviceRecord(**raw))
+        return found
+
+    def quarantined(self) -> list[DeviceRecord]:
+        return sorted((d for d in self.devices() if d.active and d.quarantine), key=lambda d: (d.name, d.device_id))
+
     def name_taken(self, name: str) -> bool:
-        """Whether an active device or a pending enrollment already uses ``name``."""
+        """Whether one of the admin's active devices or a pending enrollment already uses ``name``."""
         self.refresh()
         state = self.state
         now = _now()
-        return any(d["name"] == name and d["revoked_at"] is None for d in state["devices"].values()) or any(
+        return self._taken(state, name, ADMIN) or any(
             e["name"] == name and e["expires_at"] > now for e in state["enrollments"].values()
         )
 
     def add_scopes(self, name: str, scopes: list[str]) -> tuple[DeviceRecord, list[str]]:
-        """Add ``scopes`` to an active device, which keeps its key and id. Returns it and the scopes it lacked."""
+        """Add ``scopes`` to the admin's active device ``name``, which keeps its key and id. Returns it and the
+        scopes it lacked. A user's device is never found: its owner chose its scopes."""
         if not scopes:
             raise RegistryError("name at least one scope to add")
         with self._locked() as state:
             for raw in state["devices"].values():
-                if raw["revoked_at"] is None and raw["name"] == name:
+                if raw["revoked_at"] is None and raw["name"] == name and raw.get("owner", ADMIN) == ADMIN:
                     added = [s for s in dict.fromkeys(scopes) if s not in raw["scopes"]]
                     raw["scopes"] = [*raw["scopes"], *added]
                     return DeviceRecord(**raw), added
         raise RegistryError(f"no active device named {name!r}")
 
     def revoke(self, name_or_id: str) -> str:
-        """Revoke an active device, or cancel a pending enrollment. Returns what was revoked."""
+        """Revoke an active device, or cancel a pending enrollment. Returns what was revoked.
+
+        A name means the admin's device; name a user's device by its id.
+        """
         with self._locked() as state:
             for device_id, raw in state["devices"].items():
-                if raw["revoked_at"] is None and name_or_id in (device_id, raw["name"]):
+                if raw["revoked_at"] is None and (
+                    name_or_id == device_id or (name_or_id == raw["name"] and raw.get("owner", ADMIN) == ADMIN)
+                ):
                     raw["revoked_at"] = _iso(_now())
                     return f"device {raw['name']} ({device_id})"
             removed = [h for h, e in state["enrollments"].items() if e["name"] == name_or_id]

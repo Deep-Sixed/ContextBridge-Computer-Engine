@@ -23,7 +23,7 @@ import sys
 import time
 import uuid
 from collections import OrderedDict, deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -40,10 +40,12 @@ from ..computer.dispatch import ACCESS_TOOLS, BROWSER_TOOLS, ENGINE_TOOLS, OWNED
 from ..computer.federation import FederatedTool, tools_from_wire
 from ..computer.policy import PolicyViolation
 from ..oauth.store import GrantWatcher
+from ..ownership import ADMIN
 from .protocol import (
     FEATURE_BROWSER_REVOKE,
     FEATURE_DESKTOP_CONSENT,
     FEATURE_HOST_SCOPES,
+    FEATURE_RELEASE,
     FEATURE_REMOTE_DESKTOP,
     FEATURE_TRANSFER_OWNER,
     GATEWAY_FEATURES,
@@ -114,6 +116,10 @@ class RemoteFailed(RuntimeError):
         self.started = started
 
 
+def _refuses(record: DeviceRecord) -> str:
+    return f"Device '{record.name}' {record.blocked}."
+
+
 class FailureLimiter:
     """Counts failed enrollments and sign-ins per client address over a sliding window.
 
@@ -177,6 +183,16 @@ class _Pending:
 
 
 @dataclass
+class _Release:
+    """One attempt to have the agent end everything it runs, for the device's transfer or quarantine ``why``."""
+
+    why: str
+    refusal: str
+    op: str = field(default_factory=lambda: secrets.token_hex(16))
+    confirmed: bool = False
+
+
+@dataclass
 class AgentConnection:
     device: DeviceRecord
     ws: ServerConnection
@@ -200,6 +216,8 @@ class AgentConnection:
         """Whether the agent declared that it checks every call's scopes itself (milestone 1.1b)."""
         return FEATURE_HOST_SCOPES in self.features
 
+    release: _Release | None = None  # set while the device changes accounts: no call is sent
+
     async def send(self, message: dict[str, Any]) -> None:
         async with self._send_lock:
             await self.ws.send(encode(message))
@@ -207,6 +225,8 @@ class AgentConnection:
     async def send_call(self, message: dict[str, Any]) -> None:
         # seq is assigned under the send lock, so frames leave in seq order.
         async with self._send_lock:
+            if self.release is not None:  # begun while this call waited for its turn
+                raise RemoteDenied(self.release.refusal)
             message["seq"] = next(self._seq)
             await self.ws.send(encode(message))
 
@@ -251,6 +271,11 @@ class AgentHub:
         # Called when the tools a device offers change: it connects, disconnects, or reports new MCP tools.
         self._tools_listeners: list[Callable[[], None]] = []
         self._grant_watcher: GrantWatcher | None = None
+        # Told about a device when it is first blocked (transferred or quarantined), and about a transferred one
+        # once its agent has let go but before the new owner has it. If the second fails, the device stays
+        # blocked and it is tried again.
+        self.on_device_blocked: list[Callable[[DeviceRecord], None]] = []
+        self.on_device_released: Callable[[DeviceRecord], None] | None = None
         self.port: int | None = None
         self.dashboard_host: str | None = None  # told to agents, whose managed browsers refuse it
         # Takes ``remote_desktop`` messages from agents that declared the feature (desktop_sessions.py).
@@ -274,6 +299,89 @@ class AgentHub:
     async def _send_revoke_owner(self, conn: AgentConnection, owner: str) -> None:
         with contextlib.suppress(ConnectionClosed, OSError):
             await conn.send({"type": "revoke_owner", "owner": owner})
+
+    # ------------------------------------------------------------ transfers
+
+    def check_transfers(self) -> None:
+        """Take every blocked, connected device one step on: ask its agent to let go, or finish its transfer.
+
+        A quarantined device only lets go; it then waits for the admin.
+
+        Runs on every monitor pass, so a transfer that waited for its agent to connect, or that a restart
+        interrupted, goes on by itself. Call it after starting or cancelling one to act at once.
+        """
+        for conn in list(self._connections.values()):
+            record = self.registry.get(conn.device.device_id)
+            why = (record.transfer or record.quarantine) if record is not None and record.active else None
+            if why is None:
+                conn.release = None
+            elif conn.release is None or conn.release.why != why["id"]:
+                self._begin_release(conn, record, why["id"])
+            elif conn.release.confirmed and record.transfer is not None:
+                self._finish_transfer(conn, record)
+
+    def _begin_release(self, conn: AgentConnection, record: DeviceRecord, why: str) -> None:
+        conn.release = release = _Release(why, _refuses(record))
+        for pending in conn.pending.values():
+            if not pending.future.done():
+                pending.future.set_exception(
+                    RemoteFailed(release.refusal, started=bool(pending.call and pending.call.started))
+                )
+
+        async def ask() -> None:
+            with contextlib.suppress(ConnectionClosed, OSError):
+                await conn.send({"type": "release", "op": release.op})
+
+        if FEATURE_RELEASE in conn.features:  # otherwise it waits for an upgraded agent; transfer_status says so
+            task = asyncio.create_task(ask())
+            self._background.add(task)
+            task.add_done_callback(self._background.discard)
+        for tell in self.on_device_blocked:
+            tell(record)
+        self._tools_changed()
+
+    def _on_released(self, conn: AgentConnection, msg: dict[str, Any]) -> None:
+        release = conn.release
+        if release is None or not isinstance(msg.get("op"), str) or not secrets.compare_digest(
+            msg["op"].encode(), release.op.encode()
+        ):
+            self._log("device_release_ignored", device=conn.device.name, device_id=conn.device.device_id)
+            return  # it answers an attempt that was cancelled or replaced
+        release.confirmed = True
+        try:
+            self.registry.refresh()
+            self.check_transfers()
+        except (RegistryError, OSError) as exc:  # the monitor tries again
+            print(f"[computer] could not finish a device transfer yet: {exc}", file=sys.stderr, flush=True)
+
+    def _finish_transfer(self, conn: AgentConnection, record: DeviceRecord) -> None:
+        """The agent has let go: take the device out of every grant, then hand it over."""
+        try:
+            if self.on_device_released is None:
+                raise RegistryError("this gateway has no accounts to transfer it to")
+            self.on_device_released(record)
+            moved = self.registry.complete_transfer(record.device_id, record.transfer["id"])
+        except (ValueError, OSError) as exc:  # RegistryError and OAuthStateError are ValueErrors
+            print(f"[computer] could not finish the transfer of {record.name}: {exc}", file=sys.stderr, flush=True)
+            return
+        conn.device, conn.release = moved, None
+        self._log("device_transferred", device=moved.name, device_id=moved.device_id, account=moved.owner,
+                  previous=record.owner)
+        self._tools_changed()
+
+    def transfer_status(self, record: DeviceRecord) -> str:
+        """How far a blocked device is: ``offline``, ``unsupported``, ``releasing`` or ``released``."""
+        conn = self._connections.get(record.device_id)
+        if conn is None:
+            return "offline"
+        if conn.release is not None and conn.release.confirmed:
+            return "released"
+        return "releasing" if FEATURE_RELEASE in conn.features else "unsupported"
+
+    def can_release(self, device_id: str) -> bool | None:
+        """Whether a device's agent can confirm a transfer; None while it is offline."""
+        conn = self._connections.get(device_id)
+        return None if conn is None else FEATURE_RELEASE in conn.features
 
     # ------------------------------------------------------------ lifecycle
 
@@ -305,41 +413,47 @@ class AgentHub:
 
     # -------------------------------------------------------------- queries
 
-    def connection(self, name: str) -> AgentConnection | None:
-        for conn in self._connections.values():
-            if conn.device.name == name:
-                return conn
-        return None
+    def connection(self, name: str, account: str = ADMIN) -> AgentConnection | None:
+        """The live connection of ``account``'s device called ``name``, if it is enrolled and connected."""
+        record = self.registry.by_name(name, account)
+        return self._connections.get(record.device_id) if record is not None else None
 
-    def online_tools(self, devices: frozenset[str] | None = None, scopes: tuple[str, ...] = ()) -> frozenset[str]:
-        """Tools offered by connected devices (only those named in ``devices``, unless None).
+    def _owned(self, account: str, devices: frozenset[str] | None) -> Iterator[tuple[DeviceRecord, AgentConnection]]:
+        """``account``'s connected devices (only those named in ``devices``, unless None).
+
+        By the registry's record as it is now, not the one the connection signed in with.
+        """
+        for conn in list(self._connections.values()):
+            record = self.registry.get(conn.device.device_id)
+            if record is not None and record.active and record.owner == account and record.blocked is None:
+                if devices is None or record.name in devices:
+                    yield record, conn
+
+    def online_tools(
+        self, devices: frozenset[str] | None = None, scopes: tuple[str, ...] = (), account: str = ADMIN
+    ) -> frozenset[str]:
+        """Tools offered by ``account``'s connected devices (only those named in ``devices``, unless None).
 
         With ``scopes``, only devices whose current registry record holds every one of them count,
         so a tool is not listed for a device that would refuse it.
         """
         tools: set[str] = set()
-        for conn in self._connections.values():
-            if devices is not None and conn.device.name not in devices:
-                continue
-            if scopes:
-                record = self.registry.by_name(conn.device.name)
-                if record is None or any(s not in record.scopes for s in scopes):
-                    continue
-            tools |= conn.tools
+        for record, conn in self._owned(account, devices):
+            if all(s in record.scopes for s in scopes):
+                tools |= conn.tools
         return frozenset(tools)
 
-    def online_federated(self, devices: frozenset[str] | None = None) -> dict[str, dict[str, FederatedTool]]:
-        """Federated tools per connected device (only devices in ``devices``, unless None)."""
-        return {
-            conn.device.name: conn.federated
-            for conn in self._connections.values()
-            if conn.federated and (devices is None or conn.device.name in devices)
-        }
+    def online_federated(
+        self, devices: frozenset[str] | None = None, account: str = ADMIN
+    ) -> dict[str, dict[str, FederatedTool]]:
+        """Federated tools per connected device of ``account`` (only those named in ``devices``, unless None)."""
+        return {record.name: conn.federated for record, conn in self._owned(account, devices) if conn.federated}
 
-    def describe(self) -> list[dict[str, Any]]:
+    def describe(self, account: str = ADMIN) -> list[dict[str, Any]]:
+        """``account``'s devices, connected or not."""
         rows = []
         for device in sorted(self.registry.devices(), key=lambda d: d.name):
-            if not device.active:
+            if not device.active or device.owner != account:
                 continue
             conn = self._connections.get(device.device_id)
             row: dict[str, Any] = {
@@ -352,6 +466,8 @@ class AgentHub:
             last = self._last_seen_wall.get(device.device_id)
             if last is not None:
                 row["last_seen"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(last))
+            if device.transfer is not None:
+                row["transfer"] = self.transfer_status(device)
             if conn is not None:
                 row["connected_since"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(conn.connected_at))
                 row["tools"] = sorted(conn.tools)
@@ -365,7 +481,13 @@ class AgentHub:
     # --------------------------------------------------------------- calls
 
     async def call(self, name: str, tool: str, args: dict[str, Any], call: CallAudit | None) -> dict[str, Any]:
-        conn = self.connection(name)
+        if call is not None and not call.account:
+            raise RemoteDenied(f"Call to '{tool}' on device '{name}' refused: it does not say whose it is.")
+        account = call.account if call is not None else ADMIN
+        record = self.registry.by_name(name, account)
+        if record is not None and record.blocked is not None:
+            raise RemoteDenied(_refuses(record))
+        conn = self.connection(name, account)
         if conn is None:
             raise DeviceUnavailable(f"Device '{name}' is offline.")
         if tool not in conn.tools and tool not in conn.federated:
@@ -420,6 +542,8 @@ class AgentHub:
             raise DeviceUnavailable(f"Device '{name}' disconnected.") from None
         finally:
             conn.pending.pop(request_id, None)
+            if future.done() and not future.cancelled():
+                future.exception()  # seen, even if the call failed before anyone waited for the answer
         if reply.get("ok") is True and isinstance(reply.get("result"), dict):
             return reply["result"]
         problem = reply.get("error") if isinstance(reply.get("error"), dict) else {}
@@ -628,6 +752,10 @@ class AgentHub:
             mcp_tools=sorted(conn.federated) or None,
             info=conn.info,
         )
+        try:
+            self.registry.note_info(device.device_id, conn.info)
+        except (RegistryError, OSError) as exc:  # only for show: it must not cost the device its connection
+            print(f"[computer] could not save what {device.name} runs: {exc}", file=sys.stderr, flush=True)
         self._audit_unknown(conn, unknown_tool_names(reported, ENGINE_TOOLS), kind="builtin")
         self._audit_unknown(conn, unknown_tool_names(unknown_scope, frozenset()), kind="federated_scope")
         self._tools_changed()
@@ -711,6 +839,8 @@ class AgentHub:
                         device_id=conn.device.device_id,
                         drives=conn.policy.get("connected_drives"),
                     )
+            elif kind == "released":
+                self._on_released(conn, msg)
             elif kind == "remote_desktop" and FEATURE_REMOTE_DESKTOP in conn.features:
                 if self.on_remote_desktop is not None:
                     self.on_remote_desktop(conn, msg)
@@ -784,6 +914,7 @@ class AgentHub:
             await asyncio.sleep(MONITOR_INTERVAL_SECONDS)
             try:
                 self._check_connections()
+                self.check_transfers()
                 if self._grant_watcher is not None:
                     self._grant_watcher.poll()
             except Exception as exc:  # noqa: BLE001 -- the monitor must outlive any one bad pass

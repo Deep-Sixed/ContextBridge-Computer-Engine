@@ -20,6 +20,10 @@ lockout, as the consent and activation pages) the owner has five pages:
 * **Usage** (``/devices/usage``): tool calls this month, the daily average, and six months of totals.
 * **Settings** (``/devices/settings``): sign out, change the passphrase, light or dark.
 
+**User accounts** get the same pages for their own account under ``/account/devices``: an instance made for that
+account (``account``), which looks up devices, assistants, copies and calls in that account only. It has no
+sign-in, passphrase or Accounts page of its own; ``account_pages`` says who is signed in.
+
 The session is a random id in a cookie (HttpOnly, SameSite=Strict, Secure on https, ``__Host-``
 prefixed) that lasts 15 minutes from sign-in and is kept only in memory, so a gateway restart signs
 everyone out. Every change is a POST carrying the session's CSRF token; Remove and Revoke ask for
@@ -33,13 +37,14 @@ from __future__ import annotations
 import base64
 import hashlib
 import ipaddress
+import re
 import secrets
 import socket
 import time
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, urlsplit
 
 from starlette.requests import Request
@@ -54,17 +59,25 @@ from starlette.routing import Route
 from ..computer.audit import AuditError, ComputerAuditLog
 from ..computer.copyjobs import CopyError
 from ..computer.scopes import ALL_SCOPES, SCOPE_READ
+from ..ownership import ADMIN
 from ..remote.desktop_sessions import DesktopRefused, DesktopSession, DesktopSessions
-from ..remote.registry import DeviceRegistry, RegistryError
+from ..remote.registry import DeviceRecord, DeviceRegistry, RegistryError
 from . import explorer, gateways
 from . import store as store_limits
 from .accounts import AccountError, Accounts
+from .admin_records import DEFAULT_MINUTES, MAX_REASON, MINUTES, AdminAccessError, AdminSessions, state_of
+from .admin_records import describe as describe_session
 from .dashboard_view import STYLE, centered, esc, hidden, icon, shell
 from .logo import logo
 from .store import MIN_PASSPHRASE_LENGTH, OAuthStateError, OAuthStore, assistant_key, clean_label, grant_label, scope_name
 from .usage import UsageCounter
 
+if TYPE_CHECKING:
+    from ..remote.hub import AgentHub
+    from .account_pages import AccountPages
+
 SESSION_SECONDS = 15 * 60
+RESET_SHOWN_SECONDS = 30 * 86400  # how long a used password reset link is shown on every page of its user
 MAX_SESSIONS = 10
 # A device seen this recently but not connected here was most likely heard by another gateway process.
 RECENT_SECONDS = 3 * 60
@@ -92,6 +105,7 @@ DESKTOP_ENDINGS = {
     "stop_button": "Someone at the device stopped it.",
     "hotkey": "Someone at the device stopped it.",
     "locked": "The device was locked.",
+    "device_transferred": "The device is being transferred to another account.",
     "session_changed": "Someone else signed in at the device.",
     "expired": "The time was up.",
     "disconnected": "It was disconnected.",
@@ -128,6 +142,11 @@ def _parse(value: Any) -> datetime | None:
         return None
 
 
+def _length(minutes: int) -> str:
+    hours = minutes // 60
+    return f"{minutes} minutes" if not hours else f"{hours} hour{'s' if hours > 1 else ''}"
+
+
 def _is_loopback_url(url: str) -> bool:
     host = (urlsplit(url).hostname or "").lower()
     if host == "localhost":
@@ -153,6 +172,9 @@ def _nice_ceiling(value: int) -> int:
         step *= 10
 
 
+_OWN_LINKS = re.compile(r'((?:href|action|formaction)=")/devices(?=[/?#"])')
+
+
 class OwnerDashboard:
     def __init__(
         self,
@@ -172,8 +194,22 @@ class OwnerDashboard:
         allowed_redirect_hosts: tuple[str, ...] = (),
         gateway_checker: gateways.DiscoveryChecker | None = None,
         accounts: Accounts | None = None,
+        hub: AgentHub | None = None,
+        forget_account: Callable[[str], None] | None = None,
+        account: str = ADMIN,
+        email: str = "",
+        user_pages: AccountPages | None = None,
+        admin_sessions: AdminSessions | None = None,
+        devices_of: Callable[[str], list[dict[str, Any]]] | None = None,
+        reachable: Callable[[str, str], bool] = lambda device, account: False,
         desktops: DesktopSessions | None = None,
     ) -> None:
+        # Open as admin: a user's dashboard shows and answers the sessions on its devices; the admin's opens them
+        # (``devices_of`` lists an account's devices, ``reachable`` says which ones a session could open).
+        self.admin_sessions, self._devices_of, self._reachable = admin_sessions, devices_of, reachable
+        # Whose dashboard this is: every device, grant, copy and count on it is this account's.
+        self.account, self.email, self._user_pages = account, email, user_pages
+        self.base = "" if account == ADMIN and user_pages is None else "/account"
         self.public_url = public_url.rstrip("/")
         self.registry = registry
         self.store = store
@@ -190,6 +226,8 @@ class OwnerDashboard:
         self.allowed_redirect_hosts = tuple(h.lower() for h in allowed_redirect_hosts)
         self.gateway_checks = gateway_checker or gateways.DiscoveryChecker()
         self.accounts = accounts
+        self.hub = hub
+        self._forget_account = forget_account  # deletes what else is kept about a removed account
         self.desktops = desktops
         self.gateway_name = socket.gethostname().split(".")[0].lower()
         self._sessions: dict[str, dict[str, Any]] = {}
@@ -197,6 +235,7 @@ class OwnerDashboard:
         # __Host- makes the browser refuse the cookie unless it is Secure, host-only and Path=/.
         self.cookie = "__Host-cb_owner" if secure else "cb_owner"
         self._secure = secure
+        self.admin_cookie = "__Host-cb_admin" if secure else "cb_admin"
 
     def routes(self) -> list[Route]:
         return [
@@ -242,9 +281,15 @@ class OwnerDashboard:
             Route("/devices/gateways/check", self._check_gateway, methods=["POST"]),
             Route("/devices/passphrase", self._passphrase, methods=["POST"]),
             Route("/devices/theme", self._theme, methods=["POST"]),
+            Route("/devices/admin-access", self._admin_access, methods=["POST"]),
             *([
                 Route("/devices/accounts", self._accounts, methods=["GET"]),
                 Route("/devices/accounts/change", self._change_account, methods=["POST"]),
+                Route("/devices/accounts/view", self._account_view, methods=["GET"]),
+                Route("/devices/accounts/open", self._open_as_admin, methods=["POST"]),
+                Route("/admin/end", self._end_admin_session, methods=["POST"]),
+                Route("/devices/give", self._give, methods=["POST"]),
+                Route("/devices/keep", self._keep, methods=["POST"]),
             ] if self.accounts is not None else []),
             *([
                 Route("/devices/desktop", self._desktop_page, methods=["GET"]),
@@ -254,15 +299,39 @@ class OwnerDashboard:
             ] if self.desktops is not None else []),
         ]
 
+    # Named one by one, so that a page added to the admin's dashboard is not a user's until it is listed here.
+    _USER_PAGES = frozenset({
+        "_home", "_add", "_remove", "_endpoints", "_grant_access", "_label", "_reauth", "_cancel_reauth",
+        "_revoke_grant", "_revoke_older", "_revoke_assistant", "_revoke_gateway", "_name_profile",
+        "_check_gateway", "_files_page", "_file_page", "_download", "_rename_page", "_rename", "_mkdir",
+        "_move", "_delete", "_trash_page", "_restore", "_copy", "_sync", "_sync_run", "_transfers_page",
+        "_transfer_cancel", "_transfer_resume", "_upload_begin", "_upload_chunk", "_upload_status",
+        "_upload_commit", "_upload_cancel", "_usage_page", "_settings", "_theme", "_admin_access",
+    })
+
+    def user_routes(self) -> list[tuple[str, str, list[str]]]:
+        """(path, method name, HTTP methods) of the pages a user account has."""
+        return [
+            (self.base + r.path, r.endpoint.__name__, sorted((r.methods or set()) - {"HEAD"}))
+            for r in self.routes() if r.endpoint.__name__ in self._USER_PAGES
+        ]
+
     # ------------------------------------------------------------ helpers
+
+    @property
+    def _actor(self) -> str:
+        return "owner_dashboard" if self.account == ADMIN else "user_dashboard"
 
     def _log(self, event: str, **fields: Any) -> None:
         try:
-            self.audit.record(event, **fields)
+            self.audit.record(event, **({} if self.account == ADMIN else {"account": self.account}), **fields)
         except AuditError:
             pass
 
     def _session(self, request: Request) -> dict[str, Any] | None:
+        if self._user_pages is not None:
+            found = self._user_pages.signed_in(request)
+            return found[0] if found and found[1]["id"] == self.account else None
         now = time.time()
         self._sessions = {k: v for k, v in self._sessions.items() if v["expires_at"] > now}
         return self._sessions.get(request.cookies.get(self.cookie, ""))
@@ -276,7 +345,7 @@ class OwnerDashboard:
         return session, form
 
     def _signed_out(self) -> Response:
-        return RedirectResponse("/devices", status_code=303)
+        return RedirectResponse(self.base or "/devices", status_code=303)
 
     @staticmethod
     def _theme_of(request: Request) -> str:
@@ -286,6 +355,8 @@ class OwnerDashboard:
         self, request: Request, body: str, *, status: int = 200, title: str = "Devices", scripts: tuple[str, ...] = (),
     ) -> Response:
         extra = {"scripts": scripts} if scripts else {}
+        if self.base:  # the pages' own links; text from devices is escaped, so it holds no bare quote
+            body = _OWN_LINKS.sub(rf"\1{self.base}/devices", body)
         return self._page(
             body, status=status, raw=True, style=STYLE + explorer.STYLE, title=f"{esc(title)} · ContextBridge",
             html_attrs=f'data-theme="{self._theme_of(request)}"', **extra,
@@ -300,8 +371,9 @@ class OwnerDashboard:
             f'<div class="note note-warn" role="alert">{esc(error)}</div>' if error else "",
         ])
         body = shell(
-            flash + content, current=current, device_count=len(self._devices()), gateway=self.gateway_name,
-            calls_this_month=int(self.usage.summary()["this_month"]), accounts=self.accounts is not None,
+            flash + self._admin_notices(session) + content, current=current, device_count=len(self._devices()), gateway=self.gateway_name,
+            calls_this_month=int(self.usage.summary(account=self.account)["this_month"]), accounts=self.accounts is not None,
+            **({} if self.account == ADMIN else {"who": self.email}),
         )
         return self._render(request, body, status=status, title=title or current.title(), scripts=scripts)
 
@@ -340,10 +412,12 @@ class OwnerDashboard:
         session, _ = await self._authorized_form(request)
         if session is not None:
             self._sessions = {k: v for k, v in self._sessions.items() if v is not session}
+            self._end_this_browsers(request)
             if self.desktops is not None:
                 self.desktops.close_opened_by(session, "signed_out")
         response = RedirectResponse("/devices", status_code=303)
-        response.delete_cookie(self.cookie, path="/", secure=self._secure, httponly=True, samesite="strict")
+        for cookie in (self.cookie, self.admin_cookie):
+            response.delete_cookie(cookie, path="/", secure=self._secure, httponly=True, samesite="strict")
         return response
 
     def _login_form(self, request: Request, *, error: str = "", status: int = 200) -> Response:
@@ -396,6 +470,14 @@ restart the gateway.</div>"""
 persists, another ContextBridge gateway is probably running with the same state directory and the agents are
 connected to that one. Check which process listens on the agent port and serves the public URL.</div>"""
 
+    def _not_offered_note(self, devices: list[dict[str, Any]]) -> str:
+        """For a user: which devices the operator's config keeps from assistants and the Files page."""
+        kept = [d["device"] for d in devices if not self._device_allowed(d["device"])] if self.account != ADMIN else []
+        return (
+            f'<div class="note note-warn" role="note">Assistants and the Files page cannot reach {esc(", ".join(kept))}: '
+            "this gateway's settings do not allow it. Ask the person who invited you.</div>" if kept else ""
+        )
+
     @staticmethod
     def _seen(device: dict[str, Any], now: datetime) -> str:
         if device.get("online"):
@@ -404,9 +486,29 @@ connected to that one. Check which process listens on the agent port and serves 
             return "Not seen since the gateway started"
         return f"Last seen {ago(_parse(device.get('last_seen')), now)}"
 
+    _TRANSFER_WAITS = {
+        "offline": "Waiting for the device to come online and confirm",
+        "unsupported": "Its agent is too old to confirm; run the installer on it again to upgrade it",
+        "releasing": "Ending what is running on it",
+        "released": "Nothing is running on it; finishing",
+    }
+    _QUARANTINE_WAITS = {
+        "offline": "Offline. What was running on it is ended when it next connects",
+        "unsupported": "Its agent is too old to confirm that what was running on it has ended",
+        "releasing": "Ending what is running on it",
+        "released": "Nothing is running on it for its old owner",
+    }
+
+    def _recipients(self) -> list[dict[str, Any]]:
+        """The user accounts a device can be given to now."""
+        if self.accounts is None or self.hub is None:
+            return []
+        return [a for a in self.accounts.all() if self.accounts.user(a["id"]) is not None]
+
     def _device_rows(self, session: dict[str, Any], devices: list[dict[str, Any]]) -> str:
         now = datetime.now(timezone.utc)
         rows = []
+        can_give = bool(self._recipients())
         for device in devices:
             name = device.get("device", "")
             online = bool(device.get("online"))
@@ -417,14 +519,26 @@ connected to that one. Check which process listens on the agent port and serves 
             reconnect = "" if online else (
                 '<a class="btn btn-ghost btn-sm" href="/devices/add" title="Run the installer on it again">Reconnect</a>'
             )
+            tag = f'<span class="tag {"tag-accent" if online else "tag-neutral"}">{"Online" if online else "Offline"}</span>'
+            waits, give = "", ""
+            if device.get("transfer"):
+                tag = '<span class="tag tag-neutral">Being transferred</span>'
+                waits = (
+                    f'<span class="small muted">Refuses every call. {esc(self._TRANSFER_WAITS[device["transfer"]])}.</span>'
+                )
+                give = f"""<form method="post" action="/devices/keep">{self._csrf(session)}{hidden("device", name)}
+ <button class="btn btn-secondary btn-sm">Cancel transfer</button></form>""" if self.accounts is not None else ""
+            elif can_give and device.get("device_id"):
+                give = f"""<form method="post" action="/devices/give">{self._csrf(session)}{hidden("device", name)}
+ <button class="btn btn-quiet">Transfer</button></form>"""
             rows.append(f"""
 <div class="item">
  <span class="dot{' on' if online else ''}" aria-hidden="true"></span>
  <div class="grow stack" style="gap:2px"><span class="name">{esc(name)}</span>
  <span class="seen small muted">{esc(self._seen(device, now))}</span>
- {f'<span class="small fainter">{esc(details)}</span>' if details else ""}</div>
- <span class="tag {'tag-accent' if online else 'tag-neutral'}">{'Online' if online else 'Offline'}</span>
- {reconnect}{self._desktop_button(session, name)}
+ {f'<span class="small fainter">{esc(details)}</span>' if details else ""}{waits}</div>
+ {tag}
+ {reconnect}{self._desktop_button(session, name)}{give}
  <form method="post" action="/devices/remove">{self._csrf(session)}{hidden("device", name)}
  <button class="btn btn-quiet">Remove</button></form>
 </div>""")
@@ -542,7 +656,7 @@ disconnect first.</p><form method="post" action="/devices/desktop/close" class="
     async def _home(self, request: Request) -> Response:
         session = self._session(request)
         if session is None:
-            return self._login_form(request)
+            return self._signed_out() if self.base else self._login_form(request)
         return self._devices_page(request, session)
 
     def _devices_page(
@@ -552,7 +666,7 @@ disconnect first.</p><form method="post" action="/devices/desktop/close" class="
         content = f"""
 <header class="page-head"><div><h2>Devices</h2><p>Machines your AI clients can reach through the gateway.</p></div>
 <a class="btn btn-primary" href="/devices/add" style="padding:9px 14px">{icon("plus")}Add a device</a></header>
-{self._loopback_warning()}{self._elsewhere_warning(devices)}
+{self._loopback_warning()}{self._elsewhere_warning(devices)}{self._not_offered_note(devices)}
 <section class="panel">
  <div class="list-head"><span class="panel-title">Your devices <span class="faint" style="font-weight:400">· {len(devices)}</span></span></div>
  {self._device_rows(session, devices)}
@@ -623,7 +737,7 @@ cd C:\\ContextBridge; py -3 -m venv .venv
         if session is None:
             return self._signed_out()
         name = str(form.get("device", ""))
-        record = self.registry.by_name(name)
+        record = self.registry.by_name(name, self.account)
         if record is None:
             return self._devices_page(request, session, error=f"No active device named {name!r}.", status=404)
         if form.get("confirm") != "yes":
@@ -640,6 +754,84 @@ cd C:\\ContextBridge; py -3 -m venv .venv
         self._log("device_revoked_by_owner", device=name, device_id=record.device_id, via="dashboard")
         return self._devices_page(request, session, notice=f"Removed {name}.")
 
+    def _to_hand_over(
+        self, session: dict[str, Any], request: Request, form: Any
+    ) -> tuple[DeviceRecord | None, Callable[..., Response]]:
+        """The device a transfer form names, and the page it came from: one of the admin's by its name, or a
+        quarantined one by its id. A user's device is never found this way."""
+        if form.get("device_id"):
+            wanted = next((d for d in self.registry.quarantined() if d.device_id == form.get("device_id")), None)
+            return wanted, lambda **kw: self._accounts_page(request, session, **kw)
+        return (
+            self.registry.by_name(str(form.get("device", "")), self.account),
+            lambda **kw: self._devices_page(request, session, **kw),
+        )
+
+    async def _give(self, request: Request) -> Response:
+        """Transfer one of the admin's devices, or a quarantined one, to another account."""
+        session, form = await self._authorized_form(request)
+        if session is None:
+            return self._signed_out()
+        record, page = self._to_hand_over(session, request, form)
+        if record is None:
+            return page(error="There is no such device.", status=404)
+        name, orphan = record.name, record.quarantine is not None
+        people = self._recipients()
+        if orphan:
+            people = [{"id": ADMIN, "email": "Site admin (you)"}, *people]
+        chosen = next((a for a in people if a["id"] == form.get("to")), None)
+        if form.get("confirm") != "yes" or chosen is None:
+            if not people:
+                return page(error="There is no active user account to give it to.", status=409)
+            able = self.hub.can_release(record.device_id) if self.hub is not None else None
+            warn = {
+                None: "It is offline now, so the transfer waits until it connects again.",
+                False: "Its agent is too old to confirm a transfer. Run the installer on it again first, or the transfer "
+                       "waits, and the device refuses every call, until you do.",
+            }.get(able, "")
+            options = "".join(f'<option value="{esc(a["id"])}">{esc(a["email"])}</option>' for a in people)
+            about = """<p class="sm muted">The device stays connected and keeps its files, but it leaves your account. You and
+your assistants can no longer reach it. To get it back, its new owner must remove it and you add it again.</p>
+<p class="sm muted">Commands, browsers and uploads running on it for you are stopped. Its new owner starts with no
+assistant connected to it.</p>""" if not orphan else """<p class="sm muted">Its owner's account was removed, but this may still be
+that person's computer, with their files on it. Its new owner can reach those files, and the person is not told. Transfer it
+only if they agreed, or if the computer is not theirs.</p>"""
+            which = hidden("device_id", record.device_id) if orphan else hidden("device", name)
+            back = "/devices/accounts" if orphan else "/devices"
+            body = centered(f"""<h5>Transfer {esc(name)}?</h5>{about}
+{f'<div class="note note-warn" role="note">{esc(warn)}</div>' if warn else ""}
+<form method="post" action="/devices/give" class="stack gap4">{self._csrf(session)}{which}
+{hidden("confirm", "yes")}<div class="field"><label for="to">New owner</label>
+<select class="input" id="to" name="to" required><option value="">Choose an account</option>{options}</select></div>
+<div class="actions"><a class="btn btn-secondary" href="{back}">Cancel</a>
+<button class="btn btn-primary">Transfer</button></div></form>""")
+            return self._render(request, body, title=f"Transfer {name}")
+        assert self.hub is not None
+        try:
+            moving = self.registry.start_transfer(record.device_id, owner=record.owner, to=chosen["id"])
+        except RegistryError as exc:
+            return page(error=f"Not transferred: {exc}.", status=409)
+        self._log("device_transfer_started", device=name, device_id=moving.device_id, to=chosen["id"])
+        self.hub.check_transfers()
+        return page(notice=f"Transferring {name} to {chosen['email']}. It leaves this list once it has confirmed.")
+
+    async def _keep(self, request: Request) -> Response:
+        """Cancel a transfer that has not finished."""
+        session, form = await self._authorized_form(request)
+        if session is None:
+            return self._signed_out()
+        record, page = self._to_hand_over(session, request, form)
+        try:
+            if record is None:
+                raise RegistryError("the transfer has already finished")
+            self.registry.cancel_transfer(record.device_id, owner=record.owner)
+        except RegistryError as exc:
+            return page(error=f"Not cancelled: {exc}.", status=409)
+        self._log("device_transfer_cancelled", device=record.name, device_id=record.device_id)
+        if self.hub is not None:
+            self.hub.check_transfers()
+        return page(notice=f"Cancelled. {record.name} stays {'quarantined' if record.quarantine else 'yours'}.")
+
     def _confirm(
         self, request: Request, session: dict[str, Any], *, title: str, text: str, action: str,
         fields: dict[str, str], verb: str, back: str,
@@ -653,14 +845,14 @@ cd C:\\ContextBridge; py -3 -m venv .venv
     # ---------------------------------------------------------- endpoints
 
     def _federation(self) -> gateways.Federation:
-        return gateways.federate(self.store.clients(), self.allowed_redirect_hosts)
+        return gateways.federate(self.store.clients(self.account), self.allowed_redirect_hosts)
 
     def _grants(
         self, federation: gateways.Federation | None = None, clients: list[dict[str, Any]] | None = None
     ) -> list[dict[str, Any]]:
         """Every active grant. ``clients`` (as :meth:`OAuthStore.clients` returns them) reads that state instead."""
         rows = []
-        clients = self.store.clients() if clients is None else clients
+        clients = self.store.clients(self.account) if clients is None else clients
         classes = (federation or gateways.federate(clients, self.allowed_redirect_hosts)).classes
         for client in clients:
             kind = classes.get(client["client_id"])
@@ -738,7 +930,7 @@ cd C:\\ContextBridge; py -3 -m venv .venv
             if name == LOCAL_DEVICE:
                 scopes = set(ALL_SCOPES)
             else:
-                record = self.registry.by_name(name) if self.registry is not None else None
+                record = self.registry.by_name(name, self.account) if self.registry is not None else None
                 scopes = set(record.scopes if record is not None else row.get("scopes") or [])
                 tools = row.get("tools")
                 if row.get("online") and isinstance(tools, list) and self._tool_scopes:
@@ -874,7 +1066,7 @@ cd C:\\ContextBridge; py -3 -m venv .venv
 <span class="sm strong">{esc(where)} isn't covered by {esc(name)}'s token</span>
 <span class="small muted">Until {esc(name)} re-authorizes, the gateway enforces only what its token allows. Requesting it
 lets the current token run until it expires (at most an hour); the assistant then reconnects through the consent page,
-where you approve with your passphrase and a code. Until then it cannot refresh, so if you deny that page or it never
+where you approve it again. Until then it cannot refresh, so if you deny that page or it never
 reconnects, it loses access: cancel the request to keep its current access instead.</span></div>{action}</div>"""
         history = "".join(
             f'<span class="at">{esc(_stamp(h.get("at")))}</span><span class="what">'
@@ -957,13 +1149,17 @@ reconnects, it loses access: cancel the request to keep its current access inste
         gateway_section = self._gateways_section(
             session, federation, {g["grant_id"]: g for g in all_grants if g["grouped"]}, caps, open_grant
         )
+        sign_in = (
+            "Sign in with your passphrase and an authenticator code." if self.account == ADMIN
+            else "Choose “Continue with my account” and sign in as you do here."
+        )
         clients = (
             ("GPT", "ChatGPT", "Paste the connector URL into a custom connector.", [
                 ("Add a connector", (
                     "In ChatGPT, open Settings, Apps & Connectors, and create a custom connector with the endpoint URL."
                 )),
                 ("Approve on the consent page", (
-                    "Sign in with your passphrase and an authenticator code. Only read starts ticked; "
+                    f"{sign_in} Only read starts ticked; "
                     "set more per device here afterwards."
                 ))]),
             ("CL", "Claude", "Paste the connector URL into a custom connector.", [
@@ -1077,7 +1273,7 @@ policies and audit log.</p></div></header>
         except OAuthStateError as exc:
             return self._endpoints_page(request, session, error=str(exc), status=409)
         self._log(
-            "oauth_grant_changed", client=found["client_id"], grant=grant_id, by="owner_dashboard",
+            "oauth_grant_changed", client=found["client_id"], grant=grant_id, by=self._actor,
             before=before, after=after, changes=changes,
         )
         note = f"Saved {len(changes)} change{'s' if len(changes) != 1 else ''} for {found['client_name']}."
@@ -1104,7 +1300,7 @@ policies and audit log.</p></div></header>
             self.store.request_reauth(grant_id, [scope_name(s) for s in wanted], found["device_scopes"])
         except OAuthStateError as exc:
             return self._endpoints_page(request, session, error=str(exc), status=409)
-        self._log("oauth_reauth_requested", client=found["client_id"], grant=grant_id, scopes=wanted, by="owner_dashboard")
+        self._log("oauth_reauth_requested", client=found["client_id"], grant=grant_id, scopes=wanted, by=self._actor)
         return self._endpoints_page(
             request, session, open_grant=grant_id,
             notice=f"Requested re-authorization. {found['client_name']} sees the consent page when its current token expires.",
@@ -1122,7 +1318,7 @@ policies and audit log.</p></div></header>
             self.store.cancel_reauth(grant_id)
         except OAuthStateError as exc:
             return self._endpoints_page(request, session, error=str(exc), status=409)
-        self._log("oauth_reauth_cancelled", client=found["client_id"], grant=grant_id, by="owner_dashboard")
+        self._log("oauth_reauth_cancelled", client=found["client_id"], grant=grant_id, by=self._actor)
         return self._endpoints_page(
             request, session, open_grant=grant_id,
             notice=f"Cancelled. {found['client_name']} keeps its current access and refreshes normally.",
@@ -1177,7 +1373,7 @@ policies and audit log.</p></div></header>
             return ids if ids and set(ids) == confirmed else None
 
         try:
-            revoked = self.store.revoke_selected(exactly_what_was_confirmed, by="owner")
+            revoked = self.store.revoke_selected(exactly_what_was_confirmed, by="owner", account=self.account)
         except OAuthStateError:
             group = self._assistant_of(grant_id) or []
             targets = self._idle(group) if older_only else group
@@ -1188,7 +1384,7 @@ policies and audit log.</p></div></header>
                 )
             return confirm(targets, changed=True)
         for revoked_id, client_id in revoked:
-            self._log("oauth_grant_revoked", client=client_id, grant=revoked_id, by="owner_dashboard")
+            self._log("oauth_grant_revoked", client=client_id, grant=revoked_id, by=self._actor)
         count = f"{len(revoked)} connection{'s' if len(revoked) != 1 else ''}"
         notice = f"Revoked {count} of {name}." + (" The one in use keeps working." if older_only else "")
         return self._endpoints_page(request, session, open_grant=group[0]["grant_id"] if older_only else "", notice=notice)
@@ -1242,7 +1438,7 @@ policies and audit log.</p></div></header>
             self.store.revoke_grant(grant_id, by="owner")
         except OAuthStateError as exc:
             return self._endpoints_page(request, session, error=str(exc), status=409)
-        self._log("oauth_grant_revoked", client=found["client_id"], grant=grant_id, by="owner_dashboard")
+        self._log("oauth_grant_revoked", client=found["client_id"], grant=grant_id, by=self._actor)
         return self._endpoints_page(request, session, notice=f"Revoked {found['client_name']} ({found['since']}).")
 
     _EVICTION_REASONS = {
@@ -1251,7 +1447,7 @@ policies and audit log.</p></div></header>
 
     def _evicted_section(self) -> str:
         """Approved registrations removed to make room: kept as a record, since their grants already ended."""
-        records = self.store.evicted_clients()
+        records = self.store.evicted_clients(self.account)
         if not records:
             return ""
         rows = []
@@ -1272,7 +1468,7 @@ policies and audit log.</p></div></header>
         return f"""<details class="panel disclosure" id="evicted"><summary><div class="grow stack" style="gap:2px">
 <span class="panel-title">Removed registrations ({len(records)})</span>
 <span class="small faint">Registrations with no remaining access, removed to make room for new ones (at most
-{store_limits.MAX_CLIENTS} are kept). They held no usable token; a client that returns with an old registration
+{store_limits.MAX_CLIENTS if self.account == ADMIN else store_limits.MAX_USER_CLIENTS} are kept). They held no usable token; a client that returns with an old registration
 has to register again.</span></div><span class="chev">{icon("caret")}</span></summary>
 <div class="log" style="padding:0 var(--space-6) var(--space-4)">{"".join(rows)}</div></details>"""
 
@@ -1485,7 +1681,7 @@ has to register again.</span></div><span class="chev">{icon("caret")}</span></su
         caps: dict[str, dict[str, Any]], open_grant: str,
     ) -> str:
         cards = []
-        names, calls = self.store.profile_names(), self.usage.last_calls()
+        names, calls = self.store.profile_names(self.account), self.usage.last_calls()
         for gw in federation.gateways:
             profiles = gw.profiles
             current = [p for p in profiles if p.active]
@@ -1590,7 +1786,7 @@ reconnecting needs your approval on the consent page again.</p>
             return [g.grant_id for _, g in now.active_grants()]
 
         try:
-            revoked = self.store.revoke_selected(exactly_what_was_confirmed, by="owner")
+            revoked = self.store.revoke_selected(exactly_what_was_confirmed, by="owner", account=self.account)
         except OAuthStateError:
             current = self._federation().gateway(origin)
             if current is None or not current.active_grants():
@@ -1601,11 +1797,11 @@ reconnecting needs your approval on the consent page again.</p>
             return self._gateway_confirm(request, session, current, changed=True)
         for grant_id, client_id in revoked:
             self._log(
-                "oauth_grant_revoked", client=client_id, grant=grant_id, by="owner_dashboard",
+                "oauth_grant_revoked", client=client_id, grant=grant_id, by=self._actor,
                 via="gateway", gateway=gw.origin,
             )
         self._log(
-            "oauth_gateway_revoked", gateway=gw.origin, by="owner_dashboard", grants=[g for g, _ in revoked],
+            "oauth_gateway_revoked", gateway=gw.origin, by=self._actor, grants=[g for g, _ in revoked],
             clients=sorted({c for _, c in revoked}),
         )
         return self._endpoints_page(
@@ -1622,7 +1818,7 @@ reconnecting needs your approval on the consent page again.</p>
         profile = next((p for p in gw.profiles if p.principal == principal), None) if gw is not None else None
         if gw is None or profile is None:
             return self._endpoints_page(request, session, error="That gateway profile no longer exists.", status=404)
-        names = self.store.profile_names()
+        names = self.store.profile_names(self.account)
         name = clean_label(form.get("name"))
         if name == gateways.friendly(principal):
             name = ""  # its own name: nothing to remember
@@ -1632,8 +1828,8 @@ reconnecting needs your approval on the consent page again.</p>
                 request, session, open_grant=profile.key, status=400,
                 error=f"Another profile is already called {shown}. Choose a different name.",
             )
-        self.store.set_profile_name(profile.key, name)
-        self._log("oauth_profile_renamed", gateway=gw.origin, principal=principal, name=shown, by="owner_dashboard")
+        self.store.set_profile_name(profile.key, name, self.account)
+        self._log("oauth_profile_renamed", gateway=gw.origin, principal=principal, name=shown, by=self._actor)
         return self._endpoints_page(request, session, open_grant=profile.key, notice=f"This profile is called {shown}.")
 
     async def _check_gateway(self, request: Request) -> Response:
@@ -1647,7 +1843,7 @@ reconnecting needs your approval on the consent page again.</p>
             return self._endpoints_page(request, session, error="Only a connected gateway's origin can be checked.", status=404)
         started = self.gateway_checks.start(gw.origin, self.allowed_redirect_hosts)
         if started:
-            self._log("oauth_gateway_checked", gateway=gw.origin, by="owner_dashboard")
+            self._log("oauth_gateway_checked", gateway=gw.origin, by=self._actor)
         return self._endpoints_page(
             request, session,
             notice=f"Checking {gw.host} in the background; reload in a moment." if started
@@ -2350,7 +2546,7 @@ goes through the device's own policy and is recorded in the audit log.</p></div>
         session = self._session(request)
         if session is None:
             return self._signed_out()
-        usage = self.usage.summary()
+        usage = self.usage.summary(account=self.account)
         months = usage["months"]
         top = _nice_ceiling(max([n for _, n in months] + [1]))
         bars = "".join(
@@ -2395,34 +2591,86 @@ goes through the device's own policy and is recorded in the audit log.</p></div>
  <span class="small muted">Signs in with the passphrase and an authenticator code</span></div>
  <span class="tag tag-accent">Admin</span></div>""")
                 continue
-            method = "Google" if account["google_sub"] else "email and password"
+            method = " or ".join(filter(None, ["Google" if account["google_sub"] else "", "email and password" if account["password"] else ""]))
             proven = "" if account["email_verified"] else " · email unverified"
             seen = f"Last signed in {ago(_parse(account['last_sign_in']))}" if account["last_sign_in"] else "Never signed in"
             suspended = account["suspended_at"] is not None
+            owned = sum(1 for d in self.registry.devices() if d.active and d.owner == account["id"])
+            linked = sum(
+                1 for c in self.store.clients(account["id"])
+                if any(g["revoked_at"] is None and g["refresh_expires_at"] > time.time() for g in c["grants"])
+            )
+            calls = int(self.usage.summary(account=account["id"])["this_month"])
+            counts = (
+                f'{owned} device{"s" if owned != 1 else ""} · {linked} assistant{"s" if linked != 1 else ""} · '
+                f'{calls:,} call{"s" if calls != 1 else ""} this month'
+            )
             rows.append(f"""
-<div class="item"><div class="grow stack" style="gap:2px"><span class="name">{esc(account["email"])}</span>
- <span class="small muted">{method}{proven} · {seen}</span></div>
+<div class="item"><div class="grow stack" style="gap:2px"><a class="name" href="/devices/accounts/view?id={esc(account["id"])}">{esc(account["email"])}</a>
+ <span class="small muted">{method}{proven} · {seen}</span>
+ <span class="small fainter">{counts}</span></div>
  <span class="tag {'tag-neutral' if suspended else 'tag-accent'}">{'Suspended' if suspended else 'Active'}</span>
  {button("reset", account["id"], "Reset password") if account["password"] else ""}
- {button("unsuspend", account["id"], "Unsuspend") if suspended else button("suspend", account["id"], "Suspend")}</div>""")
+ {button("unsuspend", account["id"], "Unsuspend") if suspended else button("suspend", account["id"], "Suspend")}
+ {button("remove", account["id"], "Remove")}</div>""")
         invites = "".join(f"""
 <div class="item"><div class="grow stack" style="gap:2px"><span class="name">{esc(row["email"])}</span>
  <span class="small muted">Invited · expires {_stamp(row["expires_at"])} UTC</span></div>
  {button("cancel", row["key"], "Cancel invite")}</div>""" for row in self.accounts.pending_invites())
+        held = "".join(self._quarantined_row(session, record, button) for record in self.registry.quarantined())
+        live = self.admin_session(request)
+        here = f"""<div class="note note-warn row wrap" style="justify-content:space-between"><span>Your admin session is open until
+{_stamp(live["expires_at"])} UTC: {describe_session(live)}</span><span class="row"><a class="btn btn-primary btn-sm" href="/admin/devices/files">Continue</a>
+{self._end_button(session, live["id"])}</span></div>""" if live else ""
         shown = f"""<div class="panel pad stack gap2"><span class="panel-title">{esc(link[0])}</span>
  <input class="input mono" readonly value="{esc(link[1])}" aria-label="Link">
  <span class="small muted">Shown once. Anyone who opens this link can use it, so send it privately to that person
  alone.</span></div>""" if link else ""
         content = f"""
-<header class="page-head"><div><h2>Accounts</h2><p>People who can sign in to this gateway. A user account cannot reach
-or approve any device yet.</p></div></header>{shown}
+<header class="page-head"><div><h2>Accounts</h2><p>People who can sign in to this gateway. Each reaches only its
+own devices, and you cannot reach theirs unless you open a session as admin, which they see. Choose an account to do that.
+To give someone one of your devices, use Transfer on the Devices page.</p></div></header>{shown}{here}
 <form method="post" action="/devices/accounts/change" class="panel pad row wrap">{csrf}{hidden("action", "invite")}
  <div class="field grow"><label for="invite">Invite by email</label>
  <input class="input" id="invite" type="email" name="target" maxlength="254" autocomplete="off" required></div>
  <button class="btn btn-primary">Create invite link</button></form>
 <section class="panel"><div class="list-head"><span class="panel-title">Accounts</span></div>{"".join(rows)}</section>
-{f'<section class="panel"><div class="list-head"><span class="panel-title">Waiting</span></div>{invites}</section>' if invites else ""}"""
+{f'<section class="panel"><div class="list-head"><span class="panel-title">Waiting</span></div>{invites}</section>' if invites else ""}
+{f'<section class="panel"><div class="list-head"><span class="panel-title">Quarantined devices</span></div>{held}<div class="foot">Their owner was removed. They refuse every call until you transfer or delete them.</div></section>' if held else ""}"""
         return self._screen(request, session, "accounts", content, notice=notice, error=error, status=status)
+
+    def _quarantined_row(self, session: dict[str, Any], record: DeviceRecord, button: Callable[..., str]) -> str:
+        """One device whose owner was removed. The person is not named: nothing about them is kept."""
+        state = self.hub.transfer_status(record) if self.hub is not None else "offline"
+        waits = (self._TRANSFER_WAITS if record.transfer else self._QUARANTINE_WAITS)[state]
+        host = str(record.info.get("hostname") or "")
+        act = "keep" if record.transfer else "give"
+        move = f"""<form method="post" action="/devices/{act}">{self._csrf(session)}{hidden("device_id", record.device_id)}
+ <button class="btn btn-quiet">{"Cancel transfer" if record.transfer else "Transfer"}</button></form>"""
+        since = _stamp((record.quarantine or {}).get("at"))
+        return f"""
+<div class="item"><div class="grow stack" style="gap:2px"><span class="name">{esc(record.name)}</span>
+ <span class="small muted">{f"{esc(host)} · " if host and host != record.name else ""}since {since} UTC</span>
+ <span class="small fainter">{esc(waits)}.</span></div>
+ <span class="tag tag-neutral">{"Being transferred" if record.transfer else "Quarantined"}</span>
+ {move}{button("delete-device", record.device_id, "Delete")}</div>"""
+
+    def _remove_account(self, target: str) -> str:
+        """Block the account's devices, then delete it. Stopped in between, the devices stay blocked: do it again."""
+        assert self.accounts is not None
+        if (self.accounts.get(target) or {}).get("kind") != "user":
+            raise AccountError("there is no such user account")
+        devices = self.registry.quarantine_account(target)
+        for device in devices:
+            self._log("device_quarantined", device=device.name, device_id=device.device_id, account=target)
+        if self.hub is not None:
+            self.hub.check_transfers()
+        ended = self.store.remove_account(target)
+        self._log("account_removed", account=target, devices=len(devices), grants=ended)
+        if self._forget_account is not None:
+            self._forget_account(target)
+        kept = f" {len(devices)} device{'s are' if len(devices) != 1 else ' is'} quarantined below." if devices else ""
+        return f"The account was removed.{kept}"
 
     async def _accounts(self, request: Request) -> Response:
         session = self._session(request)
@@ -2455,11 +2703,292 @@ or approve any device yet.</p></div></header>{shown}
                 self.accounts.set_suspended(target, action == "suspend")
                 self._log(f"account_{action}ed", account=target)
                 notice = "Suspended and signed out." if action == "suspend" else "The account can sign in again."
+            elif action == "remove":
+                account = self.accounts.get(target)
+                if account is None or account["kind"] != "user":
+                    raise AccountError("there is no such user account")
+                if form.get("confirm") != "yes":
+                    return self._confirm(
+                        request, session, title=f"Remove {account['email']}?",
+                        text="They are signed out for good and every assistant they connected loses access. Their devices "
+                             "are quarantined: they refuse every call until you transfer or delete them. This cannot be "
+                             "undone, not even by inviting them again. To pause an account, suspend it instead.",
+                        action="/devices/accounts/change", fields={"action": action, "target": target}, verb="Remove account",
+                        back="/devices/accounts",
+                    )
+                notice = self._remove_account(target)
+            elif action == "delete-device":
+                record = next((d for d in self.registry.quarantined() if d.device_id == target), None)
+                if record is None:
+                    raise AccountError("there is no such quarantined device")
+                if form.get("confirm") != "yes":
+                    return self._confirm(
+                        request, session, title=f"Delete {record.name}?",
+                        text=f"{record.name} is disconnected and can no longer connect. Nothing on the computer itself is "
+                             "deleted. To use it again, run the installer on it.",
+                        action="/devices/accounts/change", fields={"action": action, "target": target}, verb="Delete",
+                        back="/devices/accounts",
+                    )
+                self.registry.revoke(record.device_id)
+                self._log("device_revoked_by_owner", device=record.name, device_id=record.device_id, via="dashboard")
+                notice = f"Deleted {record.name}."
             else:
                 raise AccountError("unknown action")
-        except (AccountError, OAuthStateError) as exc:
+        except (AccountError, OAuthStateError, RegistryError) as exc:
             return self._accounts_page(request, session, error=f"Not done: {exc}.", status=400)
         return self._accounts_page(request, session, notice=notice, link=link)
+
+    # ------------------------------------------------------ open as admin
+
+    def admin_session(self, request: Request) -> dict[str, Any] | None:
+        """The live admin session of this browser, if any."""
+        found = self.admin_sessions.find(request.cookies.get(self.admin_cookie, "")) if self.admin_sessions else None
+        return self.admin_sessions.live(found["id"]) if found and self.admin_sessions else None
+
+    def _end_this_browsers(self, request: Request) -> None:
+        """End the admin session this browser holds: the admin signs out, or opens another."""
+        if self.admin_sessions is None:
+            return
+        found = self.admin_sessions.find(request.cookies.get(self.admin_cookie, ""))
+        if found is not None and state_of(found) != "over":
+            self.admin_sessions.end(found["id"], by="admin")
+            self._log("admin_session_ended", admin_session=found["id"], account=found["account"], by="admin")
+
+    @staticmethod
+    def _session_line(record: dict[str, Any]) -> str:
+        """When a session was open and how it ended, for its history."""
+        if record["opened_at"] is None:
+            how = {"user": "refused", "admin": "withdrawn", "suspended": "withdrawn"}.get(record["ended_by"] or "", "never approved")
+            return f"Asked {_stamp(record['requested_at'])} UTC · {how}"
+        ended = record["ended_at"] or record["expires_at"]
+        by = {"user": "ended by the user", "admin": "ended by the admin", "suspended": "account suspended"}
+        how = by.get(record["ended_by"] or "", "ran out" if ended <= time.time() else "open now")
+        return f"{_stamp(record['opened_at'])} to {_stamp(ended)} UTC · {how}"
+
+    def _account_page(
+        self, request: Request, session: dict[str, Any], account: dict[str, Any], *, notice: str = "", error: str = "",
+        status: int = 200, form: Any = None,
+    ) -> Response:
+        """What the admin may see of a user's account without opening a session: names, times and counts."""
+        assert self.admin_sessions is not None
+        form = form or {}
+        now, target = datetime.now(timezone.utc), account["id"]
+        rows = self._devices_of(target) if self._devices_of is not None else []
+        devices = "".join(f"""
+<div class="item"><span class="dot{' on' if d.get('online') else ''}" aria-hidden="true"></span>
+ <div class="grow stack" style="gap:2px"><span class="name">{esc(d["device"])}</span>
+ <span class="small muted">{esc(self._seen(d, now))}</span>
+ <span class="small fainter">{esc(" · ".join(filter(None, [(d.get("info") or {}).get("platform"), ", ".join(scope_name(s) for s in d.get("scopes", []))])))}</span></div></div>""" for d in rows)
+        linked = []
+        for client in self.store.clients(target):
+            for grant in client["grants"]:
+                if grant["revoked_at"] is None and grant["refresh_expires_at"] > time.time():
+                    linked.append(f"""
+<div class="item"><div class="grow stack" style="gap:2px"><span class="name">{esc(grant_label(grant, client))}</span>
+ <span class="small muted">{esc(", ".join(grant["devices"]) or "no devices")} · last connected {ago(_parse(grant.get("last_issued_at")), now)}</span></div></div>""")
+        past = "".join(f"""
+<div class="item"><div class="grow stack" style="gap:2px"><span class="small">{describe_session(r)}</span>
+ <span class="small fainter">{esc(self._session_line(r))}</span></div>
+ {self._end_button(session, r["id"]) if state_of(r) != "over" else ""}</div>""" for r in self.admin_sessions.of(target))
+        chosen = set(form.getlist("device")) if hasattr(form, "getlist") else set()
+        picks = "".join(
+            f'<label class="row" style="gap:8px"><input type="checkbox" name="device" value="{esc(d["device_id"])}"'
+            f'{" checked" if d["device_id"] in chosen else ""}'
+            f'{"" if self._reachable(d["device"], target) else " disabled"}><span class="mono">{esc(d["device"])}</span>'
+            f'{"" if self._reachable(d["device"], target) else " <span class=muted>cannot be opened: not allowed by the device or this gateway</span>"}</label>'
+            for d in rows
+        )
+        times = "".join(
+            f'<option value="{m}"{" selected" if str(m) == str(form.get("minutes") or DEFAULT_MINUTES) else ""}>'
+            f"{_length(m)}</option>" for m in MINUTES
+        )
+        asks = "They asked to approve each session first, so it opens once they do." if account.get("admin_approval") else (
+            "They see it on their dashboard and can end it."
+        )
+        opener = f"""<details class="panel"{" open" if form else ""}><summary class="row pad"><div class="grow stack" style="gap:2px">
+<span class="strong" style="font-size:14px">Open as admin</span><span class="sm muted">Browse their files for a limited time, to fix a problem. {asks}</span></div>
+<span class="btn btn-secondary">Open as admin</span></summary>
+<form method="post" action="/devices/accounts/open" class="stack gap4" style="padding:0 var(--space-6) var(--space-6)">{self._csrf(session)}
+{hidden("account", target)}
+<div class="stack gap2"><span class="small muted">Devices</span>{picks}</div>
+<div class="field"><label for="reason">Reason (they see this)</label>
+<input class="input" id="reason" name="reason" maxlength="{MAX_REASON}" value="{esc(form.get("reason") or "")}" autocomplete="off" required></div>
+<div class="field"><label for="minutes">For at most</label><select class="input" id="minutes" name="minutes">{times}</select></div>
+<label class="row" style="gap:8px"><input type="checkbox" name="write" value="yes"{" checked" if form.get("write") == "yes" else ""}>
+<span>Also change files: upload, move, rename and delete</span></label>
+<div class="field"><label for="passphrase">Your passphrase</label>
+<input class="input" id="passphrase" type="password" name="passphrase" autocomplete="current-password" required></div>
+<div class="field"><label for="totp">A new authenticator code</label>
+<input class="input mono" id="totp" name="totp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]*" required></div>
+<button class="btn btn-primary">Open as admin</button></form></details>""" if rows and account["suspended_at"] is None else ""
+        content = f"""
+<a class="btn btn-ghost btn-sm" href="/devices/accounts" style="align-self:flex-start">{icon("left")}Accounts</a>
+<header class="page-head"><div><h2 style="overflow-wrap:anywhere">{esc(account["email"])}</h2>
+<p>Names, times and counts only. Their files and what their assistants do stay private to them.</p>
+<p class="small faint">Account id <span class="mono">{esc(target)}</span>, for <code>remote.allow_devices</code> and <code>wake.targets</code>.</p></div></header>{opener}
+<section class="panel"><div class="list-head"><span class="panel-title">Devices</span></div>{devices or '<div class="item muted sm">No devices.</div>'}</section>
+<section class="panel"><div class="list-head"><span class="panel-title">Assistants</span></div>{"".join(linked) or '<div class="item muted sm">No assistants.</div>'}</section>
+{f'<section class="panel"><div class="list-head"><span class="panel-title">Admin sessions</span></div>{past}</section>' if past else ""}"""
+        return self._screen(
+            request, session, "accounts", content, notice=notice, error=error, status=status, title=account["email"],
+        )
+
+    def _end_button(self, session: dict[str, Any], session_id: str) -> str:
+        return (f'<form method="post" action="/admin/end">{self._csrf(session)}{hidden("id", session_id)}'
+                '<button class="btn btn-secondary btn-sm">End</button></form>')
+
+    def _user_account(self, target: str) -> dict[str, Any] | None:
+        found = self.accounts.get(target) if self.accounts is not None else None
+        return found if found is not None and found["kind"] == "user" else None
+
+    async def _account_view(self, request: Request) -> Response:
+        session = self._session(request)
+        if session is None:
+            return self._signed_out()
+        account = self._user_account(request.query_params.get("id", ""))
+        if account is None:
+            return self._accounts_page(request, session, error="There is no such user account.", status=404)
+        return self._account_page(request, session, account)
+
+    async def _open_as_admin(self, request: Request) -> Response:
+        session, form = await self._authorized_form(request)
+        if session is None:
+            return self._signed_out()
+        account = self._user_account(str(form.get("account", "")))
+        if account is None or self.admin_sessions is None:
+            return self._accounts_page(request, session, error="There is no such user account.", status=404)
+
+        def again(error: str, status: int) -> Response:
+            return self._account_page(request, session, account, error=error, status=status, form=form)
+
+        # Being signed in is not enough: the passphrase and a code that was not used before, every time.
+        address = self._client_address(request)
+        failure = self.store.verify_owner(str(form.get("passphrase", "")), str(form.get("totp", "")), client=address)
+        if failure is not None:
+            self._log("admin_session_failed", account=account["id"], reason=failure, peer=address)
+            if failure == "locked":
+                minutes = max(1, round((self.store.locked_until(address) - time.time()) / 60))
+                return again(f"Too many failed attempts. Locked for about {minutes} minutes.", 429)
+            return again("Wrong passphrase or authenticator code.", 401)
+        wanted = set(form.getlist("device"))
+        devices = {
+            d.device_id: d.name for d in self.registry.devices()
+            if d.device_id in wanted and d.active and d.owner == account["id"] and self._reachable(d.name, account["id"])
+        }
+        if len(devices) != len(wanted):
+            return again("One of those devices cannot be opened.", 400)
+        try:
+            record, secret = self.admin_sessions.request(
+                account["id"], devices, reason=form.get("reason"), write=form.get("write") == "yes",
+                minutes=int(form.get("minutes") or 0) if str(form.get("minutes") or "").isdigit() else 0,
+            )
+        except AdminAccessError as exc:
+            return again(f"Not opened: {exc}.", 400)
+        self._end_this_browsers(request)
+        waiting = record["opened_at"] is None
+        self._log(
+            "admin_session_requested" if waiting else "admin_session_started", admin_session=record["id"],
+            account=account["id"], devices=sorted(devices), names=sorted(devices.values()), reason=record["reason"],
+            write=record["write"], minutes=record["minutes"], peer=address,
+        )
+        if waiting:
+            response = self._account_page(
+                request, session, account, notice="Waiting for them to approve. Once they have, use Continue on the "
+                "Accounts page, in this browser.",
+            )
+        else:
+            response = RedirectResponse("/admin/devices/files", status_code=303)
+        response.set_cookie(
+            self.admin_cookie, secret, max_age=28 * 3600, path="/", secure=self._secure, httponly=True, samesite="strict",
+        )
+        return response
+
+    async def _end_admin_session(self, request: Request) -> Response:
+        session, form = await self._authorized_form(request)
+        if session is None:
+            return self._signed_out()
+        assert self.admin_sessions is not None
+        try:
+            ended = self.admin_sessions.end(str(form.get("id", "")), by="admin")
+        except AdminAccessError as exc:
+            return self._accounts_page(request, session, error=f"Not ended: {exc}.", status=409)
+        self._log("admin_session_ended", admin_session=ended["id"], account=ended["account"], by="admin")
+        return self._accounts_page(request, session, notice="The admin session has ended.")
+
+    def _admin_notices(self, session: dict[str, Any]) -> str:
+        """On every page of a user: an admin session that is open on their devices, or waits for them."""
+        if self.admin_sessions is None or self.account == ADMIN:
+            return ""
+        account = self._user_pages.accounts.get(self.account) if self._user_pages is not None else None
+
+        def button(action: str, label: str, record: dict[str, Any], kind: str = "btn-secondary") -> str:
+            return f"""<form method="post" action="/devices/admin-access">{self._csrf(session)}{hidden("action", action)}
+{hidden("id", record["id"])}<button class="btn {kind} btn-sm">{label}</button></form>"""
+
+        # A reset link lets whoever opens it sign in as the user, past "Require my approval". So its use is shown
+        # on every page for a while, and nobody can dismiss that, not even who used it.
+        out = [
+            f'<div class="note note-warn" role="status"><b>Your password was changed with a reset link from the site admin '
+            f'on {_stamp(r["used_at"])} UTC.</b> If that was not you, someone else may have signed in as you. '
+            "See Settings.</div>"
+            for r in (account or {}).get("resets", [])[:1]
+            if r["used_at"] is not None and time.time() - r["used_at"] < RESET_SHOWN_SECONDS
+        ]
+        for record in self.admin_sessions.of(self.account):
+            state = state_of(record)
+            if state == "open":
+                text = f"<b>The site admin has access until {_stamp(record['expires_at'])} UTC.</b> {describe_session(record)}"
+                buttons = button("end", "End admin access", record)
+            elif state == "waiting":
+                text = f"<b>The site admin asks for access for {record['minutes']} minutes.</b> {describe_session(record)}"
+                buttons = button("approve", "Approve", record, "btn-primary") + button("refuse", "Refuse", record)
+            else:
+                continue
+            out.append(f'<div class="note note-warn row wrap" role="status" style="justify-content:space-between">'
+                       f'<span class="grow">{text}</span><span class="row">{buttons}</span></div>')
+        return "".join(out)
+
+    def _admin_history(self, session: dict[str, Any], account: dict[str, Any]) -> str:
+        """A user's Settings: whether the admin must ask first, and every session there has been."""
+        if self.admin_sessions is None:
+            return ""
+        needed = bool(account.get("admin_approval"))
+        past = "".join(f"""<div class="item"><div class="grow stack" style="gap:2px"><span class="small">{describe_session(r)}</span>
+<span class="small fainter">{esc(self._session_line(r))}</span></div></div>""" for r in self.admin_sessions.of(self.account))
+        resets = ""
+        for r in account.get("resets", []):
+            made = f"Made {_stamp(r['made_at'])} UTC · " if r["made_at"] else ""
+            used = f"password changed {_stamp(r['used_at'])} UTC" if r["used_at"] else "not used"
+            resets += f'<div class="item"><span class="small">{made}{used}</span></div>'
+        return f"""<div class="panel pad row wrap"><div class="grow stack" style="gap:2px"><span class="strong" style="font-size:14px">Admin access</span>
+<span class="sm muted">{"The site admin must wait for your approval before each session on your devices." if needed else "The site admin can open a time-limited session on your devices. You see it here and can end it."}</span></div>
+<form method="post" action="/devices/admin-access">{self._csrf(session)}{hidden("action", "allow" if needed else "require")}
+<button class="btn btn-secondary">{"Stop requiring approval" if needed else "Require my approval"}</button></form></div>
+{f'<section class="panel"><div class="list-head"><span class="panel-title">Admin sessions on your devices</span></div>{past}</section>' if past else ""}
+{f'<section class="panel"><div class="list-head"><span class="panel-title">Password reset links from the site admin</span></div>{resets}<div class="foot">Whoever opens one can sign in as you, also when you require approval.</div></section>' if resets else ""}"""
+
+    async def _admin_access(self, request: Request) -> Response:
+        """A user answers the site admin: approve, refuse or end a session, or ask to approve each one."""
+        session, form = await self._authorized_form(request)
+        if session is None or self.admin_sessions is None or self.account == ADMIN:
+            return self._signed_out()
+        action, target = str(form.get("action", "")), str(form.get("id", ""))
+        try:
+            if action == "approve":
+                self.admin_sessions.approve(target, self.account)
+                self._log("admin_session_started", admin_session=target, approved=True)
+                return self._devices_page(request, session, notice="Approved. You can end it at any time.")
+            if action in ("refuse", "end"):
+                self.admin_sessions.end(target, by="user", account=self.account)
+                self._log("admin_session_refused" if action == "refuse" else "admin_session_ended", admin_session=target, by="user")
+                return self._devices_page(request, session, notice="Refused." if action == "refuse" else "Admin access has ended.")
+            if action in ("require", "allow"):
+                self.admin_sessions.set_approval(self.account, action == "require")
+                self._log("admin_approval_changed", required=action == "require")
+                return self.user_settings(request, session, notice="Saved.")
+        except AdminAccessError as exc:
+            return self._devices_page(request, session, error=f"Not done: {exc}.", status=409)
+        return self._devices_page(request, session, error="Unknown action.", status=400)
 
     # ----------------------------------------------------------- settings
 
@@ -2467,12 +2996,9 @@ or approve any device yet.</p></div></header>{shown}
         self, request: Request, session: dict[str, Any], *, notice: str = "", error: str = "", status: int = 200,
         open_passphrase: bool = False, theme: str | None = None,
     ) -> Response:
+        if self.account != ADMIN:
+            return self.user_settings(request, session, notice=notice, error=error, status=status)
         minutes = max(1, round((session["expires_at"] - time.time()) / 60))
-        theme = theme or self._theme_of(request)
-        seg = "".join(
-            f'<button name="theme" value="{v}" aria-pressed="{"true" if v == theme else "false"}">{label}</button>'
-            for v, label in (("dark", "Dark"), ("light", "Light"))
-        )
         n = MIN_PASSPHRASE_LENGTH
         content = f"""
 <header class="page-head"><div><h2>Settings</h2><p>Account and appearance.</p></div></header>
@@ -2497,10 +3023,31 @@ or approve any device yet.</p></div></header>{shown}
  <div class="row wrap"><span class="small faint grow">Other dashboard sessions are signed out. The same passphrase
  approves assistants and devices.</span><button class="btn btn-primary">Change passphrase</button></div>
  </form></details>
-<div class="panel pad row wrap"><div class="grow stack" style="gap:2px"><span class="strong" style="font-size:14px">Appearance</span>
- <span class="sm muted">Match the rest of your tooling.</span></div>
- <form method="post" action="/devices/theme" class="seg">{self._csrf(session)}{seg}</form></div>
+{self._appearance(request, session, theme)}
 </div>"""
+        return self._screen(request, session, "settings", content, notice=notice, error=error, status=status)
+
+    def _appearance(self, request: Request, session: dict[str, Any], theme: str | None = None) -> str:
+        theme = theme or self._theme_of(request)
+        seg = "".join(
+            f'<button name="theme" value="{v}" aria-pressed="{"true" if v == theme else "false"}">{label}</button>'
+            for v, label in (("dark", "Dark"), ("light", "Light"))
+        )
+        return f"""<div class="panel pad row wrap"><div class="grow stack" style="gap:2px"><span class="strong" style="font-size:14px">Appearance</span>
+ <span class="sm muted">Match the rest of your tooling.</span></div>
+ <form method="post" action="/devices/theme" class="seg">{self._csrf(session)}{seg}</form></div>"""
+
+    def user_settings(
+        self, request: Request, session: dict[str, Any], *, notice: str = "", error: str = "", status: int = 200
+    ) -> Response:
+        """A user account's Settings: how they sign in, and appearance."""
+        assert self._user_pages is not None
+        account = self._user_pages.accounts.user(self.account)
+        if account is None:
+            return self._signed_out()
+        content = f"""
+<header class="page-head"><div><h2>Settings</h2><p>Account and appearance.</p></div></header>
+<div class="stack gap4">{self._user_pages.settings(session, account)}{self._admin_history(session, account)}{self._appearance(request, session)}</div>"""
         return self._screen(request, session, "settings", content, notice=notice, error=error, status=status)
 
     async def _settings(self, request: Request) -> Response:
@@ -2548,7 +3095,7 @@ or approve any device yet.</p></div></header>{shown}
         if session is None:
             return self._signed_out()
         theme = "light" if form.get("theme") == "light" else "dark"
-        response = RedirectResponse("/devices/settings", status_code=303)
+        response = RedirectResponse(f"{self.base}/devices/settings", status_code=303)
         response.set_cookie(
             THEME_COOKIE, theme, max_age=365 * 86400, path="/", secure=self._secure, httponly=True, samesite="strict",
         )

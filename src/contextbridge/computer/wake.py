@@ -20,6 +20,9 @@ Every layer must agree before a packet is sent:
   relay's owner and the gateway's owner both named it for this job. It is audited as the gateway's,
   with ``on_behalf_of`` naming the caller and ``target`` the computer being woken.
 
+A user account's computer is a target under ``<account id>/<name>``, and its relays are that account's devices
+too: no account's computer is ever woken through another's, the admin's included.
+
 Each target can be sent at most :data:`SEND_LIMIT` wake requests per :data:`SEND_WINDOW_SECONDS`.
 
 What Wake-on-LAN cannot do: the target's firmware and network adapter must have it enabled (on Linux
@@ -42,6 +45,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from ..ownership import ADMIN
 from .audit import CallAudit, ComputerAuditLog, bind_call, mark_started, unbind_call
 from .policy import ComputerPolicy, PolicyError, PolicyViolation
 from .scopes import SCOPE_EXECUTE
@@ -68,6 +72,7 @@ _MAC = re.compile(r"^[0-9A-Fa-f]{2}([:-]?)[0-9A-Fa-f]{2}(?:\1[0-9A-Fa-f]{2}){4}$
 # Device names as the registry accepts them (remote/registry.py); "local" is the gateway itself.
 _DEVICE_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 _RESERVED_NAMES = frozenset({"local", "all", "gateway"})
+_ACCOUNT_ID = re.compile(r"^acct_[0-9a-f]{16}$")
 _TARGET_KEYS = frozenset({"mac", "broadcast", "port", "relays"})
 
 NOT_YET_ONLINE = (
@@ -183,6 +188,13 @@ class WakeTarget:
     relays: tuple[str, ...]
     broadcast: str = LIMITED_BROADCAST
     port: int = DEFAULT_PORT
+    account: str = ADMIN
+    """Whose computer it is, and whose devices the relays are (ownership.py)."""
+
+
+def target_key(device: str, account: str = ADMIN) -> str:
+    """How ``wake.targets`` names a computer: the admin's by its name, a user's as ``<account id>/<name>``."""
+    return device if account == ADMIN else f"{account}/{device}"
 
 
 def load_wake_targets(cfg: Mapping[str, Any]) -> dict[str, WakeTarget]:
@@ -198,8 +210,13 @@ def load_wake_targets(cfg: Mapping[str, Any]) -> dict[str, WakeTarget]:
     if not isinstance(targets, dict):
         raise PolicyError("wake.targets must map device names to their mac and relays")
     found: dict[str, WakeTarget] = {}
-    for name, entry in targets.items():
-        where = f"wake.targets.{name}"
+    for key, entry in targets.items():
+        where = f"wake.targets.{key}"
+        account, name = ADMIN, key
+        if isinstance(key, str) and "/" in key:
+            account, _, name = key.partition("/")
+            if not _ACCOUNT_ID.match(account):
+                raise PolicyError(f"{where}: write a user's device as <account id>/<name> (Accounts page)")
         if not isinstance(name, str) or not _DEVICE_NAME.match(name) or name in _RESERVED_NAMES:
             raise PolicyError(f"{where}: name an enrolled device (the gateway's own computer cannot be woken)")
         if not isinstance(entry, dict):
@@ -223,9 +240,11 @@ def load_wake_targets(cfg: Mapping[str, Any]) -> dict[str, WakeTarget]:
         for relay in relays:
             if relay == name:
                 raise PolicyError(f"{where}.relays: a computer cannot wake itself")
+            if relay == "local" and account != ADMIN:
+                raise PolicyError(f"{where}.relays: 'local' is the admin's; name devices of the same account")
             if relay != "local" and (not _DEVICE_NAME.match(relay) or relay in _RESERVED_NAMES):
                 raise PolicyError(f"{where}.relays: {relay!r} is not a device name")
-        found[name] = WakeTarget(name, mac, tuple(relays), broadcast, port)
+        found[key] = WakeTarget(name, mac, tuple(relays), broadcast, port, account)
     return found
 
 
@@ -255,11 +274,12 @@ class Waker:
         self._poll = poll_seconds
         self._sent: dict[str, deque[float]] = {}
 
-    def wakeable(self, devices: frozenset[str] | None = None) -> frozenset[str]:
-        """The targets among ``devices`` (None: all) whose registry record allows waking them."""
+    def wakeable(self, devices: frozenset[str] | None = None, account: str = ADMIN) -> frozenset[str]:
+        """``account``'s targets among ``devices`` (None: all) whose registry record allows waking them."""
         return frozenset(
-            name for name in self.targets
-            if (devices is None or name in devices) and self.router.device_allows(name, SCOPE_EXECUTE)
+            t.device for t in self.targets.values()
+            if t.account == account and (devices is None or t.device in devices)
+            and self.router.device_allows(t.device, SCOPE_EXECUTE, account)
         )
 
     def _recent(self, device: str) -> deque[float]:
@@ -279,18 +299,19 @@ class Waker:
             raise WakeError("Name the device to wake (see list_devices).")
         if not caller.allows(device, SCOPE_EXECUTE):
             raise PolicyViolation(f"Not authorized to wake device '{device}' (needs {SCOPE_EXECUTE} there).")
-        target = self.targets.get(device)
-        if target is None:
+        key = target_key(device, caller.account)
+        target = self.targets.get(key) if "/" not in device else None
+        if target is None or target.account != caller.account:
             raise WakeError(f"Device '{device}' is not set up to be woken (wake.targets in the gateway's config).")
-        if not self.router.device_allows(device, SCOPE_EXECUTE):
+        if not self.router.device_allows(device, SCOPE_EXECUTE, target.account):
             raise PolicyViolation(f"Device '{device}' is not authorized for '{WAKE_TOOL}' (needs {SCOPE_EXECUTE}).")
         try:
             wait = min(max(float(wait_seconds), 0.0), MAX_WAIT_SECONDS)
         except (TypeError, ValueError):
             raise WakeError("wait_seconds must be a number") from None
-        if self.router.connected(device):
+        if self.router.connected(device, target.account):
             return {"device": device, "state": "already_online", "online": True, "relays": []}
-        recent = self._recent(device)
+        recent = self._recent(key)
         if len(recent) >= SEND_LIMIT:
             raise WakeError(
                 f"Device '{device}' was sent {SEND_LIMIT} wake requests in the last "
@@ -303,10 +324,10 @@ class Waker:
             reasons = "; ".join(f"{r['relay']}: {r['reason']}" for r in results)
             raise WakeError(f"No relay could send the wake packet for '{device}' ({reasons}).")
         started = self._clock()
-        online = self.router.connected(device)
+        online = self.router.connected(device, target.account)
         while not online and self._clock() - started < wait:
             await asyncio.sleep(min(self._poll, max(wait - (self._clock() - started), 0.0)))
-            online = self.router.connected(device)
+            online = self.router.connected(device, target.account)
         result: dict[str, Any] = {
             "device": device,
             "state": "online" if online else "sent",
@@ -328,18 +349,19 @@ class Waker:
         args = {"mac": target.mac, "broadcast": target.broadcast, "port": target.port, "count": PACKETS_PER_RELAY}
         common = {
             "request_id": uuid.uuid4().hex[:16], "tool": RELAY_TOOL, "device": relay, "client": "gateway",
-            "on_behalf_of": caller.client, "target": target.device,
+            "on_behalf_of": caller.client, "target": target.device, "account": target.account,
         }
         self.audit.record("requested", listener="gateway", mac=target.mac, broadcast=target.broadcast, **common)
         try:
-            self.router.check(relay, RELAY_TOOL, (SCOPE_EXECUTE,))
+            self.router.check(relay, RELAY_TOOL, (SCOPE_EXECUTE,), target.account)
         except AuthorizationError as exc:
             self.audit.record("denied", reason=str(exc), **common)
             return {"relay": relay, "sent": False, "reason": str(exc)}
         except _device_errors() as exc:
             self.audit.record("failed", reason=str(exc), **common)
             return {"relay": relay, "sent": False, "reason": str(exc)}
-        call = CallAudit(self.audit, common["request_id"], RELAY_TOOL, "gateway", device=relay, scopes=(SCOPE_EXECUTE,))
+        call = CallAudit(self.audit, common["request_id"], RELAY_TOOL, "gateway", device=relay, scopes=(SCOPE_EXECUTE,),
+                         account=target.account)
         binding = bind_call(call)
         try:
             reply = await _invoke(self.router, relay, RELAY_TOOL, args)

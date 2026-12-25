@@ -16,6 +16,7 @@ from fastmcp import FastMCP
 
 from ..computer.audit import ComputerAuditLog
 from ..computer.copyjobs import Caller, CallerSource
+from ..computer.scopes import SCOPE_READ, SCOPE_WRITE
 from ..computer.server import (
     TOOL_SCOPES,
     AuthorizationError,
@@ -29,11 +30,14 @@ from ..computer.server import (
     token_authorizer,
     tool_scopes,
 )
+from ..ownership import ADMIN, Devices
 from ..remote.desktop_sessions import DesktopSessions
 from ..remote.registry import DeviceRegistry
 from .account_pages import AccountPages
 from .accounts import Accounts
 from .activation import ActivationBroker
+from .admin_access import AdminFiles, serve_admin_files
+from .admin_records import AdminSessions
 from .dashboard import OwnerDashboard
 from .gateways import DiscoveryChecker
 from .explorer import DeviceFiles
@@ -45,6 +49,7 @@ from .provider import (
     _page,
 )
 from .store import GrantWatcher, OAuthStore
+from .usage import UsageCounter
 
 
 def remote_authorizer(settings: RemoteSettings) -> Authorizer:
@@ -60,6 +65,23 @@ def remote_authorizer(settings: RemoteSettings) -> Authorizer:
         return client
 
     return authorize
+
+
+def claims_account(claims: dict[str, Any]) -> str:
+    """The account whose grant these token claims come from. Without one, no account: it owns no device."""
+    account = claims.get("account")
+    return account if isinstance(account, str) else ""
+
+
+def remote_account() -> str:
+    """The account of the current request's grant."""
+    from fastmcp.server.dependencies import get_access_token
+
+    try:
+        token = get_access_token()
+    except Exception:  # noqa: BLE001 -- no request context at all: no account
+        token = None
+    return claims_account((token.claims or {}) if token is not None else {})
 
 
 def remote_devices(settings: RemoteSettings) -> DeviceGrant:
@@ -80,7 +102,8 @@ def remote_devices(settings: RemoteSettings) -> DeviceGrant:
         granted = claims.get("devices")
         if not isinstance(granted, list):
             return frozenset()
-        reachable = frozenset(d for d in granted if isinstance(d, str) and settings.device_allowed(d))
+        account = claims_account(claims)
+        reachable = frozenset(d for d in granted if isinstance(d, str) and settings.device_allowed(d, account))
         if scope is None:
             return reachable
         per_device = claims.get("device_scopes")
@@ -97,17 +120,18 @@ def _remote_builder(settings: RemoteSettings) -> Any:
         granted = claims.get("devices") if isinstance(claims.get("devices"), list) else []
         per_device = claims.get("device_scopes") if isinstance(claims.get("device_scopes"), dict) else {}
         scopes = frozenset(token.scopes or ())
+        account = claims_account(claims)
 
         def allows(device: str, scope: str) -> bool:
             return (
                 scope in scopes
                 and scope in settings.allow_scopes
                 and device in granted
-                and settings.device_allowed(device)
+                and settings.device_allowed(device, account)
                 and scope in (per_device.get(device) or ())
             )
 
-        return Caller(token.client_id, allows, "remote")
+        return Caller(token.client_id, allows, "remote", account=account)
 
     return build
 
@@ -171,9 +195,13 @@ def create_remote_server(
         for client_id, grant_id, rev in triples:
             router.revoke_owner(browser_owner_key("remote", client_id, grant_id, rev))
 
+    store.devices = Devices(router.hub.registry if router.hub is not None else registry)
     store.add_revoke_listener(_on_grants_revoked)
     if router.hub is not None:
         router.hub.watch_oauth_store(store, _on_grants_revoked)
+        router.hub.on_device_released = lambda device: store.drop_device(device.device_id, device.owner)
+        if router.copies is not None:
+            router.hub.on_device_blocked.append(lambda device: router.copies.stop_device(device.name, device.owner))
     elif router.local is not None and (router.local.browser is not None or router.local.access is not None):
         # Without a hub monitor, the local browser's own housekeeping thread, and the thread that watches a
         # desktop access session, look for grants revoked by the command line. Each reads through its own store,
@@ -187,7 +215,9 @@ def create_remote_server(
         settings,
         store,
         audit,
-        offered_devices=lambda: [row["device"] for row in router.describe()],
+        offered_devices=lambda account=ADMIN: [
+            row["device"] for row in router.describe(account=account) if "transfer" not in row
+        ],
     )
     server = create_computer_server(
         None,
@@ -198,16 +228,18 @@ def create_remote_server(
         listener="remote",
         name=name,
         caller=remote_caller(settings, provider),
+        account=remote_account,
         client_name=lambda client_id: (store.get_client(client_id) or {}).get("client_name"),
     )
     pages = None
     if retention_days is not None:
-        # Invited users sign in here. Nothing on these pages, or that a user's session opens, reaches a device.
+        # Invited users sign in here, and approve assistants and add devices as themselves.
         pages = AccountPages(
             Accounts(store), public_url=settings.public_url, retention_days=retention_days, audit=audit,
             client_address=provider._client_address, page=_page, google=google,
         )
         provider.extra_routes.extend(pages.routes())
+        provider.user_pages = pages
     if registry is not None:
         # With an agent listener, new devices can be added from the browser at /activate.
         broker = ActivationBroker(
@@ -219,32 +251,89 @@ def create_remote_server(
             client_address=provider._client_address,
             page=_page,
             scope_descriptions=SCOPE_DESCRIPTIONS,
+            user_pages=pages,
         )
         provider.extra_routes.extend(broker.routes())
-        # The owner's view of devices and grants, behind the same passphrase and authenticator check.
+        usage = UsageCounter(getattr(audit, "path", None))
+        checker = gateway_checker or DiscoveryChecker()
+
+        sessions = AdminSessions(store)
+
+        def dashboard(
+            account: str = ADMIN, *, files: DeviceFiles | None = None, kind: type[OwnerDashboard] = OwnerDashboard, **options: Any
+        ) -> Any:
+            """The view of one account's devices and grants; everything it is given is limited to that account."""
+
+            def allowed(device: str) -> bool:
+                return settings.device_allowed(device, account)
+
+            return kind(
+                public_url=settings.public_url,
+                registry=registry,
+                store=store,
+                audit=audit,
+                describe=lambda: router.describe(account=account),
+                client_address=provider._client_address,
+                page=_page,
+                allow_scopes=settings.allow_scopes,
+                device_allowed=allowed,
+                tool_scopes=TOOL_SCOPES,
+                usage=usage,
+                files=files or DeviceFiles(
+                    router, audit, allow_scopes=settings.allow_scopes, device_allowed=allowed, account=account,
+                    active=lambda: store.account_active(store.state, account),
+                ),
+                allowed_redirect_hosts=settings.allowed_redirect_hosts,
+                gateway_checker=checker,
+                account=account,
+                **options,
+            )
+
+        def reachable(device: str, account: str) -> bool:
+            return settings.device_allowed(device, account) and router.device_allows(device, SCOPE_READ, account)
+
+        def as_admin(record: dict[str, Any] | None) -> AdminFiles:
+            """The pages of one admin session; everything they reach is checked against it as it is at that moment."""
+            session_id, account = (record["id"], record["account"]) if record else ("", "")
+            user = pages.accounts.user(account) if pages is not None else None
+
+            def allowed(device: str) -> bool:
+                now, found = sessions.live(session_id), registry.by_name(device, account)
+                return (
+                    now is not None and found is not None and found.device_id in now["devices"]
+                    and settings.device_allowed(device, account)
+                )
+
+            write = {SCOPE_WRITE} if record and record["write"] else set()
+            files = DeviceFiles(
+                router, audit, allow_scopes=tuple(s for s in settings.allow_scopes if s in {SCOPE_READ, *write}),
+                device_allowed=allowed, account=account, active=lambda: sessions.live(session_id) is not None,
+                client=f"admin_session:{session_id}",
+                context={"admin_session": session_id, "admin_reason": record["reason"] if record else ""},
+            )
+            return dashboard(
+                account, files=files, kind=AdminFiles, console=console, record=record, email=user["email"] if user else "",
+            )
+
         desktops = None
         if router.hub is not None:
+            # The remote desktop is the admin's, on their own devices: no other dashboard is given it.
             desktops = DesktopSessions(router.hub, audit, device_allowed=settings.device_allowed)
             router.hub.dashboard_host = urlsplit(settings.public_url).hostname
-        dashboard = OwnerDashboard(
-            public_url=settings.public_url,
-            registry=registry,
-            store=store,
-            audit=audit,
-            describe=router.describe,
-            client_address=provider._client_address,
-            page=_page,
-            allow_scopes=settings.allow_scopes,
-            device_allowed=settings.device_allowed,
-            tool_scopes=TOOL_SCOPES,
-            files=DeviceFiles(
-                router, audit, allow_scopes=settings.allow_scopes, device_allowed=settings.device_allowed,
-            ),
-            allowed_redirect_hosts=settings.allowed_redirect_hosts,
-            gateway_checker=gateway_checker,
-            accounts=pages.accounts if pages is not None else None,
+
+        # The admin's, behind the same passphrase and authenticator check as the pages above.
+        console = dashboard(
             desktops=desktops,
+            accounts=pages.accounts if pages is not None else None, hub=router.hub,
+            forget_account=router.copies.sync_states.forget if router.copies is not None else None,
+            admin_sessions=sessions if pages is not None else None,
+            devices_of=lambda account: router.describe(account=account), reachable=reachable,
         )
-        provider.extra_routes.extend(dashboard.routes())
+        provider.extra_routes.extend(console.routes())
+        if pages is not None:
+            provider.extra_routes.extend(serve_admin_files(console, as_admin))
+            provider.extra_routes.extend(pages.serve_dashboards(
+                lambda user: dashboard(user["id"], email=user["email"], user_pages=pages, admin_sessions=sessions)
+            ))
     server.auth = provider
     return server

@@ -273,7 +273,7 @@ Reading on-screen text (`read_screen_text`) and accessibility trees (`get_ui_ele
 
 ### Remote desktop
 
-The device's **owner** can watch a Windows device's whole screen, live, from the dashboard. With `mode: control` they can also use its mouse and keyboard. It is off by default. It is not a tool and has no scope: **no AI client can open, watch, control or see it.**
+The device's **owner** can watch a Windows device's whole screen, live, from the dashboard. With `mode: control` they can also use its mouse and keyboard. It is off by default. With [user accounts](#user-accounts) on, only the site admin has it, for their own devices; users' dashboards do not offer it, and transferring a device ends its session first. It is not a tool and has no scope: **no AI client can open, watch, control or see it.**
 
 The picture goes straight from the device to the owner's browser over Tailscale (direct where possible, else Tailscale's encrypted relays), never through the gateway or Cloudflare. If Tailscale can't connect the two computers, connecting fails; there is no other route.
 
@@ -343,6 +343,8 @@ wake:
       port: 9                    # 7 or 9 (default 9)
       relays: [thanatos, p70]    # devices on the same LAN; "local" is the gateway's own computer
 ```
+
+For a [user account](#user-accounts)'s computer, name the target `<account id>/<name>`; its relays are that account's devices too, named without the id. An account's computers are never woken through another account's relay, so `local` and your own devices cannot be used for theirs. After transferring a computer, rename its target the same way.
 
 Each relay opts in in its own `agent.yaml` with `wake: {relay: true}`, which adds the `send_wake_packet` tool. That tool is never offered to MCP clients: only the gateway calls it, with a target's configured values, and the relay checks them itself (an adapter's MAC address, `255.255.255.255` or an address on a private network, port 7 or 9, at most 5 packets), so a gateway cannot use it to send anything else. The packet is built in Python and sent from a UDP socket; nothing is run. A relay needs an agent with this change.
 
@@ -823,7 +825,7 @@ ChatGPT and Claude reach MCP servers from their own clouds, so they need a publi
 1. **Fill in `remote`** in `configs/computer.yaml`:
    - `public_url`: the **exact public HTTPS origin** the tunnel serves, for example `https://mcp.example.com` (no `/mcp` path). The remote Host/Origin guard accepts that hostname, and OAuth discovery and authorization URLs use it. Update this setting whenever you rename the public hostname.
    - `allow_scopes`: the most any remote client can ever be approved for. The default is `[computer:read]`.
-   - `allow_devices`: which devices remote clients can be offered. The default is `[local]`; `"*"` means every enrolled device.
+   - `allow_devices`: which devices remote clients can be offered. The default is `[local]`; `"*"` means every enrolled device. A name means the admin's device; for users' devices see [User accounts](#user-accounts).
 2. **Create the owner credentials.** Approving a remote client needs both a passphrase and a code from an authenticator app:
 
    ```sh
@@ -882,7 +884,7 @@ remote:
 
 ### User accounts
 
-On a hosted gateway, the owner (the site admin) can invite other people to sign in. **A user account cannot reach or approve any device yet:** the consent page, `/activate` and the whole dashboard still take only the admin's passphrase and authenticator code. A signed-in user can change their password and sign out. Devices of their own come in a later release ([plan](docs/accounts-plan.md)).
+On a hosted gateway, the owner (the site admin) can invite other people. Each person signs in to their own account, adds their own devices and approves their own assistants. **Accounts are separate:** a user never sees or reaches the admin's devices or another user's, two accounts can each have a device of the same name, and the admin cannot reach a user's devices either, except in a recorded session the user sees (**Open as admin**, below). The rest of the plan is in [docs/accounts-plan.md](docs/accounts-plan.md).
 
 Accounts are off by default. To turn them on:
 
@@ -900,13 +902,23 @@ remote:
 - **Google sign-in** needs an OAuth client of type *Web application* from the Google Cloud console, with the redirect URI `<public_url>/account/google/callback`. Put its secret in the environment as `CONTEXTBRIDGE_GOOGLE_CLIENT_SECRET`, never in the config; without it the gateway refuses to start. ContextBridge asks Google only for the email address and account id.
 - **Inviting.** The dashboard's **Accounts** page makes a link to send to the person. It works once, for 7 days, and a newer link for the same address replaces it. They read the privacy notice, accept it, and choose Google (the invited address only) or a password of at least 12 characters. Using a link does not prove who owns the address, so password accounts show as *email unverified*.
 - **Signing in** is at `<public_url>/account`. Sessions end after 15 idle minutes or 12 hours, and when the password changes, the account is suspended, or the user picks **Sign out everywhere**. Five failures in 15 minutes stop password sign-in for that email or address; they never count toward the admin's lockout.
-- **The admin can** suspend an account and make a one-hour password reset link. If you raise `audit.retention_days`, each user must accept the notice again.
+- **Let users' devices be reached.** `remote.allow_devices` must include them, or a user's assistants and Files page cannot use them: `"*"` for every device, `"*/*"` for every user's device, or `<account id>/<name>` for one. `remote.allow_scopes` caps users' assistants as it does yours.
+- **A user's pages** are at `<public_url>/account/devices`: Devices, Endpoints, Files, Usage and Settings, for that account only. Users add a device and approve an assistant while signed in, without the admin's passphrase or code. When an assistant asks for access, the consent page first asks who is approving, and shows no device until that person has signed in.
+- **Giving someone one of your devices.** Choose **Transfer** next to it on the Devices page, then the new owner. The device refuses every call until its agent confirms that nothing of yours is running there: commands, sessions and their output, managed browsers, screen access and unfinished uploads are ended, and your copies involving it are cancelled. It then leaves every assistant you approved, and the new owner starts with none connected. If the device is offline, the transfer finishes when it next connects; if its agent is too old to confirm, run the installer on it again. Until it finishes you can cancel it.
+  - **What stays on the device:** its files (deleted items included), its agent's own settings and audit log, and the MCP servers it runs. A program that was deliberately detached from its command, or a scheduled task, also goes on. Check for these before you give a computer away.
+- **Open as admin.** To help with a problem, choose the account on the Accounts page. You see its devices, assistants and past admin sessions, but no files or activity. **Open as admin** then asks for the devices, a reason, a time limit (30 minutes unless you choose another, at most 4 hours), your passphrase and a new authenticator code. The session opens the Files page on those devices, view-only unless you tick changing files. It cannot run commands, see the screen or use the browser there, and no assistant can use it.
+  - **The user** sees the session and its reason on every page while it is open, can end it at once, and finds past ones under Settings. With **Require my approval** on, a session waits up to 24 hours for them. A password reset link is the one way past this: whoever opens it can sign in as the user. So the user's Settings lists every link you make, and once one is used, all their pages say so for 30 days; nobody can dismiss that.
+  - **It also ends** when its time is up, when you sign out, when the account is suspended or removed, and when a device leaves the account. It works only in the browser that opened it, while you are signed in to the dashboard. If your dashboard sign-in runs out first, sign in again and choose **Continue** on the Accounts page.
+  - **In the audit log**, each of its calls carries the session's id and reason, and does not count as the user's usage.
+- **Limits.** Each user can have 10 connected assistants, apart from the 50 shared by the admin and clients not yet approved. Up to four copies run at once per account.
+- **More than one way to sign in.** Under Settings, a user with a password can connect Google (the Google account of the same address only, which also proves the address), and a user who signs in with Google can add a password after signing in with Google once more. With both, either can be removed, but never the last one. Removing one signs out every other browser.
+- **The admin can** suspend an account and make a one-hour password reset link. Suspending stops the account's assistants, pages, downloads and running copies; unsuspending restores its access. **Remove** deletes the account for good: its sign-in, its assistants' access and its sync records. Its devices are quarantined: whatever ran on them is ended, and they refuse every call until you transfer or delete them on the Accounts page. Inviting the same person again makes a new, empty account. A quarantined device may still be that person's own computer, so ask before you give it to anyone, yourself included. The Accounts page shows how many devices, assistants and calls this month each account has, never their names. If you raise `audit.retention_days`, each user must accept the notice again.
 
-Events: `account_invited`, `account_invite_cancelled`, `account_created`, `account_signed_in`, `account_sign_in_failed`, `account_password_changed`, `account_sessions_ended`, `account_notice_accepted`, `account_reset_link_created`, `account_suspended`, `account_unsuspended`, and `audit_log_pruned`. They name accounts by id, not email.
+Events: `account_invited`, `account_invite_cancelled`, `account_created`, `account_signed_in`, `account_sign_in_failed`, `account_password_changed`, `account_sessions_ended`, `account_notice_accepted`, `account_reset_link_created`, `account_suspended`, `account_unsuspended`, `device_transfer_started`, `device_transfer_cancelled`, `device_transferred`, `account_sign_in_method_added`, `account_sign_in_method_removed`, `account_sign_in_method_refused`, `account_removed`, `device_quarantined`, `admin_session_requested`, `admin_session_started`, `admin_session_refused`, `admin_session_failed`, `admin_session_ended` (not written when one runs out; its start says for how many minutes), `admin_approval_changed`, and `audit_log_pruned`. They name accounts by id, not email.
 
 ### How the remote endpoint is secured
 
-- **Owner consent on every authorization.** No client gets a token until you approve it on the consent page, which requires both the passphrase and a TOTP code.
+- **Owner consent on every authorization.** No client gets a token until you approve it on the consent page, which requires both the passphrase and a TOTP code. With [user accounts](#user-accounts) on, an invited user can approve instead, signed in to their own account, for their own devices only.
   - **Single-use codes.** A TOTP code works only once.
   - **Lockout.** Five failures lock approvals for 15 minutes, and `oauth-unlock` clears the lock early. Anyone can trigger the lockout, but no one can get past it. By default one lockout covers every caller, so a stranger's failures lock you out too; behind a tunnel, set `remote.client_ip_header` (for Cloudflare, `CF-Connecting-IP`) and each client address is locked out on its own. Name only a header the tunnel sets itself, replacing anything the client sent: a client that can choose the value can dodge the lockout. From a list such as `X-Forwarded-For`, only the last entry is used.
   - **Stored hashed.** The passphrase is kept only as an scrypt hash.
@@ -934,7 +946,7 @@ Events: `account_invited`, `account_invite_cancelled`, `account_created`, `accou
 **Know the boundary.**
 - **Commands can reach the secrets.** Granting a remote client `computer:execute` on a device lets it run whatever that device's command policy allows. If that includes a shell, it can read the gateway's secrets the same way any command could, and a shell is not the only way: see the note on `ps` in the computer route's own "Know the boundary".
 - **Keep remote clients read-only** unless you need more, and prefer `allowlist` mode.
-- **Device names are visible.** The consent page shows the names of the devices you allow remotely to anyone who starts an authorization (only the requested ones, when a client names devices).
+- **Device names are visible.** The consent page shows the names of the devices you allow remotely to anyone who starts an authorization (only the requested ones, when a client names devices). With user accounts on, it shows them only after the approver has proven who they are.
 
 ## Failover
 

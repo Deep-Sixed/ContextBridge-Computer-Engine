@@ -7,9 +7,8 @@ Kept in the OAuth state file (version 2) and changed under its lock:
   The admin's passphrase and authenticator stay in ``owner``, checked by ``verify_owner`` as before.
 * ``invites``: single-use links, stored as hashes. A newer link for the same purpose replaces the older.
 
-**A user account grants nothing.** No code that approves a client, activates a device or opens the
-device dashboard reads this module; those pages accept the admin's passphrase and code only. Devices
-get owners, and users get access to their own, in PR 2.
+**A user account reaches its own devices only.** This module says who someone is; which devices are theirs is
+decided where the devices are looked up (``ownership.py``), so nothing here grants access to one.
 
 Raising ``epoch`` ends an account's sessions: a session remembers the epoch it began in, and
 :class:`UserSessions` compares it on every request, so changes made by any path take effect at once.
@@ -24,6 +23,7 @@ from collections import OrderedDict
 from collections.abc import Callable
 from typing import Any
 
+from .admin_records import end_all as end_admin_sessions
 from .store import OAuthStore, hash_passphrase, new_token, token_hash
 
 INVITE_SECONDS = 7 * 86400
@@ -32,7 +32,8 @@ MAX_ACCOUNTS = 100
 MAX_INVITES = 100
 MIN_PASSWORD_LENGTH = 12
 MAX_PASSWORD_LENGTH = 256
-NOTICE_VERSION = 1
+MAX_RESETS = 20  # reset links remembered per account, for its Settings page
+NOTICE_VERSION = 2
 """Raise this when the privacy notice's text changes; users then accept it again at their next visit."""
 
 IDLE_SECONDS = 15 * 60
@@ -156,7 +157,9 @@ class Accounts:
             return self._issue(state, record, lambda v: v["purpose"] == "invite" and v["email"] == email)
 
     def reset_link(self, account_id: str) -> str:
-        """A single-use link token that sets a new password for an account that signs in with one."""
+        """A single-use link token that sets a new password for an account that signs in with one.
+
+        Whoever opens it can sign in as the user, so the account remembers each one and its pages show it."""
         with self.store.update() as state:
             found = self._user(state, account_id)
             if not found["password"]:
@@ -165,7 +168,9 @@ class Accounts:
                 "purpose": "reset", "account": account_id, "email": found["email"],
                 "expires_at": time.time() + RESET_SECONDS,
             }
-            return self._issue(state, record, lambda v: v["purpose"] == "reset" and v["account"] == account_id)
+            token = self._issue(state, record, lambda v: v["purpose"] == "reset" and v["account"] == account_id)
+            found["resets"] = [{"made_at": time.time(), "used_at": None}, *found.get("resets", [])][:MAX_RESETS]
+            return token
 
     def cancel_invite(self, key: str) -> bool:
         with self.store.update() as state:
@@ -256,7 +261,57 @@ class Accounts:
             found = self._user(state, link["account"])
             found["password"] = password_hash
             found["epoch"] += 1
+            if link.get("by") != "user":  # not the user adding a password to their Google account
+                resets = found.setdefault("resets", [])
+                if not resets or resets[0]["used_at"] is not None:  # a link from before they were remembered
+                    resets.insert(0, {"made_at": None, "used_at": None})
+                resets[0]["used_at"] = time.time()
             return found["id"]
+
+    def link_google(self, account_id: str, email: str, sub: str, *, epoch: int) -> None:
+        """Let a password account sign in with Google too. ``epoch`` is the account's when the user asked.
+
+        Only the Google account of the same address: that also proves the address, and whoever holds another
+        Google account cannot be attached by mistake.
+        """
+        with self.store.update() as state:
+            found = self._user(state, account_id)
+            if found["suspended_at"] is not None or found["epoch"] != epoch:
+                raise AccountError("you were signed out meanwhile; sign in and try again")
+            if email.strip().lower() != found["email"]:
+                raise AccountError("that Google account has another email address than this account")
+            other = self._by(state, "google_sub", sub)
+            if found["google_sub"] or (other is not None and other["id"] != account_id):
+                raise AccountError("that Google account or this one is already connected")
+            found["google_sub"], found["email_verified"] = sub, True
+
+    def password_link(self, account_id: str, sub: str, *, epoch: int) -> str:
+        """A single-use link token to add a password to a Google account that just signed in with Google again."""
+        with self.store.update() as state:
+            found = self._user(state, account_id)
+            if found["suspended_at"] is not None or found["epoch"] != epoch:
+                raise AccountError("you were signed out meanwhile; sign in and try again")
+            if found["google_sub"] != sub:
+                raise AccountError("that is not the Google account you sign in with")
+            record = {
+                "purpose": "reset", "by": "user", "account": account_id, "email": found["email"],
+                "expires_at": time.time() + RESET_SECONDS,
+            }
+            return self._issue(state, record, lambda v: v["purpose"] == "reset" and v["account"] == account_id)
+
+    def drop_method(self, account_id: str, method: str, *, expected: str) -> None:
+        """Remove ``google`` or ``password`` as a way to sign in, never the last one, and end the sessions.
+        ``expected`` is the password hash that was just checked."""
+        with self.store.update() as state:
+            found = self._user(state, account_id)
+            if not found["password"] or found["password"] != expected:
+                raise AccountError("the password was changed meanwhile")
+            if method not in ("google", "password") or not found["google_sub"]:
+                raise AccountError("an account needs a way to sign in")
+            found["google_sub" if method == "google" else "password"] = None
+            found["epoch"] += 1
+            # A reset link would bring the password back.
+            state["invites"] = {k: v for k, v in state["invites"].items() if v.get("account") != account_id}
 
     def end_sessions(self, account_id: str) -> None:
         with self.store.update() as state:
@@ -267,6 +322,8 @@ class Accounts:
             found = self._user(state, account_id)
             found["suspended_at"] = time.time() if suspended else None
             found["epoch"] += 1
+            if suspended:
+                end_admin_sessions(state, account_id, by="suspended")
 
 
 class Attempts:

@@ -52,6 +52,11 @@ each call's requirements itself and never sends one whose ``scopes`` would not c
 needing more than one scope, a scope outside ``LEGACY_SCOPES`` or governed by an argument rule to an
 agent that does not declare it; a missing or malformed ``features`` counts as none. An agent that predates this ignores ``scopes``.
 
+When a device moves to another account, the gateway sends ``{"type": "release", "op"}`` to an agent that lists
+``release_v1``. The agent refuses calls while it ends everything it is running for callers (commands, sessions
+and their output, managed browsers, desktop access, direct transfers, unfinished uploads), and answers
+``{"type": "released", "op"}`` only once all of that has ended. ``op`` is fresh for every attempt.
+
 The signature is Ed25519 over :func:`auth_payload`, binding the device, this
 gateway, and a fresh 32-byte nonce. ``seq`` increases strictly per connection
 and ``request_id`` is never reused, so an agent refuses replayed calls.
@@ -80,6 +85,8 @@ FEATURE_BROWSER_REVOKE = "browser_revoke_v1"
 # Consent from the person at the computer (milestone 2.3c). The gateway names the caller in each access call and
 # reports revoked owners; the agent runs capture_screen only in an access session granted on its own screen.
 FEATURE_DESKTOP_CONSENT = "desktop_consent_v1"
+# The agent answers "release"; without it a device cannot change accounts.
+FEATURE_RELEASE = "release_v1"
 # The owner's remote desktop (docs/remote-desktop-design.md). An agent declares it only where its policy turns it on, and
 # then takes ``remote_desktop`` messages; the gateway sends them to no other agent. They are not calls: no tool,
 # scope or MCP client is involved.
@@ -91,7 +98,8 @@ GATEWAY_FEATURES = (
 
 # Optional behaviour an agent declares in "auth" capabilities.
 FEATURE_HOST_SCOPES = "host_scopes"  # the agent checks every call's scopes itself (milestone 1.1b)
-AGENT_FEATURES = (FEATURE_HOST_SCOPES, FEATURE_TRANSFER_OWNER, FEATURE_BROWSER_REVOKE, FEATURE_DESKTOP_CONSENT)
+AGENT_FEATURES = (FEATURE_HOST_SCOPES, FEATURE_TRANSFER_OWNER, FEATURE_BROWSER_REVOKE, FEATURE_DESKTOP_CONSENT,
+                  FEATURE_RELEASE)
 _MAX_FEATURES = 32
 
 

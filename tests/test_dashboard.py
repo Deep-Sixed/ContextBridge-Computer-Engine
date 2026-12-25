@@ -261,7 +261,10 @@ def test_saving_the_grid_narrows_and_widens_per_device_and_records_who_and_what(
     assert saved.status_code == 200 and "Saved 2 changes for ChatGPT" in saved.text
     assert "need re-authorization" in saved.text and "Needs re-authorization" in saved.text
     assert forged.status_code == 303
-    stored = dash.store.state["grants"][gid]
+    raw = dash.store.state["grants"][gid]
+    raven = dash.registry.by_name("raven").device_id
+    assert raw["devices"] == [raven] and raw["device_scopes"] == {raven: [SCOPE_READ, SCOPE_WRITE]}  # ids on disk
+    stored = dash.store.view(raw)
     assert stored["devices"] == ["raven"]
     assert stored["device_scopes"] == {"raven": [SCOPE_READ, SCOPE_WRITE]}
     assert stored["scopes"] == [SCOPE_READ]  # the token ceiling never moves from the dashboard
@@ -301,7 +304,7 @@ def test_saving_keeps_permissions_the_device_does_not_allow_and_does_not_report_
 
     added = _save(dash, gid, ["hermes|computer:read", "raven|computer:read"])
     assert "Saved 1 change for ChatGPT" in added.text
-    stored = dash.store.state["grants"][gid]
+    stored = dash.store.view(dash.store.state["grants"][gid])
     assert stored["device_scopes"] == {"hermes": [SCOPE_READ, SCOPE_WRITE], "raven": [SCOPE_READ]}
     assert stored["history"][0]["text"] == "added raven with read"
 
@@ -312,7 +315,7 @@ def test_unticking_everything_a_device_shows_removes_it_with_nothing_left_behind
         gid, {"hermes": [SCOPE_READ, SCOPE_WRITE], "raven": [SCOPE_READ]}, changes=["setup"])
     saved = _save(dash, gid, ["raven|computer:read"])
     assert "Saved 1 change for ChatGPT" in saved.text
-    stored = dash.store.state["grants"][gid]
+    stored = dash.store.view(dash.store.state["grants"][gid])
     assert stored["device_scopes"] == {"raven": [SCOPE_READ]} and stored["devices"] == ["raven"]
     assert stored["history"][0]["text"] == "removed hermes"
 
@@ -332,7 +335,7 @@ def test_a_device_whose_limits_change_while_the_page_is_open_is_saved_as_the_pag
     saved = _save(
         dash, gid, [f"raven|{s}" for s in at_load], before_save=lambda: limits.update(now=at_save))
     assert "No changes to save." in saved.text
-    assert dash.store.state["grants"][gid]["device_scopes"] == {"raven": [SCOPE_READ, SCOPE_WRITE]}
+    assert dash.store.view(dash.store.state["grants"][gid])["device_scopes"] == {"raven": [SCOPE_READ, SCOPE_WRITE]}
 
 
 def test_permission_names_in_histories_are_distinct():

@@ -1,4 +1,4 @@
-"""User accounts (docs/accounts-plan.md, PR 1): invites, sign-in, sessions, and that they grant nothing."""
+"""User accounts (docs/accounts-plan.md, PR 1): invites, sign-in and sessions. What a user can reach: test_user_access.py."""
 
 from __future__ import annotations
 
@@ -14,17 +14,28 @@ import httpx
 import pytest
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
-from test_dashboard import csrf, grant, public_key, sign_in
-from test_oauth import PASSPHRASE, PUBLIC, REDIRECT, form_fields, pkce
+from test_dashboard import csrf, public_key, sign_in
+from test_oauth import PASSPHRASE, PUBLIC
 
 from contextbridge.computer.audit import ComputerAuditLog
 from contextbridge.computer.scopes import SCOPE_READ, SCOPE_WRITE
 from contextbridge.computer.server import build_router
 from contextbridge.oauth import accounts as accounts_module
 from contextbridge.oauth import totp
-from contextbridge.oauth.account_pages import READY
-from contextbridge.oauth.accounts import AccountError, Accounts, Attempts, UserSessions, check_new_password
-from contextbridge.oauth.google import KEYS_ENDPOINT, TOKEN_ENDPOINT, Challenge, GoogleLogin, GoogleLoginError
+from contextbridge.oauth.accounts import (
+    AccountError,
+    Accounts,
+    Attempts,
+    UserSessions,
+    check_new_password,
+)
+from contextbridge.oauth.google import (
+    KEYS_ENDPOINT,
+    TOKEN_ENDPOINT,
+    Challenge,
+    GoogleLogin,
+    GoogleLoginError,
+)
 from contextbridge.oauth.provider import RemoteSettings
 from contextbridge.oauth.remote import create_remote_server
 from contextbridge.oauth.store import OAuthStore, hash_passphrase, token_hash
@@ -32,6 +43,8 @@ from contextbridge.remote.hub import AgentHub
 from contextbridge.remote.registry import DeviceRegistry
 
 EMAIL = "raven@example.com"
+SETTINGS = "/account/devices/settings"
+SIGNED_IN = "Signs in with"  # on that page, only for someone who is
 PASSWORD = "a quiet river at dusk"
 CLIENT_ID = "client-1.apps.googleusercontent.com"
 
@@ -127,84 +140,6 @@ async def with_google(http: httpx.AsyncClient, *, token: str | None = None) -> h
     return await http.get("/account/google/callback", params={"state": query["state"][0], "code": query["nonce"][0]})
 
 
-# ------------------------------------------------------------------ a user account grants nothing
-
-
-def test_a_signed_in_user_cannot_approve_activate_or_reach_any_device(site):
-    """By page or by direct request, with the user's own password in every field a page might read."""
-    grant_id = grant(site.store)
-    before = json.loads(site.store.path.read_text())["grants"]
-
-    async def scenario():
-        async with site.client() as http:
-            assert (await join(http, site)).status_code == 303
-            home = await http.get("/account")
-            token = csrf(home.text)
-            creds = {"passphrase": PASSWORD, "password": PASSWORD, "totp": "123456", "csrf": token}
-
-            # OAuth consent.
-            _, challenge = pkce()
-            registered = (await http.post("/register", json={
-                "redirect_uris": [REDIRECT], "client_name": "Claude", "token_endpoint_auth_method": "none",
-            })).json()
-            asked = await http.get("/authorize", params={
-                "client_id": registered["client_id"], "redirect_uri": REDIRECT, "response_type": "code",
-                "code_challenge": challenge, "code_challenge_method": "S256", "state": "s",
-            })
-            consent = await http.get(asked.headers["location"])
-            approved = await http.post("/consent", data={
-                **form_fields(consent.text), **creds, "scope": SCOPE_READ, "device": "hermes", "action": "approve",
-            })
-
-            # Device activation.
-            started = (await http.post("/activate/start", json={
-                "name": "raven", "public_key": public_key(), "info": {},
-            })).json()
-            looked = await http.post("/activate", data={"user_code": started["user_code"], "action": "lookup"})
-            form_token = re.search(r'name="form_token" value="([^"]+)"', looked.text).group(1)
-            activated = await http.post("/activate", data={
-                **creds, "user_code": started["user_code"], "form_token": form_token, "scope": SCOPE_READ,
-                "action": "approve",
-            })
-
-            # The dashboard: every route, by its own method, with the session cookies offered under both names.
-            session = http.cookies["cb_user"]
-            http.cookies.set("cb_owner", session)
-            answers = {}
-            for route in site_routes:
-                for method in route.methods - {"HEAD"}:
-                    data = {**creds, "device": "hermes", "path": "/", "confirm": "yes", "grant": grant_id,
-                            "action": "invite", "target": "x@example.com"}
-                    answers[method, route.path] = await http.request(
-                        method, route.path, **({"data": data} if method == "POST" else {"params": {"device": "hermes", "path": "/"}}),
-                        headers={"X-CSRF-Token": token} if method == "POST" else {},
-                    )
-            return home, approved, activated, answers
-
-    from contextbridge.oauth.dashboard import OwnerDashboard
-
-    site_routes = OwnerDashboard.routes(SimpleNamespace(
-        accounts=site.accounts, desktops=True, **{n: (lambda *a: None) for n in dir(OwnerDashboard) if n.startswith("_") and not n.startswith("__")}
-    ))
-    home, approved, activated, answers = asyncio.run(scenario())
-    assert READY in home.text and "hermes" not in home.text
-    assert approved.status_code == 401 and activated.status_code == 401
-    assert len(answers) > 35
-    for (method, path), response in answers.items():
-        assert "hermes" not in response.text, path
-        if path == "/devices":
-            assert "Authenticator code" in response.text  # the admin's sign-in form
-        elif path == "/devices/login":
-            assert response.status_code == 401
-        elif not path.endswith("transfer.js"):
-            assert response.status_code in (303, 401, 403), (method, path, response.status_code)
-    assert site.registry.by_name("raven") is None and site.registry.by_name("hermes") is not None
-    after = json.loads(site.store.path.read_text())
-    assert after["grants"] == before and after["codes"] == {}
-    assert [a["email"] for a in after["accounts"].values() if a["kind"] == "user"] == [EMAIL]
-    assert not events(site, "requested")  # nothing reached a device
-
-
 def test_accounts_off_means_no_account_pages(policy, tmp_path):
     store = OAuthStore(tmp_path / "oauth.json")
     store.set_owner(PASSPHRASE, totp.new_secret())
@@ -237,7 +172,7 @@ def test_an_invite_works_once_expires_and_is_replaced_by_a_newer_one(site, monke
     assert site.accounts.find_link(first, "invite") is None and site.accounts.find_link(second, "invite")
     assert second not in site.store.path.read_text() and token_hash(second) in site.store.path.read_text()
     created = site.accounts.create_with_password(second, hash_passphrase(PASSWORD), retention_days=90)
-    assert created["email"] == EMAIL and created["email_verified"] is False and created["notice"]["version"] == 1
+    assert created["email"] == EMAIL and created["email_verified"] is False and created["notice"]["version"] == accounts_module.NOTICE_VERSION
     with pytest.raises(AccountError, match="already used"):
         site.accounts.create_with_password(second, hash_passphrase(PASSWORD), retention_days=90)
     with pytest.raises(AccountError, match="already exists"):
@@ -288,7 +223,7 @@ def test_google_sign_up_needs_the_invited_address_and_sign_in_matches_the_google
             still_open = site.accounts.find_link(token, "invite") is not None
             site.google.claims = {"email": EMAIL.upper()}
             created = await with_google(http, token=token)
-            home = await http.get("/account")
+            home = await http.get(SETTINGS)
         async with site.client() as http:
             site.google.claims = {"email": "renamed@example.com"}  # same person, new address
             again = await with_google(http)
@@ -300,7 +235,7 @@ def test_google_sign_up_needs_the_invited_address_and_sign_in_matches_the_google
 
     other, still_open, created, home, again, stranger, cookies = asyncio.run(scenario())
     assert other.status_code == 403 and "not the one that was invited" in other.text and still_open
-    assert created.status_code == 200 and created.headers["refresh"] == "0; url=/account" and READY in home.text
+    assert created.status_code == 200 and created.headers["refresh"] == "0; url=/account" and SIGNED_IN in home.text
     assert again.status_code == 200 and stranger.status_code == 403 and "cb_user" not in cookies
     [account] = [a for a in site.accounts.all() if a["kind"] == "user"]
     assert account["google_sub"] == "google-raven" and account["email_verified"] and account["password"] is None
@@ -385,13 +320,13 @@ def test_password_sign_in_and_its_cookie(site):
             joined = await join(http, site)
         async with site.client() as http:
             return joined, await login(http, "wrong password here"), await login(http, email="RAVEN@example.com"), (
-                await http.get("/account")
+                await http.get(SETTINGS)
             )
 
     joined, wrong, right, home = asyncio.run(scenario())
     cookie = joined.headers["set-cookie"].lower()
     assert "httponly" in cookie and "samesite=strict" in cookie
-    assert wrong.status_code == 401 and right.status_code == 303 and READY in home.text
+    assert wrong.status_code == 401 and right.status_code == 303 and SIGNED_IN in home.text
 
 
 def test_too_many_failures_lock_that_email_and_address_but_never_the_admin(site):
@@ -435,23 +370,23 @@ def test_changing_the_password_and_signing_out_everywhere_end_other_sessions(sit
         async with site.client() as one, site.client() as two:
             await join(one, site)
             await login(two)
-            token = csrf((await one.get("/account")).text)
+            token = csrf((await one.get(SETTINGS)).text)
             new = "seventeen paper lanterns"
             form = {"csrf": token, "current": PASSWORD, "new": new, "repeat": new}
             forged = await one.post("/account/password", data={**form, "csrf": "x"})
             wrong = await one.post("/account/password", data={**form, "current": "not the password"})
-            before = (await two.get("/account")).text
+            before = (await two.get(SETTINGS)).text
             changed = await one.post("/account/password", data=form)
-            after = [(await c.get("/account")).text for c in (one, two)]
+            after = [(await c.get(SETTINGS)).text for c in (one, two)]
             old, fresh = await login(two), await login(two, new)
             await one.post("/account/logout-everywhere", data={"csrf": csrf(after[0])})
-            return forged, wrong, before, changed, after, old, fresh, [(await c.get("/account")).text for c in (one, two)]
+            return forged, wrong, before, changed, after, old, fresh, [(await c.get(SETTINGS)).text for c in (one, two)]
 
     forged, wrong, before, changed, after, old, fresh, last = asyncio.run(scenario())
-    assert forged.status_code == 303 and wrong.status_code == 400 and READY in before
-    assert changed.status_code == 303 and READY in after[0] and READY not in after[1]
+    assert forged.status_code == 303 and wrong.status_code == 400 and SIGNED_IN in before
+    assert changed.status_code == 303 and SIGNED_IN in after[0] and SIGNED_IN not in after[1]
     assert old.status_code == 401 and fresh.status_code == 303
-    assert all(READY not in page for page in last)
+    assert all(SIGNED_IN not in page for page in last)
 
 
 def test_sessions_expire_when_idle_and_after_twelve_hours_and_are_limited(site, monkeypatch):
@@ -489,13 +424,13 @@ def test_a_changed_notice_or_longer_retention_must_be_accepted_again(site, monke
     async def scenario():
         async with site.client() as http:
             await join(http, site)
-            monkeypatch.setattr(accounts_module, "NOTICE_VERSION", 2)
+            monkeypatch.setattr(accounts_module, "NOTICE_VERSION", accounts_module.NOTICE_VERSION + 1)
             asked = await http.get("/account")
             await http.post("/account/notice", data={"csrf": csrf(asked.text)})
-            return asked, await http.get("/account")
+            return asked, await http.get(SETTINGS)
 
     asked, after = asyncio.run(scenario())
-    assert "privacy notice has changed" in asked.text and READY not in asked.text and READY in after.text
+    assert "privacy notice has changed" in asked.text and SIGNED_IN not in asked.text and SIGNED_IN in after.text
     [account] = [a for a in site.accounts.all() if a["kind"] == "user"]
     assert Accounts.notice_current(account, 90) and Accounts.notice_current(account, 30)
     assert not Accounts.notice_current(account, 91)
@@ -526,7 +461,7 @@ def test_the_admin_invites_resets_and_suspends(site):
             reset = await change("reset", account["id"])
             link = re.search(r'value="(http[^"]+/account/reset\?token=[^"]+)"', reset.text).group(1)
             await change("suspend", account["id"])
-            suspended = [await raven.get("/account"), await login(raven)]
+            suspended = [await raven.get(SETTINGS), await login(raven)]
             new = "seventeen paper lanterns"
             form = {"token": link.split("token=")[1], "new": new, "repeat": new}
             used = [await raven.post("/account/reset", data=form), await raven.post("/account/reset", data=form)]
@@ -539,10 +474,123 @@ def test_the_admin_invites_resets_and_suspends(site):
     forged, nothing, joined, listed, suspended, used, still_out, back, self_harm = asyncio.run(scenario())
     assert forged.status_code == 303 and nothing == [] and joined.status_code == 303
     assert EMAIL in listed.text and "email unverified" in listed.text and "Site admin" in listed.text
-    assert READY not in suspended[0].text and suspended[1].status_code == 401
+    assert SIGNED_IN not in suspended[0].text and suspended[1].status_code == 401
     assert [r.status_code for r in used] == [303, 404] and still_out.status_code == 401
     assert back.status_code == 303 and self_harm.status_code == 400
     log = site.audit_path.read_text()
     assert EMAIL not in log and "token=" not in log  # neither addresses nor links reach the audit log
     for name in ("account_invited", "account_created", "account_signed_in", "account_suspended", "account_unsuspended"):
         assert events(site, name), name
+
+
+# ------------------------------------------------------------------ more than one way to sign in
+
+
+async def change_method(http, site, action, *, current=PASSWORD, back=True, **extra):
+    """A change on the Settings page, and the way through Google when it leads there."""
+    page = await http.get(SETTINGS)
+    done = await http.post("/account/methods", data={"csrf": csrf(page.text), "action": action, "current": current, **extra})
+    if "Continue to Google" not in done.text or not back:
+        return done
+    assert done.status_code == 200 and "form-action" in done.headers["content-security-policy"]
+    query = parse_qs(urlsplit(done.headers["refresh"].partition("url=")[2]).query)
+    return await http.get("/account/google/callback", params={"state": query["state"][0], "code": query["nonce"][0]})
+
+
+def test_a_password_account_connects_google_and_can_go_back(site):
+    async def scenario():
+        async with site.client() as http, site.client() as other:
+            await join(http, site)
+            await login(other)
+            wrong = await change_method(http, site, "connect", current="not my password")
+            site.google.claims = {"email": "someone@else.com"}
+            stranger = await change_method(http, site, "connect")
+            before = await with_google(other)
+            site.google.claims = {}
+            linked = await change_method(http, site, "connect")
+            [account] = [a for a in site.accounts.all() if a["kind"] == "user"]
+            async with site.client() as fresh:
+                signed_in = await with_google(fresh)
+                still = await login(fresh)
+                again = await change_method(fresh, site, "connect")
+                guess = await change_method(fresh, site, "disconnect", current="not my password")
+                alone = await fresh.get(SETTINGS)
+                gone = await change_method(fresh, site, "disconnect")
+                stays = await fresh.get(SETTINGS)
+                elsewhere = await other.get(SETTINGS)
+                google_now = await with_google(other)
+                last = await change_method(fresh, site, "drop_password")
+        return wrong, stranger, before, linked, account, signed_in, still, again, guess, alone, gone, stays, elsewhere, google_now, last
+
+    (wrong, stranger, before, linked, account, signed_in, still, again, guess, alone, gone, stays, elsewhere, google_now,
+     last) = asyncio.run(scenario())
+    assert wrong.status_code == 400 and "current password is wrong" in wrong.text
+    assert stranger.status_code == 403 and "another email address" in stranger.text and before.status_code == 403
+    assert "Google is connected" in linked.text and "cb_user" not in linked.headers.get("set-cookie", "")
+    assert account["google_sub"] == "google-raven" and account["email_verified"] and account["password"]
+    assert signed_in.status_code == 200 and still.status_code == 303 and again.status_code == guess.status_code == 400
+    assert "Google or email and password" in alone.text
+    assert gone.status_code == 303 and SIGNED_IN in stays.text and SIGNED_IN not in elsewhere.text  # others signed out
+    assert google_now.status_code == 403 and last.status_code == 400  # never the last way in
+    assert len(events(site, "account_sign_in_method_added")) == len(events(site, "account_sign_in_method_removed")) == 1
+
+
+def test_a_google_account_adds_a_password_after_signing_in_with_google_again(site):
+    async def scenario():
+        async with site.client() as http:
+            await with_google(http, token=site.accounts.invite(EMAIL))
+            site.google.claims = {"sub": "someone-else"}
+            other = await change_method(http, site, "add_password")
+            site.google.claims = {}
+            form = await change_method(http, site, "add_password")
+            token = re.search(r'name="token" value="([^"]+)"', form.text).group(1)
+            new = {"token": token, "new": PASSWORD, "repeat": PASSWORD}
+            saved = await http.post("/account/reset", data=new)
+            twice = await http.post("/account/reset", data=new)
+            signed_in = await login(http)
+            await change_method(http, site, "add_password")
+            pending = site.accounts.reset_link(next(a["id"] for a in site.accounts.all() if a["kind"] == "user"))
+            dropped = await change_method(http, site, "drop_password")
+            return other, form, saved, twice, signed_in, dropped, await login(http), await http.get("/account/reset", params={"token": pending})
+
+    other, form, saved, twice, signed_in, dropped, refused, link = asyncio.run(scenario())
+    assert other.status_code == 403 and "not the Google account you sign in with" in other.text
+    assert "Choose a new password" in form.text and saved.status_code == 303 and twice.status_code == 404
+    assert signed_in.status_code == 303 and dropped.status_code == 303 and refused.status_code == 401
+    assert link.status_code == 404  # an unused reset link must not bring the password back
+
+
+def test_a_change_begun_before_signing_out_everywhere_does_not_finish(site):
+    async def scenario():
+        async with site.client() as http:
+            await join(http, site)
+            leave = await change_method(http, site, "connect", back=False)
+            query = parse_qs(urlsplit(leave.headers["refresh"].partition("url=")[2]).query)
+            account = next(a for a in site.accounts.all() if a["kind"] == "user")
+            site.accounts.end_sessions(account["id"])
+            params = {"state": query["state"][0], "code": query["nonce"][0]}
+            async with site.client() as thief:
+                stolen = await thief.get("/account/google/callback", params=params)
+            leave = await http.post("/account/methods", data={"csrf": "x", "action": "connect", "current": PASSWORD})
+            await login(http)
+            page = await change_method(http, site, "connect", back=False)
+            query = parse_qs(urlsplit(page.headers["refresh"].partition("url=")[2]).query)
+            site.accounts.end_sessions(account["id"])
+            late = await http.get("/account/google/callback", params={"state": query["state"][0], "code": query["nonce"][0]})
+            return stolen, leave, late, site.accounts.get(account["id"])
+
+    stolen, forged, late, account = asyncio.run(scenario())
+    assert stolen.status_code == 400 and forged.status_code == 303 and late.status_code == 403
+    assert "signed out meanwhile" in late.text and account["google_sub"] is None
+
+
+def test_one_google_account_belongs_to_one_account(site):
+    first = site.accounts.create_with_google(token_hash(site.accounts.invite("a@example.com")), "a@example.com", "g1", retention_days=90)
+    second = site.accounts.create_with_password(site.accounts.invite("b@example.com"), "x", retention_days=90)
+    with pytest.raises(AccountError, match="already connected"):
+        site.accounts.link_google(second["id"], "b@example.com", "g1", epoch=second["epoch"])
+    for method in ("google", "password"):
+        with pytest.raises(AccountError):
+            site.accounts.drop_method(first["id"], method, expected="")
+        with pytest.raises(AccountError):
+            site.accounts.drop_method(second["id"], method, expected="x")

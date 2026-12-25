@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, urlsplit
 import anyio
 import httpx
 import pytest
+from test_dashboard import public_key
 from test_oauth import PUBLIC, REDIRECT, approve, exchange, pkce, register
 from test_oauth import store  # noqa: F401  (the fixture)
 
@@ -22,6 +23,7 @@ from contextbridge.computer.audit import ComputerAuditLog
 from contextbridge.computer.server import SCOPE_READ, SCOPE_WRITE, build_router
 from contextbridge.oauth.provider import MAX_REQUESTED_DEVICES, RemoteSettings, requested_devices
 from contextbridge.oauth.remote import create_remote_server
+from contextbridge.remote.registry import DeviceRegistry
 
 FLEET = ["friday", "thanatos", "hermes", "omnilink"]
 
@@ -37,7 +39,12 @@ def fleet(policy, tmp_path, store):
         allow_devices=("*",),
         allowed_redirect_hosts=("claude.ai", "localhost"),
     )
-    server = create_remote_server(build_router(policy, audit=audit), audit=audit, settings=settings, store=store)
+    registry = DeviceRegistry(tmp_path / "devices.json")
+    for name in FLEET:
+        registry.register(name, public_key(), [SCOPE_READ, SCOPE_WRITE])
+    server = create_remote_server(
+        build_router(policy, audit=audit), audit=audit, settings=settings, store=store, registry=registry,
+    )
     server.auth._offered_devices = lambda: list(FLEET)
     app = server.http_app()
 
@@ -105,7 +112,7 @@ def test_an_approval_is_held_to_the_requested_devices(fleet):
     assert outside.status_code == 400 and "Choose at least one permission and one device" in outside.text
     assert granted.status_code == 302 and tokens.status_code == 200, tokens.text
     (grant,) = fleet.store.state["grants"].values()
-    assert grant["devices"] == ["friday", "thanatos"]
+    assert fleet.store.view(grant)["devices"] == ["friday", "thanatos"]
     events = [json.loads(line) for line in fleet.audit_path.read_text().splitlines()]
     requested = [e for e in events if e["event"] == "oauth_authorization_requested"]
     assert requested[-1]["devices"] == ["friday", "thanatos"]

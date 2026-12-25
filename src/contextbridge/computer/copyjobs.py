@@ -39,10 +39,11 @@ import hashlib
 import secrets
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from ..ownership import ADMIN
 from .audit import (
     AuditError,
     CallAudit,
@@ -82,7 +83,9 @@ class Caller:
     client: str
     allows: Callable[[str, str], bool]
     listener: str = "gateway"
-    sees_all_jobs: bool = False
+    sees_all_jobs: bool = False  # every copy of its own account, whichever client started it
+    account: str = ADMIN  # device names are this account's (ownership.py)
+    context: Mapping[str, Any] = field(default_factory=dict)  # added to every audit event of its calls
 
 
 CallerSource = Callable[[], Awaitable["Caller | None"]]
@@ -126,9 +129,11 @@ async def authorized_call(
 
     from .server import AuthorizationError, _device_errors, _invoke
 
+    context = {**caller.context, **context}
     started = time.monotonic()
     request_id = uuid.uuid4().hex[:16]
-    common = {"request_id": request_id, "tool": tool, "device": device, "client": caller.client, **context}
+    common = {"request_id": request_id, "tool": tool, "device": device, "client": caller.client,
+              "account": caller.account, **context}
     try:
         audit.record("requested", listener=caller.listener, **common, **summarize_args(args))
     except AuditError as exc:
@@ -140,7 +145,7 @@ async def authorized_call(
         for scope in needs:
             if not caller.allows(device, scope):
                 raise AuthorizationError(f"Not authorized for '{tool}' on device '{device}' (needs {scope} there).")
-        router.check(device, tool, needs)
+        router.check(device, tool, needs, account=caller.account)
     except AuthorizationError as exc:
         _quiet(audit, "denied", **common, reason=str(exc))
         raise CallFailed(str(exc), "denied") from exc
@@ -148,7 +153,8 @@ async def authorized_call(
         _quiet(audit, "failed", **common, reason=str(exc))
         raise CallFailed(str(exc), "unavailable") from exc
     call = CallAudit(audit, request_id, tool, caller.client, device=device, scopes=tuple(needs),
-                     transfer_owner=upload_owner or transfer_owner_key(caller.listener, caller.client))
+                     transfer_owner=upload_owner or transfer_owner_key(caller.listener, caller.client),
+                     account=caller.account)
     binding = bind_call(call)
     try:
         result = await _invoke(router, device, tool, args)
@@ -210,6 +216,7 @@ def _ignored(name: str) -> bool:
 class CopyJob:
     job_id: str
     client: str
+    account: str  # both devices are this account's: a copy between two accounts cannot be expressed
     source_device: str
     source_path: str
     destination_device: str
@@ -357,7 +364,7 @@ class CopyJobs:
         self.audit = audit
         self.sync_states = sync_states if sync_states is not None else SyncStates()
         self._jobs: dict[str, CopyJob] = {}
-        self._slots: asyncio.Semaphore | None = None
+        self._slots: dict[str, asyncio.Semaphore] = {}  # each account runs MAX_RUNNING copies of its own
 
     # ---------------------------------------------------------- queries
 
@@ -367,15 +374,21 @@ class CopyJobs:
             if job.finished and job.state in ("completed", "cancelled") and now - job.finished > KEEP_FINISHED_SECONDS:
                 del self._jobs[job_id]
 
+    @staticmethod
+    def _sees(caller: Caller, job: CopyJob) -> bool:
+        return job.account == caller.account and (
+            caller.sees_all_jobs or (job.client, job.listener) == (caller.client, caller.listener)
+        )
+
     def get(self, caller: Caller, job_id: str) -> CopyJob:
         job = self._jobs.get(str(job_id))
-        if job is None or not (caller.sees_all_jobs or (job.client, job.listener) == (caller.client, caller.listener)):
+        if job is None or not self._sees(caller, job):
             raise CopyError(f"No copy {job_id!r}; copy_file returns the job id.")
         return job
 
     def list(self, caller: Caller) -> list[CopyJob]:
         self._prune()
-        jobs = [j for j in self._jobs.values() if caller.sees_all_jobs or (j.client, j.listener) == (caller.client, caller.listener)]
+        jobs = [j for j in self._jobs.values() if self._sees(caller, j)]
         return sorted(jobs, key=lambda j: j.created, reverse=True)
 
     # ---------------------------------------------------------- changes
@@ -425,13 +438,14 @@ class CopyJobs:
         if mode == "sync" and not caller.allows(destination_device, SCOPE_READ):
             raise CopyError(f"Syncing needs to read the destination too: not authorized to read on '{destination_device}'.")
         self._prune()
-        if len(self._jobs) >= MAX_JOBS:
-            finished = sorted((j for j in self._jobs.values() if j.finished), key=lambda j: j.finished or 0)
+        mine = [j for j in self._jobs.values() if j.account == caller.account]
+        if len(mine) >= MAX_JOBS:
+            finished = sorted((j for j in mine if j.finished), key=lambda j: j.finished or 0)
             if not finished:
                 raise CopyError("Too many copies are running; wait for some to finish.")
             del self._jobs[finished[0].job_id]
         job = CopyJob(
-            job_id=secrets.token_hex(8), client=caller.client, source_device=source_device, source_path=source_path,
+            job_id=secrets.token_hex(8), client=caller.client, account=caller.account, source_device=source_device, source_path=source_path,
             destination_device=destination_device, destination_path=destination_path, overwrite=bool(overwrite),
             recursive=bool(recursive) or mode == "sync", mode=mode, delete_extra=bool(delete_extra),
             overwrite_newer=bool(overwrite_newer), dry_run=bool(dry_run), verify=bool(verify), source=source,
@@ -481,6 +495,17 @@ class CopyJobs:
         self._finish(job, "cancelled")
         return job
 
+    def stop_device(self, device: str, account: str) -> None:
+        """End every copy and sync of ``account`` that involves ``device``, for good: it is leaving that account."""
+        for job in self._jobs.values():
+            if job.account != account or device not in (job.source_device, job.destination_device):
+                continue
+            if job.state in ("completed", "cancelled"):
+                continue
+            job.cancel_requested = True  # a running one stops at its next step; every call to the device is refused
+            if job.finished:
+                self._finish(job, "cancelled", f"{device} no longer belongs to this account.")
+
     async def wait(self, job: CopyJob, seconds: float) -> CopyJob:
         if seconds > 0 and not job.finished:
             with contextlib.suppress(TimeoutError):
@@ -490,8 +515,7 @@ class CopyJobs:
     # ---------------------------------------------------------- running
 
     def _launch(self, job: CopyJob) -> None:
-        if self._slots is None:
-            self._slots = asyncio.Semaphore(MAX_RUNNING)
+        self._slots.setdefault(job.account, asyncio.Semaphore(MAX_RUNNING))
         job.task = asyncio.get_running_loop().create_task(self._run(job))
 
     def _finish(self, job: CopyJob, state: str, error: str = "") -> None:
@@ -515,7 +539,7 @@ class CopyJobs:
 
     async def _caller(self, job: CopyJob) -> Caller:
         caller = await job.source() if job.source is not None else None
-        if caller is None:
+        if caller is None or caller.account != job.account:
             raise CallFailed("The credential that started this copy expired or was revoked; resume it to continue.", "unavailable")
         return caller
 
@@ -544,9 +568,8 @@ class CopyJobs:
                 await self._discard(job, item, caller)
 
     async def _run(self, job: CopyJob) -> None:
-        assert self._slots is not None
         try:
-            async with self._slots:
+            async with self._slots[job.account]:
                 job.state, job.started = "running", time.time()
                 await self._copy(job)
         except asyncio.CancelledError:
@@ -671,6 +694,16 @@ class CopyJobs:
 
     # ---------------------------------------------------------- sync
 
+    def _sync_key(self, job: CopyJob, source_root: str, destination_root: str) -> str:
+        """The record of this pair of folders, by the devices' permanent ids rather than their names."""
+        key = getattr(self.router, "device_key", lambda device, account: device)
+        # A user's record is also theirs alone: a device they pass on takes no sync history with it.
+        whose = "" if job.account == ADMIN else f"{job.account}/"
+        return SyncStates.key(
+            whose + key(job.source_device, job.account), source_root,
+            whose + key(job.destination_device, job.account), destination_root,
+        )
+
     async def _plan(self, job: CopyJob) -> None:
         """Compare the two folders and decide, file by file, what a sync does."""
         job.state = "scanning"
@@ -684,7 +717,7 @@ class CopyJobs:
         try:
             dst_info = await self._call(job, job.destination_device, "get_file_info", {"path": job.destination_path})
         except CallFailed as exc:
-            if exc.kind == "unavailable" or "No such file" not in str(exc):
+            if "No such file" not in str(exc):  # a remote device's own error also counts as "unavailable"
                 raise
             dst_info = None
         previous: dict[str, Any] = {}
@@ -693,7 +726,7 @@ class CopyJobs:
             if dst_info.get("type") != "directory":
                 raise CallFailed(f"{job.destination_path} exists and is not a folder.", "denied")
             dst_root = str(dst_info.get("path", ""))
-            job.sync_key = SyncStates.key(job.source_device, src_root, job.destination_device, dst_root)
+            job.sync_key = self._sync_key(job, src_root, dst_root)
             if not job.verify:
                 previous = self.sync_states.load(job.sync_key)
             if job.source_device == job.destination_device and (
@@ -864,7 +897,7 @@ class CopyJobs:
     async def _remember(self, job: CopyJob) -> None:
         """Record what this sync left identical on both sides, for the next sync of the same pair."""
         dst_root, dst_files, _, _ = await self._walk(job, job.destination_device, job.destination_path)
-        key = SyncStates.key(job.source_device, job.source_root, job.destination_device, dst_root)
+        key = self._sync_key(job, job.source_root, dst_root)
         landed = {"/".join(parts): rec for parts, rec in dst_files.items()}
         copied = {i.rel: i.sha256 for i in job.items if i.state == "done" and i.action in ("copy", "update")}
         kept = {i.rel for i in job.items if i.state == "skipped"}
@@ -882,6 +915,7 @@ class CopyJobs:
         meta = {
             "source": {"device": job.source_device, "path": job.source_root},
             "destination": {"device": job.destination_device, "path": dst_root},
+            **({} if job.account == ADMIN else {"account": job.account}),
         }
         self.sync_states.save(key, meta, files)
 
@@ -910,7 +944,7 @@ class CopyJobs:
         try:
             b_info = await self._call(job, B, "get_file_info", {"path": job.destination_path})
         except CallFailed as exc:
-            if exc.kind == "unavailable" or "No such file" not in str(exc):
+            if "No such file" not in str(exc):  # a remote device's own error also counts as "unavailable"
                 raise
             b_info = None
         if b_info is not None:
@@ -919,7 +953,7 @@ class CopyJobs:
             b_root = str(b_info.get("path", ""))
             if A == B and (_within(b_root, a_root) or _within(a_root, b_root)):
                 raise CallFailed("The two folders overlap; sync needs two separate folders.", "denied")
-            job.sync_key = SyncStates.key(A, a_root, B, b_root)
+            job.sync_key = self._sync_key(job, a_root, b_root)
             # Two ways, the record is what tells an edit from a deletion and a change on one side from a
             # conflict, so it is always used; verify only makes every file be compared by its contents.
             previous = self.sync_states.load(job.sync_key)
@@ -1100,7 +1134,7 @@ class CopyJobs:
         A, B = job.source_device, job.destination_device
         a_root, a_files, a_dirs, _ = await self._walk(job, A, job.source_path)
         b_root, b_files, b_dirs, _ = await self._walk(job, B, job.destination_path)
-        key = SyncStates.key(A, a_root, B, b_root)
+        key = self._sync_key(job, a_root, b_root)
         a = {"/".join(p): r for p, r in a_files.items()}
         b = {"/".join(p): r for p, r in b_files.items()}
         copied = {i.rel: i.sha256 for i in job.items if i.state == "done" and i.action in ("copy", "update")}
@@ -1114,23 +1148,24 @@ class CopyJobs:
             if rel in copied or rel in job.known:
                 files[rel] = {"src": list(signature(a[rel])), "dst": list(signature(b[rel])),
                               "sha256": copied.get(rel) or job.known.get(rel)}
-        meta = {"source": {"device": A, "path": a_root}, "destination": {"device": B, "path": b_root}, "direction": "two_way"}
+        meta = {"source": {"device": A, "path": a_root}, "destination": {"device": B, "path": b_root}, "direction": "two_way",
+                **({} if job.account == ADMIN else {"account": job.account})}
         folders = {"/".join(p) for p in a_dirs} & {"/".join(p) for p in b_dirs}
         self.sync_states.save(key, meta, files, folders=sorted(folders))
 
     # ---------------------------------------------------------- direct transfers (docs/p2p-transfers.md)
 
-    def _direct_possible(self, src: str, dst: str) -> bool:
+    def _direct_possible(self, src: str, dst: str, account: str) -> bool:
         """Two different enrolled devices that both offer their side of a direct transfer."""
         identity = getattr(self.router, "device_identity", None)
         offers = getattr(self.router, "offers", None)
         if src == dst or identity is None or offers is None:
             return False
-        if identity(src) is None or identity(dst) is None:
+        if identity(src, account) is None or identity(dst, account) is None:
             return False
         # The renewal tools came with leases: an agent without them predates the hardening and is not used.
-        return (all(offers(src, t) for t in ("direct_prepare", "direct_send", "direct_renew_source"))
-                and all(offers(dst, t) for t in ("direct_listen", "direct_renew_receiver")))
+        return (all(offers(src, t, account) for t in ("direct_prepare", "direct_send", "direct_renew_source"))
+                and all(offers(dst, t, account) for t in ("direct_listen", "direct_renew_receiver")))
 
     async def _gateway_call(self, job: CopyJob, device: str, tool: str, args: dict[str, Any]) -> dict[str, Any]:
         """A call the gateway makes on its own authority, not the caller's: only ``direct_abort``.
@@ -1148,7 +1183,8 @@ class CopyJobs:
         common = {"request_id": request_id, "tool": tool, "device": device, "client": "gateway", "job": job.job_id,
                   "on_behalf_of": job.client}
         _quiet(self.audit, "requested", listener="gateway", **common, **summarize_args(args))
-        call = CallAudit(self.audit, request_id, tool, "gateway", device=device, scopes=required_scopes(tool, args))
+        call = CallAudit(self.audit, request_id, tool, "gateway", device=device, scopes=required_scopes(tool, args),
+                         account=job.account)
         binding = bind_call(call)
         try:
             result = await _invoke(self.router, device, tool, args)
@@ -1189,8 +1225,8 @@ class CopyJobs:
         """
         from .direct import OPERATION, TICKET_SECONDS, owner_digest
 
-        s_id, s_key = self.router.device_identity(src)
-        r_id, r_key = self.router.device_identity(dst)
+        s_id, s_key = self.router.device_identity(src, job.account)
+        r_id, r_key = self.router.device_identity(dst, job.account)
         owner = transfer_owner_key(job.listener, job.client, job.job_id)
         ticket = {
             "ticket_id": secrets.token_hex(16), "operation": OPERATION, "expires_at": time.time() + TICKET_SECONDS - 5,
@@ -1325,7 +1361,7 @@ class CopyJobs:
             item.transfer_id, received, chunk = str(begun["transfer_id"]), 0, int(begun["chunk_size"])
         item.bytes_done = received
         job.started_bytes = job.bytes_done if job.started_bytes == 0 or job.kind == "file" else job.started_bytes
-        if received < item.size and self._direct_possible(src, dst):
+        if received < item.size and self._direct_possible(src, dst, job.account):
             received = await self._try_direct(job, item, src, dst, received)
         if received < item.size:
             item.transport = "relay"

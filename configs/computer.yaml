@@ -55,7 +55,8 @@ remote:
   public_url: https://mcp.example.com   # exact public HTTPS origin the tunnel serves; no /mcp path
   state: ../state/oauth.json   # owner credentials, clients, hashed tokens; hidden from every file tool
   allow_scopes: [computer:read]   # the most any remote client can be approved for; add more deliberately
-  allow_devices: [local]   # device names remote clients may be offered; "*" for every enrolled device
+  allow_devices: [local]   # device names remote clients may be offered; "*" for every enrolled device,
+                           # "*/*" for every user account's devices
   allowed_redirect_hosts: [claude.ai, claude.com, chatgpt.com]   # who may register as a client
   # add 127.0.0.1 and "::1" to let desktop MCP clients (local agents) sign in; see README "Local agents and desktop apps"
   access_token_minutes: 60
@@ -144,6 +145,7 @@ hardware:
 # Wake-on-LAN (see "Wake-on-LAN" in the README). relay: true lets this computer ("local") send wake packets.
 # targets: the enrolled computers wake_device may wake, each with its wired adapter's MAC address, its subnet's
 # broadcast address, and the devices on its LAN that may send the packet (each with wake.relay: true).
+# A user account's computer is <account id>/<name>, woken only through that account's own devices.
 wake:
   relay: false
   # targets:

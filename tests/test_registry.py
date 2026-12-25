@@ -163,3 +163,14 @@ def test_self_signed_certificate(tmp_path):
     assert fingerprint == fingerprint_der(ssl.PEM_cert_to_DER_cert(cert.read_text()))
     with pytest.raises(ValueError):
         normalize_fingerprint("sha256:XYZ")
+
+
+def test_adding_scopes_by_name_never_reaches_a_users_device(registry, tmp_path):
+    owner = "acct_0123456789abcdef"
+    hers = registry.register("thanatos", public_key(Ed25519PrivateKey.generate()), ["computer:read"], owner=owner)
+    with pytest.raises(RegistryError, match="no active device"):
+        registry.add_scopes("thanatos", ["computer:execute"])
+    mine = registry.register("thanatos", public_key(Ed25519PrivateKey.generate()), ["computer:read"])
+    changed, added = registry.add_scopes("thanatos", ["computer:execute"])
+    assert changed.device_id == mine.device_id and added == ["computer:execute"]
+    assert registry.get(hers.device_id).scopes == ["computer:read"]

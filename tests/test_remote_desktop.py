@@ -731,3 +731,43 @@ def test_each_agent_on_a_computer_remembers_its_own_refusals(tmp_path, workspace
         A.Agent._attach_remote_desktop(fake)
         folder = fake.remote_desktop._refusal.parent
         assert (folder == state) is (state is not None)
+
+
+def test_a_transfer_ends_it_on_the_device_before_the_new_owner_has_it(tmp_path, workspace, monkeypatch):
+    async def scenario():
+        async with setup(tmp_path, workspace, monkeypatch) as s:
+            token = await signed_in(s)
+            ws, _, _ = await start(s, token)
+            await frames(ws, 3)
+            left = []  # what the device still had when the gateway handed it over
+            s.gw.hub.on_device_released = lambda device: left.append(s.service._session)
+            record = s.gw.registry.by_name(DEVICE)
+            s.gw.registry.start_transfer(record.device_id, owner="admin", to="acct_0123456789abcdef")
+            s.gw.hub.check_transfers()
+            code, reason = await close_reason(ws)
+            assert (code, reason) == (4000, "device_transferred")
+            deadline = time.monotonic() + 10
+            while s.gw.registry.get(record.device_id).owner == "admin":
+                assert time.monotonic() < deadline, "never transferred"
+                await asyncio.sleep(0.05)
+            assert left == [None]
+            home = await s.http.get("/devices")
+            again = await s.http.post("/devices/desktop/open", data={"csrf": token, "device": DEVICE, "totp": next_code(s.store)})
+            assert "/devices/desktop" not in home.text and again.status_code == 404
+
+    run(scenario())
+
+
+def test_none_opens_while_the_device_changes_accounts(tmp_path, workspace, monkeypatch):
+    async def scenario():
+        async with setup(tmp_path, workspace, monkeypatch) as s:
+            token = await signed_in(s)
+            record = s.gw.registry.by_name(DEVICE)
+            next(iter(s.gw.hub._connections.values())).features -= {"release_v1"}  # so that it stays on its way
+            s.gw.registry.start_transfer(record.device_id, owner="admin", to="acct_0123456789abcdef")
+            s.gw.hub.check_transfers()
+            page = await s.http.get("/devices/desktop", params={"device": DEVICE})
+            opened = await s.http.post("/devices/desktop/open", data={"csrf": token, "device": DEVICE, "totp": next_code(s.store)})
+            assert page.status_code == opened.status_code == 404 and s.service._session is None
+
+    run(scenario())

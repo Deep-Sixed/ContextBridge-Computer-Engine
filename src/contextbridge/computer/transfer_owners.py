@@ -87,8 +87,11 @@ class TransferOwners:
 
     # ---------------------------------------------------------- the rule
 
-    def check(self, device: str, tool: str, args: Any, client: str | None) -> None:
-        """Raise unless ``client`` may run ``tool`` (an upload session tool) on that session."""
+    def check(self, device: str, tool: str, args: Any, client: str | None, *, name: str | None = None) -> None:
+        """Raise unless ``client`` may run ``tool`` (an upload session tool) on that session.
+
+        ``device`` is the device's permanent id, as in :meth:`record`; ``name`` is what to call it in a refusal.
+        """
         if tool not in SESSION_TOOLS:
             return
         transfer_id = args.get("transfer_id") if isinstance(args, dict) else None
@@ -103,10 +106,10 @@ class TransferOwners:
                 record = self._owners.get(key)
         if record is None:
             raise TransferOwnershipError(
-                f"This gateway has no record of upload {transfer_id} on '{device}'; start the upload again."
+                f"This gateway has no record of upload {transfer_id} on '{name or device}'; start the upload again."
             )
         if record.get("client") != client:
-            raise TransferOwnershipError(f"Upload {transfer_id} on '{device}' was started by another client.")
+            raise TransferOwnershipError(f"Upload {transfer_id} on '{name or device}' was started by another client.")
 
     def record(self, device: str, tool: str, args: Any, result: Any, client: str | None) -> None:
         """After a call succeeds: remember who began an upload, or forget one that ended."""

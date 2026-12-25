@@ -25,6 +25,7 @@ deleted. There are no commands on this page.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 from urllib.parse import urlencode
@@ -33,10 +34,12 @@ from ..computer.audit import AuditError, ComputerAuditLog
 from ..computer.copyjobs import Caller, CallFailed, authorized_call
 from ..computer.dispatch import TRANSFER_READ_TOOLS, TRANSFER_WRITE_TOOLS
 from ..computer.scopes import SCOPE_READ, SCOPE_WRITE
+from ..ownership import ADMIN
 from .dashboard_view import esc, hidden, icon
 
 LISTENER = "dashboard"
 CLIENT = "owner_dashboard"
+USER_CLIENT = "user_dashboard"  # the account is in the event beside it
 MANAGE_TOOLS = frozenset({"create_directory", "move_file"})
 READ_TOOLS = frozenset({"list_directory", "read_file", "get_file_info", "list_deleted"}) | TRANSFER_READ_TOOLS
 WRITE_TOOLS = TRANSFER_WRITE_TOOLS | MANAGE_TOOLS | {"delete_file", "restore_deleted"}
@@ -59,11 +62,20 @@ class DeviceFiles:
         *,
         allow_scopes: tuple[str, ...],
         device_allowed: Any = lambda device: True,
+        account: str = ADMIN,
+        active: Callable[[], bool] = lambda: True,
+        client: str = "",
+        context: dict[str, Any] | None = None,
     ) -> None:
         self.router = router
         self.audit = audit
         self.allow_scopes = tuple(allow_scopes)
-        self.device_allowed = device_allowed
+        self.device_allowed = device_allowed  # for one of ``account``'s devices
+        self.account = account
+        self._active = active  # whether the account may act now; asked again before every call
+        self.client = client or (CLIENT if account == ADMIN else USER_CLIENT)
+        # An admin session sees only its own copies, not those of the account it visits (admin_access.py).
+        self._sees_all, self._context = not client, dict(context or {})
 
     def readable(self, device: str) -> bool:
         """Whether the dashboard may read on ``device`` at all (config and the device's own grant)."""
@@ -71,7 +83,7 @@ class DeviceFiles:
             SCOPE_READ in self.allow_scopes
             and bool(device)
             and self.device_allowed(device)
-            and self.router.device_allows(device, SCOPE_READ)
+            and self.router.device_allows(device, SCOPE_READ, self.account)
         )
 
     def writable(self, device: str) -> bool:
@@ -80,19 +92,23 @@ class DeviceFiles:
             SCOPE_WRITE in self.allow_scopes
             and bool(device)
             and self.device_allowed(device)
-            and self.router.device_allows(device, SCOPE_WRITE)
+            and self.router.device_allows(device, SCOPE_WRITE, self.account)
         )
 
     def _allowed(self, device: str, scope: str) -> bool:
+        # Asked for every call, so a long download or delete stops when the account is suspended or removed.
+        if not self._active():
+            return False
         return self.readable(device) if scope == SCOPE_READ else scope == SCOPE_WRITE and self.writable(device)
 
     @property
     def caller(self) -> Caller:
-        """The dashboard as a caller: the owner, limited by config and each device's grant; sees every copy."""
-        return Caller(CLIENT, self._allowed, LISTENER, sees_all_jobs=True)
+        """The dashboard as a caller: its account, limited by config and each device's grant; sees all its copies."""
+        return Caller(self.client, self._allowed, LISTENER, sees_all_jobs=self._sees_all, account=self.account,
+                      context=self._context)
 
     async def caller_source(self) -> Caller | None:
-        return self.caller
+        return self.caller if self._active() else None
 
     async def call(self, device: str, tool: str, args: dict[str, Any]) -> dict[str, Any]:
         if tool not in TOOLS:
@@ -104,7 +120,7 @@ class DeviceFiles:
 
     def _quiet(self, event: str, **fields: Any) -> None:
         try:
-            self.audit.record(event, **fields)
+            self.audit.record(event, **{**fields, "client": self.client, "account": self.account, **self._context})
         except AuditError:
             pass
 

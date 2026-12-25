@@ -28,6 +28,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from ..computer.scopes import SCOPE_DESKTOP_APP_CAPTURE, SCOPE_DESKTOP_CONSENT_REQUEST
+from ..ownership import ADMIN, Devices
 from . import totp
 
 try:
@@ -35,15 +36,18 @@ try:
 except ImportError:  # the gateway runs on Linux
     fcntl = None  # type: ignore[assignment]
 
-STATE_VERSION = 2  # 2 adds accounts and invites (oauth/accounts.py); see oauth/migrate.py
-READABLE_VERSIONS = (1, STATE_VERSION)
+# 2 adds accounts and invites (oauth/accounts.py); 3 gives every grant its account, and names devices in grants
+# by their permanent ids instead of their names. See oauth/migrate.py.
+STATE_VERSION = 3
+READABLE_VERSIONS = (1, 2, STATE_VERSION)
 LOCKOUT_FAILURES = 5
 LOCKOUT_WINDOW_SECONDS = 15 * 60
 LOCKOUT_SECONDS = 15 * 60
 MIN_PASSPHRASE_LENGTH = 12
 UNUSED_CLIENT_SECONDS = 24 * 3600
 MAX_LOCKOUT_ADDRESSES = 1000
-MAX_CLIENTS = 50
+MAX_CLIENTS = 50  # the admin's, and those nobody has approved yet
+MAX_USER_CLIENTS = 10  # each user account's own, apart from those, so no account can use up another's
 MAX_HISTORY = 50  # change-history entries kept per grant
 MAX_ENDED_GRANTS = 5  # ended-grant records kept per client, for the dashboard only
 ENDED_HISTORY = 10  # history entries kept in each ended-grant record
@@ -84,6 +88,11 @@ def assistant_key(client: dict[str, Any]) -> tuple[str, tuple[str, ...]]:
     """
     hosts = sorted({urlsplit(u).netloc.lower() for u in client.get("redirect_uris", []) if "://" in str(u)})
     return (str(client.get("client_name") or "").strip().lower(), tuple(hosts))
+
+
+def grant_account(record: dict[str, Any]) -> str:
+    """Whose grant, authorization code or client ``record`` is. One from before accounts is the admin's."""
+    return str(record.get("account") or ADMIN)
 
 
 MAX_LABEL = 60
@@ -156,8 +165,17 @@ class GrantWatcher:
 
 
 class OAuthStore:
-    def __init__(self, path: str | Path) -> None:
+    """The OAuth state file.
+
+    On disk a grant, and an authorization code before it, names devices by permanent id. Callers use names:
+    what they pass in is resolved among the grant's account's devices as it is stored, and :meth:`view` and
+    :meth:`clients` resolve ids back as they are now, leaving out any device the account no longer has. That
+    needs ``devices``, the registry's names; without it (a tool that only revokes grants, say) ids stay ids.
+    """
+
+    def __init__(self, path: str | Path, devices: Devices | None = None) -> None:
         self.path = Path(path)
+        self.devices = devices
         self._state: dict[str, Any] | None = None
         self._stamp: tuple[int, int, int] | None = None
         self._revoke_listeners: list[Callable[[list[tuple[str, str, int]]], None]] = []
@@ -218,7 +236,7 @@ class OAuthStore:
         except (OSError, json.JSONDecodeError) as exc:
             raise OAuthStateError(f"cannot read OAuth state {self.path}: {exc}") from None
         if not isinstance(state, dict) or state.get("version") not in READABLE_VERSIONS:
-            # A version 1 file stays version 1 until the gateway upgrades it at startup, so the admin CLI can
+            # An older file keeps its version until the gateway upgrades it at startup, so the admin CLI can
             # still work on it beside a gateway that has not been restarted yet.
             raise OAuthStateError(f"{self.path} is not a version {STATE_VERSION} OAuth state file")
         return state
@@ -247,20 +265,26 @@ class OAuthStore:
         self._stamp = self._file_stamp()
 
     @contextlib.contextmanager
-    def update(self) -> Iterator[dict[str, Any]]:
-        """Read-modify-write under an exclusive lock shared with other processes."""
+    def locked(self) -> Iterator[None]:
+        """Hold the file's lock, shared with other processes, without reading or writing it."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with open(self.lock_path, "a") as lock:
             if fcntl is not None:
                 fcntl.flock(lock, fcntl.LOCK_EX)
             try:
-                state = self._read()
-                self._prune(state)
-                yield state
-                self._write(state)
+                yield
             finally:
                 if fcntl is not None:
                     fcntl.flock(lock, fcntl.LOCK_UN)
+
+    @contextlib.contextmanager
+    def update(self) -> Iterator[dict[str, Any]]:
+        """Read-modify-write under an exclusive lock shared with other processes."""
+        with self.locked():
+            state = self._read()
+            self._prune(state)
+            yield state
+            self._write(state)
 
     def refresh(self) -> None:
         stamp = self._file_stamp()
@@ -341,6 +365,54 @@ class OAuthStore:
             :MAX_ENDED_GRANTS
         ]
 
+    # -------------------------------------------------------------- devices
+
+    def _ids(self, device_scopes: dict[str, list[str]], account: str) -> dict[str, list[str]]:
+        """``{name: scopes}`` as ``{device id: scopes}``; a name that is not ``account``'s device is left out."""
+        if self.devices is None:
+            return {d: list(s) for d, s in device_scopes.items()}
+        ids = self.devices.ids(device_scopes, account)
+        return {ids[d]: list(s) for d, s in device_scopes.items() if d in ids}
+
+    def _names(self, device_scopes: dict[str, list[str]], account: str) -> dict[str, list[str]]:
+        """``{device id: scopes}`` as ``{name: scopes}``; a device ``account`` no longer has is left out."""
+        if self.devices is None:
+            return {d: list(s) for d, s in device_scopes.items()}
+        names = self.devices.names(device_scopes, account)
+        return {names[d]: list(s) for d, s in device_scopes.items() if d in names}
+
+    def label(self, device_id: str) -> str:
+        """What to call a device in a log or a record of the past."""
+        return self.devices.label(device_id) if self.devices is not None else device_id
+
+    def view(self, grant: dict[str, Any]) -> dict[str, Any]:
+        """A copy of a stored grant with its devices under their current names. Access is decided from this."""
+        account = grant_account(grant)
+        per_device = self._names(self.device_scopes(grant), account)
+        shown = {**grant, "account": account, "devices": list(per_device), "device_scopes": per_device}
+        if isinstance(grant.get("reauth_wanted"), dict):
+            shown["reauth_wanted"] = self._names(grant["reauth_wanted"], account)
+        return shown
+
+    def _ended_view(self, client: dict[str, Any]) -> dict[str, Any]:
+        """``client`` with the devices of its ended grants under a readable name; a record of the past only."""
+        ended = client.get("ended_grants")
+        if not ended:
+            return dict(client)
+        return {**client, "ended_grants": [
+            {**r, "devices": [self.label(d) for d in r.get("devices", [])],
+             "device_scopes": {self.label(d): list(s) for d, s in (r.get("device_scopes") or {}).items()}}
+            for r in ended
+        ]}
+
+    @staticmethod
+    def account_active(state: dict[str, Any], account: str) -> bool:
+        """Whether ``account`` may use its grants: the admin always, a user while it exists and is not suspended."""
+        if account == ADMIN:
+            return True
+        user = state.get("accounts", {}).get(account)
+        return user is not None and not user.get("suspended_at")
+
     # ---------------------------------------------------------------- owner
 
     def owner_initialized(self) -> bool:
@@ -362,7 +434,7 @@ class OAuthStore:
             state["owner"] = {"passphrase": hashed, "totp_secret": totp_secret, "totp_last_counter": 0}
             state["lockout"] = {"failures": [], "locked_until": 0}
             state.pop("lockouts", None)
-            if state["version"] == STATE_VERSION and not any(
+            if state["version"] >= 2 and not any(
                 a["kind"] == "admin" for a in state["accounts"].values()
             ):
                 from .accounts import new_admin_account
@@ -495,8 +567,13 @@ class OAuthStore:
         return "all_grants_ended"
 
     @classmethod
-    def _make_room(cls, state: dict[str, Any], client_id: str, *, protect: Iterable[str] = ()) -> list[dict[str, Any]]:
-        """Free one slot for ``client_id`` if the table is full, else raise. Returns what was evicted.
+    def _make_room(
+        cls, state: dict[str, Any], client_id: str, *, protect: Iterable[str] = (), account: str = ADMIN
+    ) -> list[dict[str, Any]]:
+        """Free one slot for ``client_id`` if ``account``'s share is full, else raise. Returns what was evicted.
+
+        Only that share's clients count and may be evicted: a user account's own, or for the admin every client
+        no user account has.
 
         Candidates are the clients :meth:`eviction_reason` allows, in this order and oldest registration first
         within each: (1) never approved; (2) approved, whose newest ended grant was superseded (re-authorized
@@ -504,8 +581,9 @@ class OAuthStore:
         clients; it grants nothing. Runs under the store lock, so a concurrent approval, code exchange,
         refresh or revocation is seen as it is now.
         """
-        clients = state["clients"]
-        if client_id in clients or len(clients) < MAX_CLIENTS:
+        clients = {cid: c for cid, c in state["clients"].items() if grant_account(c) == account}
+        limit = MAX_CLIENTS if account == ADMIN else MAX_USER_CLIENTS
+        if client_id in clients or len(clients) < limit:
             return []
         now = time.time()
         protected = frozenset(protect)
@@ -516,12 +594,13 @@ class OAuthStore:
             if reason is not None:
                 candidates.append((order[reason], client.get("registered_at", 0), cid, reason))
         if not candidates:
-            raise OAuthStateError(f"too many registered clients (limit {MAX_CLIENTS}); revoke some first")
+            raise OAuthStateError(f"too many registered clients (limit {limit}); revoke some first")
         _, _, cid, reason = min(candidates)
-        client = clients.pop(cid)
+        client = state["clients"].pop(cid)
         evicted = {
             "client_id": cid, "client_name": client.get("client_name"), "reason": reason, "evicted_at": now,
             "registered_at": client.get("registered_at"), "authorized": bool(client.get("authorized")),
+            "account": grant_account(client),
             # Registration metadata for the dashboard's record, never a secret.
             **{k: client[k] for k in EVICTED_METADATA if k in client},
             "ended_grants": list(client.get("ended_grants") or []),
@@ -529,24 +608,28 @@ class OAuthStore:
         if reason != "never_approved":  # never-approved clients never held access: nothing to remember
             kept = state.setdefault("evicted_clients", [])
             kept.insert(0, evicted)
-            del kept[MAX_EVICTED:]
+            for old in [e for e in kept if grant_account(e) == account][MAX_EVICTED:]:
+                kept.remove(old)
         return [evicted]
 
-    def clients(self) -> list[dict[str, Any]]:
-        return self._clients_view(self.state)
+    def clients(self, account: str | None = None) -> list[dict[str, Any]]:
+        """The clients ``account`` approved, or every client for None. The admin's include those nobody has."""
+        return self._clients_view(self.state, account)
 
-    @staticmethod
-    def _clients_view(state: dict[str, Any]) -> list[dict[str, Any]]:
-        """Each client with its grants (copies), as :meth:`clients` returns them."""
+    def _clients_view(self, state: dict[str, Any], account: str | None = None) -> list[dict[str, Any]]:
+        """Each client with its grants (see :meth:`view`), as :meth:`clients` returns them."""
         grants = state["grants"]
         rows = []
         for client in state["clients"].values():
-            mine = [{"grant_id": gid, **g} for gid, g in grants.items() if g["client_id"] == client["client_id"]]
-            rows.append({**client, "grants": mine})
+            if account is not None and grant_account(client) != account:
+                continue
+            mine = [{"grant_id": gid, **self.view(g)} for gid, g in grants.items() if g["client_id"] == client["client_id"]]
+            rows.append({**self._ended_view(client), "grants": mine})
         return rows
 
     def revoke_selected(
-        self, select: Callable[[list[dict[str, Any]]], list[str] | None], *, by: str | None = None
+        self, select: Callable[[list[dict[str, Any]]], list[str] | None], *, by: str | None = None,
+        account: str | None = None,
     ) -> list[tuple[str, str]]:
         """Revoke a set of grants in one transaction, or none.
 
@@ -556,7 +639,7 @@ class OAuthStore:
         for each grant revoked; raises :class:`OAuthStateError` if ``select`` refused.
         """
         with self.update() as state:
-            chosen = select(self._clients_view(state))
+            chosen = select(self._clients_view(state, account))
             if chosen is None:
                 raise OAuthStateError("changed since it was confirmed")
             now = time.time()
@@ -586,21 +669,36 @@ class OAuthStore:
         now; the owner's approval puts it back, at the expense of another client :meth:`_make_room`
         may evict under the same rule as registration (``protect``: clients with a consent request in
         progress). Returns the clients evicted for it.
+
+        The first account to approve a client keeps it (``record["account"]``, the admin by default): another
+        account's approval is refused, so that it can never replace the first one's grants.
         """
         evicted: list[dict[str, Any]] = []
+        account = grant_account(record)
+        per_device = self._ids(
+            {d: record.get("device_scopes", {}).get(d, record.get("scopes", [])) for d in record.get("devices", [])},
+            account,
+        )
+        record = {**record, "account": account, "devices": list(per_device), "device_scopes": per_device}
         with self.update() as state:
             stored = state["clients"].get(record["client_id"])
+            if stored is not None and stored.get("account", account) != account:
+                raise OAuthStateError("this client belongs to another account; connect it again to register a new one")
             if stored is None and client and client.get("client_id") == record["client_id"]:
-                evicted = self._make_room(state, record["client_id"], protect=protect)
+                evicted = self._make_room(state, record["client_id"], protect=protect, account=account)
                 stored = state["clients"][record["client_id"]] = {**client, "registered_at": time.time()}
+            elif stored is not None and "account" not in stored:  # it moves to this account's share
+                evicted = self._make_room(state, record["client_id"], protect=protect, account=account)
             state["codes"][token_hash(code)] = record
             if stored is not None:
                 stored["authorized"] = True
+                stored["account"] = account
         return evicted
 
-    def evicted_clients(self) -> list[dict[str, Any]]:
+    def evicted_clients(self, account: str | None = None) -> list[dict[str, Any]]:
         """Approved clients evicted to make room, newest first: what they were and how their grants ended."""
-        return list(self.state.get("evicted_clients", []))
+        return [self._ended_view(c) for c in self.state.get("evicted_clients", [])
+                if account is None or grant_account(c) == account]
 
     def get_code(self, code: str) -> dict[str, Any] | None:
         record = self.state["codes"].get(token_hash(code))
@@ -614,13 +712,17 @@ class OAuthStore:
         self, *, client_id: str, scopes: list[str], devices: list[str], resource: str | None,
         code: str, access_seconds: int, refresh_seconds: int,
         device_scopes: dict[str, list[str]] | None = None, supersedes: str | None = None,
-        label: str | None = None, approved_from: str | None = None,
+        label: str | None = None, approved_from: str | None = None, account: str = ADMIN,
+        device_ids: bool = False,
     ) -> tuple[str, str, str]:
         """Consume ``code`` and create a grant. Returns (grant_id, access_token, refresh_token).
 
         ``device_scopes`` narrows the scopes per device (each within ``scopes``); by default every
         device gets all of ``scopes``. ``supersedes`` names the grant this re-authorization replaces:
         it is revoked, and its change history carries over.
+
+        ``account`` is who approved it, and whose devices ``devices`` names. With ``device_ids``, ``devices`` and
+        ``device_scopes`` hold permanent ids, as :meth:`get_code` returns them, not names.
 
         ``label`` is what the owner calls the connection (for example "ChatGPT (Chris)"); the consent page
         asks, because an assistant does not say which of its accounts is connecting. Any other active grant
@@ -634,6 +736,8 @@ class OAuthStore:
             d: [s for s in scopes if s in (device_scopes.get(d, scopes) if device_scopes else scopes)]
             for d in devices
         }
+        if not device_ids:
+            per_device = self._ids(per_device, account)
         superseded: list[tuple[str, str, int]] = []
         with self.update() as state:
             if state["codes"].pop(token_hash(code), None) is None:
@@ -641,7 +745,14 @@ class OAuthStore:
             grant_id = "grant_" + secrets.token_hex(8)
             history: list[dict[str, Any]] = []
             old = state["grants"].get(supersedes) if supersedes else None
-            if old is not None and old["client_id"] == client_id and old["revoked_at"] is None:
+            if not self.account_active(state, account):
+                raise OAuthStateError("this account is not active")
+            if state["clients"].get(client_id, {}).get("account", account) != account:
+                raise OAuthStateError("this client belongs to another account")
+            if (
+                old is not None and old["client_id"] == client_id and old["revoked_at"] is None
+                and grant_account(old) == account
+            ):
                 old["revoked_at"] = now
                 old["superseded_by"] = grant_id
                 superseded.append((str(client_id), str(supersedes), self.grant_revision(old)))
@@ -651,16 +762,17 @@ class OAuthStore:
                 event = "Paired"
             client = state["clients"].get(client_id)
             name = clean_label(label) or (grant_label(old, client) if old is not None else grant_label({}, client))
-            replaced = self._replace_earlier(state, client_id, name, grant_id, now)
+            replaced = self._replace_earlier(state, client_id, name, grant_id, now, account)
             superseded += [(str(g["client_id"]), str(gid), self.grant_revision(g)) for gid, g in replaced]
             if replaced and not history:
                 history = list(replaced[0][1].get("history", []))
             note = f" · replaced {len(replaced)} earlier connection{'s' if len(replaced) != 1 else ''}" if replaced else ""
-            history.insert(0, {"at": now, "by": "consent", "text": f"{event} · {_describe_access(per_device)}{note}"})
+            history.insert(0, {"at": now, "by": "consent", "text": f"{event} · {_describe_access({self.label(d): s for d, s in per_device.items()})}{note}"})
             state["grants"][grant_id] = {
                 "client_id": client_id,
+                "account": account,
                 "scopes": scopes,
-                "devices": devices,
+                "devices": list(per_device),
                 "device_scopes": per_device,
                 "resource": resource,
                 "created_at": now,
@@ -681,9 +793,9 @@ class OAuthStore:
 
     @staticmethod
     def _replace_earlier(
-        state: dict[str, Any], client_id: str, label: str, grant_id: str, now: float
+        state: dict[str, Any], client_id: str, label: str, grant_id: str, now: float, account: str
     ) -> list[tuple[str, dict[str, Any]]]:
-        """Revoke the active grants of the same assistant and connection name, for the new ``grant_id``.
+        """Revoke ``account``'s active grants of the same assistant and connection name, for the new ``grant_id``.
 
         Returns (grant id, grant), newest first; the caller tells the revoke listeners once it is saved.
         """
@@ -691,7 +803,7 @@ class OAuthStore:
         key = assistant_key(client) if client else None
         replaced = []
         for gid, grant in state["grants"].items():
-            if grant["revoked_at"] is not None:
+            if grant["revoked_at"] is not None or grant_account(grant) != account:
                 continue
             other = state["clients"].get(grant["client_id"])
             same = grant["client_id"] == client_id or (key is not None and other is not None and assistant_key(other) == key)
@@ -727,7 +839,7 @@ class OAuthStore:
             if grant is None or grant["revoked_at"] is not None:
                 raise OAuthStateError("that access was already revoked")
             previous = self.device_scopes(grant)
-            kept = {d: list(s) for d, s in device_scopes.items() if s}
+            kept = self._ids({d: s for d, s in device_scopes.items() if s}, grant_account(grant))
             # Bump grant revision and permanently fence the old revision if any device lost a scope that keeps
             # something running there: a managed browser, or an access session someone granted.
             for device, old_scopes in previous.items():
@@ -746,6 +858,65 @@ class OAuthStore:
         if superseded_revision:
             self._notify_revoked(superseded_revision)
 
+    def drop_device(self, device_id: str, account: str) -> int:
+        """Take a device that is leaving ``account`` out of everything it approved. Returns how many grants had it.
+
+        The grants stay valid for their other devices. Without this an id would come back to life in them if
+        the device ever returned to the account.
+        """
+        now, dropped = time.time(), 0
+        superseded: list[tuple[str, str, int]] = []
+        with self.update() as state:
+            for record in state["codes"].values():
+                if grant_account(record) == account and device_id in record.get("devices", []):
+                    record["devices"] = [d for d in record["devices"] if d != device_id]
+                    record.get("device_scopes", {}).pop(device_id, None)
+            for grant_id, grant in state["grants"].items():
+                if grant["revoked_at"] is not None or grant_account(grant) != account:
+                    continue
+                grant.get("reauth_wanted", {}).pop(device_id, None)
+                per_device = self.device_scopes(grant)
+                if device_id not in per_device:
+                    continue
+                dropped += 1
+                lost = per_device.pop(device_id)
+                if any(s.startswith("browser:") or s in _ACCESS_SCOPES for s in lost):
+                    revision = self.grant_revision(grant)
+                    grant["revision"] = revision + 1
+                    superseded.append((str(grant["client_id"]), str(grant_id), revision))
+                grant["device_scopes"], grant["devices"] = per_device, sorted(per_device)
+                history = grant.setdefault("history", [])
+                history.insert(0, {
+                    "at": now, "by": "owner", "text": f"removed {self.label(device_id)}: transferred to another account",
+                })
+                del history[MAX_HISTORY:]
+        self._notify_revoked(superseded)
+        return dropped
+
+    def remove_account(self, account: str) -> int:
+        """Delete a user account and everything it approved, in one write. Returns how many grants worked until now.
+
+        Its tokens, codes, assistants, their history and its links are gone, so nothing can bring them back, not
+        even inviting the same person again: that makes a new account with a new id.
+        """
+        if account == ADMIN:
+            raise OAuthStateError("the site admin's account cannot be removed")
+        with self.update() as state:
+            if state.get("accounts", {}).get(account, {}).get("kind") != "user":
+                raise OAuthStateError("there is no such user account")
+            del state["accounts"][account]
+            gone = {gid: g for gid, g in state["grants"].items() if grant_account(g) == account}
+            state["grants"] = {gid: g for gid, g in state["grants"].items() if gid not in gone}
+            for kept in ("codes", "clients", "gateway_profiles", "admin_sessions"):
+                if kept in state:
+                    state[kept] = {k: v for k, v in state[kept].items() if grant_account(v) != account}
+            if "evicted_clients" in state:
+                state["evicted_clients"] = [c for c in state["evicted_clients"] if grant_account(c) != account]
+            state["invites"] = {k: v for k, v in state.get("invites", {}).items() if v.get("account") != account}
+        ended = [(str(g["client_id"]), str(gid), self.grant_revision(g)) for gid, g in gone.items() if g["revoked_at"] is None]
+        self._notify_revoked(ended)
+        return len(ended)
+
     def request_reauth(self, grant_id: str, scopes: list[str], wanted: dict[str, list[str]] | None = None) -> None:
         """Ask the client to authorize again for ``scopes``.
 
@@ -759,14 +930,16 @@ class OAuthStore:
                 raise OAuthStateError("that access was already revoked")
             grant["reauth_requested_at"] = now
             if wanted is not None:
-                grant["reauth_wanted"] = {d: list(v) for d, v in wanted.items() if v}
+                grant["reauth_wanted"] = self._ids({d: v for d, v in wanted.items() if v}, grant_account(grant))
             grant.setdefault("history", []).insert(
                 0, {"at": now, "by": "owner", "text": "Requested re-authorization for " + ", ".join(scopes)}
             )
             del grant["history"][MAX_HISTORY:]
 
-    def connections(self, client_id: str, *, client: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-        """The named connections the assistant ``client_id`` belongs to already holds, most recently used first.
+    def connections(
+        self, client_id: str, *, client: dict[str, Any] | None = None, account: str = ADMIN
+    ) -> list[dict[str, Any]]:
+        """The named connections of ``account`` that the assistant ``client_id`` belongs to already holds, most recently used first.
 
         ``client`` is its registration, for one the full table has dropped (see :meth:`save_code`).
         """
@@ -778,7 +951,9 @@ class OAuthStore:
         found: dict[str, dict[str, Any]] = {}
         for grant in state["grants"].values():
             other = state["clients"].get(grant["client_id"])
-            if grant["revoked_at"] is not None or other is None or assistant_key(other) != key:
+            if grant["revoked_at"] is not None or other is None or assistant_key(other) != key or (
+                grant_account(grant) != account
+            ):
                 continue
             if grant["refresh_expires_at"] <= time.time():
                 continue
@@ -786,7 +961,7 @@ class OAuthStore:
             used = grant.get("last_issued_at") or grant.get("created_at") or 0
             entry = found.setdefault(name.lower(), {"label": name, "used": 0, "devices": set(), "count": 0})
             entry["used"] = max(entry["used"], used)
-            entry["devices"] |= set(grant.get("devices", []))
+            entry["devices"] |= set(self.view(grant)["devices"])
             entry["count"] += 1
         return sorted(found.values(), key=lambda e: e["used"], reverse=True)
 
@@ -807,23 +982,28 @@ class OAuthStore:
                 )
                 del grant["history"][MAX_HISTORY:]
 
-    def profile_names(self) -> dict[str, str]:
-        """The owner's display names for gateway profiles, by :func:`gateways.profile_key`."""
-        return {str(k): str(v["name"]) for k, v in self.state.get("gateway_profiles", {}).items()}
+    def profile_names(self, account: str = ADMIN) -> dict[str, str]:
+        """``account``'s display names for gateway profiles, by :func:`gateways.profile_key`."""
+        return {
+            str(k).rpartition("/")[2]: str(v["name"]) for k, v in self.state.get("gateway_profiles", {}).items()
+            if grant_account(v) == account
+        }
 
-    def set_profile_name(self, key: str, name: str) -> str:
+    def set_profile_name(self, key: str, name: str, account: str = ADMIN) -> str:
         """Name a gateway profile, or go back to its own name with an empty one. Returns what was stored.
 
         Kept apart from grants, so it outlives re-links; display only, nothing about access reads it.
         """
         name = clean_label(name)
+        key = key if account == ADMIN else f"{account}/{key}"
         with self.update() as state:
             profiles = state.setdefault("gateway_profiles", {})
             profiles.pop(key, None)
             if name:
-                if len(profiles) >= MAX_PROFILES:
-                    del profiles[min(profiles, key=lambda k: profiles[k].get("at", 0))]
-                profiles[key] = {"name": name, "at": time.time()}
+                mine = [k for k, v in profiles.items() if grant_account(v) == account]
+                if len(mine) >= MAX_PROFILES:
+                    del profiles[min(mine, key=lambda k: profiles[k].get("at", 0))]
+                profiles[key] = {"name": name, "at": time.time(), **({} if account == ADMIN else {"account": account})}
         return name
 
     def cancel_reauth(self, grant_id: str) -> None:
@@ -839,13 +1019,17 @@ class OAuthStore:
             grant.setdefault("history", []).insert(0, {"at": now, "by": "owner", "text": "Cancelled the re-authorization request"})
             del grant["history"][MAX_HISTORY:]
 
-    def reauth_request(self, client_id: str) -> tuple[str, dict[str, Any]] | None:
-        """The newest active grant of ``client_id`` that awaits re-authorization, if any."""
+    def reauth_request(self, client_id: str, account: str = ADMIN) -> tuple[str, dict[str, Any]] | None:
+        """``account``'s newest active grant of ``client_id`` that awaits re-authorization (see :meth:`view`), if any."""
         found = [
             (gid, g) for gid, g in self.state["grants"].items()
             if g["client_id"] == client_id and g["revoked_at"] is None and g.get("reauth_requested_at")
+            and grant_account(g) == account
         ]
-        return max(found, key=lambda item: item[1]["reauth_requested_at"]) if found else None
+        if not found:
+            return None
+        gid, grant = max(found, key=lambda item: item[1]["reauth_requested_at"])
+        return gid, self.view(grant)
 
     def find_access(self, token: str) -> tuple[str, dict[str, Any], float] | None:
         digest = token_hash(token)
@@ -853,6 +1037,8 @@ class OAuthStore:
         for grant_id, grant in self.state["grants"].items():
             expires = grant["access"].get(digest)
             if expires is not None and expires > now and grant["revoked_at"] is None:
+                if not self.account_active(self.state, grant_account(grant)):
+                    return None  # suspended: the token works again if the account is unsuspended in time
                 return grant_id, grant, expires
         return None
 
@@ -867,6 +1053,8 @@ class OAuthStore:
         now = time.time()
         for grant_id, grant in self.state["grants"].items():
             if grant["revoked_at"] is not None:
+                continue
+            if not self.account_active(self.state, grant_account(grant)):
                 continue
             if hmac.compare_digest(grant["refresh_hash"], digest) and grant["refresh_expires_at"] > now:
                 return grant_id, grant, False

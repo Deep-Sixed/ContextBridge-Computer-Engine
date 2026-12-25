@@ -21,6 +21,7 @@ from websockets.exceptions import ConnectionClosed
 from ..computer.audit import AuditError, ComputerAuditLog
 from .hub import AgentConnection, AgentHub
 from .protocol import FEATURE_REMOTE_DESKTOP
+from .registry import DeviceRecord
 
 RENEW_SECONDS = 3.0
 LOST_SECONDS = 10.0
@@ -62,11 +63,15 @@ class DesktopSessions:
         self._sessions: dict[str, DesktopSession] = {}
         self._tasks: set[asyncio.Task[Any]] = set()
         hub.on_remote_desktop = self._heard
+        hub.on_device_blocked.append(self._blocked)
 
     # ------------------------------------------------------------------------------------------------- the owner
 
     def available(self, device: str) -> bool:
-        return self._device_allowed(device) and offers(self.hub.connection(device))
+        """Whether ``device``, one of the admin's, can be asked now. Never one that is changing accounts."""
+        record = self.hub.registry.by_name(device)
+        return (record is not None and record.blocked is None and self._device_allowed(device)
+                and offers(self.hub.connection(device)))
 
     def mode(self, device: str) -> str:
         """What the device says it allows; it decides again itself."""
@@ -117,6 +122,12 @@ class DesktopSessions:
             if session.opened_by is opened_by:
                 self.close(session, reason)
 
+    def _blocked(self, device: DeviceRecord) -> None:
+        """``device`` is leaving its account: its session ends, and the agent confirms nothing before it has."""
+        for session in list(self._sessions.values()):
+            if session.device_id == device.device_id:
+                self.close(session, "device_transferred")
+
     def close_all(self, reason: str) -> None:
         for session in list(self._sessions.values()):
             self.close(session, reason)
@@ -136,7 +147,8 @@ class DesktopSessions:
         """Renew the device's lease while the session lasts and the owner may still have it."""
         reached = time.monotonic()
         while session.state != "ended":
-            if not self._device_allowed(session.device):
+            record = self.hub.registry.by_name(session.device)
+            if not self._device_allowed(session.device) or (record is not None and record.blocked is not None):
                 self.close(session, "closed")
                 return
             if await self._send(session, "renew"):

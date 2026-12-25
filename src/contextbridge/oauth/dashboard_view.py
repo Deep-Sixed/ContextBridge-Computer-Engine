@@ -254,7 +254,8 @@ ACCOUNTS_NAV = ("accounts", "/devices/accounts", "Accounts", "user")
 
 
 def shell(
-    content: str, *, current: str, device_count: int, gateway: str, calls_this_month: int, accounts: bool = False
+    content: str, *, current: str, device_count: int, gateway: str, calls_this_month: int, accounts: bool = False,
+    who: str = "Gateway owner",
 ) -> str:
     """The signed-in layout: the sidebar (pages, gateway status, owner) and the page content."""
     nav = "".join(
@@ -273,7 +274,7 @@ def shell(
  <div class="side-foot">
   <div class="gw"><div class="gw-top"><span>Gateway</span><span class="gw-run"><span class="dot on"></span>Running</span></div>
   <span class="mono">{esc(gateway)}</span><span class="faint">{esc(calls)}</span></div>
-  <div class="owner"><span class="avatar">{icon("user")}</span>Gateway owner</div>
+  <div class="owner"><span class="avatar">{icon("user")}</span><span style="overflow-wrap:anywhere">{esc(who)}</span></div>
  </div>
 </aside>
 <main><div class="content">{content}</div></main>

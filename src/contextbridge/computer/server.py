@@ -55,6 +55,7 @@ from starlette.middleware import Middleware as ASGIMiddleware
 from .. import __version__
 from ..hardening import protect_process_secrets
 from ..net import HostOriginGuard, is_loopback, is_private_bind, is_specific_address
+from ..ownership import ADMIN
 from .audit import (
     MAX_AUDIT_VALUE,
     AuditError,
@@ -158,7 +159,7 @@ from .scopes import (
 )
 from .sync_state import SyncStates
 from .transfer_owners import TransferOwners
-from .wake import WakeError, Waker, WakeTarget, load_wake_targets
+from .wake import WakeError, Waker, WakeTarget, load_wake_targets, target_key
 
 TOKEN_ENV = "CONTEXTBRIDGE_COMPUTER_TOKEN"
 FS_TOKEN_ENV = "CONTEXTBRIDGE_FS_AUTH_TOKEN"
@@ -247,8 +248,17 @@ def snapshot_caller(authorize: Authorizer, devices: DeviceGrant, listener: str) 
 
 
 def all_devices(scope: str | None = None) -> frozenset[str] | None:
-    """The static-token grant: the owner's token reaches every device."""
+    """The static-token grant: the token reaches every device of its account, which is the admin's."""
     return None
+
+
+AccountSource = Callable[[], str]
+"""Whose devices the current request's device names mean (ownership.py)."""
+
+
+def admin_account() -> str:
+    """The static token's account: it is the operator's, and reaches no user's device."""
+    return ADMIN
 
 
 def token_authorizer(tool: str, scope: ScopeSpec = None) -> str:
@@ -340,70 +350,91 @@ class DeviceRouter:
         if local is not None and local.federation is not None:
             local.federation.on_change = self.notifier.changed
 
-    def available_tools(self, devices: frozenset[str] | None = None, scopes: tuple[str, ...] = ()) -> frozenset[str]:
-        """Tools offered by online devices (only those in ``devices``, unless None).
+    # Device names mean ``account``'s devices, here and in every method below (ownership.py). The gateway's own
+    # computer, ``local``, is the admin's: for anyone else there is no device of that name.
+
+    def _record(self, device: str, account: str) -> Any | None:
+        return self.hub.registry.by_name(device, account) if self.hub is not None else None
+
+    def _connection(self, device: str, account: str) -> Any | None:
+        return self.hub.connection(device, account) if self.hub is not None else None
+
+    def device_key(self, device: str, account: str = ADMIN) -> str:
+        """The permanent id of ``account``'s ``device``, for records that must outlive its name."""
+        if device == LOCAL_DEVICE:
+            return LOCAL_DEVICE
+        record = self._record(device, account)
+        return record.device_id if record is not None else f"{account}/{device}"
+
+    def available_tools(
+        self, devices: frozenset[str] | None = None, scopes: tuple[str, ...] = (), account: str = ADMIN
+    ) -> frozenset[str]:
+        """Tools offered by ``account``'s online devices (only those in ``devices``, unless None).
 
         With ``scopes``, a remote device counts only if its registry record holds all of them, the
         same rule :meth:`check` applies to a call (``local`` has no registry record).
         """
         tools: set[str] = set()
-        if self.local is not None and (devices is None or LOCAL_DEVICE in devices):
+        if self.local is not None and account == ADMIN and (devices is None or LOCAL_DEVICE in devices):
             tools |= self.local.tools
         if self.hub is not None:
-            tools |= self.hub.online_tools(devices, scopes) if scopes else self.hub.online_tools(devices)
+            tools |= self.hub.online_tools(devices, scopes, account)
         return frozenset(tools)
 
-    def federated(self, devices: frozenset[str] | None = None) -> dict[str, dict[str, FederatedTool]]:
-        """Federated tools per online device (only those in ``devices``, unless None)."""
+    def federated(
+        self, devices: frozenset[str] | None = None, account: str = ADMIN
+    ) -> dict[str, dict[str, FederatedTool]]:
+        """Federated tools per online device of ``account`` (only those in ``devices``, unless None)."""
         found: dict[str, dict[str, FederatedTool]] = {}
-        if self.local is not None and self.local.federated and (devices is None or LOCAL_DEVICE in devices):
-            found[LOCAL_DEVICE] = self.local.federated
+        local = self.local if account == ADMIN else None
+        if local is not None and local.federated and (devices is None or LOCAL_DEVICE in devices):
+            found[LOCAL_DEVICE] = local.federated
         if self.hub is not None:
-            found.update(self.hub.online_federated(devices))
+            found.update(self.hub.online_federated(devices, account))
         return found
 
-    def device_allows(self, device: str, scope: str) -> bool:
-        """Whether ``device``'s registry grant includes ``scope`` (always true for ``local``)."""
+    def device_allows(self, device: str, scope: str, account: str = ADMIN) -> bool:
+        """Whether ``device``'s registry grant includes ``scope`` (always true for the admin's ``local``)."""
         if device == LOCAL_DEVICE:
-            return True
-        record = self.hub.registry.by_name(device) if self.hub is not None else None
-        return record is not None and scope in record.scopes
+            return account == ADMIN
+        record = self._record(device, account)
+        return record is not None and record.blocked is None and scope in record.scopes
 
-    def device_identity(self, device: str) -> tuple[str, str] | None:
+    def device_identity(self, device: str, account: str = ADMIN) -> tuple[str, str] | None:
         """An enrolled device's (device_id, Ed25519 public key) from the registry; None for ``local``."""
         if device == LOCAL_DEVICE or self.hub is None:
             return None
-        record = self.hub.registry.by_name(device)
+        record = self._record(device, account)
         return (record.device_id, record.public_key) if record is not None and record.active else None
 
-    def offers(self, device: str, tool: str) -> bool:
+    def offers(self, device: str, tool: str, account: str = ADMIN) -> bool:
         """Whether ``device`` is reachable now and offers ``tool``."""
         if device == LOCAL_DEVICE:
-            return self.local is not None and tool in self.local.tools
-        conn = self.hub.connection(device) if self.hub is not None else None
+            return self.local is not None and account == ADMIN and tool in self.local.tools
+        conn = self._connection(device, account)
         return conn is not None and tool in conn.tools
 
-    def connected(self, device: str) -> bool:
+    def connected(self, device: str, account: str = ADMIN) -> bool:
         """Whether ``device`` is reachable now (``local``: whenever this gateway has one)."""
         if device == LOCAL_DEVICE:
-            return self.local is not None
-        return self.hub is not None and self.hub.connection(device) is not None
+            return self.local is not None and account == ADMIN
+        return self._connection(device, account) is not None
 
-    def offline(self, device: str) -> bool:
+    def offline(self, device: str, account: str = ADMIN) -> bool:
         """Whether ``device`` is an enrolled remote device that is not connected."""
         if device == LOCAL_DEVICE or self.hub is None:
             return False
-        record = self.hub.registry.by_name(device)
-        return record is not None and record.active and self.hub.connection(device) is None
+        record = self._record(device, account)
+        return record is not None and record.active and self._connection(device, account) is None
 
-    def federated_tool(self, device: str, tool: str) -> FederatedTool | None:
+    def federated_tool(self, device: str, tool: str, account: str = ADMIN) -> FederatedTool | None:
         """The federated tool ``tool`` as ``device`` offers it, if it is online and offers it."""
         if device == LOCAL_DEVICE:
-            return self.local.federated.get(tool) if self.local is not None else None
-        conn = self.hub.connection(device) if self.hub is not None else None
+            return self.local.federated.get(tool) if self.local is not None and account == ADMIN else None
+        conn = self._connection(device, account)
         return conn.federated.get(tool) if conn is not None else None
 
-    def check(self, device: str, tool: str, scope: ScopeSpec = None) -> None:
+    def check(self, device: str, tool: str, scope: ScopeSpec = None, account: str = ADMIN) -> None:
         """Raise AuthorizationError (denied) or DeviceUnavailable (failed) unless the call may proceed.
 
         ``scope`` is the federated tool's scope, or the full set a built-in call needs (base plus
@@ -413,7 +444,7 @@ class DeviceRouter:
         if not needs:
             raise AuthorizationError(f"Tool '{tool}' is not available.")
         if device == LOCAL_DEVICE:
-            if self.local is None:
+            if self.local is None or account != ADMIN:
                 raise AuthorizationError("This gateway has no local device; choose one from list_devices.")
             if tool not in self.local.tools and tool not in self.local.federated:
                 raise AuthorizationError(f"Tool '{tool}' is not permitted on this computer.")
@@ -425,15 +456,17 @@ class DeviceRouter:
             raise AuthorizationError(f"Unknown device '{device}'.")
         with contextlib.suppress(RegistryError, OSError):
             self.hub.registry.refresh()  # a revocation applies to the very next call
-        record = self.hub.registry.by_name(device)
+        record = self._record(device, account)
         if record is None:
             raise AuthorizationError(f"Unknown device '{device}'.")
+        if record.blocked is not None:
+            raise AuthorizationError(f"Device '{device}' {record.blocked}.")
         missing = _missing(needs, record.scopes)
         if missing:
             raise AuthorizationError(
                 f"Device '{device}' is not authorized for '{tool}' (needs {', '.join(missing)})."
             )
-        conn = self.hub.connection(device)
+        conn = self._connection(device, account)
         if conn is None:
             raise DeviceUnavailable(f"Device '{device}' is offline.")
         if tool not in conn.tools and tool not in conn.federated:
@@ -442,19 +475,25 @@ class DeviceRouter:
     async def call(self, device: str, tool: str, args: dict[str, Any]) -> dict[str, Any]:
         call = current_call()
         client = call.client if call is not None else None
+        account = call.account if call is not None else ADMIN
+        if not account or (device == LOCAL_DEVICE and account != ADMIN):
+            raise PolicyViolation(f"'{tool}' on device '{device}' is not this caller's to run.")
+        key = self.device_key(device, account)
+        if call is not None:
+            call.device_id = key
         # Every caller reaches devices through here, authorized and bound to a call: MCP tools, the
         # dashboard and copy jobs. A refusal is a PolicyViolation, audited as denied.
-        self.owners.check(device, tool, args, client)
+        self.owners.check(key, tool, args, client, name=device)
         if device == LOCAL_DEVICE:
             result = await anyio.to_thread.run_sync(self.local.execute, tool, args)
         else:
             result = await self.hub.call(device, tool, args, call)
-        self.owners.record(device, tool, args, result, client)
+        self.owners.record(key, tool, args, result, client)
         return result
 
-    def describe(self, devices: frozenset[str] | None = None) -> list[dict[str, Any]]:
+    def describe(self, devices: frozenset[str] | None = None, account: str = ADMIN) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
-        if self.local is not None:
+        if self.local is not None and account == ADMIN:
             rows.append(
                 {
                     "device": LOCAL_DEVICE,
@@ -467,10 +506,10 @@ class DeviceRouter:
             if self.local.federated:
                 rows[-1]["mcp_tools"] = sorted(self.local.federated)
         if self.hub is not None:
-            rows.extend(self.hub.describe())
+            rows.extend(self.hub.describe(account))
         if self.waker is not None:
             for row in rows:
-                if row["device"] in self.waker.targets:
+                if target_key(row["device"], account) in self.waker.targets:
                     row["wakeable"] = True  # wake_device can wake it when it is offline
         return [row for row in rows if devices is None or row["device"] in devices]
 
@@ -567,8 +606,10 @@ class ComputerPolicyMiddleware(Middleware):
         authorize: Authorizer,
         devices: DeviceGrant = all_devices,
         listener: str = "local",
+        account: AccountSource = admin_account,
         client_name: Callable[[str], str | None] | None = None,
     ) -> None:
+        self._account = account
         self._router = router
         self._audit = audit
         self._authorize = authorize
@@ -594,7 +635,7 @@ class ComputerPolicyMiddleware(Middleware):
         if name not in GATEWAY_TOOLS:
             target = device or LOCAL_DEVICE
             self._check_grant(target, name, needs)
-            self._router.check(target, name, needs)
+            self._router.check(target, name, needs, self._account())
         return client, updates, needs
 
     def _check_grant(self, device: str, tool: str, scope: ScopeSpec) -> None:
@@ -625,12 +666,13 @@ class ComputerPolicyMiddleware(Middleware):
     def _offers(self, name: str | None = None) -> dict[str, list[tuple[str, FederatedTool]]]:
         """Federated tools the caller may use, by name, with the devices offering each (``local`` first)."""
         offers: dict[str, list[tuple[str, FederatedTool]]] = {}
-        per_device = self._router.federated(self._devices())
+        account = self._account()
+        per_device = self._router.federated(self._devices(), account)
         for device in sorted(per_device, key=lambda d: (d != LOCAL_DEVICE, d)):
             for tool in per_device[device].values():
                 if tool.name in SERVER_TOOLS or (name is not None and tool.name != name):
                     continue
-                if not self._router.device_allows(device, tool.scope):
+                if not self._router.device_allows(device, tool.scope, account):
                     continue
                 scoped = self._devices(tool.scope)
                 if scoped is not None and device not in scoped:
@@ -652,7 +694,7 @@ class ComputerPolicyMiddleware(Middleware):
             return LOCAL_DEVICE
         if devices:
             raise AuthorizationError(f"Choose a device for '{name}': {', '.join(devices)}.")
-        if self._router.federated_tool(LOCAL_DEVICE, name) is not None:
+        if self._router.federated_tool(LOCAL_DEVICE, name, self._account()) is not None:
             return LOCAL_DEVICE  # so the refusal names the scope the caller lacks
         raise AuthorizationError(f"Tool '{name}' is not available.")
 
@@ -662,16 +704,17 @@ class ComputerPolicyMiddleware(Middleware):
         granted = self._devices()
         if granted is not None and device not in granted:
             raise AuthorizationError(f"This client is not authorized for device '{device}'.")
-        tool = self._router.federated_tool(device, name)
+        account = self._account()
+        tool = self._router.federated_tool(device, name, account)
         if tool is None:
-            if self._router.offline(device):
+            if self._router.offline(device, account):
                 from ..remote.hub import DeviceUnavailable
 
                 raise DeviceUnavailable(f"Device '{device}' is offline.")
             raise AuthorizationError(f"Tool '{name}' is not offered by device '{device}'.")
         client = self._authorize(name, tool.scope)
         self._check_grant(device, name, tool.scope)
-        self._router.check(device, name, tool.scope)
+        self._router.check(device, name, tool.scope, account)
         return client, tool
 
     def _current_token(self) -> Any:
@@ -728,12 +771,15 @@ class ComputerPolicyMiddleware(Middleware):
         offered_by_scopes: dict[tuple[str, ...], frozenset[str]] = {}
         visible = []
         can_copy: bool | None = None
+        account = self._account()
         for tool in tools:
             if tool.name in COPY_TOOL_SCOPES:
                 # Copies need some device to read from and some device to write to, with the transfer tools.
                 if can_copy is None:
-                    readable = self._router.available_tools(self._devices_holding((SCOPE_READ,)), (SCOPE_READ,))
-                    writable = self._router.available_tools(self._devices_holding((SCOPE_WRITE,)), (SCOPE_WRITE,))
+                    readable = self._router.available_tools(
+                        self._devices_holding((SCOPE_READ,)), (SCOPE_READ,), account)
+                    writable = self._router.available_tools(
+                        self._devices_holding((SCOPE_WRITE,)), (SCOPE_WRITE,), account)
                     can_copy = "read_file_bytes" in readable and "upload_begin" in writable
                     if can_copy:
                         try:  # and only for a caller whose token could start one (read and write)
@@ -745,7 +791,7 @@ class ComputerPolicyMiddleware(Middleware):
             elif tool.name == WAKE_TOOL:
                 # Listed when some computer the caller may wake (execute there) is set up to be woken.
                 waker = getattr(self._router, "waker", None)
-                if waker is None or not waker.wakeable(self._devices_holding(tool_scopes(WAKE_TOOL))):
+                if waker is None or not waker.wakeable(self._devices_holding(tool_scopes(WAKE_TOOL)), account):
                     continue
             elif tool.name not in GATEWAY_TOOLS:
                 if tool.name in BROWSER_TOOLS and not self._has_browser_grant():
@@ -754,7 +800,8 @@ class ComputerPolicyMiddleware(Middleware):
                 if not scopes:
                     continue
                 if scopes not in offered_by_scopes:
-                    offered_by_scopes[scopes] = self._router.available_tools(self._devices_holding(scopes), scopes)
+                    offered_by_scopes[scopes] = self._router.available_tools(
+                        self._devices_holding(scopes), scopes, account)
                 if tool.name not in offered_by_scopes[scopes]:
                     continue
             try:
@@ -780,7 +827,8 @@ class ComputerPolicyMiddleware(Middleware):
         fields.pop("device", None)
         try:
             self._audit.record(
-                "requested", request_id=request_id, tool=name, device=device, listener=self._listener, **fields
+                "requested", request_id=request_id, tool=name, device=device, listener=self._listener,
+                account=self._account() or None, **fields
             )
         except AuditError as exc:
             raise ToolError(f"Audit log unavailable; refusing to run '{name}'.") from exc
@@ -809,7 +857,7 @@ class ComputerPolicyMiddleware(Middleware):
             raise ToolError(str(exc)) from exc
 
         call = CallAudit(self._audit, request_id, name, client, device=device, scopes=authorized,
-                         transfer_owner=owner)
+                         transfer_owner=owner, account=self._account())
         if name in ACCESS_TOOLS:
             call.caller_key = client_key(self._listener, client)
             call.caller_name = (self._client_name(client) if self._client_name is not None else None) or client
@@ -859,6 +907,7 @@ class ComputerPolicyMiddleware(Middleware):
                 tool=tool_name,
                 device=device,
                 listener=self._listener,
+                account=self._account() or None,
                 **digest_args(arguments),
             )
         except AuditError as exc:
@@ -874,7 +923,8 @@ class ComputerPolicyMiddleware(Middleware):
             self._audit.record("failed", request_id=request_id, tool=tool_name, device=device, reason=str(exc))
             raise ToolError(str(exc)) from exc
 
-        call = CallAudit(self._audit, request_id, name, client, device=device, scopes=(tool.scope,))
+        call = CallAudit(self._audit, request_id, name, client, device=device, scopes=(tool.scope,),
+                         account=self._account())
         binding = bind_call(call)
         try:
             result = await _invoke(self._router, device, name, arguments)
@@ -985,6 +1035,7 @@ def create_computer_server(
     listener: str = "local",
     name: str = "ContextBridge Computer",
     caller: CallerFactory | None = None,
+    account: AccountSource = admin_account,
     client_name: Callable[[str], str | None] | None = None,
 ) -> FastMCP:
     """Build the MCP server. ``policy`` configures the ``local`` device (None for a gateway without one).
@@ -1017,7 +1068,7 @@ def create_computer_server(
         its policy (readable and writable roots, command mode, limits). Call it before using a
         device other than 'local', or to see what a device allows before a call it might refuse."""
         mark_started()
-        return {"devices": router.describe(devices())}
+        return {"devices": router.describe(devices(), account())}
 
     @server.tool(annotations=_WRITE)
     async def copy_file(
@@ -1976,7 +2027,7 @@ def create_computer_server(
         return await run(device, "browser_close", {})
 
     server.add_middleware(ComputerPolicyMiddleware(
-        router, audit, authorize, devices, listener, client_name=client_name,
+        router, audit, authorize, devices, listener, account=account, client_name=client_name,
     ))
     return server
 
@@ -1985,17 +2036,18 @@ def wake_warnings(targets: dict[str, WakeTarget], policy: ComputerPolicy | None,
     """Problems in ``wake.targets`` that leave a target impossible to wake, for the startup log."""
     warnings: list[str] = []
     for target in targets.values():
-        if registry is not None and registry.by_name(target.device) is None:
-            warnings.append(f"wake.targets.{target.device}: no enrolled device has that name.")
+        where = f"wake.targets.{target_key(target.device, target.account)}"
+        if registry is not None and registry.by_name(target.device, target.account) is None:
+            warnings.append(f"{where}: no enrolled device has that name.")
         for relay in target.relays:
             if relay == LOCAL_DEVICE:
                 if policy is None or not policy.wake_relay:
                     warnings.append(
-                        f"wake.targets.{target.device}: relay 'local' needs wake.relay: true (and filesystem) "
+                        f"{where}: relay 'local' needs wake.relay: true (and filesystem) "
                         "in this config."
                     )
-            elif registry is not None and registry.by_name(relay) is None:
-                warnings.append(f"wake.targets.{target.device}: relay '{relay}' is not an enrolled device.")
+            elif registry is not None and registry.by_name(relay, target.account) is None:
+                warnings.append(f"{where}: relay '{relay}' is not an enrolled device.")
     return warnings
 
 
@@ -2240,11 +2292,11 @@ class RemoteListenerConfig:
     @property
     def secret_paths(self) -> list[Path]:
         """The OAuth state file, its lock and temp files and its backups: never visible to any file tool."""
-        from ..oauth.migrate import backups
+        from ..oauth.migrate import MARKER_NAME, TEMP_MARK, backups
 
         assert self.state is not None
-        suffixed = (self.state.with_name(self.state.name + suffix) for suffix in (".lock", ".tmp"))
-        return [self.state, *suffixed, *backups(self.state)]
+        suffixed = (self.state.with_name(self.state.name + suffix) for suffix in (".lock", ".tmp", TEMP_MARK))
+        return [self.state, *suffixed, *backups(self.state), self.state.with_name(MARKER_NAME)]
 
     def settings(self):
         from ..oauth.provider import RemoteSettings
@@ -2322,21 +2374,28 @@ def main(argv: list[str] | None = None) -> None:
             "the log of their calls is kept."
         )
 
-    from ..oauth.migrate import StateInUse, exclusive_state, migrate_oauth_state
+    from ..oauth.migrate import StateInUse, exclusive_state, migrate_state
     from ..oauth.store import OAuthStateError, OAuthStore
 
     folders = [Path(p).parent for p in (listener and listener.registry, remote and remote.state) if p]
     try:
         with exclusive_state(folders):
+            upgrade = None
             if remote is not None:
-                made = migrate_oauth_state(OAuthStore(remote.state), listener.registry if listener else None)
-                if made:
+                upgrade = migrate_state(OAuthStore(remote.state), listener.registry if listener else None)
+                if upgrade is not None:
                     print(
-                        f"[computer] upgraded {remote.state}; backups: {', '.join(map(str, made))}. They hold the same "
-                        "secrets: delete them once this release has run well.",
+                        f"[computer] upgraded the state files; backups: {', '.join(map(str, upgrade.backups))}. They hold "
+                        "the same secrets: delete them once this release has run well.",
                         file=sys.stderr, flush=True,
                     )
-            _run_gateway(token, config_path, cfg, host, port, audit_path, listener, remote, retention_days)
+                    for lost in upgrade.dropped:
+                        print(
+                            f"[computer] {lost['grant']} named {lost['device']!r}, which is not an enrolled device; "
+                            "that access was dropped.", file=sys.stderr, flush=True,
+                        )
+            _run_gateway(
+                token, config_path, cfg, host, port, audit_path, listener, remote, retention_days, upgrade)
     except (StateInUse, OAuthStateError) as exc:
         raise SystemExit(str(exc)) from None
 
@@ -2344,9 +2403,10 @@ def main(argv: list[str] | None = None) -> None:
 def _run_gateway(
     token: str, config_path: Path, cfg: dict[str, Any], host: str, port: int, audit_path: Path,
     listener: AgentListenerConfig | None, remote: RemoteListenerConfig | None, retention_days: int | None,
+    upgrade: Any | None = None,
 ) -> None:
     """Build and serve the gateway. The caller holds the state folders' lock and has upgraded the state."""
-    from ..oauth.migrate import backups
+    from ..oauth.migrate import TEMP_MARK, backups
     from ..oauth.usage import archive_path
 
     base = config_path.parent
@@ -2355,7 +2415,9 @@ def _run_gateway(
     hidden: list[Path] = []
     protected: list[Path] = [config_path, audit_path, archive_path(audit_path)]
     if listener is not None:
-        hidden += [listener.registry, listener.registry.with_name(listener.registry.name + ".lock")]
+        hidden += [listener.registry, *(
+            listener.registry.with_name(listener.registry.name + suffix) for suffix in (".lock", TEMP_MARK)
+        )]
         hidden += backups(listener.registry)
         if listener.tls_key and listener.tls_cert:
             hidden.append(listener.tls_key)
@@ -2387,6 +2449,8 @@ def _run_gateway(
         audit = ComputerAuditLog(audit_path)
     except AuditError as exc:
         raise SystemExit(str(exc)) from None
+    if upgrade is not None:
+        audit.record("state_upgraded", backups=[p.name for p in upgrade.backups], dropped=upgrade.dropped)
     if retention_days is not None:
         prune_audit_log(audit, retention_days)
 

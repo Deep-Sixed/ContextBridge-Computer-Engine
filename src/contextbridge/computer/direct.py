@@ -455,6 +455,23 @@ class DirectService:
     def _transport(self, address: str) -> str | None:
         return transport_for(address, self._networks(), tailscale=self.policy.direct_tailscale)
 
+    def release(self) -> bool:
+        """Stop and forget every direct transfer. True once nothing more can be sent or written for any."""
+        with self._lock:
+            sessions = list(self._sessions.items())
+        stopped = True
+        for key, session in sessions:
+            try:
+                if not self._run(self._abort(session), timeout=15):
+                    stopped = False
+                    continue
+            except Exception:  # noqa: BLE001 -- not confirmed stopped is reported, never assumed
+                stopped = False
+                continue
+            with self._lock:
+                self._sessions.pop(key, None)
+        return stopped
+
     def shutdown(self) -> None:
         with self._lock:
             sessions = list(self._sessions.values())

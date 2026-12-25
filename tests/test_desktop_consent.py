@@ -654,6 +654,7 @@ def test_the_prompt_names_the_assistant_not_its_id(tmp_path, workspace, remote_u
             # Stand in for a signed-in assistant; everything else is as the gateway runs it.
             monkeypatch.setattr(policy, "_authorize", allow_scopes(*ALL_SCOPES))
             monkeypatch.setattr(policy, "_devices", all_devices)
+            monkeypatch.setattr(policy, "_account", lambda: "admin")
             async with Client(server) as client:
                 await client.call_tool("request_desktop_access", {"device": DEVICE, "reason": "Check"})
             assert remote_ui.prompts[0].client_name == "ChatGPT"
@@ -682,7 +683,7 @@ def test_an_older_agent_is_never_asked_to_capture(tmp_path, workspace, remote_ui
             assert not ACCESS_TOOLS & conn.tools
             conn.tools = conn.tools | ACCESS_TOOLS  # even if it were listed
             call = CallAudit(ComputerAuditLog(gw.audit_path, echo=False), "r", "capture_screen", "test",
-                             scopes=tuple(ALL_SCOPES), transfer_owner="a" * 64)
+                             scopes=tuple(ALL_SCOPES), transfer_owner="a" * 64, account="admin")
             with pytest.raises(hub_module.RemoteDenied, match="upgrade"):
                 await gw.hub.call(DEVICE, "capture_screen", {}, call)
             assert not [e for e in events(env.config.audit_path) if e.get("tool") == "capture_screen"]

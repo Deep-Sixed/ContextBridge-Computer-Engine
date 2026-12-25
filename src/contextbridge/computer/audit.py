@@ -244,6 +244,13 @@ class CallAudit:
     A direct-transfer ticket names the owner by this value, so the device can check it. None on the
     gateway, where ``transfer_owner`` is that value."""
 
+    account: str | None = None
+    """On the gateway, whose call this is (ownership.py): ``device`` is looked up among that account's devices
+    only. None or empty means nobody said, and the gateway then refuses the call."""
+
+    device_id: str | None = None
+    """On the gateway, the permanent id of ``device``, filled in when the call is routed."""
+
     caller_name: str | None = None
     """What the calling client calls itself (its own claim, never verified), for the consent prompt."""
 
@@ -252,7 +259,9 @@ class CallAudit:
 
     def emit(self, event: str, **fields: Any) -> None:
         self.log.record(
-            event, request_id=self.request_id, tool=self.tool, device=self.device, client=self.client, **fields
+            event, request_id=self.request_id, tool=self.tool, device=self.device, client=self.client,
+            **({"account": self.account} if self.account else {}),
+            **({"device_id": self.device_id} if self.device_id else {}), **fields,
         )
 
     def mark_started(self, **fields: Any) -> None:

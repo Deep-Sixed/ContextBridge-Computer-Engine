@@ -367,6 +367,11 @@ class RemoteDesktop:
             with contextlib.suppress(RuntimeError):
                 loop.call_soon_threadsafe(end)
 
+    def release(self) -> bool:
+        """End the session because the device changes accounts. True once nothing of it is left."""
+        self.end("device_transferred")
+        return self._session is None
+
     async def shutdown(self) -> None:
         self.end("agent_stopped")
         if self._tasks:

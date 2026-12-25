@@ -1,4 +1,4 @@
-"""The gateway's state folder: upgrade to version 2, backups, one gateway at a time, and audit retention."""
+"""The gateway's state folder: upgrades, backups, one gateway at a time, and audit retention."""
 
 from __future__ import annotations
 
@@ -6,93 +6,263 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from datetime import date
+from pathlib import Path
 
 import httpx
 import pytest
 import yaml
 from helpers import IS_WINDOWS, free_port, isolated_env, serve
-from test_dashboard import grant
+from test_dashboard import grant, public_key
 from test_oauth import COMPUTER_TOKEN, PASSPHRASE, next_code
 
 from contextbridge.computer.audit import AuditError, ComputerAuditLog
+from contextbridge.computer.scopes import SCOPE_READ, SCOPE_WRITE
 from contextbridge.computer.server import main, prune_audit_log
 from contextbridge.oauth import totp
 from contextbridge.oauth.accounts import Accounts
-from contextbridge.oauth.migrate import StateInUse, backups, exclusive_state, migrate_oauth_state
+from contextbridge.oauth.migrate import (
+    MARKER_NAME,
+    StateInUse,
+    backups,
+    exclusive_state,
+    migrate_state,
+)
 from contextbridge.oauth.store import OAuthStateError, OAuthStore
 from contextbridge.oauth.usage import UsageCounter, archive_counts, archive_path
+from contextbridge.ownership import Devices
+from contextbridge.remote.registry import DeviceRegistry, RegistryError
 
 
-def version_1(tmp_path, *, clients: int = 1) -> OAuthStore:
-    """An oauth.json as the previous release wrote it."""
-    store = OAuthStore(tmp_path / "state" / "oauth.json")
+def old_state(tmp_path, version: int = 2, *, clients: int = 1) -> tuple[OAuthStore, Path, dict[str, str]]:
+    """State files as an earlier release wrote them (oauth.json 1 or 2, devices.json 1), and the devices' ids.
+
+    Grants name devices. ``gone`` was removed since; ``raven`` was removed and enrolled again.
+    """
+    folder = tmp_path / "state"
+    registry = DeviceRegistry(folder / "devices.json")
+    for name in ("hermes", "gone", "raven"):
+        registry.register(name, public_key(), [SCOPE_READ, SCOPE_WRITE])
+    registry.revoke("gone")
+    registry.revoke("raven")
+    registry.register("raven", public_key(), [SCOPE_READ, SCOPE_WRITE])
+    raw = json.loads(registry.path.read_text())
+    for device in raw["devices"].values():
+        del device["owner"]
+    raw["version"] = 1
+    registry.path.write_text(json.dumps(raw))
+
+    store = OAuthStore(folder / "oauth.json")  # no registry: it stores the names it is given, as before
     store.set_owner(PASSPHRASE, totp.new_secret())
     for n in range(clients):
         # Named apart: clients of one name are reconnects of one assistant, each replacing the one before.
-        grant(store, client_id=f"client-{n}", name=f"Assistant {n}", devices=("hermes", "raven") if n % 2 else ("hermes",))
+        grant(store, client_id=f"client-{n}", name=f"Assistant {n}",
+              devices=("hermes", "raven", "local", "gone") if n % 2 else ("hermes",))
     state = json.loads(store.path.read_text())
-    del state["accounts"], state["invites"]
-    state["version"] = 1
+    for record in [*state["grants"].values(), *state["clients"].values()]:
+        record.pop("account", None)
+    if clients:
+        first = next(iter(state["grants"].values()))
+        first["reauth_requested_at"], first["reauth_wanted"] = 1.0, {"raven": [SCOPE_WRITE], "gone": [SCOPE_READ]}
+        del first["device_scopes"]  # from before per-device scopes
+    if version == 1:
+        del state["accounts"], state["invites"]
+    state["version"] = version
     store.path.write_text(json.dumps(state))
-    return OAuthStore(store.path)
+    ids = {d.name: d.device_id for d in DeviceRegistry(registry.path).devices() if d.active}
+    return OAuthStore(store.path), registry.path, ids
 
 
+@pytest.mark.parametrize("version", [1, 2])
 @pytest.mark.parametrize("clients", [0, 1, 7])
-def test_upgrade_keeps_everything_adds_the_admin_and_runs_once(tmp_path, clients):
-    store = version_1(tmp_path, clients=clients)
-    registry = store.path.with_name("devices.json")
-    registry.write_text('{"version": 1}')
-    original = store.path.read_bytes()
-    old = json.loads(original)
+def test_upgrade_gives_everything_to_the_admin_by_id_and_runs_once(tmp_path, version, clients):
+    store, registry, ids = old_state(tmp_path, version, clients=clients)
+    originals = [store.path.read_bytes(), registry.read_bytes()]
+    old = json.loads(originals[0])
 
-    made = migrate_oauth_state(store, registry)
-    assert [p.read_bytes() for p in made] == [original, b'{"version": 1}'] and registry.read_text() == '{"version": 1}'
-    assert backups(store.path) == made[:1] and backups(registry) == made[1:]
+    upgrade = migrate_state(store, registry)
+    assert [p.read_bytes() for p in upgrade.backups] == originals
+    assert backups(store.path) == upgrade.backups[:1] and backups(registry) == upgrade.backups[1:]
     if not IS_WINDOWS:
-        assert all(p.stat().st_mode & 0o777 == 0o600 for p in [*made, store.path])
+        assert all(p.stat().st_mode & 0o777 == 0o600 for p in [*upgrade.backups, store.path, registry])
+    assert sorted(p.name for p in store.path.parent.iterdir() if "migrat" in p.name) == []
+
     new = json.loads(store.path.read_text())
-    assert {k: v for k, v in new.items() if k not in ("version", "accounts", "invites")} == {
-        k: v for k, v in old.items() if k != "version"
-    }
-    assert new["version"] == 2 and [a["kind"] for a in new["accounts"].values()] == ["admin"]
+    assert new["version"] == 3 and [a["kind"] for a in new["accounts"].values()] == ["admin"]
+    devices = json.loads(registry.read_text())
+    assert devices["version"] == 2 and {d["owner"] for d in devices["devices"].values()} == {"admin"}
+    unchanged = ("client_id", "scopes", "access", "refresh_hash", "refresh_expires_at", "label", "history", "revision")
+    for n, (gid, before) in enumerate(old["grants"].items()):
+        after = new["grants"][gid]
+        assert {k: after[k] for k in unchanged} == {k: before[k] for k in unchanged}
+        named = [d for d in before["devices"] if d != "gone"]
+        assert after["account"] == "admin" and after["devices"] == [ids.get(d, d) for d in named]
+        assert after["device_scopes"] == {ids.get(d, d): [SCOPE_READ] for d in named}
+        if n == 0:
+            assert after["reauth_wanted"] == {ids["raven"]: [SCOPE_WRITE]}
+    assert all(c["account"] == "admin" for c in new["clients"].values() if c["authorized"])
+    assert {d["device"] for d in upgrade.dropped} == ({"gone"} if clients else set())
     assert store.verify_owner(PASSPHRASE, next_code(store)) is None
 
-    settled = store.path.read_bytes()
-    assert migrate_oauth_state(OAuthStore(store.path), registry) == [] and store.path.read_bytes() == settled
-    assert len(backups(store.path)) == 1
+    settled = store.path.read_bytes(), registry.read_bytes()
+    assert migrate_state(OAuthStore(store.path), registry) is None
+    assert (store.path.read_bytes(), registry.read_bytes()) == settled and len(backups(store.path)) == 1
 
 
-def test_a_failed_upgrade_changes_nothing_and_names_the_backup(tmp_path, monkeypatch):
-    store = version_1(tmp_path)
-    original = store.path.read_bytes()
+def test_tokens_issued_before_the_upgrade_work_after_it(tmp_path):
+    store, registry, _ = old_state(tmp_path, clients=0)
+    store.save_client({"client_id": "c", "client_name": "ChatGPT", "redirect_uris": ["https://chatgpt.com/cb"]})
+    store.save_code("code", {"client_id": "c", "expires_at": 9e9})
+    _, access, refresh = store.create_grant(
+        client_id="c", scopes=[SCOPE_READ], devices=["hermes"], resource=None, code="code", access_seconds=600,
+        refresh_seconds=600,
+    )
+    state = json.loads(store.path.read_text())
+    state["version"] = 2
+    store.path.write_text(json.dumps(state))
+    migrate_state(store, registry)
+    after = OAuthStore(store.path, Devices(DeviceRegistry(registry)))
+    assert after.view(after.find_access(access)[1])["devices"] == ["hermes"] and after.find_refresh(refresh)
+
+
+def test_the_two_files_may_be_in_different_folders(tmp_path):
+    store, registry, ids = old_state(tmp_path)
+    moved = tmp_path / "elsewhere" / "devices.json"
+    moved.parent.mkdir()
+    registry.rename(moved)
+    upgrade = migrate_state(store, moved)
+    assert [p.parent for p in upgrade.backups] == [store.path.parent, moved.parent]
+    assert [g["devices"] for g in store.state["grants"].values()] == [[ids["hermes"]]]
+
+
+@pytest.mark.skipif(IS_WINDOWS, reason="state files are locked only where a gateway runs")
+def test_a_device_change_during_the_upgrade_waits_and_is_kept(tmp_path, monkeypatch):
+    store, registry, ids = old_state(tmp_path)
+    from contextbridge.oauth import migrate
+
+    upgrade_registry, waiting, done = migrate._upgrade_registry, threading.Event(), threading.Event()
+
+    def pair():
+        waiting.set()
+        DeviceRegistry(registry).register("tablet", public_key(), [SCOPE_READ])
+        done.set()
+
+    admin = threading.Thread(target=pair, daemon=True)
+
+    def while_upgrading(state):  # the registry has been read and is about to be replaced
+        admin.start()
+        assert waiting.wait(5) and not done.wait(0.5), "the registry changed under the upgrade"
+        return upgrade_registry(state)
+
+    monkeypatch.setattr(migrate, "_upgrade_registry", while_upgrading)
+    migrate_state(store, registry)
+    assert done.wait(5)
+    after = json.loads(registry.read_text())
+    assert after["version"] == 2
+    assert {d["name"] for d in after["devices"].values() if d["revoked_at"] is None} == {*ids, "tablet"}
+
+
+class Killed(BaseException):
+    """The process dying: nothing may catch it and tidy up."""
+
+
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("renames", [1, 2, 3])  # before the registry, the marker being there; then each file
+def test_a_crash_at_any_step_is_finished_by_the_next_start(tmp_path, monkeypatch, version, renames):
+    store, registry, ids = old_state(tmp_path, version, clients=3)
+    originals = [store.path.read_bytes(), registry.read_bytes()]
+    real, done = os.replace, []
+
+    def replace(src, dst):
+        real(src, dst)
+        done.append(Path(dst).name)
+        if len(done) == renames:
+            raise Killed
+
+    monkeypatch.setattr(os, "replace", replace)
+    with pytest.raises(Killed):
+        migrate_state(store, registry)
+    monkeypatch.undo()
+    assert done == [MARKER_NAME, "devices.json", "oauth.json"][:renames]
+    assert store.path.with_name(MARKER_NAME).exists()
+
+    upgrade = migrate_state(OAuthStore(store.path), registry)
+    assert [p.read_bytes() for p in upgrade.backups] == originals and len(backups(store.path)) == 1
+    assert not store.path.with_name(MARKER_NAME).exists()
+    new = json.loads(store.path.read_text())
+    assert new["version"] == 3 and json.loads(registry.read_text())["version"] == 2
+    known = {*ids.values(), "local"}
+    assert all(set(g["devices"]) <= known and g["devices"] for g in new["grants"].values())
+    assert migrate_state(OAuthStore(store.path), registry) is None
+
+
+@pytest.mark.parametrize("damage", ["backup", "file", "marker"])
+def test_an_interrupted_upgrade_that_cannot_be_finished_stops_the_gateway(tmp_path, monkeypatch, damage):
+    store, registry, _ = old_state(tmp_path)
+    real, done = os.replace, []
+
+    def replace(src, dst):
+        real(src, dst)
+        done.append(dst)
+        if len(done) == 2:
+            raise Killed
+
+    monkeypatch.setattr(os, "replace", replace)
+    with pytest.raises(Killed):
+        migrate_state(store, registry)
+    monkeypatch.undo()
+    if damage == "backup":
+        backups(store.path)[0].write_text("{}")
+    elif damage == "file":
+        registry.write_text('{"version": 7}')
+    else:
+        store.path.with_name(MARKER_NAME).write_text("{}")
+    before = store.path.read_bytes(), registry.read_bytes()
+    with pytest.raises(OAuthStateError, match="before-v"):
+        migrate_state(OAuthStore(store.path), registry)
+    assert (store.path.read_bytes(), registry.read_bytes()) == before
+
+
+def test_a_failed_upgrade_changes_nothing_and_names_the_backups(tmp_path, monkeypatch):
+    store, registry, _ = old_state(tmp_path)
+    originals = store.path.read_bytes(), registry.read_bytes()
 
     def fail(src, dst):
         raise OSError("disk full")
 
     monkeypatch.setattr(os, "replace", fail)
-    with pytest.raises(OAuthStateError, match="was not changed. Backups: .*before-v2"):
-        migrate_oauth_state(store)
+    with pytest.raises(OAuthStateError, match="disk full. Nothing was changed. Backups: .*before-v3"):
+        migrate_state(store, registry)
     monkeypatch.undo()
-    assert store.path.read_bytes() == original
-    assert migrate_oauth_state(store) and store.state["version"] == 2
+    assert (store.path.read_bytes(), registry.read_bytes()) == originals
+    assert migrate_state(store, registry) and store.state["version"] == 3
 
 
-def test_a_version_1_file_stays_usable_by_the_admin_command_until_the_gateway_restarts(tmp_path):
-    store = version_1(tmp_path)
+def test_an_older_file_stays_usable_by_the_admin_command_until_the_gateway_restarts(tmp_path):
+    store, registry, _ = old_state(tmp_path, 1)
     store.unlock()
     store.set_owner(PASSPHRASE, totp.new_secret())
     state = json.loads(store.path.read_text())
     assert state["version"] == 1 and "accounts" not in state
     assert Accounts(store).all() == []
+    devices = DeviceRegistry(registry)
+    devices.create_enrollment("new", [SCOPE_READ])
+    devices.register("other", public_key(), [SCOPE_READ])
+    raw = json.loads(registry.read_text())
+    assert raw["version"] == 1 and not any("owner" in d for d in raw["devices"].values())
+    with pytest.raises(RegistryError, match="restart the gateway"):
+        devices.register("hers", public_key(), [SCOPE_READ], owner="acct_x")
 
 
-def test_unknown_versions_are_refused(tmp_path):
-    store = version_1(tmp_path)
-    store.path.write_text(store.path.read_text().replace('"version": 1', '"version": 3'))
+@pytest.mark.parametrize("which", ["oauth.json", "devices.json"])
+def test_unknown_versions_are_refused(tmp_path, which):
+    store, registry, _ = old_state(tmp_path)
+    path = store.path.with_name(which)
+    path.write_text(json.dumps({**json.loads(path.read_text()), "version": 9}))
     with pytest.raises(OAuthStateError, match="not a version"):
-        migrate_oauth_state(store)
-    assert backups(store.path) == []
+        migrate_state(store, registry)
+    assert backups(store.path) == [] == backups(registry)
 
 
 def test_one_gateway_per_state_folder(tmp_path):
@@ -106,7 +276,7 @@ def test_one_gateway_per_state_folder(tmp_path):
 
 
 def test_a_real_gateway_upgrades_locks_and_hides_its_state(tmp_path):
-    version_1(tmp_path)
+    old_state(tmp_path, 1)
     state = tmp_path / "state"
     config = tmp_path / "computer.yaml"
     ports = [free_port(), free_port()]
@@ -125,7 +295,7 @@ def test_a_real_gateway_upgrades_locks_and_hides_its_state(tmp_path):
     from helpers import call
 
     with serve("contextbridge.computer", config, ports[0], env) as url:
-        assert json.loads((state / "oauth.json").read_text())["version"] == 2
+        assert json.loads((state / "oauth.json").read_text())["version"] == 3
         [backup] = backups(state / "oauth.json")
         listing = call(url, COMPUTER_TOKEN, lambda c: c.call_tool("list_directory", {"path": str(state)}))
         assert "oauth.json" not in str(listing.structured_content)
@@ -243,8 +413,6 @@ def test_nothing_is_deleted_if_the_counts_cannot_be_saved_and_a_lost_log_stops_c
 
 
 def test_without_retention_nothing_is_ever_deleted(tmp_path):
-    from pathlib import Path
-
     from contextbridge.computer.server import load_retention_days
 
     assert load_retention_days({}, Path("x")) is None and load_retention_days({"audit": {}}, Path("x")) is None
