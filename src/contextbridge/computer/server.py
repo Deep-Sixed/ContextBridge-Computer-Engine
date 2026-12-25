@@ -1975,7 +1975,9 @@ def create_computer_server(
         directory. Needs browser:act."""
         return await run(device, "browser_close", {})
 
-    server.add_middleware(ComputerPolicyMiddleware(router, audit, authorize, devices, listener))
+    server.add_middleware(ComputerPolicyMiddleware(
+        router, audit, authorize, devices, listener, client_name=client_name,
+    ))
     return server
 
 
