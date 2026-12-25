@@ -284,12 +284,19 @@ The picture goes straight from the device to the owner's browser over Tailscale 
 3. On the device: `tailscale serve --bg --https=8443 http://127.0.0.1:8796`. This needs HTTPS certificates enabled for the tailnet, and it puts the device's Tailscale name in the public certificate log. Never use `tailscale funnel` for it: a device refuses to open sessions while Funnel publishes that address.
 4. Check it with `contextbridge-doctor desktop`.
 
-**Connecting.** On **Devices**, choose **Connect** and enter a fresh authenticator code (not the one you signed in with). Someone at the device must click **Allow viewing** (or **Allow control**) with its own mouse or keyboard; a click through Parsec or another remote-control program doesn't count. The viewer then opens and shows the connection type, latency, bitrate and frame rate.
+**Connecting.** On **Devices**, choose **Connect** and enter a fresh authenticator code (not the one you signed in with). Unless the device is `unattended`, someone there must click **Allow viewing** (or **Allow control**) with its own mouse or keyboard; a click through Parsec or another remote-control program doesn't count. The viewer then opens and shows the connection type, latency, bitrate and frame rate.
+
+**Signing in once.** Tick **Trust this computer for remote desktop** when you sign in (or when you enter a code to connect). That browser then opens **My computers** directly and connects without a code. With `unattended: true` in a device's own config, nobody has to click Allow on that device either. Together that means: open the page, click **Connect**.
+
+- A trusted computer can open remote desktops and nothing else. Files, permissions, assistants and settings still need a sign-in.
+- It works only from the Tailscale machines it was used from while you were signed in, and the device checks that itself. So a copied cookie is useless elsewhere. A computer with two Tailscale names (Windows and WSL, say) asks you to sign in once more the first time it uses the second.
+- See and remove trusted computers under **Settings**; removing one ends its session. One not used for 30 days, and all of them when you change your passphrase, have to sign in again.
+- **What it gives up:** anyone at the unlocked trusted computer can reach your others, and so can any program or AI assistant that can control it. `unattended` is meant for your own computers, never someone else's.
 
 | Rule | Detail |
 | --- | --- |
 | Who can view | The browser's computer must be signed in to Tailscale as the **same user** as the device, and hold the single-use ticket the dashboard issued. Tagged machines, other users and Funnel are refused |
-| At the device | A banner stays up for the whole session. Its Stop button and Ctrl+Alt+Shift+S end it, and new requests are refused for 5 minutes. "Don't ask again today" lasts until midnight |
+| At the device | A banner stays up for the whole session. Its Stop button and Ctrl+Alt+Shift+S end it. Pressed at the device, they also refuse new requests for 5 minutes; pressed through the viewer, they only disconnect. "Don't ask again today" lasts until midnight |
 | What ends it | Stop, Disconnect, signing out of the dashboard, a passphrase change, locking the device, `max_minutes`, the viewer gone for 10 seconds, or the gateway unreachable for 10 seconds |
 | Mouse and keyboard | Only with `mode: control`, which the device checks for every message. Everything held down is let go when the viewer loses focus, disconnects or is silent for 2 seconds |
 | Who comes first | Someone using the device's own mouse or keyboard pauses remote input until a second after they stop. It is also held back while an AI client's request is on the screen, so that request can't be answered remotely |

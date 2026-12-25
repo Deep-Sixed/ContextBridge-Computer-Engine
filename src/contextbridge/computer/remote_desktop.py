@@ -119,6 +119,7 @@ class Session:
     minutes: int
     lease: float
     control: bool = False
+    machines: frozenset[str] | None = None  # the only Tailscale machines that may view; None: any of the owner's
     state: str = "asking"  # asking, ready, live, ended
     reason: str = ""
     ticket_until: float = 0.0
@@ -322,9 +323,14 @@ class RemoteDesktop:
             left = max(1, math.ceil(wait / 60))
             return refuse(f"the person at the device stopped or refused the last session; try again in {left} "
                           f"minute{'' if left == 1 else 's'}")
+        machines = message.get("machines")
+        if machines is not None and not (isinstance(machines, list) and 0 < len(machines) <= 50
+                                         and all(isinstance(m, str) and m for m in machines)):
+            return refuse("the request was malformed")
         limit = self.policy.max_minutes
         wanted = minutes if isinstance(minutes, int) and not isinstance(minutes, bool) and minutes > 0 else limit
-        session = Session(session_id, bytes.fromhex(ticket), min(wanted, limit), now + LEASE_SECONDS, mode == "control")
+        session = Session(session_id, bytes.fromhex(ticket), min(wanted, limit), now + LEASE_SECONDS, mode == "control",
+                          None if machines is None else frozenset(machines))
         self._session = session
         self._spawn(self._run(session))
 
@@ -367,6 +373,16 @@ class RemoteDesktop:
             with contextlib.suppress(RuntimeError):
                 loop.call_soon_threadsafe(end)
 
+    def _stopped(self, session: Session, why: str) -> None:
+        """The banner's Stop or its keys, on the banner's thread. The viewer can press them too: that is the owner
+        leaving, not someone here refusing, so it starts no cooldown."""
+        played = self._input
+        if why in ("stop_button", "hotkey") and played is not None:
+            time.sleep(0.05)  # for the press to be heard on the thread that tells them apart
+            if not played.pressed_here():
+                why = "disconnected"
+        self._end_from_thread(session, why)
+
     async def shutdown(self) -> None:
         self.end("agent_stopped")
         if self._tasks:
@@ -400,7 +416,7 @@ class RemoteDesktop:
             if session.reason:
                 return
             banner = await asyncio.to_thread(self.ui.show_banner, lambda: self._banner_text(session),
-                                             lambda why: self._end_from_thread(session, why),
+                                             lambda why: self._stopped(session, why),
                                              title=CONTROL_BANNER_TITLE if session.control else BANNER_TITLE)
             if session.reason:
                 return
@@ -452,7 +468,13 @@ class RemoteDesktop:
     async def _ask(self, session: Session) -> None:
         desktop = await asyncio.to_thread(self.ui.session)
         if not desktop.get("usable"):
-            raise Refused(f"nobody can answer at the device: {desktop.get('reason') or 'there is no usable desktop'}")
+            what = "it can't be shown" if self.policy.unattended else "nobody can answer at the device"
+            raise Refused(f"{what}: {desktop.get('reason') or 'there is no usable desktop'}")
+        if self.policy.unattended:  # this device's own setting; the gateway can't choose it
+            self._log("remote_desktop_decided", session=session.session_id, button="unattended", user=desktop.get("user"))
+            session.os_session = _identity(desktop)
+            session.deadline = self._clock() + session.minutes * 60
+            return
         await self._tell({"session": session.session_id, "state": "asking"})
         prompt = OwnerPrompt(session.minutes, hotkey=await asyncio.to_thread(self.ui.hotkey_available),
                              control=session.control)
@@ -499,7 +521,8 @@ class RemoteDesktop:
         return f"This device's owner is {doing}{where}. {left} minute{'' if left == 1 else 's'} left."
 
     def _summary(self, session: Session) -> dict[str, Any]:
-        return {"viewer": session.viewer.name if session.viewer else None, "routes": list(session.routes),
+        return {"viewer": session.viewer.name if session.viewer else None,
+                "viewer_machine": session.viewer.machine if session.viewer else None, "routes": list(session.routes),
                 "sent_bytes": session.sent_bytes, "frames_shown": session.acked,
                 **({"clicks": session.clicks, "keys": session.keys} if session.control else {})}
 
@@ -547,7 +570,8 @@ class RemoteDesktop:
         session = self._session
         address = self._checked(connection.request.headers)
         if session is None or address is None or session.reason or not await self._admit(session, connection, address):
-            await connection.close(4001, "refused")
+            other = session is not None and session.reason == "other_machine"
+            await connection.close(*((4000, "other_machine") if other else (4001, "refused")))
             return
         previous, session.connection, session.left_at = session.connection, connection, None
         if previous is not None:
@@ -610,6 +634,11 @@ class RemoteDesktop:
             self._log("remote_desktop_viewer_refused", session=session.session_id, reason="unknown machine")
             if kind == "ticket":
                 self.end("the viewing computer isn't one of the owner's Tailscale machines")
+            return False
+        if session.machines is not None and viewer.machine not in session.machines:
+            self._log("remote_desktop_viewer_refused", session=session.session_id, reason="untrusted machine",
+                      viewer=viewer.name)
+            self.end("other_machine")
             return False
         session.viewer, session.viewer_address = viewer, address
         self._route(session, viewer)

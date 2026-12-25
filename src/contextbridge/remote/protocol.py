@@ -84,6 +84,9 @@ FEATURE_DESKTOP_CONSENT = "desktop_consent_v1"
 # then takes ``remote_desktop`` messages; the gateway sends them to no other agent. They are not calls: no tool,
 # scope or MCP client is involved.
 FEATURE_REMOTE_DESKTOP = "remote_desktop_v1"
+# The agent refuses viewers other than the ``machines`` an open message names, so a trusted computer may connect without
+# a fresh code. The gateway never skips the code for an agent without it.
+FEATURE_DESKTOP_TRUST = "remote_desktop_trust_v1"
 GATEWAY_FEATURES = (
     FEATURE_TOOL_UPDATES, FEATURE_CALL_SCOPES, FEATURE_TRANSFER_OWNER, FEATURE_BROWSER_REVOKE, FEATURE_POLICY_UPDATES,
     FEATURE_DESKTOP_CONSENT,

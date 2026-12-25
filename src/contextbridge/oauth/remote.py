@@ -224,7 +224,9 @@ def create_remote_server(
         # The owner's view of devices and grants, behind the same passphrase and authenticator check.
         desktops = None
         if router.hub is not None:
-            desktops = DesktopSessions(router.hub, audit, device_allowed=settings.device_allowed)
+            desktops = DesktopSessions(router.hub, audit, device_allowed=settings.device_allowed,
+                                       trusted=lambda trust: trust in store.trusted_computers(),
+                                       trust_machine=store.trust_machine)
             router.hub.dashboard_host = urlsplit(settings.public_url).hostname
         dashboard = OwnerDashboard(
             public_url=settings.public_url,
