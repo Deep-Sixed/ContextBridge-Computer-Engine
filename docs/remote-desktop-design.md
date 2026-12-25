@@ -1,6 +1,6 @@
 # Remote desktop for people (design)
 
-Status: **design, revision 3.** The owner accepted D1 and D2, declined D5 and approved D6 and R1 with a revised scope (2026-12-24): video travels over Tailscale and never through Cloudflare. R0 is measured ([results](#r0-results)). **R1 is implemented and off by default, and its [tests on real computers](#r1-test-results) have passed. The owner has not accepted it yet; R2 may not start until then.** Merging, agent upgrades and deployment each need separate approval.
+Status: **revision 4.** R1 (view only) is merged, passed its [tests on real computers](#r1-test-results), is in use on Thanatos and was confirmed by the owner from the live dashboard on 2026-12-25. **[R2](#r2-mouse-keyboard-and-signing-in-once) (mouse and keyboard, sign in once) is a plan for review and is not authorized.** Merging, agent upgrades and deployment each need separate approval.
 
 ## Goal
 
@@ -27,7 +27,7 @@ For games or video editing, keep using Parsec, or Sunshine with Moonlight. Match
 Phase 1's principles hold: nothing gained by default, no elevation by the agent, fail closed. In addition:
 
 1. **For people, never for AI clients.** There is no MCP tool, no scope and no grant for it. No OAuth or static token can open a stream, so no existing or future AI grant includes it.
-2. **It is as powerful as sitting at the computer.** Opening a session asks for the authenticator code again, even in a signed-in dashboard.
+2. **It is as powerful as sitting at the computer.** In R1, opening a session asks for the authenticator code again. The owner found that too much for reaching their own computers; [R2](#r2-mouse-keyboard-and-signing-in-once) replaces it with a trusted computer.
 3. **The device decides.** It is off in the device's own config by default. A gateway cannot turn it on.
 4. **Visible and stoppable at the device.** A banner shows for the whole session, and the person there can end it.
 5. **Nothing is recorded.** Frames, keystrokes and typed text are never stored or logged, on the device, the gateway or in the browser.
@@ -211,6 +211,73 @@ This is where a person's remote session and phase 2 meet, and it needs explicit 
 - **AI access never starts video.** An AI access session gives single captures as before.
 - **`sensitive_windows` does not apply to the owner's view.** Those rules hide the owner's windows from AI clients, not from the owner. Hiding them here would also mean copying each frame off the GPU.
 
+## R2: mouse, keyboard and signing in once
+
+**Not authorized yet.** The owner's requirement (2026-12-25): "once you auth on the dashboard you shouldn't need to reauth to get into the remote machines", as in Parsec.
+
+### Signing in once
+
+1. The owner signs in on a computer with passphrase and authenticator code, and ticks **Trust this computer for remote desktop**.
+2. From then on, that browser opens a **My computers** page directly. **Connect** goes straight to the picture: no code, and no Allow on a computer that permits it.
+3. Trust lasts 30 days from the last use. The owner sees every trusted computer in the dashboard and can remove one, which ends its sessions at once. A passphrase change removes all of them.
+
+**What trust does not open.** The rest of the dashboard keeps its 15-minute sign-in: files, permissions, assistants, devices and settings. A trusted computer can connect to screens and nothing else.
+
+### What protects it, without a click
+
+| Protection | How |
+|---|---|
+| **The trust works only from that computer** | On first use the device reports which Tailscale machine connected, and the trust is tied to it. The device refuses a session opened with that trust from any other machine, so a copied cookie is useless elsewhere |
+| **Only the owner's Tailscale user** | As in R1: another user, a tagged machine and Funnel are refused |
+| **Each device decides** | `mode: control` and `unattended: true` are set in the device's own config. Without `unattended`, someone there still has to click Allow. The gateway cannot change either |
+| **Visible and stoppable** | The red banner stays for the whole session, naming the viewing computer. Stop and the hotkey work, and block new sessions for 5 minutes |
+| **It is recorded** | Every session is in the audit log, and the dashboard shows the latest ones |
+
+### What this gives up
+
+Stated plainly, because the authenticator code was R1's main defence against software acting as the owner:
+
+- **Whoever uses the unlocked, trusted computer can reach the others,** as with Parsec.
+- **So can a program on it,** including an AI assistant that can run commands there or drive its browser. On this owner's computers such assistants can already run commands on the same machines through ContextBridge, so this adds a screen and a mouse, not a new machine. For anyone who gives an assistant one computer only, trusting that computer would widen its reach. The checkbox says so.
+
+The managed browser keeps refusing the dashboard.
+
+### Mouse and keyboard
+
+As described in [Mouse and keyboard](#mouse-and-keyboard): positions as fractions of the picture, physical key codes, everything held down released when the viewer loses focus or goes quiet for 2 seconds. In addition:
+
+- **Input travels on the stream's own connection,** so it takes the same direct route and never crosses the gateway.
+- **The device checks each message itself** and drops all input with `mode: view`.
+- **The pointer is drawn by the browser,** so it doesn't lag behind the hand.
+- **The person at the computer wins:** their own mouse or keyboard pauses remote input for a second.
+- **An AI's consent prompt still can't be allowed remotely.** ContextBridge refuses to send input while one is open.
+
+### Limits to expect
+
+- **Windows of programs running as administrator can't be controlled,** because the desktop agent runs without those rights. Windows blocks it silently, so the viewer says so. Running that agent as administrator would lift this, and would let a flaw in it do far more damage; not recommended.
+- **The computer must be signed in and unlocked.** A locked screen ends the session, as in R1, and unattended access can't unlock it. That is R3.
+
+### Order of work
+
+| | Part | Why this order |
+|---|---|---|
+| **R2a** | Mouse, keyboard, more than one monitor. Code and Allow stay as they are | Proves control while the strict rules still hold |
+| **R2b** | Trusted computers and `unattended` | Then relaxes them, as a change that can be reviewed by itself |
+
+### Acceptance criteria for R2
+
+1. From a trusted computer, Connect reaches the picture with no code and no prompt, on a device with `unattended: true`. Without it, the prompt appears.
+2. The same trust, copied to another browser on another Tailscale machine, is refused by the device.
+3. A trusted computer gets nothing else: every other dashboard page and action asks for a sign-in.
+4. Removing the trust ends its session within 1 second. 30 unused days, and a passphrase change, end the trust.
+5. With `mode: view` the device drops all input, with the gateway bypassed.
+6. No key or button stays down after a disconnect in the middle of a drag or a key press.
+7. A click on a scaled second monitor left of the primary one lands on the right pixel.
+8. From a click on the viewer to the changed picture: median under 100 ms on a direct connection.
+9. While an AI's consent prompt is open, no remote input reaches the device.
+10. The person's own mouse pauses remote input.
+11. The audit log holds counts of clicks and keys, never which keys.
+
 ## Locked screens and UAC (R3)
 
 Without this, a session sees the desktop only while it is unlocked and no UAC prompt is up. For a computer nobody is at, that is a serious limit: after a restart there is no signed-in user, so there is no agent to connect to at all.
@@ -234,7 +301,7 @@ The gateway writes the record, from what it decided and what the device reports.
 
 | Threat | Mitigation |
 |---|---|
-| Stolen dashboard cookie | Useless without a fresh authenticator code; an open stream is not tied to the cookie alone |
+| Stolen dashboard cookie | R1: useless without a fresh authenticator code. R2: a trusted-computer cookie works only from the Tailscale machine it was tied to |
 | Another website opens the WebSocket | `Origin` check and a single-use ticket from a CSRF-protected request |
 | Someone else on the tailnet connects | Refused without a ticket, and refused with one unless signed in to Tailscale as the device's own user |
 | Cloudflare reads or alters the control path | It can see the ticket, as it can already see the dashboard, but a ticket works only from the owner's own tailnet. It never sees video or input |
@@ -254,7 +321,7 @@ The gateway writes the record, from what it decided and what the device reports.
 |---|---|---|
 | **R0** | Measure on Thanatos, ship nothing. **Done**, except over a network, which R1 covers | D1, D2 |
 | **R1** | **Approved.** View only, Windows, over Tailscale: config, sign-in step, ticket, lease, Serve listener, worker, viewer page with the status line, prompt, banner, Stop, audit, doctor check | D5, D6; phase 2.3c's prompt and banner (merged, Deep-Sixed/ContextBridge-Computer-Engine#167) |
-| **R2** | Mouse and keyboard; more than one monitor | **R1 has passed every acceptance test below, and the owner says go**; D3 |
+| **R2** | Mouse, keyboard and more than one monitor (R2a), then signing in once and unattended access (R2b). **Plan for review** | R1 accepted by the owner; the owner's go-ahead |
 | **R3** | Locked screen, UAC and sign-in, through the separate service | its own design and review, D4 |
 | **R4** | 1080p at 60 fps | R2 |
 | **R5** | Linux on X11; then text clipboard, off by default | R2 |
@@ -343,7 +410,7 @@ R2 does not start until all of these pass and the results are recorded here.
 
 The rules that need no screen or tailnet (tickets, leases, identity checks, limits, policy, reading Tailscale's status) are tested in CI on Ubuntu and Windows with a fake frame source and a fake Serve. The rest are checked by hand on the two computers.
 
-**For R2, added to the above:** no key or button stays down after a disconnect mid-drag; with `mode: view` the device itself drops input; a click on a scaled second monitor left of the primary one lands on the right pixel; an AI's consent prompt cannot be allowed from the viewer.
+R2's criteria are in [its own section](#acceptance-criteria-for-r2).
 
 ## R1 test results
 
@@ -383,7 +450,8 @@ Recording; sound, microphone and camera; controllers and USB; file drag-and-drop
 |---|---|---|
 | **D1** | Reverse phase 2's "no remote desktop, no streaming", for a signed-in person only? | **Accepted** (2026-12-24) |
 | **D2** | Build it in (A), or manage Sunshine (B) or Parsec (C)? | **A accepted** (2026-12-24), with R0 as the test of whether it is good enough |
-| **D3** | Allow unattended access at all? | Open. Recommended yes, off by default and set on the device. Needed before R2; until then someone at the device allows each session |
+| **D3** | Allow unattended access at all? | **Yes, in the owner's words: no signing in again to reach the remote machines** (2026-12-25). Off by default and set on each device |
+| **D7** | Drop the per-session code from trusted computers? | Follows from D3; how is proposed in [R2](#r2-mouse-keyboard-and-signing-in-once) |
 | **D4** | Build the SYSTEM service for locked screens and UAC? | Open. Decide after R2 has been used; it is the largest risk here |
 | **D5** | Allow streams through Cloudflare? | **Declined** (2026-12-24). Cloudflare stays for existing gateway connections only, with no automatic fallback |
 | **D6** | Build the direct connection before mouse and keyboard? | **Approved** (2026-12-24), using Tailscale: direct preferred, encrypted DERP allowed |
