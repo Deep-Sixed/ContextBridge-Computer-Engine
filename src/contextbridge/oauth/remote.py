@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastmcp import FastMCP
 
@@ -28,6 +29,7 @@ from ..computer.server import (
     token_authorizer,
     tool_scopes,
 )
+from ..remote.desktop_sessions import DesktopSessions
 from ..remote.registry import DeviceRegistry
 from .account_pages import AccountPages
 from .accounts import Accounts
@@ -220,6 +222,10 @@ def create_remote_server(
         )
         provider.extra_routes.extend(broker.routes())
         # The owner's view of devices and grants, behind the same passphrase and authenticator check.
+        desktops = None
+        if router.hub is not None:
+            desktops = DesktopSessions(router.hub, audit, device_allowed=settings.device_allowed)
+            router.hub.dashboard_host = urlsplit(settings.public_url).hostname
         dashboard = OwnerDashboard(
             public_url=settings.public_url,
             registry=registry,
@@ -237,6 +243,7 @@ def create_remote_server(
             allowed_redirect_hosts=settings.allowed_redirect_hosts,
             gateway_checker=gateway_checker,
             accounts=pages.accounts if pages is not None else None,
+            desktops=desktops,
         )
         provider.extra_routes.extend(dashboard.routes())
     server.auth = provider

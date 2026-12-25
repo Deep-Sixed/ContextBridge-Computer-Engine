@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Remote desktop · ContextBridge</title>
+<link rel="stylesheet" href="/viewer.css">
+<script src="/viewer.js" defer></script>
+</head>
+<body>
+<header>
+ <strong id="device">ContextBridge</strong>
+ <dl>
+  <div><dt>Connection</dt><dd id="route">–</dd></div>
+  <div><dt>Latency</dt><dd id="latency">–</dd></div>
+  <div><dt>Bitrate</dt><dd id="bitrate">–</dd></div>
+  <div><dt>FPS</dt><dd id="fps">–</dd></div>
+  <div><dt>Time left</dt><dd id="left">–</dd></div>
+ </dl>
+ <span class="only">View only</span>
+ <button id="full" type="button">Full screen</button>
+ <button id="bye" type="button">Disconnect</button>
+</header>
+<main id="stage"><canvas id="screen" width="16" height="9" aria-label="The device's screen"></canvas><p id="note" role="status">Connecting…</p></main>
+</body>
+</html>
