@@ -1,6 +1,6 @@
 # Remote desktop for people (design)
 
-Status: **revision 4.** R1 (view only) is merged, passed its [tests on real computers](#r1-test-results), is in use on Thanatos and was confirmed by the owner from the live dashboard on 2026-12-25. **[R2](#r2-mouse-keyboard-and-signing-in-once) (mouse and keyboard, then signing in once) is approved by the owner and being built: R2a first.** Merging, agent upgrades and deployment each need separate approval.
+Status: **revision 5.** R1 (view only) and [R2a](#r2-mouse-keyboard-and-signing-in-once) (mouse and keyboard) are merged, in use on Thanatos and confirmed by the owner on 2026-12-25. R2b (signing in once) is implemented and not deployed. Merging, agent upgrades and deployment each need separate approval.
 
 ## Goal
 
@@ -222,6 +222,12 @@ This is where a person's remote session and phase 2 meet, and it needs explicit 
 3. Trust lasts 30 days from the last use. The owner sees every trusted computer in the dashboard and can remove one, which ends its session at once. A passphrase change removes all of them.
 
 **What trust does not open.** The rest of the dashboard keeps its 15-minute sign-in: files, permissions, assistants, devices and settings. A trusted computer can connect to screens and nothing else.
+
+**As built (R2b).** Three details differ from the first plan:
+
+- **One computer can have several Tailscale names.** The owner's P70 connected once as `lenovop70` and once as `p70-wsl`. A trusted computer therefore keeps a list of machines, by Tailscale's own machine ID. A machine joins the list only when it connects within the 15 minutes of a full sign-in on that browser; otherwise the device refuses it and the owner is asked to sign in once more.
+- **An older device keeps asking for the code.** Skipping it relies on the device refusing other machines, so the gateway does that only for devices that say they do (`remote_desktop_trust_v1`).
+- **Stop pressed through the viewer is a disconnect.** It used to count as a refusal by the person there and locked the owner out for 5 minutes. Pressed at the device it still does.
 
 ### What protects it, without a click
 

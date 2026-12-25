@@ -76,6 +76,7 @@ desktop:
 # Someone here must click Allow each time. See "Remote desktop" in the README.
 # remote_desktop:
 #   mode: view              # off (default) | view | control (your mouse and keyboard too)
+#   unattended: false       # true: you can connect when nobody is here to click Allow. Only for your own computers
 #   port: 8796              # local listener Tailscale Serve points to
 #   max_minutes: 240        # the longest session, at most 480
 #   max_fps: 30

@@ -39,6 +39,7 @@ class Viewer:
     name: str
     route: str  # direct | peer_relay | derp | unknown
     region: str = ""
+    machine: str = ""  # Tailscale's own lasting ID of the machine; its name can be changed
 
 
 def _run(*args: str) -> dict[str, Any]:
@@ -128,11 +129,12 @@ def find_viewer(state: dict[str, Any], address: str) -> Viewer | None:
     peer = matches[0]
     if peer.get("Tags") or peer.get("UserID") is None or peer.get("UserID") != me.get("UserID"):
         return None
+    machine = str(peer.get("ID") or "")[:64]
     name = str(peer.get("DNSName") or peer.get("HostName") or "").split(".")[0][:63]
     if peer.get("CurAddr"):
-        return Viewer(name, "direct")
+        return Viewer(name, "direct", machine=machine)
     if peer.get("PeerRelay"):
-        return Viewer(name, "peer_relay")
+        return Viewer(name, "peer_relay", machine=machine)
     if peer.get("Relay"):
-        return Viewer(name, "derp", str(peer["Relay"])[:16])
-    return Viewer(name, "unknown")
+        return Viewer(name, "derp", str(peer["Relay"])[:16], machine)
+    return Viewer(name, "unknown", machine=machine)

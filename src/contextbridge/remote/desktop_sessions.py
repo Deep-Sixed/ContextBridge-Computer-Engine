@@ -20,13 +20,14 @@ from websockets.exceptions import ConnectionClosed
 
 from ..computer.audit import AuditError, ComputerAuditLog
 from .hub import AgentConnection, AgentHub
-from .protocol import FEATURE_REMOTE_DESKTOP
+from .protocol import FEATURE_DESKTOP_TRUST, FEATURE_REMOTE_DESKTOP
 
 RENEW_SECONDS = 3.0
 LOST_SECONDS = 10.0
 KEEP_ENDED_SECONDS = 600.0
 # The owner's browser is sent to this address with the ticket, so a device may only name a Tailscale one.
 _VIEWER_URL = re.compile(r"https://[a-z0-9-]{1,63}\.[a-z0-9-]{1,63}\.ts\.net(?::[0-9]{1,5})?/")
+_MACHINE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _ROUTE = re.compile(r"[a-z_]{1,16}(?::[A-Za-z0-9-]{1,16})?")
 
 
@@ -40,6 +41,8 @@ class DesktopSession:
     device: str
     device_id: str
     opened_by: Any  # the dashboard session, compared by identity
+    trust: str | None  # the trusted computer it was opened from
+    learn: bool  # the owner had just signed in: trust the machine that connects
     ticket: str
     state: str = "opening"  # opening, asking, ready, live, ended
     reason: str = ""
@@ -57,7 +60,11 @@ def offers(conn: AgentConnection | None) -> bool:
 
 
 class DesktopSessions:
-    def __init__(self, hub: AgentHub, audit: ComputerAuditLog, *, device_allowed: Callable[[str], bool] = lambda d: True) -> None:
+    def __init__(self, hub: AgentHub, audit: ComputerAuditLog, *,
+                 device_allowed: Callable[[str], bool] = lambda d: True,
+                 trusted: Callable[[str], bool] = lambda trust: False,
+                 trust_machine: Callable[[str, str, str], None] = lambda trust, machine, name: None) -> None:
+        self._trusted, self._trust_machine = trusted, trust_machine
         self.hub, self.audit, self._device_allowed = hub, audit, device_allowed
         self._sessions: dict[str, DesktopSession] = {}
         self._tasks: set[asyncio.Task[Any]] = set()
@@ -73,14 +80,26 @@ class DesktopSessions:
         conn = self.hub.connection(device)
         return "control" if conn is not None and conn.policy.get("remote_desktop") == "control" else "view"
 
+    def knows_trust(self, device: str) -> bool:
+        """Whether the device itself refuses other machines than the ones named; without that a code is needed."""
+        conn = self.hub.connection(device)
+        return conn is not None and FEATURE_DESKTOP_TRUST in conn.features
+
+    def unattended(self, device: str) -> bool:
+        conn = self.hub.connection(device)
+        return conn is not None and conn.policy.get("remote_desktop_unattended") is True
+
     def current(self, device: str) -> DesktopSession | None:
         return next((s for s in self._sessions.values() if s.device == device and s.state != "ended"), None)
 
     def get(self, session_id: str) -> DesktopSession | None:
         return self._sessions.get(session_id)
 
-    async def open(self, device: str, *, opened_by: Any, peer: str | None) -> DesktopSession:
-        """Ask ``device`` for a session. The caller has checked the owner's session and a fresh authenticator code."""
+    async def open(self, device: str, *, opened_by: Any, peer: str | None, trust: str | None = None,
+                   machines: list[str] | None = None) -> DesktopSession:
+        """Ask ``device`` for a session. The caller has checked the owner: a fresh authenticator code, or a trusted
+        computer. ``machines`` are the only Tailscale machines the device may then show it to; None, only just after
+        a full sign-in, allows any of the owner's and has ``trust`` learn the one that connects."""
         self._forget()
         conn = self.hub.connection(device)
         if conn is None or not self.available(device):
@@ -88,13 +107,15 @@ class DesktopSessions:
         if self.current(device) is not None:
             raise DesktopRefused("A remote desktop session is already open on this device. Disconnect it first.")
         ticket = secrets.token_urlsafe(32)
-        session = DesktopSession(secrets.token_hex(16), device, conn.device.device_id, opened_by, ticket, peer=peer,
+        session = DesktopSession(secrets.token_hex(16), device, conn.device.device_id, opened_by, trust,
+                                 trust is not None and machines is None, ticket, peer=peer,
                                  mode=self.mode(device))
         # Audited before it takes effect: a session that can't be recorded doesn't open.
         self.audit.record("remote_desktop_opened", device=device, session=session.session_id, mode=session.mode, peer=peer,
-                          client="owner_dashboard")
+                          client="owner_dashboard", **({"trusted_computer": trust} if trust else {}))
         self._sessions[session.session_id] = session
-        if not await self._send(session, "open", mode=session.mode, ticket_sha256=hashlib.sha256(ticket.encode()).hexdigest()):
+        if not await self._send(session, "open", mode=session.mode, ticket_sha256=hashlib.sha256(ticket.encode()).hexdigest(),
+                                **({} if machines is None else {"machines": machines})):
             self._end(session, "the device disconnected")
             raise DesktopRefused("The device disconnected.")
         self._spawn(self._keep(session))
@@ -115,6 +136,11 @@ class DesktopSessions:
     def close_opened_by(self, opened_by: Any, reason: str) -> None:
         for session in list(self._sessions.values()):
             if session.opened_by is opened_by:
+                self.close(session, reason)
+
+    def close_trust(self, trust: str, reason: str) -> None:
+        for session in list(self._sessions.values()):
+            if session.trust == trust:
                 self.close(session, reason)
 
     def close_all(self, reason: str) -> None:
@@ -138,6 +164,9 @@ class DesktopSessions:
         while session.state != "ended":
             if not self._device_allowed(session.device):
                 self.close(session, "closed")
+                return
+            if session.trust is not None and not self._trusted(session.trust):  # removed meanwhile
+                self.close(session, "untrusted")
                 return
             if await self._send(session, "renew"):
                 reached = time.monotonic()
@@ -166,6 +195,10 @@ class DesktopSessions:
         elif state == "live" and session.state == "ready":
             session.state, session.ticket = "live", ""
             self._log("remote_desktop_connected", session)
+            machine = message.get("viewer_machine")
+            if session.learn and session.trust and isinstance(machine, str) and _MACHINE.fullmatch(machine):
+                session.learn = False
+                self._trust_machine(session.trust, machine, session.facts.get("viewer", ""))
 
     def _end(self, session: DesktopSession, reason: str) -> None:
         if session.state == "ended":

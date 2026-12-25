@@ -79,6 +79,7 @@ from .protocol import (
     FEATURE_DESKTOP_CONSENT,
     FEATURE_CALL_SCOPES,
     FEATURE_POLICY_UPDATES,
+    FEATURE_DESKTOP_TRUST,
     FEATURE_REMOTE_DESKTOP,
     FEATURE_TOOL_UPDATES,
     FEATURE_TRANSFER_OWNER,
@@ -569,7 +570,8 @@ class Agent:
                 "policy": policy,
                 "info": _host_info(),
                 "federated": self._federated_wire(),
-                "features": [*AGENT_FEATURES, *([FEATURE_REMOTE_DESKTOP] if self.remote_desktop is not None else [])],
+                "features": [*AGENT_FEATURES,
+                             *((FEATURE_REMOTE_DESKTOP, FEATURE_DESKTOP_TRUST) if self.remote_desktop else ())],
             }
             await ws.send(encode({"type": "auth", "signature": signature, "capabilities": capabilities}))
             welcome = await _expect(ws, "welcome")

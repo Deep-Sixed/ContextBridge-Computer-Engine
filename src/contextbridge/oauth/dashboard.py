@@ -88,6 +88,9 @@ SCOPE_LABELS = {
 
 # How a remote desktop session ended, where the device gives a code instead of a sentence.
 DESKTOP_ENDINGS = {
+    "other_machine": "This computer isn't trusted under the Tailscale name it is using now. Sign in again, then connect: "
+                     "it will be trusted under that name too.",
+    "untrusted": "This computer is no longer trusted.",
     "denied": "Someone at the device chose Deny. You can ask again in a few minutes.",
     "stop_button": "Someone at the device stopped it.",
     "hotkey": "Someone at the device stopped it.",
@@ -197,6 +200,7 @@ class OwnerDashboard:
         # __Host- makes the browser refuse the cookie unless it is Secure, host-only and Path=/.
         self.cookie = "__Host-cb_owner" if secure else "cb_owner"
         self._secure = secure
+        self.trust_cookie = "__Host-cb_trust" if secure else "cb_trust"
 
     def routes(self) -> list[Route]:
         return [
@@ -247,6 +251,8 @@ class OwnerDashboard:
                 Route("/devices/accounts/change", self._change_account, methods=["POST"]),
             ] if self.accounts is not None else []),
             *([
+                Route("/devices/computers", self._computers, methods=["GET"]),
+                Route("/devices/trust/remove", self._distrust, methods=["POST"]),
                 Route("/devices/desktop", self._desktop_page, methods=["GET"]),
                 Route("/devices/desktop/open", self._desktop_open, methods=["POST"]),
                 Route("/devices/desktop/session", self._desktop_session, methods=["GET"]),
@@ -274,6 +280,42 @@ class OwnerDashboard:
         if session is None or not secrets.compare_digest(str(form.get("csrf", "")), session["csrf"]):
             return None, form
         return session, form
+
+    # A trusted computer may use the remote desktop pages, and nothing else, without being signed in.
+
+    def _trust(self, request: Request) -> tuple[str, dict[str, Any]] | None:
+        if self.desktops is None:
+            return None
+        return self.store.find_trusted(request.cookies.get(self.trust_cookie, ""))
+
+    def _desktop_viewer(self, request: Request) -> tuple[dict[str, Any] | None, tuple[str, dict[str, Any]] | None]:
+        """Who asks for a remote desktop page: the signed-in session, the trusted computer, either or both."""
+        return self._session(request), self._trust(request)
+
+    def _desktop_csrf(self, request: Request, session: dict[str, Any] | None) -> str:
+        """The token forms carry. Without a session it follows from the trust cookie, which no other site can read."""
+        if session is not None:
+            return session["csrf"]
+        return hashlib.sha256(b"csrf:" + request.cookies.get(self.trust_cookie, "").encode()).hexdigest()
+
+    async def _desktop_form_in(self, request: Request) -> tuple[Any, Any, Any]:
+        """(session, trust, form) of a POST with the right CSRF token, else (None, None, form)."""
+        session, trust = self._desktop_viewer(request)
+        form = await request.form()
+        if (session is None and trust is None) or not secrets.compare_digest(
+                str(form.get("csrf", "")).encode(), self._desktop_csrf(request, session).encode()):
+            return None, None, form
+        return session, trust, form
+
+    def _give_trust(self, response: Response, token: str) -> None:
+        response.set_cookie(self.trust_cookie, token, max_age=int(store_limits.TRUST_UNUSED_SECONDS), path="/",
+                            secure=self._secure, httponly=True, samesite="strict")
+
+    def _new_trust(self, response: Response, address: str | None) -> str:
+        trust, token = self.store.trust_computer()
+        self._give_trust(response, token)
+        self._log("remote_desktop_computer_trusted", trusted_computer=trust, peer=address)
+        return trust
 
     def _signed_out(self) -> Response:
         return RedirectResponse("/devices", status_code=303)
@@ -334,6 +376,8 @@ class OwnerDashboard:
             self.cookie, session_id, max_age=SESSION_SECONDS, path="/", secure=self._secure, httponly=True,
             samesite="strict",
         )
+        if form.get("trust") == "on" and self.desktops is not None and self._trust(request) is None:
+            self._new_trust(response, address)
         return response
 
     async def _logout(self, request: Request) -> Response:
@@ -342,6 +386,8 @@ class OwnerDashboard:
             self._sessions = {k: v for k, v in self._sessions.items() if v is not session}
             if self.desktops is not None:
                 self.desktops.close_opened_by(session, "signed_out")
+                if (trust := self._trust(request)) is not None:  # it stays trusted, but nothing stays open
+                    self.desktops.close_trust(trust[0], "signed_out")
         response = RedirectResponse("/devices", status_code=303)
         response.delete_cookie(self.cookie, path="/", secure=self._secure, httponly=True, samesite="strict")
         return response
@@ -357,9 +403,16 @@ class OwnerDashboard:
 <input class="input" id="pp" type="password" name="passphrase" autocomplete="current-password" required></div>
 <div class="field"><label for="code">Authenticator code</label>
 <input class="input mono" id="code" name="totp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]*" required></div>
-<button class="btn btn-primary">Sign in</button>
+{self._trust_box(request)}<button class="btn btn-primary">Sign in</button>
 </form>{'<p class="sm muted">Were you invited? <a href="/account">Sign in to your account</a>.</p>' if self.accounts else ""}""")
         return self._render(request, body, status=status, title="Sign in")
+
+    def _trust_box(self, request: Request) -> str:
+        if self.desktops is None or self._trust(request) is not None:
+            return ""
+        return """<label class="sm" style="display:flex;gap:10px;align-items:flex-start"><input type="checkbox" name="trust" value="on" style="margin-top:3px">
+<span>Trust this computer for remote desktop<br><span class="small faint">It can then open your computers without a code. So can
+anyone using it while it is unlocked, and any program or assistant that can control it.</span></span></label>"""
 
     # ------------------------------------------------------------ devices
 
@@ -404,7 +457,7 @@ connected to that one. Check which process listens on the agent port and serves 
             return "Not seen since the gateway started"
         return f"Last seen {ago(_parse(device.get('last_seen')), now)}"
 
-    def _device_rows(self, session: dict[str, Any], devices: list[dict[str, Any]]) -> str:
+    def _device_rows(self, session: dict[str, Any], devices: list[dict[str, Any]], trusted: bool) -> str:
         now = datetime.now(timezone.utc)
         rows = []
         for device in devices:
@@ -424,7 +477,7 @@ connected to that one. Check which process listens on the agent port and serves 
  <span class="seen small muted">{esc(self._seen(device, now))}</span>
  {f'<span class="small fainter">{esc(details)}</span>' if details else ""}</div>
  <span class="tag {'tag-accent' if online else 'tag-neutral'}">{'Online' if online else 'Offline'}</span>
- {reconnect}{self._desktop_button(session, name)}
+ {reconnect}{self._desktop_button(session["csrf"], name, trusted)}
  <form method="post" action="/devices/remove">{self._csrf(session)}{hidden("device", name)}
  <button class="btn btn-quiet">Remove</button></form>
 </div>""")
@@ -432,13 +485,16 @@ connected to that one. Check which process listens on the agent port and serves 
 
     # ------------------------------------------------------------ remote desktop
 
-    def _desktop_button(self, session: dict[str, Any], name: str) -> str:
+    def _desktop_button(self, csrf: str, name: str, trusted: bool) -> str:
         if self.desktops is None or not self.desktops.available(name):
             return ""
         opened = self.desktops.current(name)
+        if opened is None and trusted and self.desktops.knows_trust(name):
+            return (f'<form method="post" action="/devices/desktop/open">{hidden("csrf", csrf)}{hidden("device", name)}'
+                    '<button class="btn btn-primary btn-sm">Connect</button></form>')
         if opened is None:
             return f'<a class="btn btn-secondary btn-sm" href="/devices/desktop?device={quote(name)}">Connect</a>'
-        return (f'<form method="post" action="/devices/desktop/close">{self._csrf(session)}'
+        return (f'<form method="post" action="/devices/desktop/close">{hidden("csrf", csrf)}'
                 f'{hidden("session", opened.session_id)}<button class="btn btn-secondary btn-sm">Disconnect screen</button></form>')
 
     async def _desktop_page(self, request: Request) -> Response:
@@ -455,93 +511,192 @@ connected to that one. Check which process listens on the agent port and serves 
     def _desktop_form(self, request: Request, session: dict[str, Any], name: str, *, error: str = "",
                       status: int = 200) -> Response:
         control = self.desktops is not None and self.desktops.mode(name) == "control"
+        allow = "" if self.desktops is not None and self.desktops.unattended(name) else (
+            f"Someone at {esc(name)} must allow it with its own mouse or keyboard. ")
         body = centered(f"""<h5>{"Control" if control else "View"} {esc(name)}{"" if control else "'s screen"}</h5>
-<p class="sm muted">Someone at {esc(name)} must allow it with its own mouse or keyboard. This computer must be signed in
+<p class="sm muted">{allow}This computer must be signed in
 to Tailscale as the same user. The picture travels over Tailscale, never through this gateway.</p>
 {f'<div class="note note-warn" role="alert">{esc(error)}</div>' if error else ""}
 <form method="post" action="/devices/desktop/open" class="stack gap4">{self._csrf(session)}{hidden("device", name)}
 <div class="field"><label for="code">New authenticator code</label>
 <input class="input mono" id="code" name="totp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]*" required autofocus></div>
+{self._trust_box(request)}
 <div class="actions"><a class="btn btn-secondary" href="/devices">Cancel</a><button class="btn btn-primary">Connect</button></div></form>""")
         return self._render(request, body, status=status, title=f"View {name}")
 
     async def _desktop_open(self, request: Request) -> Response:
-        session, form = await self._authorized_form(request)
-        if session is None:
+        session, trust, form = await self._desktop_form_in(request)
+        if session is None and trust is None:
             return self._signed_out()
         assert self.desktops is not None
         name, address = str(form.get("device", "")), self._client_address(request)
-        if not self.desktops.available(name):
-            return self._devices_page(request, session, error="That device is offline, or remote desktop is off on it.",
-                                      status=404)
-        failure = self.store.verify_owner_code(str(form.get("totp", "")), client=address)
-        if failure is not None:
-            self._log("remote_desktop_code_refused", reason=failure, device=name, peer=address)
-            if failure == "locked":
-                minutes = max(1, round((self.store.locked_until(address) - time.time()) / 60))
-                return self._desktop_form(request, session, name, status=429,
-                                          error=f"Too many failed attempts. Try again in about {minutes} minutes.")
-            return self._desktop_form(request, session, name, status=401, error=(
-                "That code is wrong or was already used. If you just signed in with it, wait for the next one."))
-        try:
-            opened = await self.desktops.open(name, opened_by=session, peer=address)
-        except DesktopRefused as exc:
-            return self._devices_page(request, session, error=str(exc), status=409)
-        except AuditError:
-            return self._devices_page(request, session, error="The audit log can't be written, so nothing was opened.",
-                                      status=503)
-        return RedirectResponse(f"/devices/desktop/session?id={opened.session_id}", status_code=303)
 
-    def _own_desktop(self, session: dict[str, Any], session_id: str) -> DesktopSession | None:
+        def back(error: str, status: int) -> Response:
+            if session is None:
+                return self._computers_page(request, error=error, status=status)
+            return self._devices_page(request, session, error=error, status=status)
+
+        if not self.desktops.available(name):
+            return back("That device is offline, or remote desktop is off on it.", 404)
+        machines = None
+        new_trust = False
+        if trust is not None and self.desktops.knows_trust(name) and (session is not None or trust[1]["machines"]):
+            # Signed in just now: any of the owner's machines, and the one that connects is remembered. Otherwise only
+            # the ones remembered, which the device checks.
+            machines = None if session is not None else list(trust[1]["machines"])
+            self.store.use_trusted(trust[0])
+        elif session is None:
+            return self._login_form(request, error="Sign in once more to connect to this device.", status=401)
+        else:
+            failure = self.store.verify_owner_code(str(form.get("totp", "")), client=address)
+            if failure is not None:
+                self._log("remote_desktop_code_refused", reason=failure, device=name, peer=address)
+                if failure == "locked":
+                    minutes = max(1, round((self.store.locked_until(address) - time.time()) / 60))
+                    return self._desktop_form(request, session, name, status=429,
+                                              error=f"Too many failed attempts. Try again in about {minutes} minutes.")
+                return self._desktop_form(request, session, name, status=401, error=(
+                    "That code is wrong or was already used. If you just signed in with it, wait for the next one."))
+            new_trust = trust is None and form.get("trust") == "on" and self.desktops.knows_trust(name)
+        response = RedirectResponse("/devices", status_code=303)
+        trust_id = trust[0] if trust is not None else self._new_trust(response, address) if new_trust else None
+        try:
+            opened = await self.desktops.open(name, opened_by=session, peer=address, trust=trust_id, machines=machines)
+        except DesktopRefused as exc:
+            failed = back(str(exc), 409)
+        except AuditError:
+            failed = back("The audit log can't be written, so nothing was opened.", 503)
+        else:
+            response.headers["location"] = f"/devices/desktop/session?id={opened.session_id}"
+            if trust is not None:  # another 30 days from this use
+                self._give_trust(response, request.cookies[self.trust_cookie])
+            return response
+        if new_trust and trust_id is not None:
+            self.store.distrust(trust_id)  # its cookie was never sent
+        return failed
+
+    def _own_desktop(self, session: Any, trust: Any, session_id: str) -> DesktopSession | None:
         assert self.desktops is not None
         found = self.desktops.get(session_id)
-        return found if found is not None and found.opened_by is session else None
+        if found is None:
+            return None
+        mine = (session is not None and found.opened_by is session) or (trust is not None and found.trust == trust[0])
+        return found if mine else None
 
     async def _desktop_session(self, request: Request) -> Response:
-        session = self._session(request)
-        if session is None:
+        session, trust = self._desktop_viewer(request)
+        if session is None and trust is None:
             return self._signed_out()
         assert self.desktops is not None
-        opened = self._own_desktop(session, request.query_params.get("id", ""))
+        opened = self._own_desktop(session, trust, request.query_params.get("id", ""))
         if opened is None:
-            return self._devices_page(request, session, error="That remote desktop session is over.", status=404)
-        link = self.desktops.take_link(opened)
+            text = "That remote desktop session is over."
+            return (self._devices_page(request, session, error=text, status=404) if session is not None
+                    else self._computers_page(request, error=text, status=404))
+        link, csrf = self.desktops.take_link(opened), hidden("csrf", self._desktop_csrf(request, session))
         name = esc(opened.device)
+        home = '<a class="btn btn-secondary" href="/devices">Devices</a>'
         if link is not None:
             # Not a redirect: a redirect's address, ticket included, is easier to end up in a proxy's log.
             body = f"""<meta http-equiv="refresh" content="0;url={esc(link)}"><h5>Opening {name}</h5>
 <p class="sm muted">The viewer opens from {name} itself, over Tailscale. If nothing happens, this computer may not be
-connected to Tailscale.</p><div class="actions"><a class="btn btn-secondary" href="/devices">Devices</a>
+connected to Tailscale.</p><div class="actions">{home}
 <a class="btn btn-primary" href="{esc(link)}">Open the viewer</a></div>"""
         elif opened.state in ("opening", "asking"):
             text = f"Waiting for someone at {name} to choose Allow." if opened.state == "asking" else f"Asking {name}…"
             body = f"""<meta http-equiv="refresh" content="1"><h5>Connecting to {name}</h5>
 <p class="sm muted" role="status">{text}</p><form method="post" action="/devices/desktop/close" class="actions">
-{self._csrf(session)}{hidden("session", opened.session_id)}<button class="btn btn-secondary">Cancel</button></form>"""
+{csrf}{hidden("session", opened.session_id)}<button class="btn btn-secondary">Cancel</button></form>"""
         elif opened.state == "ended":
+            again = ("/devices?signin=1" if opened.reason in ("other_machine", "untrusted") else
+                     f"/devices/desktop?device={quote(opened.device)}" if session is not None else "/devices/computers")
             body = f"""<h5>{name} did not connect</h5><p class="sm muted">{esc(DESKTOP_ENDINGS.get(opened.reason, opened.reason))}</p>
-<div class="actions"><a class="btn btn-secondary" href="/devices">Devices</a>
-<a class="btn btn-primary" href="/devices/desktop?device={quote(opened.device)}">Try again</a></div>"""
+<div class="actions">{home}
+<a class="btn btn-primary" href="{again}">{"Sign in" if "signin" in again else "Try again"}</a></div>"""
         else:
             body = f"""<h5>{name} is open in the viewer</h5><p class="sm muted">Each link works once. To start over,
-disconnect first.</p><form method="post" action="/devices/desktop/close" class="actions">{self._csrf(session)}
-{hidden("session", opened.session_id)}<a class="btn btn-secondary" href="/devices">Devices</a>
+disconnect first.</p><form method="post" action="/devices/desktop/close" class="actions">{csrf}
+{hidden("session", opened.session_id)}{home}
 <button class="btn btn-primary">Disconnect</button></form>"""
         return self._render(request, centered(body), title=f"View {opened.device}")
 
     async def _desktop_close(self, request: Request) -> Response:
-        session, form = await self._authorized_form(request)
-        if session is None:
+        session, trust, form = await self._desktop_form_in(request)
+        if session is None and trust is None:
             return self._signed_out()
         assert self.desktops is not None
-        found = self.desktops.get(str(form.get("session", "")))  # the owner may end one opened in an earlier sign-in
+        found = self.desktops.get(str(form.get("session", "")))  # the owner may end one opened elsewhere
         if found is not None:
             self.desktops.close(found, "disconnected")
-        return self._devices_page(request, session, notice=f"Disconnected {found.device}." if found else "")
+        notice = f"Disconnected {found.device}." if found else ""
+        if session is None:
+            return self._computers_page(request, notice=notice)
+        return self._devices_page(request, session, notice=notice)
+
+    # ---------------------------------------------------- trusted computers
+
+    async def _computers(self, request: Request) -> Response:
+        session, trust = self._desktop_viewer(request)
+        if session is not None or trust is None:
+            return self._signed_out()
+        return self._computers_page(request)
+
+    def _computers_page(self, request: Request, *, notice: str = "", error: str = "", status: int = 200) -> Response:
+        """What a trusted computer sees without signing in: the owner's screens, and nothing else about the gateway."""
+        assert self.desktops is not None
+        csrf, trust = self._desktop_csrf(request, None), self._trust(request)
+        names = [d.get("device", "") for d in self._devices()]
+        rows = "".join(
+            f'<div class="item"><span class="dot on" aria-hidden="true"></span><span class="name grow">{esc(name)}</span>'
+            f"{self._desktop_button(csrf, name, True)}</div>"
+            for name in names if self.desktops.available(name)
+        ) or '<div class="item muted sm">None of your computers can be opened now. They may be off or offline.</div>'
+        flash = (f'<div class="note note-ok" role="status">{esc(notice)}</div>' if notice else "") + (
+            f'<div class="note note-warn" role="alert">{esc(error)}</div>' if error else "")
+        forget = (f'<form method="post" action="/devices/trust/remove">{hidden("csrf", csrf)}{hidden("trust", trust[0])}'
+                  '<button class="btn btn-quiet">Stop trusting this computer</button></form>' if trust else "")
+        return self._render(request, centered(f"""<h5>My computers</h5>{flash}<section class="panel">{rows}</section>
+<div class="actions">{forget}<a class="btn btn-secondary" href="/devices?signin=1">Sign in for everything else</a></div>"""),
+                            status=status, title="My computers")
+
+    async def _distrust(self, request: Request) -> Response:
+        session, trust, form = await self._desktop_form_in(request)
+        target = str(form.get("trust", ""))
+        # Without a sign-in a computer can only give up its own trust.
+        if (session is None and trust is None) or (session is None and target != trust[0]):
+            return self._signed_out()
+        assert self.desktops is not None
+        removed = self.store.distrust(target)
+        self.desktops.close_trust(target, "untrusted")
+        if removed:
+            self._log("remote_desktop_computer_removed", trusted_computer=target, peer=self._client_address(request))
+        response = RedirectResponse("/devices/settings" if session is not None else "/devices", status_code=303)
+        if trust is not None and target == trust[0]:
+            response.delete_cookie(self.trust_cookie, path="/", secure=self._secure, httponly=True, samesite="strict")
+        return response
+
+    def _trusted_panel(self, request: Request, session: dict[str, Any]) -> str:
+        if self.desktops is None:
+            return ""
+        here = self._trust(request)
+        rows = "".join(
+            f"""<div class="item"><div class="grow stack" style="gap:2px"><span class="name">{
+                esc(", ".join(sorted(t["machines"].values())) or "Not connected yet")}{
+                " · this computer" if here is not None and here[0] == key else ""}</span>
+ <span class="small faint">Last used {ago(_parse(t["used_at"]))} · trusted since {_stamp(t["created_at"])}</span></div>
+ <form method="post" action="/devices/trust/remove">{self._csrf(session)}{hidden("trust", key)}
+ <button class="btn btn-quiet">Remove</button></form></div>"""
+            for key, t in sorted(self.store.trusted_computers().items(), key=lambda kt: -kt[1]["used_at"])
+        ) or '<div class="item muted sm">None. Tick “Trust this computer” when you sign in on one.</div>'
+        return f"""<section class="panel"><div class="list-head"><span class="panel-title">Trusted computers</span></div>
+<div class="item sm muted">These can open your remote desktops without a code, and nothing else. One not used for 30 days is
+removed. Changing your passphrase removes all of them.</div>{rows}</section>"""
 
     async def _home(self, request: Request) -> Response:
         session = self._session(request)
         if session is None:
+            if self._trust(request) is not None and "signin" not in request.query_params:
+                return RedirectResponse("/devices/computers", status_code=303)
             return self._login_form(request)
         return self._devices_page(request, session)
 
@@ -555,7 +710,7 @@ disconnect first.</p><form method="post" action="/devices/desktop/close" class="
 {self._loopback_warning()}{self._elsewhere_warning(devices)}
 <section class="panel">
  <div class="list-head"><span class="panel-title">Your devices <span class="faint" style="font-weight:400">· {len(devices)}</span></span></div>
- {self._device_rows(session, devices)}
+ {self._device_rows(session, devices, self._trust(request) is not None)}
  <div class="foot">Your AI clients reach these devices through an endpoint. <a href="/devices/endpoints">Manage endpoints</a></div>
 </section>"""
         return self._screen(request, session, "devices", content, notice=notice, error=error, status=status)
@@ -2494,9 +2649,10 @@ or approve any device yet.</p></div></header>{shown}
  <input class="input" id="np" type="password" name="new" autocomplete="new-password" minlength="{n}" required></div>
  <div class="field"><label for="rp">Repeat new passphrase</label>
  <input class="input" id="rp" type="password" name="repeat" autocomplete="new-password" minlength="{n}" required></div>
- <div class="row wrap"><span class="small faint grow">Other dashboard sessions are signed out. The same passphrase
+ <div class="row wrap"><span class="small faint grow">Other dashboard sessions are signed out and trusted computers removed. The same passphrase
  approves assistants and devices.</span><button class="btn btn-primary">Change passphrase</button></div>
  </form></details>
+{self._trusted_panel(request, session)}
 <div class="panel pad row wrap"><div class="grow stack" style="gap:2px"><span class="strong" style="font-size:14px">Appearance</span>
  <span class="sm muted">Match the rest of your tooling.</span></div>
  <form method="post" action="/devices/theme" class="seg">{self._csrf(session)}{seg}</form></div>
