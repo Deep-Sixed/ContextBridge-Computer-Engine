@@ -247,7 +247,7 @@ desktop:
 A client calls `request_desktop_access` with a `reason` (up to 200 characters) and `minutes` (15, 30 or 60). A prompt opens on the computer's screen. It always says that an AI, not a person, is asking to see the screen; which chosen programs it would see and for how long; what the client calls itself; and the client's reason, marked as written by the AI. The person can click **Deny**, **Don't ask again today** or **Allow viewing**.
 
 - **The answer** comes back as `decision`: `granted` (with `access_id` and `expires_at`), `denied`, or `no_one_answered`. No answer in time, a locked or disconnected session, and a UAC prompt on the screen all count as no.
-- **Allowing takes physical input.** **Allow viewing** only works with the computer's own mouse or keyboard. Remote-control programs such as Parsec send their clicks the way an AI could, so nobody can allow viewing through one; the prompt says so if someone tries. Refusing works from anywhere. Enter alone does nothing, and input in the first second is ignored.
+- **Allowing takes physical input.** **Allow viewing** only works with the computer's own mouse or keyboard. Remote-control programs such as Parsec send their clicks the way an AI could, so nobody can allow viewing through one; the prompt says so if someone tries. Refusing works from anywhere. Enter alone does nothing. Input in the first second is ignored, and **Allow viewing** stays grayed out for three seconds with a countdown, so a click meant for something else can't grant access.
 - **While access is live,** a banner stays on the screen with the client's name, the time left and a **Stop** button; Ctrl+Alt+Shift+S also stops it. If another program already uses that key combination, the prompt doesn't mention it and only the button works.
 - **What ends it:** Stop, the key combination, the time running out, locking, signing out or disconnecting, `end_desktop_access`, revoking the client's access or taking either scope away, losing the gateway connection, the agent stopping, or the banner disappearing for any reason. A capture under way when access ends is discarded.
 - **One client at a time.** Access belongs to the client that asked, in the desktop session where it was given. Another client has to wait. More time needs a new prompt once the first access ends.
@@ -747,7 +747,7 @@ To set it up, on the gateway host:
 contextbridge-admin --config <gateway config> pair thanatos-desktop --scopes desktop:observe,desktop:app_capture,desktop:consent_request
 ```
 
-Check that `remote.allow_scopes` and `remote.allow_devices` in the gateway's config include them. Then on the machine, in the ContextBridge folder:
+Check that `remote.allow_scopes` and `remote.allow_devices` in the gateway's config include them. Then on the machine, open a **normal** PowerShell window, not one started with "Run as administrator", in the ContextBridge folder. An administrator could replace the programs you list, so in an elevated window the agent refuses this config, and enrollment fails.
 
 ```powershell
 copy configs\agent.desktop.windows.yaml configs\agent.desktop.local.yaml     # then set name, gateway and applications

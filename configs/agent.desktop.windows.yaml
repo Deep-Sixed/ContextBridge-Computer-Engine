@@ -1,8 +1,9 @@
 # A second ContextBridge agent for one Windows machine, just for its desktop: an AI client that is given only this
 # device can see the programs you list below, after someone at the computer allows it, and nothing else.
 # See "Two agents on one Windows machine" in the README, including what this does NOT protect against.
-# Copy to configs/agent.desktop.local.yaml and edit. Install its task WITHOUT -Elevated: an administrator could
-# replace the programs listed here, so an elevated agent refuses every one of them.
+# Copy to configs/agent.desktop.local.yaml and edit. Enroll it from a normal PowerShell window, not an administrator
+# one, and install its task WITHOUT -Elevated: an administrator could replace the programs listed here, so an
+# elevated agent refuses every one of them.
 name: thanatos-desktop     # a device of its own; must match the name used with `contextbridge-admin pair`
 
 gateway:
