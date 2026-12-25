@@ -81,6 +81,40 @@ def test_revoke_and_reenroll(registry):
         registry.revoke("nobody")
 
 
+def test_add_scopes_keeps_the_pairing(registry):
+    key = public_key(Ed25519PrivateKey.generate())
+    code, _ = registry.create_enrollment("thanatos", ["computer:read"])
+    first = registry.redeem(code, key)
+    other = DeviceRegistry(registry.path)  # the admin CLI
+    device, added = other.add_scopes("thanatos", ["backup:read", "computer:read", "backup:read"])
+    assert added == ["backup:read"] and device.scopes == ["computer:read", "backup:read"]
+    registry.refresh()
+    after = registry.by_name("thanatos")
+    assert after == device and (after.device_id, after.public_key) == (first.device_id, key)
+    assert other.add_scopes("thanatos", ["backup:read"]) == (device, [])
+    with pytest.raises(RegistryError, match="at least one"):
+        other.add_scopes("thanatos", [])
+
+
+def test_add_scopes_needs_an_active_device(registry):
+    code, _ = registry.create_enrollment("thanatos", ["computer:read"])
+    with pytest.raises(RegistryError, match="no active device"):  # pending only
+        registry.add_scopes("thanatos", ["backup:read"])
+    record = registry.redeem(code, public_key(Ed25519PrivateKey.generate()))
+    registry.revoke("thanatos")
+    with pytest.raises(RegistryError, match="no active device"):
+        registry.add_scopes("thanatos", ["backup:read"])
+    assert registry.get(record.device_id).scopes == ["computer:read"]
+
+
+def test_add_scopes_leaves_other_devices_alone(registry):
+    for name in ("thanatos", "friday"):
+        code, _ = registry.create_enrollment(name, ["computer:read"])
+        registry.redeem(code, public_key(Ed25519PrivateKey.generate()))
+    registry.add_scopes("thanatos", ["backup:read"])
+    assert registry.by_name("friday").scopes == ["computer:read"]
+
+
 def test_revoke_cancels_pending_enrollment(registry):
     code, _ = registry.create_enrollment("thanatos", ALL)
     assert "pending" in registry.revoke("thanatos")
@@ -129,3 +163,14 @@ def test_self_signed_certificate(tmp_path):
     assert fingerprint == fingerprint_der(ssl.PEM_cert_to_DER_cert(cert.read_text()))
     with pytest.raises(ValueError):
         normalize_fingerprint("sha256:XYZ")
+
+
+def test_adding_scopes_by_name_never_reaches_a_users_device(registry, tmp_path):
+    owner = "acct_0123456789abcdef"
+    hers = registry.register("thanatos", public_key(Ed25519PrivateKey.generate()), ["computer:read"], owner=owner)
+    with pytest.raises(RegistryError, match="no active device"):
+        registry.add_scopes("thanatos", ["computer:execute"])
+    mine = registry.register("thanatos", public_key(Ed25519PrivateKey.generate()), ["computer:read"])
+    changed, added = registry.add_scopes("thanatos", ["computer:execute"])
+    assert changed.device_id == mine.device_id and added == ["computer:execute"]
+    assert registry.get(hers.device_id).scopes == ["computer:read"]

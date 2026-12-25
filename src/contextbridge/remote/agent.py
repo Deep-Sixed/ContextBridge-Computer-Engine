@@ -79,6 +79,7 @@ from .protocol import (
     FEATURE_DESKTOP_CONSENT,
     FEATURE_CALL_SCOPES,
     FEATURE_POLICY_UPDATES,
+    FEATURE_REMOTE_DESKTOP,
     FEATURE_TOOL_UPDATES,
     FEATURE_TRANSFER_OWNER,
     HANDSHAKE_TIMEOUT_SECONDS,
@@ -469,6 +470,9 @@ class Agent:
             self.engine.direct = DirectService(
                 self.engine, device_id=identity.device_id, sign=lambda payload: identity.sign(payload), log=log_direct,
             )
+        self.remote_desktop: Any = None
+        if config.policy.remote_desktop.mode != "off":
+            self._attach_remote_desktop()
         self.connected = asyncio.Event()
         self._ws: ClientConnection | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -488,6 +492,27 @@ class Agent:
         self._tasks: set[asyncio.Task[None]] = set()
         self._stopping = asyncio.Event()
         self._backoff = 1.0
+
+    def _attach_remote_desktop(self) -> None:
+        from ..computer import remote_desktop
+
+        def log(event: str, **fields: Any) -> None:
+            with contextlib.suppress(AuditError):
+                self.audit.record(event, **fields)
+
+        if not remote_desktop.supported():
+            log("remote_desktop_unavailable", reason="it needs Windows and the remote-desktop extra "
+                                                     "(pip install contextbridge[remote-desktop])")
+            return
+        from ..computer.consent_windows import WindowsConsentUI
+        from ..computer.transfer import default_state_dir
+
+        self.remote_desktop = remote_desktop.RemoteDesktop(
+            self.config.policy.remote_desktop, WindowsConsentUI(), device=self.config.name, report=self._send, log=log,
+            state=self.config.state_dir or default_state_dir(), input_refused=self._ai_is_asking)
+
+    def _ai_is_asking(self) -> bool:
+        return self.engine.access is not None and self.engine.access.prompt_open
 
     def stop(self) -> None:
         self._stopping.set()
@@ -525,6 +550,8 @@ class Agent:
                     await asyncio.wait_for(self._stopping.wait(), self._backoff * random.uniform(0.5, 1.0))
                 self._backoff = min(self._backoff * 2, MAX_BACKOFF_SECONDS)
         finally:
+            if self.remote_desktop is not None:
+                await self.remote_desktop.shutdown()
             self.engine.shutdown()
 
     def _policy_wire(self) -> dict[str, Any]:
@@ -548,7 +575,7 @@ class Agent:
                 "policy": policy,
                 "info": _host_info(),
                 "federated": self._federated_wire(),
-                "features": list(AGENT_FEATURES),
+                "features": [*AGENT_FEATURES, *([FEATURE_REMOTE_DESKTOP] if self.remote_desktop is not None else [])],
             }
             await ws.send(encode({"type": "auth", "signature": signature, "capabilities": capabilities}))
             welcome = await _expect(ws, "welcome")
@@ -560,6 +587,7 @@ class Agent:
                 features, list
             ) else frozenset()
             self._advertised = capabilities["federated"]
+            self._refuse_dashboard(welcome.get("dashboard_host"))
 
             self._ws = ws
             self._last_seq = 0
@@ -584,6 +612,9 @@ class Agent:
                         self._accept_revoke_owner(msg)
                     elif msg["type"] == "release":
                         self._accept_release(msg, ws)
+                    elif msg["type"] == "remote_desktop" and self.remote_desktop is not None:
+                        if not (self._releasing and msg.get("op") == "open"):  # nothing opens for the old owner
+                            self.remote_desktop.handle(msg)
                     elif msg["type"] == "error":
                         text = f"gateway closed the session: {msg.get('code')}: {msg.get('message')}"
                         if msg.get("code") in FATAL_ERRORS:
@@ -604,6 +635,11 @@ class Agent:
                 )
         finally:
             await ws.close()
+
+    def _refuse_dashboard(self, host: Any) -> None:
+        """Keep the managed browser away from the owner's dashboard, which can open a remote desktop."""
+        if self.engine.browser is not None and isinstance(host, str) and 0 < len(host) <= 253:
+            self.engine.browser.refuse_host(host)
 
     def _offered_tools(self) -> list[str]:
         """Built-in tools to advertise: those the policy enables whose base scopes the ceiling allows."""
@@ -706,6 +742,8 @@ class Agent:
         # Before anything else arrives: from here on no call starts, whether it is new or was waiting its turn.
         self._releases += 1
         self._releasing += 1
+        if self.remote_desktop is not None:
+            self.remote_desktop.release()
         self._spawn(self._release(op, session))
 
     async def _release(self, op: str, session: ClientConnection) -> None:
@@ -723,7 +761,9 @@ class Agent:
                         if str(exc) != problem:
                             problem = str(exc)
                             self._log("device_release_failed", reason=f"{type(exc).__name__}: {exc}"[:300])
-                    if quiet and done:
+                    # Asked last: none can open meanwhile, so what is over now stays over.
+                    watched = self.remote_desktop is not None and not self.remote_desktop.release()
+                    if quiet and done and not watched:
                         with contextlib.suppress(ConnectionClosed, OSError):
                             await self._send({"type": "released", "op": op}, session=session)
                             self._log("device_released")

@@ -89,7 +89,9 @@ deleted after about {retention_days} days.</p>
 <p><b>What the operator can see and do.</b> They see your account, your devices' names and when they were
 online, the assistants you approved, and your call counts. They can open a time-limited session to see, or also change,
 the files your devices share, for example to fix a problem. You see each session and its reason on your page, can end it,
-and can require your approval first.</p>
+and can require your approval first. They can also make a link that resets your password, in case you forget it. Whoever
+opens that link can sign in as you, without your approval. Your Settings page lists every such link, and all your pages
+say so for 30 days after one is used.</p>
 <p><b>If your account is removed.</b> Your email address, sign-in details and approved assistants are deleted at once. Log
 entries and daily counts stay, under a number instead of your name, the log for the time above. Your devices refuse every
 call, but stay enrolled until the operator deletes them or gives them to another account, which could then reach them.

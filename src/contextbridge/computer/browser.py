@@ -35,7 +35,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -204,6 +204,8 @@ def validate_url(
         raise PolicyViolation("URL must include a hostname.")
     if host in _METADATA_HOSTS:
         raise PolicyViolation("Navigation to cloud metadata addresses is always refused.")
+    if host.endswith(".ts.net") and port == 8443:
+        raise PolicyViolation("Navigation to a device's remote desktop address is always refused.")
     if any(_host_matches(host, port, blocked) for blocked in policy.blocked_hosts):
         raise PolicyViolation("Navigation to this host is unconditionally refused.")
     if not policy.allowed_sites:
@@ -359,6 +361,12 @@ class BrowserManager:
             target=self._reap_loop, args=(reaper_interval,), name="contextbridge-browser-reaper", daemon=True
         )
         self._reaper.start()
+
+    def refuse_host(self, host: str) -> None:
+        """Never open ``host`` in a browser started from now on, whatever the allowed sites say."""
+        with self._lock:
+            if host.lower() not in self.policy.blocked_hosts:
+                self.policy = replace(self.policy, blocked_hosts=(*self.policy.blocked_hosts, host.lower()))
 
     # ------------------------------------------------------------ lifecycle
 

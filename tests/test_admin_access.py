@@ -21,6 +21,7 @@ from test_user_access import DANA, add_device, hosted, user_id
 
 from contextbridge.oauth import admin_records, totp
 from contextbridge.oauth.admin_records import MAX_KEPT, AdminSessions
+from contextbridge.oauth.store import hash_passphrase, token_hash
 from contextbridge.oauth.usage import UsageCounter
 from contextbridge.ownership import ADMIN
 
@@ -324,3 +325,46 @@ def test_users_cannot_reach_the_admins_side(site):  # noqa: F811
             ]
 
     assert [r.status_code for r in asyncio.run(scenario())] == [303, 404, 404, 303, 303]
+
+
+# ------------------------------------------------------------------ password reset links
+
+
+def test_a_user_sees_every_reset_link_the_admin_makes_and_cannot_miss_a_used_one(site, monkeypatch):  # noqa: F811
+    """Whoever opens the link can sign in as the user, past "Require my approval", so it is never hidden."""
+    new = "another long secret 77"
+
+    async def scenario():
+        async with site.client() as raven, site.client() as admin:
+            await join(raven, site)
+            token, owner = await console(admin, site), user_id(site)
+            clean = await raven.get("/account/devices")
+
+            async def make():
+                page = await admin.post("/devices/accounts/change", data={"csrf": token, "action": "reset", "target": owner})
+                return re.search(r"/account/reset\?token=([\w-]+)", page.text)[1]
+
+            await make()
+            unused = [(await raven.get(f"/account/devices{p}")).text for p in ("", "/settings")]
+            used = await admin.post("/account/reset", data={"token": await make(), "new": new, "repeat": new})
+            await login(raven, password=new)
+            pages = [(await raven.get(f"/account/devices{p}")).text for p in ("", "/endpoints", "/usage", "/settings")]
+            monkeypatch.setattr("contextbridge.oauth.dashboard.RESET_SHOWN_SECONDS", 0)
+            later_on = [(await raven.get(f"/account/devices{p}")).text for p in ("", "/settings")]
+            return clean.text, unused, used, pages, later_on
+
+    clean, unused, used, pages, later_on = asyncio.run(scenario())
+    notice, listed = "changed with a reset link from the site admin", "Password reset links from the site admin"
+    assert notice not in clean and listed not in clean and used.status_code == 303
+    assert notice not in unused[0] + unused[1] and listed in unused[1] and "not used" in unused[1]
+    assert all(notice in page for page in pages) and pages[3].count("password changed") == 1 and "not used" in pages[3]
+    assert notice not in later_on[0] and "password changed" in later_on[1]  # the list stays
+
+
+def test_adding_a_password_oneself_is_not_shown_as_the_admins_link(site):  # noqa: F811
+    accounts = site.accounts
+    token = accounts.invite(DANA)
+    dana = accounts.create_with_google(token_hash(token), DANA, "sub-dana", retention_days=90)
+    link = accounts.password_link(dana["id"], "sub-dana", epoch=dana["epoch"])
+    accounts.reset_password(link, hash_passphrase(PASSWORD))
+    assert accounts.get(dana["id"])["password"] and not accounts.get(dana["id"]).get("resets")

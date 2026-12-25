@@ -492,6 +492,29 @@ class OAuthStore:
                 return "locked"
             return "bad_credentials"
 
+    def verify_owner_code(self, code: str, *, client: str | None = None) -> str | None:
+        """Check a fresh authenticator code alone, for an owner already signed in who asks for more.
+
+        The same single use and the same lockout as :meth:`verify_owner`. Returns None on success, else the reason."""
+        with self.update() as state:
+            now = time.time()
+            lockout = self._lockout(state, client)
+            if lockout.get("locked_until", 0) > now:
+                return "locked"
+            owner = state.get("owner") or {}
+            counter = totp.verify(owner.get("totp_secret", ""), code, last_counter=owner.get("totp_last_counter", 0))
+            if counter is not None:
+                owner["totp_last_counter"] = counter
+                lockout["failures"] = []
+                return None
+            failures = [t for t in lockout.get("failures", []) if now - t < LOCKOUT_WINDOW_SECONDS] + [now]
+            lockout["failures"] = failures
+            if len(failures) >= LOCKOUT_FAILURES:
+                lockout["locked_until"] = now + LOCKOUT_SECONDS
+                lockout["failures"] = []
+                return "locked"
+            return "bad_code"
+
     # -------------------------------------------------------------- clients
 
     def get_client(self, client_id: str) -> dict[str, Any] | None:

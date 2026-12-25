@@ -15,7 +15,7 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .consent import (
     ALLOW,
@@ -29,13 +29,18 @@ from .consent import (
 )
 from .desktop import DesktopUnavailable, per_monitor_dpi
 
+if TYPE_CHECKING:
+    from .remote_desktop import OwnerPrompt
+
 GUARD_SECONDS = 1.0  # clicks and keys already on their way when the prompt appears are ignored
 IMO_HARDWARE = 1
-NEEDS_HARDWARE_TEXT = ("Viewing was not allowed. \u201cAllow viewing\u201d only works with this computer's own mouse or "
+NEEDS_HARDWARE_TEXT = ("It was not allowed. \u201c{}\u201d only works with this computer's own mouse or "
                        "keyboard, not over remote control. The other buttons work either way.")
 BANNER_TITLE = "ContextBridge: an AI can see your screen"
+# Red with white text (0x00BBGGRR): a grey bar went unnoticed by the person it was there to warn.
+BANNER_COLOR, BANNER_TEXT_COLOR = 0x001C1CB7, 0x00FFFFFF
 
-WM_DESTROY, WM_CLOSE, WM_SETFONT = 0x0002, 0x0010, 0x0030
+WM_DESTROY, WM_CLOSE, WM_SETFONT, WM_CTLCOLORSTATIC = 0x0002, 0x0010, 0x0030, 0x0138
 WM_KEYDOWN, WM_KEYUP, WM_KEYLAST, WM_TIMER = 0x0100, 0x0101, 0x0109, 0x0113
 WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK = 0x0201, 0x0202, 0x0203
 WM_COMMAND, WM_NCHITTEST, WM_HOTKEY, WM_WTSSESSION_CHANGE = 0x0111, 0x0084, 0x0312, 0x02B1
@@ -148,6 +153,9 @@ class _Api:  # pragma: no cover - Windows
             w.DWORD, w.DWORD, w.LPCWSTR)
         sig(g.SelectObject, w.HANDLE, w.HDC, w.HANDLE)
         sig(g.DeleteObject, w.BOOL, w.HANDLE)
+        sig(g.CreateSolidBrush, w.HANDLE, w.DWORD)
+        sig(g.SetTextColor, w.DWORD, w.HDC, w.DWORD)
+        sig(g.SetBkColor, w.DWORD, w.HDC, w.DWORD)
         sig(t.WTSRegisterSessionNotification, w.BOOL, w.HWND, w.DWORD)
         sig(t.WTSUnRegisterSessionNotification, w.BOOL, w.HWND)
 
@@ -174,8 +182,9 @@ class _Window:  # pragma: no cover - Windows
     """A top-level window on the current thread, sized for the monitor the pointer is on."""
 
     def __init__(self, api: _Api, title: str, *, style: int, ex_style: int,
-                 on_message: Callable[[int, int, int], int | None]) -> None:
+                 on_message: Callable[[int, int, int], int | None], color: int | None = None) -> None:
         self.api = api
+        self._brush = api.gdi32.CreateSolidBrush(color) if color is not None else None
         u = api.user32
         self.instance = api.kernel32.GetModuleHandleW(None)
         self.class_name = f"ContextBridgeConsent{threading.get_ident()}_{time.monotonic_ns()}"
@@ -191,6 +200,10 @@ class _Window:  # pragma: no cover - Windows
                 u.PostMessageW(hwnd, WM_CLOSE, 0, 0)
             if handled is not None:
                 return handled
+            if message == WM_CTLCOLORSTATIC and self._brush:
+                api.gdi32.SetTextColor(wparam, BANNER_TEXT_COLOR)
+                api.gdi32.SetBkColor(wparam, color)
+                return self._brush
             if message == WM_CLOSE:
                 u.DestroyWindow(hwnd)
                 return 0
@@ -205,7 +218,7 @@ class _Window:  # pragma: no cover - Windows
         cls.lpfnWndProc = self._procedure
         cls.hInstance = self.instance
         cls.hCursor = u.LoadCursorW(None, 32512)  # IDC_ARROW
-        cls.hbrBackground = 16  # COLOR_BTNFACE + 1, which the text controls also use
+        cls.hbrBackground = self._brush or 16  # COLOR_BTNFACE + 1, which the text controls also use
         cls.lpszClassName = self.class_name
         if not u.RegisterClassExW(api.ctypes.byref(cls)):
             raise DesktopUnavailable(f"cannot show a window (error {api.ctypes.get_last_error()})")
@@ -285,12 +298,14 @@ class _Window:  # pragma: no cover - Windows
         for font in self._fonts:
             if font:
                 self.api.gdi32.DeleteObject(font)
-        self.api.user32.UnregisterClassW(self.class_name, self.instance)
+        self.api.user32.UnregisterClassW(self.class_name, self.instance)  # which also deletes its brush
 
 
-def _ask(api: _Api, prompt: Prompt, timeout: float, cancelled: Callable[[], bool]) -> str:  # pragma: no cover - Windows
+def _ask(api: _Api, prompt: Prompt | OwnerPrompt, timeout: float, cancelled: Callable[[], bool]) -> str:  # pragma: no cover - Windows
     u = api.user32
     outcome: list[str] = []
+    allow_label = getattr(prompt, "allow_label", "Allow viewing")
+    needs_hardware = NEEDS_HARDWARE_TEXT.format(allow_label)
     opened = time.monotonic()
 
     def finish(result: str) -> None:
@@ -324,7 +339,7 @@ def _ask(api: _Api, prompt: Prompt, timeout: float, cancelled: Callable[[], bool
                            *((p, window.font(10.5)) for p in prompt.paragraphs)):
             height = window.text_height(text, font, width)
             if text == prompt.paragraphs[-1]:  # may be replaced by the note, so leave room for either
-                height = max(height, window.text_height(NEEDS_HARDWARE_TEXT, font, width))
+                height = max(height, window.text_height(needs_hardware, font, width))
             last_text = window.child("STATIC", text, font, margin, y, width, height, SS_NOPREFIX)
             y += height + gap
         y += window.px(8)
@@ -332,7 +347,7 @@ def _ask(api: _Api, prompt: Prompt, timeout: float, cancelled: Callable[[], bool
         buttons: list[tuple[Any, str]] = []
         x = margin
         for label, answer, w in (("Deny", DENY, 110), ("Don't ask again today", DENY_TODAY, 190),
-                                 ("Allow viewing", ALLOW, 150)):
+                                 (allow_label, ALLOW, 150)):
             if answer == ALLOW:
                 x = margin + width - window.px(w)
             buttons.append((window.child("BUTTON", label, font, x, y, window.px(w), button_height, WS_TABSTOP), answer))
@@ -366,7 +381,7 @@ def _ask(api: _Api, prompt: Prompt, timeout: float, cancelled: Callable[[], bool
                     if accepts(answers[pressed[0]], pressed[1]):
                         finish(answers[pressed[0]])
                     else:
-                        u.SetWindowTextW(last_text, NEEDS_HARDWARE_TEXT)
+                        u.SetWindowTextW(last_text, needs_hardware)
                     continue
                 if not hardware:
                     continue  # software must not move the focus either: a person's next Space could then allow
@@ -389,8 +404,9 @@ def _ask(api: _Api, prompt: Prompt, timeout: float, cancelled: Callable[[], bool
 class WindowsBanner:  # pragma: no cover - Windows
     """The banner that stays up while an AI can see the screen. It can be dragged, but not covered or hidden."""
 
-    def __init__(self, api: _Api, text: Callable[[], str], on_stop: Callable[[str], None]) -> None:
-        self._api, self._text, self._on_stop = api, text, on_stop
+    def __init__(self, api: _Api, text: Callable[[], str], on_stop: Callable[[str], None],
+                 title: str = BANNER_TITLE) -> None:
+        self._api, self._text, self._on_stop, self._title = api, text, on_stop, title
         self._hwnd: Any = None
         self._ready = threading.Event()
         self._error: Exception | None = None
@@ -451,16 +467,17 @@ class WindowsBanner:  # pragma: no cover - Windows
                 return 2  # HTCAPTION: the banner can be dragged by its text
             return None
 
-        window = _Window(api, BANNER_TITLE, style=WS_POPUP | WS_BORDER,
-                         ex_style=WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, on_message=on_message)
+        window = _Window(api, self._title, style=WS_POPUP | WS_BORDER,
+                         ex_style=WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, on_message=on_message,
+                         color=BANNER_COLOR)
         try:
-            pad, width, button_width = window.px(10), window.px(460), window.px(80)
-            font = window.font(10)
+            pad, width, button_width = window.px(16), window.px(640), window.px(120)
+            font = window.font(13, bold=True)
             text = self._text()
-            height = max(window.text_height(text, font, width), window.px(30))
+            height = max(window.text_height(text, font, width), window.px(44))
             label = window.child("STATIC", text, font, pad, pad, width, height, SS_NOPREFIX)
-            window.child("BUTTON", "Stop", window.font(10, bold=True), pad + width + pad, pad, button_width,
-                         window.px(30))
+            window.child("BUTTON", "Stop", window.font(13, bold=True), pad + width + pad, pad, button_width,
+                         window.px(44))
             if not api.wtsapi32.WTSRegisterSessionNotification(window.hwnd, 0):
                 raise DesktopUnavailable("cannot watch for the session being locked")
             u.RegisterHotKey(window.hwnd, HOTKEY_ID, MOD_ALT_CTRL_SHIFT_NOREPEAT, ord("S"))
@@ -506,7 +523,7 @@ class WindowsConsentUI:  # pragma: no cover - Windows
         self.api.user32.UnregisterHotKey(None, HOTKEY_ID)
         return True
 
-    def ask(self, prompt: Prompt, timeout: float, cancelled: Callable[[], bool]) -> str:
+    def ask(self, prompt: Prompt | OwnerPrompt, timeout: float, cancelled: Callable[[], bool]) -> str:
         """Runs on a thread of its own: the calling worker thread may already own other windows or messages."""
         result: list[Any] = []
 
@@ -526,5 +543,6 @@ class WindowsConsentUI:  # pragma: no cover - Windows
             raise DesktopUnavailable(f"the prompt could not be shown: {result[0]}") from result[0]
         return result[0]
 
-    def show_banner(self, text: Callable[[], str], on_stop: Callable[[str], None]) -> WindowsBanner:
-        return WindowsBanner(self.api, text, on_stop)
+    def show_banner(self, text: Callable[[], str], on_stop: Callable[[str], None], *,
+                    title: str = BANNER_TITLE) -> WindowsBanner:
+        return WindowsBanner(self.api, text, on_stop, title)

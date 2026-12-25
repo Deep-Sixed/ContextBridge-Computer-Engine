@@ -1,9 +1,9 @@
 """Device registry: who may connect as an agent, with what key, and with what scopes.
 
 Stored as one JSON file on the gateway host (mode 0600). The admin CLI creates
-one-time enrollment codes and revokes devices; the gateway redeems codes and
-re-reads the file whenever it changes, so a revocation takes effect on a running
-gateway within about a second.
+one-time enrollment codes, adds scopes to devices and revokes them; the gateway
+redeems codes and re-reads the file whenever it changes, so an added scope or a
+revocation takes effect on a running gateway within about a second.
 
 Enrollment codes are stored only as SHA-256 hashes, expire, and work once.
 """
@@ -395,6 +395,19 @@ class DeviceRegistry:
         return self._taken(state, name, ADMIN) or any(
             e["name"] == name and e["expires_at"] > now for e in state["enrollments"].values()
         )
+
+    def add_scopes(self, name: str, scopes: list[str]) -> tuple[DeviceRecord, list[str]]:
+        """Add ``scopes`` to the admin's active device ``name``, which keeps its key and id. Returns it and the
+        scopes it lacked. A user's device is never found: its owner chose its scopes."""
+        if not scopes:
+            raise RegistryError("name at least one scope to add")
+        with self._locked() as state:
+            for raw in state["devices"].values():
+                if raw["revoked_at"] is None and raw["name"] == name and raw.get("owner", ADMIN) == ADMIN:
+                    added = [s for s in dict.fromkeys(scopes) if s not in raw["scopes"]]
+                    raw["scopes"] = [*raw["scopes"], *added]
+                    return DeviceRecord(**raw), added
+        raise RegistryError(f"no active device named {name!r}")
 
     def revoke(self, name_or_id: str) -> str:
         """Revoke an active device, or cancel a pending enrollment. Returns what was revoked.

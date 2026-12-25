@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastmcp import FastMCP
 
@@ -30,6 +31,7 @@ from ..computer.server import (
     tool_scopes,
 )
 from ..ownership import ADMIN, Devices
+from ..remote.desktop_sessions import DesktopSessions
 from ..remote.registry import DeviceRegistry
 from .account_pages import AccountPages
 from .accounts import Accounts
@@ -199,7 +201,7 @@ def create_remote_server(
         router.hub.watch_oauth_store(store, _on_grants_revoked)
         router.hub.on_device_released = lambda device: store.drop_device(device.device_id, device.owner)
         if router.copies is not None:
-            router.hub.on_device_blocked = lambda device: router.copies.stop_device(device.name, device.owner)
+            router.hub.on_device_blocked.append(lambda device: router.copies.stop_device(device.name, device.owner))
     elif router.local is not None and (router.local.browser is not None or router.local.access is not None):
         # Without a hub monitor, the local browser's own housekeeping thread, and the thread that watches a
         # desktop access session, look for grants revoked by the command line. Each reads through its own store,
@@ -313,8 +315,15 @@ def create_remote_server(
                 account, files=files, kind=AdminFiles, console=console, record=record, email=user["email"] if user else "",
             )
 
+        desktops = None
+        if router.hub is not None:
+            # The remote desktop is the admin's, on their own devices: no other dashboard is given it.
+            desktops = DesktopSessions(router.hub, audit, device_allowed=settings.device_allowed)
+            router.hub.dashboard_host = urlsplit(settings.public_url).hostname
+
         # The admin's, behind the same passphrase and authenticator check as the pages above.
         console = dashboard(
+            desktops=desktops,
             accounts=pages.accounts if pages is not None else None, hub=router.hub,
             forget_account=router.copies.sync_states.forget if router.copies is not None else None,
             admin_sessions=sessions if pages is not None else None,

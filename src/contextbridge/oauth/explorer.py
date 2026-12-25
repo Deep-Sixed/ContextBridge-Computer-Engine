@@ -72,7 +72,7 @@ class DeviceFiles:
         self.allow_scopes = tuple(allow_scopes)
         self.device_allowed = device_allowed  # for one of ``account``'s devices
         self.account = account
-        self._active = active  # whether the account may act now; asked again before each chunk of a copy
+        self._active = active  # whether the account may act now; asked again before every call
         self.client = client or (CLIENT if account == ADMIN else USER_CLIENT)
         # An admin session sees only its own copies, not those of the account it visits (admin_access.py).
         self._sees_all, self._context = not client, dict(context or {})
@@ -96,6 +96,9 @@ class DeviceFiles:
         )
 
     def _allowed(self, device: str, scope: str) -> bool:
+        # Asked for every call, so a long download or delete stops when the account is suspended or removed.
+        if not self._active():
+            return False
         return self.readable(device) if scope == SCOPE_READ else scope == SCOPE_WRITE and self.writable(device)
 
     @property

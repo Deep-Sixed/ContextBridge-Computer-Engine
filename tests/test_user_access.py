@@ -28,13 +28,14 @@ from test_oauth import (
     register,
     start_authorization,
 )
+from test_ownership import users_agent
 from test_remote import DEVICE, connected_agent, gateway, wait_for, write_agent_config
 
 from contextbridge.computer.audit import ComputerAuditLog
 from contextbridge.computer.scopes import SCOPE_READ, SCOPE_WRITE
 from contextbridge.computer.server import build_router
+from contextbridge.oauth import explorer, totp
 from contextbridge.oauth import remote as remote_module
-from contextbridge.oauth import totp
 from contextbridge.oauth.account_pages import safe_next
 from contextbridge.oauth.accounts import Accounts
 from contextbridge.oauth.dashboard import OwnerDashboard
@@ -230,7 +231,7 @@ def test_no_page_or_request_of_a_user_shows_or_changes_what_is_the_admins(site):
     secret = grant(site.store, name="Admins ChatGPT")
     record = site.registry.by_name("hermes")
     routes = [
-        (method, prefix + r.path) for r in OwnerDashboard.routes(SimpleNamespace(accounts=site.accounts, **{
+        (method, prefix + r.path) for r in OwnerDashboard.routes(SimpleNamespace(accounts=site.accounts, desktops=True, **{
             n: (lambda *a: None) for n in dir(OwnerDashboard) if n.startswith("_") and not n.startswith("__")
         })) for method in sorted(r.methods - {"HEAD"}) for prefix in ("", "/account")
     ]
@@ -531,3 +532,48 @@ def test_the_admin_sees_counts_and_config_limits_apply_to_users(site):  # noqa: 
     assert not allows("*/*")("tablet", "")
 
 
+
+
+def test_a_user_gets_only_the_pages_named_for_users(site):  # noqa: F811
+    """A page added to the admin's dashboard, the remote desktop for one, is not a user's by accident."""
+    whole = SimpleNamespace(accounts=site.accounts, desktops=True, base="/account", _USER_PAGES=OwnerDashboard._USER_PAGES, **{
+        n: getattr(OwnerDashboard, n) for n in dir(OwnerDashboard) if n.startswith("_") and callable(getattr(OwnerDashboard, n))
+        and not n.startswith("__")
+    })
+    whole.routes = lambda: OwnerDashboard.routes(whole)
+    every = {r.endpoint.__name__ for r in whole.routes()}
+    users = {name for _, name, _ in OwnerDashboard.user_routes(whole)}
+    assert users == OwnerDashboard._USER_PAGES  # nothing listed that does not exist
+    assert every - users == {
+        "_login", "_logout", "_passphrase", "_transfer_script", "_accounts", "_change_account", "_account_view",
+        "_open_as_admin", "_end_admin_session", "_give", "_keep",
+        "_desktop_page", "_desktop_open", "_desktop_session", "_desktop_close",
+    }
+
+
+def test_a_running_download_stops_when_the_account_is_suspended(tmp_path, workspace, policy):
+    hers = tmp_path / "hers"
+    (hers / "docs").mkdir(parents=True)
+    (hers / "work").mkdir()
+    big = hers / "docs" / "big.bin"
+    big.write_bytes(b"x" * (4 * 1024 * 1024))
+
+    async def scenario():
+        async with hosted(tmp_path, workspace, policy) as host, host.client() as http:
+            await join(http, host)
+            owner = user_id(host)
+            async with users_agent(tmp_path / "agent2", hers, host.gw, owner):
+                files = explorer.DeviceFiles(
+                    host.router, ComputerAuditLog(host.audit_path, echo=False), allow_scopes=(SCOPE_READ,), account=owner,
+                    active=lambda: host.store.account_active(host.store.state, owner),
+                )
+                info = await files.call(DEVICE, "file_checksum", {"path": str(big)})
+                got = 0
+                with pytest.raises(explorer.ExplorerError, match="[Nn]ot authorized"):
+                    async for data in explorer.stream_file(files, DEVICE, info, 0, info["size"] - 1, verify_whole=True):
+                        got += len(data)
+                        host.accounts.set_suspended(owner, True)
+                return got, info["size"]
+
+    got, size = asyncio.run(scenario())
+    assert 0 < got < size / 2

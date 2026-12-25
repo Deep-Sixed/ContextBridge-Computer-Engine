@@ -32,6 +32,7 @@ MAX_ACCOUNTS = 100
 MAX_INVITES = 100
 MIN_PASSWORD_LENGTH = 12
 MAX_PASSWORD_LENGTH = 256
+MAX_RESETS = 20  # reset links remembered per account, for its Settings page
 NOTICE_VERSION = 2
 """Raise this when the privacy notice's text changes; users then accept it again at their next visit."""
 
@@ -156,7 +157,9 @@ class Accounts:
             return self._issue(state, record, lambda v: v["purpose"] == "invite" and v["email"] == email)
 
     def reset_link(self, account_id: str) -> str:
-        """A single-use link token that sets a new password for an account that signs in with one."""
+        """A single-use link token that sets a new password for an account that signs in with one.
+
+        Whoever opens it can sign in as the user, so the account remembers each one and its pages show it."""
         with self.store.update() as state:
             found = self._user(state, account_id)
             if not found["password"]:
@@ -165,7 +168,9 @@ class Accounts:
                 "purpose": "reset", "account": account_id, "email": found["email"],
                 "expires_at": time.time() + RESET_SECONDS,
             }
-            return self._issue(state, record, lambda v: v["purpose"] == "reset" and v["account"] == account_id)
+            token = self._issue(state, record, lambda v: v["purpose"] == "reset" and v["account"] == account_id)
+            found["resets"] = [{"made_at": time.time(), "used_at": None}, *found.get("resets", [])][:MAX_RESETS]
+            return token
 
     def cancel_invite(self, key: str) -> bool:
         with self.store.update() as state:
@@ -256,6 +261,11 @@ class Accounts:
             found = self._user(state, link["account"])
             found["password"] = password_hash
             found["epoch"] += 1
+            if link.get("by") != "user":  # not the user adding a password to their Google account
+                resets = found.setdefault("resets", [])
+                if not resets or resets[0]["used_at"] is not None:  # a link from before they were remembered
+                    resets.insert(0, {"made_at": None, "used_at": None})
+                resets[0]["used_at"] = time.time()
             return found["id"]
 
     def link_google(self, account_id: str, email: str, sub: str, *, epoch: int) -> None:
@@ -284,7 +294,8 @@ class Accounts:
             if found["google_sub"] != sub:
                 raise AccountError("that is not the Google account you sign in with")
             record = {
-                "purpose": "reset", "account": account_id, "email": found["email"], "expires_at": time.time() + RESET_SECONDS,
+                "purpose": "reset", "by": "user", "account": account_id, "email": found["email"],
+                "expires_at": time.time() + RESET_SECONDS,
             }
             return self._issue(state, record, lambda v: v["purpose"] == "reset" and v["account"] == account_id)
 

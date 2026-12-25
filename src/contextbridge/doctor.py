@@ -581,6 +581,24 @@ def desktop_startup_findings(startups: list[Startup]) -> list[Finding]:
     return out
 
 
+def remote_desktop_findings(policy: Any, *, supported: bool | None = None, status: Callable[[], dict[str, Any]] | None = None,
+                            serve: Callable[[], dict[str, Any]] | None = None) -> list[Finding]:
+    """Whether the owner's remote desktop could work here. Reads Tailscale's state; changes nothing."""
+    from .computer import remote_desktop, tailnet_serve
+
+    if policy.mode == "off":
+        return [Finding("remote desktop", INFO, "remote_desktop.mode is off, so nobody can view this screen from the dashboard")]
+    if not (remote_desktop.supported() if supported is None else supported):
+        return [Finding("remote desktop", FAIL, "remote_desktop is on, but this computer can't stream its screen",
+                        "it needs Windows and the extra: pip install contextbridge[remote-desktop]")]
+    try:
+        found = tailnet_serve.find_served((status or tailnet_serve.status)(), (serve or tailnet_serve.serve_config)(), policy.port)
+    except tailnet_serve.TailscaleUnavailable as exc:
+        return [Finding("remote desktop", FAIL, str(exc), "see Remote desktop in the README")]
+    return [Finding("remote desktop", OK, f"{'view and control' if policy.mode == 'control' else 'view only'}, at {found.origin} (your own Tailscale "
+                    "machines only)")]
+
+
 def desktop_session_findings(session: dict[str, Any]) -> list[Finding]:
     """Findings from get_desktop_session's report of the session the doctor runs in."""
     out = []
@@ -694,6 +712,7 @@ class DesktopDoctor(Doctor):
                              f"add {', '.join(missing)} to scopes in the agent config" if missing else None))
         else:
             self.add(Finding("policy", INFO, "desktop.capture is off, so capture_screen is not offered"))
+        self.add(*remote_desktop_findings(config.policy.remote_desktop))
         return self.findings
 
 

@@ -46,6 +46,7 @@ from .protocol import (
     FEATURE_DESKTOP_CONSENT,
     FEATURE_HOST_SCOPES,
     FEATURE_RELEASE,
+    FEATURE_REMOTE_DESKTOP,
     FEATURE_TRANSFER_OWNER,
     GATEWAY_FEATURES,
     HANDSHAKE_TIMEOUT_SECONDS,
@@ -273,9 +274,12 @@ class AgentHub:
         # Told about a device when it is first blocked (transferred or quarantined), and about a transferred one
         # once its agent has let go but before the new owner has it. If the second fails, the device stays
         # blocked and it is tried again.
-        self.on_device_blocked: Callable[[DeviceRecord], None] | None = None
+        self.on_device_blocked: list[Callable[[DeviceRecord], None]] = []
         self.on_device_released: Callable[[DeviceRecord], None] | None = None
         self.port: int | None = None
+        self.dashboard_host: str | None = None  # told to agents, whose managed browsers refuse it
+        # Takes ``remote_desktop`` messages from agents that declared the feature (desktop_sessions.py).
+        self.on_remote_desktop: Callable[[AgentConnection, dict[str, Any]], None] | None = None
 
     def watch_oauth_store(
         self, store: Any, on_revoked: Callable[[list[tuple[str, str, int]]], None]
@@ -332,8 +336,8 @@ class AgentHub:
             task = asyncio.create_task(ask())
             self._background.add(task)
             task.add_done_callback(self._background.discard)
-        if self.on_device_blocked is not None:
-            self.on_device_blocked(record)
+        for tell in self.on_device_blocked:
+            tell(record)
         self._tools_changed()
 
     def _on_released(self, conn: AgentConnection, msg: dict[str, Any]) -> None:
@@ -731,7 +735,8 @@ class AgentHub:
             self._last_seen_wall[device.device_id] = time.time()
             try:
                 await conn.send(
-                    {"type": "welcome", "heartbeat_seconds": self.heartbeat_seconds, "features": list(GATEWAY_FEATURES)}
+                    {"type": "welcome", "heartbeat_seconds": self.heartbeat_seconds, "features": list(GATEWAY_FEATURES),
+                     **({"dashboard_host": self.dashboard_host} if self.dashboard_host else {})}
                 )
             except BaseException:
                 # Not only ConnectionClosed: a reset socket (OSError) or cancellation must not leave this
@@ -836,6 +841,9 @@ class AgentHub:
                     )
             elif kind == "released":
                 self._on_released(conn, msg)
+            elif kind == "remote_desktop" and FEATURE_REMOTE_DESKTOP in conn.features:
+                if self.on_remote_desktop is not None:
+                    self.on_remote_desktop(conn, msg)
             elif kind == "event" and msg.get("event") == "exited":
                 fields = {k: msg.get(k) for k in ("session_id", "pid", "command", "exit_code", "timed_out")}
                 self._log("exited", tool="session", device=conn.device.name, success=msg.get("success"), **fields)
@@ -950,7 +958,7 @@ class AgentHub:
             print(f"[computer] could not save {self.last_seen_path}: {exc}", file=sys.stderr, flush=True)
 
     def _check_connections(self) -> None:
-        """Drop connections whose device was revoked or stopped sending heartbeats."""
+        """Drop connections whose device was revoked or stopped sending heartbeats; notice changed scopes."""
         try:
             self.registry.refresh()
             readable = True
@@ -967,6 +975,14 @@ class AgentHub:
             elif now - conn.last_seen > self.heartbeat_seconds * 3:
                 self._log("device_heartbeat_lost", device=conn.device.name, device_id=conn.device.device_id)
                 self._disconnect(conn, "heartbeat", "no heartbeat received")
+            elif record.scopes != conn.device.scopes:
+                # Calls already follow the registry; this records the change and tells clients to list tools again.
+                self._log(
+                    "device_scopes_changed", device=record.name, device_id=record.device_id,
+                    before=conn.device.scopes, after=record.scopes,
+                )
+                conn.device = record
+                self._tools_changed()
         if not readable:
             raise RegistryError(f"device registry unreadable: {unreadable}")
 

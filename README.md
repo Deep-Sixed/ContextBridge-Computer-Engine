@@ -271,6 +271,36 @@ desktop:
 
 Reading on-screen text (`read_screen_text`) and accessibility trees (`get_ui_elements`) come next (milestone 2.3b), and input after that. `docs/phase-2-desktop-design.md` describes them.
 
+### Remote desktop
+
+The device's **owner** can watch a Windows device's whole screen, live, from the dashboard. With `mode: control` they can also use its mouse and keyboard. It is off by default. With [user accounts](#user-accounts) on, only the site admin has it, for their own devices; users' dashboards do not offer it, and transferring a device ends its session first. It is not a tool and has no scope: **no AI client can open, watch, control or see it.**
+
+The picture goes straight from the device to the owner's browser over Tailscale (direct where possible, else Tailscale's encrypted relays), never through the gateway or Cloudflare. If Tailscale can't connect the two computers, connecting fails; there is no other route.
+
+**Set up each device once:**
+
+1. In the agent's environment: `pip install "contextbridge[remote-desktop]"`. An NVIDIA, Intel or AMD graphics chip is used when it can be; a recent NVIDIA driver is needed for the first (537 was too old in testing), otherwise the next one or the processor does the work.
+2. In `agent.yaml`: `remote_desktop: {mode: view}`, or `{mode: control}` for the mouse and keyboard as well, then restart the agent.
+3. On the device: `tailscale serve --bg --https=8443 http://127.0.0.1:8796`. This needs HTTPS certificates enabled for the tailnet, and it puts the device's Tailscale name in the public certificate log. Never use `tailscale funnel` for it: a device refuses to open sessions while Funnel publishes that address.
+4. Check it with `contextbridge-doctor desktop`.
+
+**Connecting.** On **Devices**, choose **Connect** and enter a fresh authenticator code (not the one you signed in with). Someone at the device must click **Allow viewing** (or **Allow control**) with its own mouse or keyboard; a click through Parsec or another remote-control program doesn't count. The viewer then opens and shows the connection type, latency, bitrate and frame rate.
+
+| Rule | Detail |
+| --- | --- |
+| Who can view | The browser's computer must be signed in to Tailscale as the **same user** as the device, and hold the single-use ticket the dashboard issued. Tagged machines, other users and Funnel are refused |
+| At the device | A banner stays up for the whole session. Its Stop button and Ctrl+Alt+Shift+S end it, and new requests are refused for 5 minutes. "Don't ask again today" lasts until midnight |
+| What ends it | Stop, Disconnect, signing out of the dashboard, a passphrase change, locking the device, `max_minutes`, the viewer gone for 10 seconds, or the gateway unreachable for 10 seconds |
+| Mouse and keyboard | Only with `mode: control`, which the device checks for every message. Everything held down is let go when the viewer loses focus, disconnects or is silent for 2 seconds |
+| Who comes first | Someone using the device's own mouse or keyboard pauses remote input until a second after they stop. It is also held back while an AI client's request is on the screen, so that request can't be answered remotely |
+| Can't be controlled | Windows of programs running as administrator, unless the agent does too (not recommended). Windows ignores the input; the viewer says so |
+| Not shown | The lock screen and UAC prompts. The viewer says so until they end |
+| Recorded | Who, when, from which Tailscale machine and over which routes, how much was sent, and how many clicks and keys. Never pictures, and never which keys |
+
+**Keys the browser keeps for itself,** such as `Alt+Tab` and `Ctrl+W`, reach the device in full screen in Edge and Chrome (hold `Esc` to leave). The toolbar has a **Windows key** button, **Type text** for characters your keyboard lacks, and a monitor picker when the device has more than one.
+
+A viewer sees **everything** on the screen: `desktop.sensitive_windows` hides windows from AI clients, not from the owner.
+
 ### Hardware and storage discovery
 
 Seeing what a machine has is separate from reading its files. These tools report hardware the way Device Manager and Disk Management do, and never open a file, so a drive outside `filesystem.roots` still shows up. Whether its files can be read is still up to the roots.
@@ -587,8 +617,11 @@ Manage devices from the gateway host:
 
 ```sh
 contextbridge-admin --config configs/computer.yaml devices
+contextbridge-admin --config configs/computer.yaml add-scopes thanatos backup:read   # keeps its pairing
 contextbridge-admin --config configs/computer.yaml revoke thanatos   # takes effect on the next call
 ```
+
+`add-scopes` gives an enrolled device more scopes (comma-separated) while it stays connected. That raises only the gateway's cap for the device. The `scopes` list in the device's own agent config must allow them too, which takes an agent restart, and each client still needs them in its grant. A client whose grant already covers them on that device (including grants from before per-device permissions, and static tokens, which cover every device) can use them at once. No command removes a single scope: take it out of the device's own `scopes`, or revoke the device and pair it again.
 
 Pairing is deliberately an admin CLI on the gateway host and not an MCP tool, so holding the MCP token never lets anyone enroll a new machine.
 
@@ -671,7 +704,7 @@ Only one gateway can use a state folder: a second one refuses to start. If the d
 - **Secrets stay hidden.** The local device can never read the TLS private key or the device registry, and an agent can never read its own identity file.
 - **Audit on both sides.**
   - **Shared request ids.** A remote call carries the same `request_id` in the gateway's audit log and the agent's.
-  - **Gateway events.** The gateway's log also records `device_enrolled`, `device_enroll_rejected`, `device_connected`, `device_disconnected`, `device_auth_failed`, `device_duplicate_refused`, `device_revoked`, `device_heartbeat_lost`, and `tailnet_admission_denied`.
+  - **Gateway events.** The gateway's log also records `device_enrolled`, `device_enroll_rejected`, `device_connected`, `device_disconnected`, `device_auth_failed`, `device_duplicate_refused`, `device_scopes_changed`, `device_revoked`, `device_heartbeat_lost`, and `tailnet_admission_denied`.
   - **`started` comes from the agent.** The agent reports `started` only after its own checks pass and its own log has recorded it.
 
 ### Windows devices (Thanatos)
@@ -874,12 +907,12 @@ remote:
 - **Giving someone one of your devices.** Choose **Transfer** next to it on the Devices page, then the new owner. The device refuses every call until its agent confirms that nothing of yours is running there: commands, sessions and their output, managed browsers, screen access and unfinished uploads are ended, and your copies involving it are cancelled. It then leaves every assistant you approved, and the new owner starts with none connected. If the device is offline, the transfer finishes when it next connects; if its agent is too old to confirm, run the installer on it again. Until it finishes you can cancel it.
   - **What stays on the device:** its files (deleted items included), its agent's own settings and audit log, and the MCP servers it runs. A program that was deliberately detached from its command, or a scheduled task, also goes on. Check for these before you give a computer away.
 - **Open as admin.** To help with a problem, choose the account on the Accounts page. You see its devices, assistants and past admin sessions, but no files or activity. **Open as admin** then asks for the devices, a reason, a time limit (30 minutes unless you choose another, at most 4 hours), your passphrase and a new authenticator code. The session opens the Files page on those devices, view-only unless you tick changing files. It cannot run commands, see the screen or use the browser there, and no assistant can use it.
-  - **The user** sees the session and its reason on every page while it is open, can end it at once, and finds past ones under Settings. With **Require my approval** on, a session waits up to 24 hours for them, and there is no way around it in the application.
+  - **The user** sees the session and its reason on every page while it is open, can end it at once, and finds past ones under Settings. With **Require my approval** on, a session waits up to 24 hours for them. A password reset link is the one way past this: whoever opens it can sign in as the user. So the user's Settings lists every link you make, and once one is used, all their pages say so for 30 days; nobody can dismiss that.
   - **It also ends** when its time is up, when you sign out, when the account is suspended or removed, and when a device leaves the account. It works only in the browser that opened it, while you are signed in to the dashboard. If your dashboard sign-in runs out first, sign in again and choose **Continue** on the Accounts page.
   - **In the audit log**, each of its calls carries the session's id and reason, and does not count as the user's usage.
 - **Limits.** Each user can have 10 connected assistants, apart from the 50 shared by the admin and clients not yet approved. Up to four copies run at once per account.
 - **More than one way to sign in.** Under Settings, a user with a password can connect Google (the Google account of the same address only, which also proves the address), and a user who signs in with Google can add a password after signing in with Google once more. With both, either can be removed, but never the last one. Removing one signs out every other browser.
-- **The admin can** suspend an account and make a one-hour password reset link. Suspending stops the account's assistants, pages and running copies; unsuspending restores its access. **Remove** deletes the account for good: its sign-in, its assistants' access and its sync records. Its devices are quarantined: whatever ran on them is ended, and they refuse every call until you transfer or delete them on the Accounts page. Inviting the same person again makes a new, empty account. A quarantined device may still be that person's own computer, so ask before you give it to anyone, yourself included. The Accounts page shows how many devices, assistants and calls this month each account has, never their names. If you raise `audit.retention_days`, each user must accept the notice again.
+- **The admin can** suspend an account and make a one-hour password reset link. Suspending stops the account's assistants, pages, downloads and running copies; unsuspending restores its access. **Remove** deletes the account for good: its sign-in, its assistants' access and its sync records. Its devices are quarantined: whatever ran on them is ended, and they refuse every call until you transfer or delete them on the Accounts page. Inviting the same person again makes a new, empty account. A quarantined device may still be that person's own computer, so ask before you give it to anyone, yourself included. The Accounts page shows how many devices, assistants and calls this month each account has, never their names. If you raise `audit.retention_days`, each user must accept the notice again.
 
 Events: `account_invited`, `account_invite_cancelled`, `account_created`, `account_signed_in`, `account_sign_in_failed`, `account_password_changed`, `account_sessions_ended`, `account_notice_accepted`, `account_reset_link_created`, `account_suspended`, `account_unsuspended`, `device_transfer_started`, `device_transfer_cancelled`, `device_transferred`, `account_sign_in_method_added`, `account_sign_in_method_removed`, `account_sign_in_method_refused`, `account_removed`, `device_quarantined`, `admin_session_requested`, `admin_session_started`, `admin_session_refused`, `admin_session_failed`, `admin_session_ended` (not written when one runs out; its start says for how many minutes), `admin_approval_changed`, and `audit_log_pruned`. They name accounts by id, not email.
 
@@ -1009,7 +1042,7 @@ Also delivered outside the numbered phases: [browser activation](#activating-a-d
 
 - `docs/phase-2-desktop-plan.md` plans desktop interaction. Its first step, `list_windows`, is implemented, and so are milestone 2.2 of `docs/phase-2-desktop-design.md` (`get_desktop_session`, `lock_screen` and `contextbridge-doctor desktop`; see [Desktop and media inventory](#desktop-and-media-inventory)) and the capture and viewing-consent parts of 2.3 (`capture_screen`, `request_desktop_access`, `end_desktop_access`; see [Screen capture](#screen-capture)); the rest is not. Its phase numbers are its own and don't match the [Roadmap](#roadmap) above.
 - `docs/disk-backup-design.md` proposes governed disk backup and recovery (`backup_*` tools). Its first two milestones are implemented: the disk identification in [`list_disks`](#hardware-and-storage-discovery) and the read-only [`backup_plan`, `backup_list` and `backup_get`](#disk-backups).
-- `docs/remote-desktop-design.md` proposes a live remote desktop in the dashboard, for the device's owner and never for an AI client. Nothing in it is implemented.
+- `docs/remote-desktop-design.md` is the design of the owner's live remote desktop. Viewing and control on Windows are implemented (see [Remote desktop](#remote-desktop)).
 - `docs/capability-roadmap.pdf` lists the capabilities ContextBridge targets, with an implementation checklist. The checklist is a blank tracker, not a status report. It is generated by `scripts/build-roadmap-pdf.py`.
 - `docs/vps-gateway.md` runs the gateway on a Linux VPS behind Cloudflare Tunnel, with agents connecting from any network without Tailscale, and migrates an existing gateway's devices and client approvals to it.
 - `docs/local-health-check.md` is the on-host checklist for Friday and Thanatos: deployed revision, service and enrollment state, exposure, and crash, restart, reboot and half-open recovery tests. Its scripts are in `scripts/healthcheck/`. They were written for the Tailscale layout; the guide lists what to expect on a VPS gateway.
