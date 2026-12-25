@@ -252,6 +252,12 @@ As described in [Mouse and keyboard](#mouse-and-keyboard): positions as fraction
 - **The person at the computer wins:** their own mouse or keyboard pauses remote input for a second.
 - **An AI's consent prompt still can't be allowed remotely.** ContextBridge refuses to send input while one is open.
 
+### Your own computers, and someone else's
+
+R2 is for **personal use**: one owner reaching their own computers (the owner's decision, 2026-12-25). Trust and unattended access exist for that case only.
+
+Helping a client is a different case, where the person at the computer is not the owner and their privacy comes first. There the client would see a short code on their screen and read it out, and nothing would be shown until then; there would be no trust, no unattended access, and a new code each time. **This is not planned or built.** It would need its own design, and it must not be reached by loosening or reusing the personal settings. Until it exists, a device without `unattended: true` keeps asking for Allow, which is the closest thing to it.
+
 ### Limits to expect
 
 - **Windows of programs running as administrator can't be controlled,** because the desktop agent runs without those rights. Windows blocks it silently, so the viewer says so. Running that agent as administrator would lift this, and would let a flaw in it do far more damage; not recommended.
