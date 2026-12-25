@@ -27,9 +27,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=8"]
+test = ["pytest>=8", "av>=14"]
 docs = ["reportlab>=4.0"]
 browser = ["playwright>=1.50,<2"]
+# Captures and encodes the screen for the owner's remote desktop (Windows)
+remote-desktop = ["av>=14"]
 
 [project.scripts]
 contextbridge-computer = "contextbridge.computer.server:main"
@@ -47,6 +49,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "contextbridge.oauth" = ["installers/*", "static/*"]
+"contextbridge.computer" = ["static/*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

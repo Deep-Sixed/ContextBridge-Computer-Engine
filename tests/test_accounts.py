@@ -184,7 +184,7 @@ def test_a_signed_in_user_cannot_approve_activate_or_reach_any_device(site):
     from contextbridge.oauth.dashboard import OwnerDashboard
 
     site_routes = OwnerDashboard.routes(SimpleNamespace(
-        accounts=site.accounts, **{n: (lambda *a: None) for n in dir(OwnerDashboard) if n.startswith("_") and not n.startswith("__")}
+        accounts=site.accounts, desktops=True, **{n: (lambda *a: None) for n in dir(OwnerDashboard) if n.startswith("_") and not n.startswith("__")}
     ))
     home, approved, activated, answers = asyncio.run(scenario())
     assert READY in home.text and "hermes" not in home.text

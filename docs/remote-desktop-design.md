@@ -1,6 +1,6 @@
 # Remote desktop for people (design)
 
-Status: **design, revision 3.** The owner accepted D1 and D2, declined D5 and approved D6 and R1 with a revised scope (2026-12-24): video travels over Tailscale and never through Cloudflare. R0 is measured ([results](#r0-results)). **R1 is approved but not started; R2 may not start until R1 passes its acceptance tests.** Merging, agent upgrades and deployment each need separate approval.
+Status: **design, revision 3.** The owner accepted D1 and D2, declined D5 and approved D6 and R1 with a revised scope (2026-12-24): video travels over Tailscale and never through Cloudflare. R0 is measured ([results](#r0-results)). **R1 is implemented and off by default, and its [tests on real computers](#r1-test-results) have passed. The owner has not accepted it yet; R2 may not start until then.** Merging, agent upgrades and deployment each need separate approval.
 
 ## Goal
 
@@ -298,6 +298,18 @@ These runs used the full 8 Mbit/s and exclude the network, real mouse input and 
 
 **Not done:** a stream over a real network, a full screen of motion, real mouse input, a second monitor, and `ddagrab`'s behaviour on an unchanged screen.
 
+## R1 implementation notes
+
+- **Code.** `computer/remote_desktop.py` (rules, listener, streaming), `computer/stream_worker.py` (capture and encoding, its own process), `computer/tailnet_serve.py` (reads Tailscale's state), `computer/static/viewer.*`, `remote/desktop_sessions.py` (the gateway's side) and the dashboard's `/devices/desktop` pages.
+- **Its own message, not a tool.** The gateway and agent exchange `remote_desktop` messages. An agent announces `remote_desktop_v1` only where its policy turns it on, and drops a gateway that sends one otherwise.
+- **The viewer's machine is checked twice:** Serve's login header, and `tailscale status`, which must list the address Serve reports as an untagged machine of the same user. It is looked up again every second, so removing a machine from the tailnet ends its session.
+- **Frames in flight.** Up to 3, or more on a slow route (enough to cover the round trip, at most 10), rather than the fixed 2 first planned: 2 would hold a DERP route well below 30 fps.
+- **An unchanged screen is still sent,** as very small frames, instead of nothing. A viewer that reconnects gets a picture at once, and FPS means the same thing all the time.
+- **The pointer is part of the picture** in R1. Drawing it in the browser matters once there is control, so it moves to R2.
+- **DERP regions** are shown by Tailscale's code, for example `DERP (NYC)`.
+- **The managed browser** always refuses the dashboard's host, which the gateway now tells each agent, and any `*.ts.net` address on port 8443. A viewer served on another port is protected by its ticket only.
+- **Not done:** starting the worker without administrator rights when the agent has them.
+
 ## Acceptance criteria for R1
 
 R2 does not start until all of these pass and the results are recorded here.
@@ -332,6 +344,34 @@ R2 does not start until all of these pass and the results are recorded here.
 The rules that need no screen or tailnet (tickets, leases, identity checks, limits, policy, reading Tailscale's status) are tested in CI on Ubuntu and Windows with a fake frame source and a fake Serve. The rest are checked by hand on the two computers.
 
 **For R2, added to the above:** no key or button stays down after a disconnect mid-drag; with `mode: view` the device itself drops input; a click on a scaled second monitor left of the primary one lands on the right pixel; an AI's consent prompt cannot be allowed from the viewer.
+
+## R1 test results
+
+**The tests on real computers have passed; the limits are noted per row.** 2026-12-24 and 25, a temporary gateway and agent on Thanatos (Windows 10, RTX 4070 Ti), separate from production; the viewer was headless Edge on the P70; Tailscale Serve set up by the owner.
+
+| # | Test | Result |
+|---|---|---|
+| 1 | 1080p at 30 fps, direct | **Passed** from Thanatos: 18,432 frames in 614 s (30.0 fps), longest gap 151 ms, with a 900×560 window scrolling. With the P70 as the device (Quadro M3000M, Intel encoder): 30.0 fps over 82 s, longest gap 100 ms, 15 ms capture to drawn |
+| 2 | Delay, direct | Capture to drawn: 17 ms median, 20 ms 95th percentile. The wait from a screen change to the next capture, at most about 33 ms, is not included |
+| 3 | DERP | **Passed.** With direct traffic blocked, the stream opened over DERP (NYC): 27.0 fps on average over 66 s, 8.5 Mbit/s, about 60 ms capture to drawn. When the block was lifted it went direct within seconds, in the same connection, and the label changed. Longest gap in the whole run: 410 ms. Readability over DERP was not judged by eye |
+| 4 | Status line | Bitrate (11.9 shown, 12.0 counted) and FPS (30.0 and 30.0) agree. Direct and DERP agree with `tailscale status`. Latency was not compared with an independent measurement |
+| 5 | Nothing through Cloudflare | The stream's processes connected only to `127.0.0.1`. Without Serve, connecting failed with the reason and nothing else was tried. With Tailscale stopped on the device, refused with "Tailscale is not connected on the device" and no prompt. Not run with it stopped on the viewer |
+| 6 | Text readable | **Passed.** The owner looked at 8 to 14 point text, light and dark, in Edge on the P70's 1080p screen and judged it easy to read |
+| 7 | Other calls during a stream | **Passed.** 20 file listings through the test gateway during the DERP stream: none failed, 47 ms median, 111 ms slowest |
+| 8–10, 12–14, 16, 17 | Access and failure rules | In CI, with Tailscale and the prompt faked |
+| 11 | Deny is a refusal | **Passed** on the device. A locked screen and no answer are in CI only |
+| 18 | Audit | Records on both sides agree with the viewer (18,433 frames, route, reason) and hold no text or pictures |
+| 15 | What ends a session | **Passed** on the device: Stop, locking, the dashboard's Disconnect, the viewer leaving. After Stop, a new request was refused without a prompt, also after restarting the agent |
+
+Load on Thanatos: capture and encoding 28% of one core, the agent 4%.
+
+**Found and fixed during the tests:**
+
+- The person at the computer did not notice the banner, a slim grey bar. It is now larger and red.
+- A refusal was forgotten when the agent restarted. It is now saved.
+- The P70 managed 27 fps, because capturing and encoding took turns. They now overlap, and it holds 30.
+
+**Also seen:** during Ctrl+Alt+Del the viewer explained that the screen can't be shown, and the picture came back by itself. UAC could not be tested, because both computers approve administrator requests without asking. PyAV 19.1 could not use the P70's NVIDIA encoder with driver 537.70, and used the Intel one.
 
 ## Out of scope
 

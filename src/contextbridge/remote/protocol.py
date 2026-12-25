@@ -19,6 +19,9 @@ Session::
     agent   → {"type": "event", "event": "exited", ...}
     agent   → {"type": "tools", "federated"}   (only if "features" lists "tool_updates")
     agent   → {"type": "policy", "policy"}   (only if "features" lists "policy_updates")
+    gateway → {"type": "remote_desktop", "op": "open"|"renew"|"close", "session", ...}   (only to an agent whose
+              "features" lists "remote_desktop_v1")
+    agent   → {"type": "remote_desktop", "session", "state": "asking"|"ready"|"live"|"ended", ...}
     gateway → {"type": "error", "code", "message"}   (then closes)
 
 ``federated`` lists tools from MCP servers the agent's own config runs
@@ -77,6 +80,10 @@ FEATURE_BROWSER_REVOKE = "browser_revoke_v1"
 # Consent from the person at the computer (milestone 2.3c). The gateway names the caller in each access call and
 # reports revoked owners; the agent runs capture_screen only in an access session granted on its own screen.
 FEATURE_DESKTOP_CONSENT = "desktop_consent_v1"
+# The owner's remote desktop (docs/remote-desktop-design.md). An agent declares it only where its policy turns it on, and
+# then takes ``remote_desktop`` messages; the gateway sends them to no other agent. They are not calls: no tool,
+# scope or MCP client is involved.
+FEATURE_REMOTE_DESKTOP = "remote_desktop_v1"
 GATEWAY_FEATURES = (
     FEATURE_TOOL_UPDATES, FEATURE_CALL_SCOPES, FEATURE_TRANSFER_OWNER, FEATURE_BROWSER_REVOKE, FEATURE_POLICY_UPDATES,
     FEATURE_DESKTOP_CONSENT,

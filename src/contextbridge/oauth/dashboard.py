@@ -40,7 +40,7 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from starlette.requests import Request
 from starlette.responses import (
@@ -54,6 +54,7 @@ from starlette.routing import Route
 from ..computer.audit import AuditError, ComputerAuditLog
 from ..computer.copyjobs import CopyError
 from ..computer.scopes import ALL_SCOPES, SCOPE_READ
+from ..remote.desktop_sessions import DesktopRefused, DesktopSession, DesktopSessions
 from ..remote.registry import DeviceRegistry, RegistryError
 from . import explorer, gateways
 from . import store as store_limits
@@ -82,6 +83,24 @@ SCOPE_LABELS = {
     "browser:observe": ("Browser view", "Observe pages and tabs in a managed browser"),
     "browser:act": ("Browser act", "Navigate and interact in a managed browser"),
     "backup:read": ("Backups", "Check for and list disk backups"),
+}
+
+
+# How a remote desktop session ended, where the device gives a code instead of a sentence.
+DESKTOP_ENDINGS = {
+    "denied": "Someone at the device chose Deny. You can ask again in a few minutes.",
+    "stop_button": "Someone at the device stopped it.",
+    "hotkey": "Someone at the device stopped it.",
+    "locked": "The device was locked.",
+    "session_changed": "Someone else signed in at the device.",
+    "expired": "The time was up.",
+    "disconnected": "It was disconnected.",
+    "viewer_left": "The viewer's connection was lost.",
+    "gateway_lost": "The device lost its connection to this gateway.",
+    "agent_stopped": "ContextBridge stopped on the device.",
+    "capture_stopped": "The device could not go on capturing its screen.",
+    "banner_closed": "The notice on the device was closed.",
+    "too_many_attempts": "Too many wrong tickets were offered to the device.",
 }
 
 
@@ -153,6 +172,7 @@ class OwnerDashboard:
         allowed_redirect_hosts: tuple[str, ...] = (),
         gateway_checker: gateways.DiscoveryChecker | None = None,
         accounts: Accounts | None = None,
+        desktops: DesktopSessions | None = None,
     ) -> None:
         self.public_url = public_url.rstrip("/")
         self.registry = registry
@@ -170,6 +190,7 @@ class OwnerDashboard:
         self.allowed_redirect_hosts = tuple(h.lower() for h in allowed_redirect_hosts)
         self.gateway_checks = gateway_checker or gateways.DiscoveryChecker()
         self.accounts = accounts
+        self.desktops = desktops
         self.gateway_name = socket.gethostname().split(".")[0].lower()
         self._sessions: dict[str, dict[str, Any]] = {}
         secure = urlsplit(self.public_url).scheme == "https"
@@ -225,6 +246,12 @@ class OwnerDashboard:
                 Route("/devices/accounts", self._accounts, methods=["GET"]),
                 Route("/devices/accounts/change", self._change_account, methods=["POST"]),
             ] if self.accounts is not None else []),
+            *([
+                Route("/devices/desktop", self._desktop_page, methods=["GET"]),
+                Route("/devices/desktop/open", self._desktop_open, methods=["POST"]),
+                Route("/devices/desktop/session", self._desktop_session, methods=["GET"]),
+                Route("/devices/desktop/close", self._desktop_close, methods=["POST"]),
+            ] if self.desktops is not None else []),
         ]
 
     # ------------------------------------------------------------ helpers
@@ -313,6 +340,8 @@ class OwnerDashboard:
         session, _ = await self._authorized_form(request)
         if session is not None:
             self._sessions = {k: v for k, v in self._sessions.items() if v is not session}
+            if self.desktops is not None:
+                self.desktops.close_opened_by(session, "signed_out")
         response = RedirectResponse("/devices", status_code=303)
         response.delete_cookie(self.cookie, path="/", secure=self._secure, httponly=True, samesite="strict")
         return response
@@ -395,11 +424,119 @@ connected to that one. Check which process listens on the agent port and serves 
  <span class="seen small muted">{esc(self._seen(device, now))}</span>
  {f'<span class="small fainter">{esc(details)}</span>' if details else ""}</div>
  <span class="tag {'tag-accent' if online else 'tag-neutral'}">{'Online' if online else 'Offline'}</span>
- {reconnect}
+ {reconnect}{self._desktop_button(session, name)}
  <form method="post" action="/devices/remove">{self._csrf(session)}{hidden("device", name)}
  <button class="btn btn-quiet">Remove</button></form>
 </div>""")
         return "".join(rows) or '<div class="item muted sm">No devices yet. Add one to let your AI clients reach it.</div>'
+
+    # ------------------------------------------------------------ remote desktop
+
+    def _desktop_button(self, session: dict[str, Any], name: str) -> str:
+        if self.desktops is None or not self.desktops.available(name):
+            return ""
+        opened = self.desktops.current(name)
+        if opened is None:
+            return f'<a class="btn btn-secondary btn-sm" href="/devices/desktop?device={quote(name)}">Connect</a>'
+        return (f'<form method="post" action="/devices/desktop/close">{self._csrf(session)}'
+                f'{hidden("session", opened.session_id)}<button class="btn btn-secondary btn-sm">Disconnect screen</button></form>')
+
+    async def _desktop_page(self, request: Request) -> Response:
+        session = self._session(request)
+        if session is None:
+            return self._signed_out()
+        name = request.query_params.get("device", "")
+        assert self.desktops is not None
+        if not self.desktops.available(name):
+            return self._devices_page(request, session, error="That device is offline, or remote desktop is off on it.",
+                                      status=404)
+        return self._desktop_form(request, session, name)
+
+    def _desktop_form(self, request: Request, session: dict[str, Any], name: str, *, error: str = "",
+                      status: int = 200) -> Response:
+        body = centered(f"""<h5>View {esc(name)}'s screen</h5>
+<p class="sm muted">Someone at {esc(name)} must allow it with its own mouse or keyboard. This computer must be signed in
+to Tailscale as the same user. The picture travels over Tailscale, never through this gateway.</p>
+{f'<div class="note note-warn" role="alert">{esc(error)}</div>' if error else ""}
+<form method="post" action="/devices/desktop/open" class="stack gap4">{self._csrf(session)}{hidden("device", name)}
+<div class="field"><label for="code">New authenticator code</label>
+<input class="input mono" id="code" name="totp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]*" required autofocus></div>
+<div class="actions"><a class="btn btn-secondary" href="/devices">Cancel</a><button class="btn btn-primary">Connect</button></div></form>""")
+        return self._render(request, body, status=status, title=f"View {name}")
+
+    async def _desktop_open(self, request: Request) -> Response:
+        session, form = await self._authorized_form(request)
+        if session is None:
+            return self._signed_out()
+        assert self.desktops is not None
+        name, address = str(form.get("device", "")), self._client_address(request)
+        if not self.desktops.available(name):
+            return self._devices_page(request, session, error="That device is offline, or remote desktop is off on it.",
+                                      status=404)
+        failure = self.store.verify_owner_code(str(form.get("totp", "")), client=address)
+        if failure is not None:
+            self._log("remote_desktop_code_refused", reason=failure, device=name, peer=address)
+            if failure == "locked":
+                minutes = max(1, round((self.store.locked_until(address) - time.time()) / 60))
+                return self._desktop_form(request, session, name, status=429,
+                                          error=f"Too many failed attempts. Try again in about {minutes} minutes.")
+            return self._desktop_form(request, session, name, status=401, error=(
+                "That code is wrong or was already used. If you just signed in with it, wait for the next one."))
+        try:
+            opened = await self.desktops.open(name, opened_by=session, peer=address)
+        except DesktopRefused as exc:
+            return self._devices_page(request, session, error=str(exc), status=409)
+        except AuditError:
+            return self._devices_page(request, session, error="The audit log can't be written, so nothing was opened.",
+                                      status=503)
+        return RedirectResponse(f"/devices/desktop/session?id={opened.session_id}", status_code=303)
+
+    def _own_desktop(self, session: dict[str, Any], session_id: str) -> DesktopSession | None:
+        assert self.desktops is not None
+        found = self.desktops.get(session_id)
+        return found if found is not None and found.opened_by is session else None
+
+    async def _desktop_session(self, request: Request) -> Response:
+        session = self._session(request)
+        if session is None:
+            return self._signed_out()
+        assert self.desktops is not None
+        opened = self._own_desktop(session, request.query_params.get("id", ""))
+        if opened is None:
+            return self._devices_page(request, session, error="That remote desktop session is over.", status=404)
+        link = self.desktops.take_link(opened)
+        name = esc(opened.device)
+        if link is not None:
+            # Not a redirect: a redirect's address, ticket included, is easier to end up in a proxy's log.
+            body = f"""<meta http-equiv="refresh" content="0;url={esc(link)}"><h5>Opening {name}</h5>
+<p class="sm muted">The viewer opens from {name} itself, over Tailscale. If nothing happens, this computer may not be
+connected to Tailscale.</p><div class="actions"><a class="btn btn-secondary" href="/devices">Devices</a>
+<a class="btn btn-primary" href="{esc(link)}">Open the viewer</a></div>"""
+        elif opened.state in ("opening", "asking"):
+            text = f"Waiting for someone at {name} to choose Allow." if opened.state == "asking" else f"Asking {name}…"
+            body = f"""<meta http-equiv="refresh" content="1"><h5>Connecting to {name}</h5>
+<p class="sm muted" role="status">{text}</p><form method="post" action="/devices/desktop/close" class="actions">
+{self._csrf(session)}{hidden("session", opened.session_id)}<button class="btn btn-secondary">Cancel</button></form>"""
+        elif opened.state == "ended":
+            body = f"""<h5>{name} did not connect</h5><p class="sm muted">{esc(DESKTOP_ENDINGS.get(opened.reason, opened.reason))}</p>
+<div class="actions"><a class="btn btn-secondary" href="/devices">Devices</a>
+<a class="btn btn-primary" href="/devices/desktop?device={quote(opened.device)}">Try again</a></div>"""
+        else:
+            body = f"""<h5>{name} is open in the viewer</h5><p class="sm muted">Each link works once. To start over,
+disconnect first.</p><form method="post" action="/devices/desktop/close" class="actions">{self._csrf(session)}
+{hidden("session", opened.session_id)}<a class="btn btn-secondary" href="/devices">Devices</a>
+<button class="btn btn-primary">Disconnect</button></form>"""
+        return self._render(request, centered(body), title=f"View {opened.device}")
+
+    async def _desktop_close(self, request: Request) -> Response:
+        session, form = await self._authorized_form(request)
+        if session is None:
+            return self._signed_out()
+        assert self.desktops is not None
+        found = self.desktops.get(str(form.get("session", "")))  # the owner may end one opened in an earlier sign-in
+        if found is not None:
+            self.desktops.close(found, "disconnected")
+        return self._devices_page(request, session, notice=f"Disconnected {found.device}." if found else "")
 
     async def _home(self, request: Request) -> Response:
         session = self._session(request)
@@ -2400,6 +2537,8 @@ or approve any device yet.</p></div></header>{shown}
         except OAuthStateError as exc:
             return self._settings_page(request, session, error=str(exc), status=409)
         self._sessions = {k: v for k, v in self._sessions.items() if v is session}
+        if self.desktops is not None:
+            self.desktops.close_all("signed_out")
         self._log("owner_passphrase_changed", peer=address, via="dashboard")
         return self._settings_page(request, session, notice="Passphrase changed. Other sessions were signed out.")
 

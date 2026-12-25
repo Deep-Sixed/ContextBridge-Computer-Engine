@@ -44,6 +44,7 @@ from .protocol import (
     FEATURE_BROWSER_REVOKE,
     FEATURE_DESKTOP_CONSENT,
     FEATURE_HOST_SCOPES,
+    FEATURE_REMOTE_DESKTOP,
     FEATURE_TRANSFER_OWNER,
     GATEWAY_FEATURES,
     HANDSHAKE_TIMEOUT_SECONDS,
@@ -251,6 +252,9 @@ class AgentHub:
         self._tools_listeners: list[Callable[[], None]] = []
         self._grant_watcher: GrantWatcher | None = None
         self.port: int | None = None
+        self.dashboard_host: str | None = None  # told to agents, whose managed browsers refuse it
+        # Takes ``remote_desktop`` messages from agents that declared the feature (desktop_sessions.py).
+        self.on_remote_desktop: Callable[[AgentConnection, dict[str, Any]], None] | None = None
 
     def watch_oauth_store(
         self, store: Any, on_revoked: Callable[[list[tuple[str, str, int]]], None]
@@ -607,7 +611,8 @@ class AgentHub:
             self._last_seen_wall[device.device_id] = time.time()
             try:
                 await conn.send(
-                    {"type": "welcome", "heartbeat_seconds": self.heartbeat_seconds, "features": list(GATEWAY_FEATURES)}
+                    {"type": "welcome", "heartbeat_seconds": self.heartbeat_seconds, "features": list(GATEWAY_FEATURES),
+                     **({"dashboard_host": self.dashboard_host} if self.dashboard_host else {})}
                 )
             except BaseException:
                 # Not only ConnectionClosed: a reset socket (OSError) or cancellation must not leave this
@@ -706,6 +711,9 @@ class AgentHub:
                         device_id=conn.device.device_id,
                         drives=conn.policy.get("connected_drives"),
                     )
+            elif kind == "remote_desktop" and FEATURE_REMOTE_DESKTOP in conn.features:
+                if self.on_remote_desktop is not None:
+                    self.on_remote_desktop(conn, msg)
             elif kind == "event" and msg.get("event") == "exited":
                 fields = {k: msg.get(k) for k in ("session_id", "pid", "command", "exit_code", "timed_out")}
                 self._log("exited", tool="session", device=conn.device.name, success=msg.get("success"), **fields)

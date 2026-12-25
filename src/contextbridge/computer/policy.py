@@ -390,6 +390,18 @@ class DesktopPolicy:
 
 
 @dataclass(frozen=True)
+class RemoteDesktopPolicy:
+    """``remote_desktop``: the owner's own live view of this device's screen, over Tailscale (docs/remote-desktop-design.md).
+    Off by default. No tool or scope is involved, so no AI client can use it."""
+
+    mode: str = "off"  # off | view; control arrives with milestone R2
+    port: int = 8796  # the local listener Tailscale Serve points to
+    max_minutes: int = 240
+    max_fps: int = 30
+    max_bitrate_mbit: int = 12
+
+
+@dataclass(frozen=True)
 class BrowserPolicy:
     """Native Python Playwright browser settings (off by default).
 
@@ -450,6 +462,7 @@ class ComputerPolicy:
     desktop_observe: bool = False
     # desktop.capture, applications, sensitive_windows (phase 2, milestone 2.3); off unless configured.
     desktop: DesktopPolicy = DesktopPolicy()
+    remote_desktop: RemoteDesktopPolicy = RemoteDesktopPolicy()
     # browser: native Python Playwright browser automation; off unless configured.
     browser: BrowserPolicy = BrowserPolicy()
     media_discover: bool = False
@@ -720,6 +733,7 @@ class ComputerPolicy:
             "desktop_observe": self.desktop_observe,
             "desktop_capture": self.desktop.capture,
             "desktop_applications": list(self.desktop.applications),
+            "remote_desktop": self.remote_desktop.mode,
             "browser_enabled": self.browser.enabled,
             "browser_screenshots": self.browser.screenshots,
             "browser_allowed_sites": list(self.browser.allowed_sites),
@@ -1005,6 +1019,32 @@ def _load_desktop(section: dict[str, Any], windows: bool) -> DesktopPolicy:
                          consent=_load_desktop_consent(section.get("consent")))
 
 
+def _load_remote_desktop(section: Any) -> RemoteDesktopPolicy:
+    if section is None:
+        return RemoteDesktopPolicy()
+    if not isinstance(section, dict):
+        raise PolicyError("remote_desktop must be a mapping")
+    unknown = sorted(str(k) for k in set(section) - {"mode", "port", "max_minutes", "max_fps", "max_bitrate_mbit"})
+    if unknown:
+        raise PolicyError(f"remote_desktop: unknown setting(s) {', '.join(unknown)}")
+    mode = section.get("mode", "off")
+    if mode is False:  # a bare off is false in YAML
+        mode = "off"
+    if mode == "control":
+        raise PolicyError("remote_desktop.mode: control is not available yet (milestone R2); use view")
+    if mode not in ("off", "view"):
+        raise PolicyError("remote_desktop.mode must be off or view")
+
+    def whole(name: str, default: int, low: int, high: int) -> int:
+        value = section.get(name, default)
+        if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+            raise PolicyError(f"remote_desktop.{name} must be a whole number from {low} to {high}")
+        return value
+
+    return RemoteDesktopPolicy(mode, whole("port", 8796, 1024, 65535), whole("max_minutes", 240, 1, 480),
+                               whole("max_fps", 30, 5, 60), whole("max_bitrate_mbit", 12, 2, 50))
+
+
 def _load_services(admin: dict[str, Any], windows: bool) -> ServicePolicy:
     """``admin.services``; a ``control`` entry that names a protected service is a configuration error."""
     section = admin.get("services") or {}
@@ -1163,6 +1203,7 @@ def load_policy(
     services = _load_services(admin_cfg, windows)
     desktop_policy = _load_desktop(desktop_cfg, windows)
     browser_policy = _load_browser(cfg)
+    remote_desktop = _load_remote_desktop(cfg.get("remote_desktop"))
     logs = _load_logs(admin_cfg)
     registry = _load_registry(admin_cfg)
     crash = _load_crash(cfg)
@@ -1278,6 +1319,7 @@ def load_policy(
         max_document_bytes=_positive(fs, "max_document_bytes", 20 * 1024 * 1024),
         desktop_observe=desktop_cfg.get("observe", False) is True,
         desktop=desktop_policy,
+        remote_desktop=remote_desktop,
         browser=browser_policy,
         media_discover=media_cfg.get("discover", False) is True,
         hardware_discover=hardware_cfg.get("discover", True) is not False,
