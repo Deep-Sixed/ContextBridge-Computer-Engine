@@ -495,6 +495,19 @@ def _process_infos(attrs: list[str]) -> list[dict[str, Any]]:
     return infos
 
 
+def _program(argv: list[str], name: str) -> tuple[str, str]:
+    """The program and name to show for a process whose arguments must stay hidden.
+
+    On Linux and macOS a program can overwrite its argument list with one string (setproctitle): npm shows
+    "npm exec tool --token ..." and login "login -- user", so argv[0] holds the arguments as well. psutil may
+    also extend a 15-character kernel name from that string. Such a title is cut to its first word; a program
+    whose path really has spaces is kept, which only a file that exists at that exact path proves."""
+    program = argv[0] if argv else ""
+    if IS_WINDOWS or len(program.split(None, 1)) < 2 or (os.path.isabs(program) and os.path.isfile(program)):
+        return program, name
+    return program.split(None, 1)[0], (name.split(None, 1) or [""])[0]
+
+
 def list_processes(*, name_filter: str | None = None, limit: int = 200, command_lines: bool = False) -> dict[str, Any]:
     """List processes, newest first. Without ``command_lines`` only each program is shown, never its arguments.
 
@@ -510,8 +523,11 @@ def list_processes(*, name_filter: str | None = None, limit: int = 200, command_
     found: list[tuple[float, dict[str, Any]]] = []  # (exact start time: "started" is rounded, row)
     for info in _process_infos(attrs):
         argv = info.get("cmdline") or []
-        cmdline = " ".join(argv) if command_lines else (argv[0] if argv else "")
         name = info.get("name") or ""
+        if command_lines:
+            cmdline = " ".join(argv)
+        else:
+            cmdline, name = _program(argv, name)
         if needle and needle not in name.casefold() and needle not in cmdline.casefold():
             continue
         total += 1
