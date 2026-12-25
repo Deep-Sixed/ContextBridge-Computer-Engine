@@ -44,8 +44,9 @@ within the device's own ceiling (``scopes`` in ``agent.yaml``) and among ``scope
 ``LEGACY_SCOPES`` and has no argument-dependent scope, within its ceiling.
 
 A call of a desktop access tool (``capture_screen``, ``request_desktop_access``, ``end_desktop_access``) also
-carries ``caller``: ``{"key", "name"}``, an opaque key of the client and what it calls itself, for the consent
-prompt. Such calls pass only between peers that both list ``desktop_consent_v1``.
+carries ``caller``: ``{"key", "name", "prompts_per_hour"}``, an opaque key of the client, what it calls itself, for
+the consent prompt, and how many prompts an hour the owner chose for this device on the dashboard (null if they
+didn't; older agents ignore it, and a limit in the device's own config wins). Such calls pass only between peers that both list ``desktop_consent_v1``.
 
 An agent that performs that check lists ``host_scopes`` in ``capabilities.features``. A gateway resolves
 each call's requirements itself and never sends one whose ``scopes`` would not cover them, nor one

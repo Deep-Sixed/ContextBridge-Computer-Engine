@@ -374,7 +374,8 @@ class DesktopConsentPolicy:
     prompt_timeout_seconds: int = 60
     max_minutes: int = 60
     prompt_cooldown_minutes: int = 10
-    max_prompts_per_hour: int = 4
+    max_prompts_per_hour: int = 6
+    prompts_fixed: bool = False  # the config names max_prompts_per_hour, so the gateway's dashboard can't change it
 
 
 @dataclass(frozen=True)
@@ -733,6 +734,8 @@ class ComputerPolicy:
             "desktop_observe": self.desktop_observe,
             "desktop_capture": self.desktop.capture,
             "desktop_applications": list(self.desktop.applications),
+            "desktop_prompts_per_hour": self.desktop.consent.max_prompts_per_hour,
+            "desktop_prompts_fixed": self.desktop.consent.prompts_fixed,
             "remote_desktop": self.remote_desktop.mode,
             "browser_enabled": self.browser.enabled,
             "browser_screenshots": self.browser.screenshots,
@@ -904,8 +907,13 @@ def _program_name(path: str) -> str:
 
 
 # (default is the class's) lowest and highest value of each number under desktop.consent
+MAX_PROMPTS_PER_HOUR = 60
 _CONSENT_RANGES = {"prompt_timeout_seconds": (10, 300), "prompt_cooldown_minutes": (1, 1440),
-                   "max_prompts_per_hour": (1, 60)}
+                   "max_prompts_per_hour": (1, MAX_PROMPTS_PER_HOUR)}
+
+
+def valid_prompt_limit(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= MAX_PROMPTS_PER_HOUR
 
 
 def _load_desktop_consent(section: Any) -> DesktopConsentPolicy:
@@ -939,7 +947,7 @@ def _load_desktop_consent(section: Any) -> DesktopConsentPolicy:
             if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
                 raise PolicyError(f"desktop.consent.{name} must be a whole number from {low} to {high}")
             values[name] = value
-    return DesktopConsentPolicy(**values)
+    return DesktopConsentPolicy(**values, prompts_fixed="max_prompts_per_hour" in section)
 
 
 def _load_desktop(section: dict[str, Any], windows: bool) -> DesktopPolicy:

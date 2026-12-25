@@ -22,7 +22,7 @@ from contextbridge.oauth.remote import create_remote_server
 from contextbridge.oauth.store import OAuthStore, new_token
 from contextbridge.remote.agent import Identity
 from contextbridge.remote.hub import AgentHub
-from contextbridge.remote.registry import DeviceRegistry
+from contextbridge.remote.registry import DeviceRegistry, RegistryError
 
 
 def public_key() -> str:
@@ -146,6 +146,71 @@ def test_remove_asks_first_then_revokes_the_device(dash):
     assert done.status_code == 200 and "Removed hermes." in done.text
     assert dash.registry.by_name("hermes") is None and dash.registry.by_name("raven") is not None
     assert "device_revoked_by_owner" in dash.audit_path.read_text(encoding="utf-8")
+
+
+def test_choosing_how_often_assistants_may_ask_to_see_a_screen(dash, monkeypatch):
+    policies = {
+        "hermes": {"desktop_capture": "application", "desktop_prompts_per_hour": 6, "desktop_prompts_fixed": False},
+        "raven": {"desktop_capture": "application", "desktop_prompts_per_hour": 3, "desktop_prompts_fixed": True},
+    }
+    real = AgentHub.describe
+
+    def describe(self, *args, **kwargs):
+        return [{**row, "policy": policies.get(row["device"])} for row in real(self, *args, **kwargs)]
+
+    monkeypatch.setattr(AgentHub, "describe", describe)
+    hermes = dash.registry.by_name("hermes").device_id
+
+    def pressed(page):
+        return re.findall(r'name="limit" value="(\d+)" aria-pressed="true"', page)
+
+    async def scenario():
+        async with dash.client() as http:
+            unsigned = await http.post("/devices/prompt-limit", data={"device": "hermes", "limit": "60"})
+            await sign_in(http, dash.store)
+            page = (await http.get("/devices")).text
+            token = csrf(page)
+
+            async def choose(**data):
+                return await http.post("/devices/prompt-limit", data={"device": "hermes", "csrf": token, **data})
+
+            forged = await choose(limit="60", csrf="x")
+            await sign_in(http, dash.store)
+            token = csrf((await http.get("/devices")).text)
+            bad = [await choose(limit=n) for n in ("5", "61", "", "x")]
+            before = dash.registry.prompt_limit(hermes)
+            return unsigned, page, forged, bad, before, await choose(limit="8"), await choose(limit="4", device="nobody")
+
+    unsigned, page, forged, bad, before, done, unknown = asyncio.run(scenario())
+    assert unsigned.status_code == forged.status_code == 303 and before is None
+    assert [r.status_code for r in bad] == [400] * 4 and unknown.status_code == 404
+    assert re.findall(r'name="limit" value="(\d+)"', page) == ["4", "6", "8", "60"] and pressed(page) == ["6"]
+    assert "for each assistant: 3, set on the device" in page  # raven's own config decides
+    assert done.status_code == 200 and pressed(done.text) == ["8"] and dash.registry.prompt_limit(hermes) == 8
+    assert "prompt_limit_changed" in dash.audit_path.read_text(encoding="utf-8")
+
+
+def test_a_device_without_screen_capture_or_with_an_older_agent_shows_no_limit(dash):
+    async def scenario():
+        async with dash.client() as http:
+            await sign_in(http, dash.store)
+            return (await http.get("/devices")).text
+
+    assert 'name="limit"' not in asyncio.run(scenario())
+
+
+def test_a_chosen_limit_survives_a_restart_and_goes_with_the_device(dash):
+    device = dash.registry.by_name("hermes").device_id
+    dash.registry.set_prompt_limit(device, 8)
+    again = DeviceRegistry(dash.registry.path)
+    assert again.prompt_limit(device) == 8 and again.by_name("hermes") is not None
+    again.revoke("hermes")
+    assert again.prompt_limit(device) is None
+    for n in (0, 61, True, "8"):
+        with pytest.raises(RegistryError):
+            again.set_prompt_limit(again.by_name("raven").device_id, n)
+    with pytest.raises(RegistryError, match="no such"):
+        again.set_prompt_limit(device, 6)
 
 
 def test_revoke_asks_first_then_ends_only_that_grant(dash):
