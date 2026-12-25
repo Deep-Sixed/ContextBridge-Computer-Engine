@@ -77,6 +77,8 @@ NOT_EXERCISED = {
     "capture_screen": "needs an interactive Windows desktop; the device policies leave desktop capture off",
     "request_desktop_access": "shows a prompt on an interactive Windows desktop; desktop capture is off",
     "end_desktop_access": "ends access from request_desktop_access; desktop capture is off",
+    "get_clipboard_info": "Windows only; the device policies leave the clipboard off",
+    "read_clipboard_image": "Windows only; the device policies leave the clipboard off",
     "media_inventory": "the device policies leave media discovery off",
     "empty_trash": "permanent; the device policies leave filesystem.empty_trash off",
     "list_disks": "needs lsblk and real block devices, which the jail does not provide",

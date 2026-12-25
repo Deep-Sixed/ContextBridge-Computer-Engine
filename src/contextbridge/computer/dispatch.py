@@ -20,6 +20,7 @@ from . import (
     backup,
     browser,
     capture,
+    clipboard,
     commands,
     consent,
     crash,
@@ -115,11 +116,15 @@ DUMP_TOOL = "analyze_crash_dump"
 CRASH_TOOLS = CRASH_LOG_TOOLS | {CRASH_READ_TOOL, DUMP_TOOL}
 # Disk backups (backup.py): offered only where the device's policy names a repository.
 BACKUP_READ_TOOLS = frozenset({"backup_plan", "backup_list", "backup_get"})
+# The clipboard (clipboard.py): offered only where the device's policy turns each on.
+CLIPBOARD_INFO_TOOL = "get_clipboard_info"
+CLIPBOARD_IMAGE_TOOL = "read_clipboard_image"
+CLIPBOARD_TOOLS = frozenset({CLIPBOARD_INFO_TOOL, CLIPBOARD_IMAGE_TOOL})
 ENGINE_TOOLS = (
     READ_TOOLS | WRITE_TOOLS | COMMAND_TOOLS | DESKTOP_TOOLS | ACCESS_TOOLS | MEDIA_TOOLS
     | HARDWARE_READ_TOOLS | HARDWARE_CONTROL_TOOLS | DOCUMENT_READ_TOOLS | DOCUMENT_WRITE_TOOLS
     | SERVICE_TOOLS | {LOG_TOOL} | REGISTRY_TOOLS | TASK_TOOLS | CRASH_TOOLS | BROWSER_TOOLS
-    | BACKUP_READ_TOOLS
+    | BACKUP_READ_TOOLS | CLIPBOARD_TOOLS
     | {PROCESS_LIST_TOOL, PROCESS_KILL_TOOL, DELETE_TOOL, TRASH_READ_TOOL, TRASH_RESTORE_TOOL, TRASH_EMPTY_TOOL}
     | INTERNAL_TOOLS
 )
@@ -235,6 +240,11 @@ def available_tools(policy: ComputerPolicy) -> frozenset[str]:
             names.add(DUMP_TOOL)
     if policy.backup.repositories:
         names |= BACKUP_READ_TOOLS
+    if policy.windows and clipboard.clipboard_supported():
+        if policy.clipboard.observe:
+            names.add(CLIPBOARD_INFO_TOOL)
+        if policy.clipboard.read_image:
+            names.add(CLIPBOARD_IMAGE_TOOL)
     return frozenset(names)
 
 
@@ -738,6 +748,20 @@ def _end_desktop_access(engine: Any) -> dict[str, Any]:
 @_handler(DESKTOP_LOCK_TOOL)
 def _lock_screen(engine: Any) -> dict[str, Any]:
     return desktop.lock_screen(authorized=engine.policy.desktop_observe)
+
+
+@_handler(CLIPBOARD_INFO_TOOL)
+def _get_clipboard_info(engine: Any) -> dict[str, Any]:
+    if not engine.policy.clipboard.observe:
+        raise PolicyViolation("clipboard inspection is disabled on this computer")
+    return clipboard.get_clipboard_info()
+
+
+@_handler(CLIPBOARD_IMAGE_TOOL)
+def _read_clipboard_image(engine: Any) -> dict[str, Any]:
+    if not engine.policy.clipboard.read_image:
+        raise PolicyViolation("reading images from the clipboard is disabled on this computer")
+    return clipboard.read_clipboard_image(max_pixels=engine.policy.clipboard.max_image_pixels)
 
 
 @_handler("list_hardware")

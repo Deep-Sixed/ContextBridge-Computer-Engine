@@ -54,6 +54,8 @@ from ..computer.server import (
     ALL_SCOPES,
     SCOPE_ADMIN_WRITE,
     SCOPE_BACKUP_READ,
+    SCOPE_CLIPBOARD_OBSERVE,
+    SCOPE_CLIPBOARD_READ_IMAGE,
     SCOPE_BROWSER_ACT,
     SCOPE_BROWSER_OBSERVE,
     LEGACY_SCOPES,
@@ -108,6 +110,10 @@ SCOPE_DESCRIPTIONS = {
         "passwords, keys and documents that were open"
     ),
     SCOPE_BACKUP_READ: "Check whether approved disks can be backed up, and list existing backups (never their contents)",
+    SCOPE_CLIPBOARD_OBSERVE: "See what kind of content is on the clipboard and its size, never the content",
+    SCOPE_CLIPBOARD_READ_IMAGE: (
+        "See images on the clipboard, such as screenshots you copy, whenever it asks (never copied text)"
+    ),
 }
 
 
