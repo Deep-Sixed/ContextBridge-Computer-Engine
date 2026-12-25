@@ -91,7 +91,8 @@ device call a background job makes."""
 
 
 class CallFailed(Exception):
-    """A device call that was refused or failed; ``kind`` is ``denied``, ``unavailable`` or ``failed``."""
+    """A device call that was refused or failed; ``kind`` is ``denied``, ``unavailable`` (no answer from
+    the device, or no credential) or ``failed`` (the device answered with an error)."""
 
     def __init__(self, message: str, kind: str = "failed") -> None:
         super().__init__(message)
@@ -105,6 +106,13 @@ def _elapsed_ms(started: float) -> int:
 def _quiet(audit: ComputerAuditLog, event: str, **fields: Any) -> None:
     with contextlib.suppress(AuditError):
         audit.record(event, **fields)
+
+
+def _unreachable(cause: BaseException) -> bool:
+    """The device gave no answer. One that answered with an error is there: only that call failed."""
+    from .server import _device_errors
+
+    return isinstance(cause, _device_errors()) and not getattr(cause, "answered", False)
 
 
 async def authorized_call(
@@ -161,7 +169,7 @@ async def authorized_call(
                 event, success=False if event == "completed" else None, detail=type(cause).__name__,
                 reason=str(exc)[:500], elapsed_ms=_elapsed_ms(started), **context,
             )
-        kind = "denied" if denied else ("unavailable" if isinstance(cause, _device_errors()) else "failed")
+        kind = "denied" if denied else ("unavailable" if _unreachable(cause) else "failed")
         raise CallFailed(str(exc), kind) from exc
     finally:
         unbind_call(binding)
@@ -464,6 +472,7 @@ class CopyJobs:
                 item.state, item.error = "pending", ""
         job.source = source  # continue with the caller's current credential
         job.state, job.error, job.finished, job.cancel_requested = "queued", "", None, False
+        job.resumable = False  # until it stops again
         job.done = asyncio.Event()
         _quiet(self.audit, "copy_resumed", job=job.job_id, client=caller.client, listener=caller.listener)
         self._launch(job)
@@ -496,6 +505,8 @@ class CopyJobs:
 
     def _finish(self, job: CopyJob, state: str, error: str = "") -> None:
         job.state, job.error, job.finished, job.current = state, error, time.time(), ""
+        if state == "cancelled":
+            job.resumable = False  # what arrived is deleted, and resume refuses it
         prefix = "sync" if job.mode == "sync" else "copy"
         event = f"{prefix}_" + {"completed": "completed", "cancelled": "cancelled"}.get(state, "failed")
         single = job.items[0] if job.kind == "file" and job.items else None
@@ -1140,7 +1151,7 @@ class CopyJobs:
         """
         from fastmcp.exceptions import ToolError
 
-        from .server import _device_errors, _invoke
+        from .server import _invoke
 
         if tool not in GATEWAY_ONLY_TOOLS:
             raise CallFailed(f"'{tool}' is not a gateway operation.", "denied")
@@ -1155,7 +1166,7 @@ class CopyJobs:
         except ToolError as exc:
             _quiet(self.audit, "failed", **common, reason=str(exc)[:500])
             cause = exc.__cause__ or exc
-            raise CallFailed(str(exc), "unavailable" if isinstance(cause, _device_errors()) else "failed") from exc
+            raise CallFailed(str(exc), "unavailable" if _unreachable(cause) else "failed") from exc
         finally:
             unbind_call(binding)
         _quiet(self.audit, "completed", **common, success=True)

@@ -236,6 +236,19 @@ def test_agent_policy_is_authoritative_even_if_the_gateway_is_not(tmp_path, work
     assert agent_events.count("denied") == 3 and "started" not in agent_events
 
 
+def test_an_error_the_agent_answers_with_is_told_from_no_answer(tmp_path, workspace):
+    from contextbridge.remote.hub import RemoteFailed
+
+    async def scenario():
+        async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw):
+            with pytest.raises(RemoteFailed, match="No such file") as raised:
+                await gw.hub.call(DEVICE, "get_file_info", {"path": "work/missing"}, authorized(gw, "get_file_info"))
+            assert raised.value.answered is True
+
+    asyncio.run(scenario())
+    assert RemoteFailed("no answer", started=False).answered is False
+
+
 def test_remote_traversal_and_hidden_identity_are_denied(tmp_path, workspace):
     async def scenario():
         async with gateway(tmp_path) as gw, connected_agent(

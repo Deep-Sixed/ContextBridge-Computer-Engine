@@ -107,11 +107,12 @@ class RemoteDenied(PolicyViolation):
 
 
 class RemoteFailed(RuntimeError):
-    """The call failed on the agent, or the agent did not answer."""
+    """The call failed on the agent (``answered``), or the agent did not answer."""
 
-    def __init__(self, message: str, *, started: bool) -> None:
+    def __init__(self, message: str, *, started: bool, answered: bool = False) -> None:
         super().__init__(message)
         self.started = started
+        self.answered = answered
 
 
 class FailureLimiter:
@@ -426,7 +427,7 @@ class AgentHub:
         message = f"Device '{name}': {str(problem.get('message', 'call failed'))[:_MAX_ERROR_TEXT]}"
         if problem.get("kind") == "denied":
             raise RemoteDenied(message)
-        raise RemoteFailed(message, started=bool(reply.get("started")) or bool(call and call.started))
+        raise RemoteFailed(message, started=bool(reply.get("started")) or bool(call and call.started), answered=True)
 
     # ------------------------------------------------------------ handshake
 
