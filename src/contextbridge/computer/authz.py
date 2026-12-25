@@ -33,6 +33,8 @@ from .dispatch import (
     DIRECT_WRITE_TOOLS,
     DELETE_TOOL,
     CAPTURE_TOOL,
+    CLIPBOARD_IMAGE_TOOL,
+    CLIPBOARD_INFO_TOOL,
     DESKTOP_LOCK_TOOL,
     DESKTOP_TOOLS,
     DOCUMENT_READ_TOOLS,
@@ -71,6 +73,8 @@ from .scopes import (
     SCOPE_BACKUP_READ,
     SCOPE_BROWSER_ACT,
     SCOPE_BROWSER_OBSERVE,
+    SCOPE_CLIPBOARD_OBSERVE,
+    SCOPE_CLIPBOARD_READ_IMAGE,
     SCOPE_DESKTOP_APP_CAPTURE,
     SCOPE_DESKTOP_CONSENT_REQUEST,
     SCOPE_DESKTOP_LOCK,
@@ -144,6 +148,9 @@ _BASE_SCOPE: dict[str, str] = {
     **{name: SCOPE_LOGS_READ for name in CRASH_LOG_TOOLS},
     # Disk backups (docs/disk-backup-design.md): a scope no existing grant has.
     **{name: SCOPE_BACKUP_READ for name in BACKUP_READ_TOOLS},
+    # The clipboard (docs/clipboard-design.md): scopes no existing grant has.
+    CLIPBOARD_INFO_TOOL: SCOPE_CLIPBOARD_OBSERVE,
+    CLIPBOARD_IMAGE_TOOL: SCOPE_CLIPBOARD_READ_IMAGE,
     **{name: SCOPE_READ for name in DIRECT_READ_TOOLS},
     **{name: SCOPE_WRITE for name in DIRECT_WRITE_TOOLS},
 }

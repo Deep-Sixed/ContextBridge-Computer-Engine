@@ -26,11 +26,15 @@ SCOPE_BROWSER_OBSERVE = "browser:observe"
 SCOPE_BROWSER_ACT = "browser:act"
 # Checking for and listing disk backups (docs/disk-backup-design.md, milestone S2); never their contents.
 SCOPE_BACKUP_READ = "backup:read"
+# The clipboard (docs/clipboard-design.md). Images have a scope of their own: copied text is often a password, so
+# a client that may see screenshots gets no text with them.
+SCOPE_CLIPBOARD_OBSERVE = "clipboard:observe"
+SCOPE_CLIPBOARD_READ_IMAGE = "clipboard:read_image"
 ALL_SCOPES = (
     SCOPE_READ, SCOPE_WRITE, SCOPE_EXECUTE, SCOPE_PROCESS, SCOPE_DESKTOP_OBSERVE, SCOPE_MEDIA_DISCOVER,
     SCOPE_ADMIN_WRITE, SCOPE_LOGS_READ, SCOPE_LOGS_SECURITY, SCOPE_REGISTRY_READ, SCOPE_DIAGNOSTICS_CRASH,
     SCOPE_DESKTOP_LOCK, SCOPE_DESKTOP_APP_CAPTURE, SCOPE_DESKTOP_CONSENT_REQUEST, SCOPE_BROWSER_OBSERVE,
-    SCOPE_BROWSER_ACT, SCOPE_BACKUP_READ,
+    SCOPE_BROWSER_ACT, SCOPE_BACKUP_READ, SCOPE_CLIPBOARD_OBSERVE, SCOPE_CLIPBOARD_READ_IMAGE,
 )
 
 # The scopes that existed before phase 1 (docs/phase-1-system-admin-design.md). Every default that once

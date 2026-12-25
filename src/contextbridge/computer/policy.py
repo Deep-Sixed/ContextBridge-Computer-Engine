@@ -402,6 +402,15 @@ class RemoteDesktopPolicy:
 
 
 @dataclass(frozen=True)
+class ClipboardPolicy:
+    """``clipboard``: what clients may learn from this device's clipboard (docs/clipboard-design.md). Off by default."""
+
+    observe: bool = False  # get_clipboard_info
+    read_image: bool = False  # read_clipboard_image
+    max_image_pixels: int = 3_686_400
+
+
+@dataclass(frozen=True)
 class BrowserPolicy:
     """Native Python Playwright browser settings (off by default).
 
@@ -463,6 +472,8 @@ class ComputerPolicy:
     # desktop.capture, applications, sensitive_windows (phase 2, milestone 2.3); off unless configured.
     desktop: DesktopPolicy = DesktopPolicy()
     remote_desktop: RemoteDesktopPolicy = RemoteDesktopPolicy()
+    # clipboard: what kind of content it holds, and images on it; off unless configured.
+    clipboard: ClipboardPolicy = ClipboardPolicy()
     # browser: native Python Playwright browser automation; off unless configured.
     browser: BrowserPolicy = BrowserPolicy()
     media_discover: bool = False
@@ -734,6 +745,8 @@ class ComputerPolicy:
             "desktop_capture": self.desktop.capture,
             "desktop_applications": list(self.desktop.applications),
             "remote_desktop": self.remote_desktop.mode,
+            "clipboard_observe": self.clipboard.observe,
+            "clipboard_read_image": self.clipboard.read_image,
             "browser_enabled": self.browser.enabled,
             "browser_screenshots": self.browser.screenshots,
             "browser_allowed_sites": list(self.browser.allowed_sites),
@@ -1019,6 +1032,26 @@ def _load_desktop(section: dict[str, Any], windows: bool) -> DesktopPolicy:
                          consent=_load_desktop_consent(section.get("consent")))
 
 
+def _load_clipboard(section: Any) -> ClipboardPolicy:
+    if section is None:
+        return ClipboardPolicy()
+    if not isinstance(section, dict):
+        raise PolicyError("clipboard must be a mapping")
+    for name in ("read_text", "write_text", "write_image"):
+        if name in section:
+            raise PolicyError(f"clipboard.{name} is not available yet (docs/clipboard-design.md); leave it out")
+    unknown = sorted(str(k) for k in set(section) - {"observe", "read_image", "max_image_pixels"})
+    if unknown:
+        raise PolicyError(f"clipboard: unknown setting(s) {', '.join(unknown)}")
+    for name in ("observe", "read_image"):
+        if not isinstance(section.get(name, False), bool):
+            raise PolicyError(f"clipboard.{name} must be true or false")
+    pixels = section.get("max_image_pixels", ClipboardPolicy.max_image_pixels)
+    if isinstance(pixels, bool) or not isinstance(pixels, int) or not 10_000 <= pixels <= MAX_CAPTURE_PIXELS:
+        raise PolicyError(f"clipboard.max_image_pixels must be a whole number from 10000 to {MAX_CAPTURE_PIXELS}")
+    return ClipboardPolicy(section.get("observe", False), section.get("read_image", False), pixels)
+
+
 def _load_remote_desktop(section: Any) -> RemoteDesktopPolicy:
     if section is None:
         return RemoteDesktopPolicy()
@@ -1202,6 +1235,7 @@ def load_policy(
     desktop_policy = _load_desktop(desktop_cfg, windows)
     browser_policy = _load_browser(cfg)
     remote_desktop = _load_remote_desktop(cfg.get("remote_desktop"))
+    clipboard = _load_clipboard(cfg.get("clipboard"))
     logs = _load_logs(admin_cfg)
     registry = _load_registry(admin_cfg)
     crash = _load_crash(cfg)
@@ -1318,6 +1352,7 @@ def load_policy(
         desktop_observe=desktop_cfg.get("observe", False) is True,
         desktop=desktop_policy,
         remote_desktop=remote_desktop,
+        clipboard=clipboard,
         browser=browser_policy,
         media_discover=media_cfg.get("discover", False) is True,
         hardware_discover=hardware_cfg.get("discover", True) is not False,

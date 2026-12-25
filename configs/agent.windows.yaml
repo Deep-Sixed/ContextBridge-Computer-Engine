@@ -81,6 +81,13 @@ desktop:
 #   max_fps: 30
 #   max_bitrate_mbit: 12
 
+# The clipboard (Windows). Off unless turned on, and each needs its scope: clipboard:observe for the kind and size of
+# what is there (get_clipboard_info), clipboard:read_image for images such as a Windows+Shift+S screenshot
+# (read_clipboard_image). Nobody is asked before a read. See "Clipboard" in the README.
+clipboard:
+  observe: false
+  read_image: false
+
 # Phase 3: inventory only; recording and playback are not supported.
 media:
   discover: false
