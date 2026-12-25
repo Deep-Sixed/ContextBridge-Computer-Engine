@@ -348,6 +348,15 @@ class RegistryPolicy:
 
 
 @dataclass(frozen=True)
+class BackupPolicy:
+    """``backup`` (docs/disk-backup-design.md). No backup tool is offered unless a repository is listed."""
+
+    sources: tuple[str, ...] = ()  # disk_id values from list_disks
+    repositories: tuple[Path, ...] = ()  # real paths; hidden from every file tool, reads included
+    min_free_bytes: int = 10 * 1024**3
+
+
+@dataclass(frozen=True)
 class CrashPolicy:
     """``diagnostics.crash`` (docs/phase-1-crash-diagnostics-addendum.md). Everything is off by default."""
 
@@ -458,6 +467,8 @@ class ComputerPolicy:
     scheduled_tasks: str = "off"
     # diagnostics.crash: crash and reliability records (milestone 1.7a); off unless configured.
     crash: CrashPolicy = CrashPolicy()
+    # backup: which disks may be backed up, and where backups are kept; off unless configured.
+    backup: BackupPolicy = BackupPolicy()
     windows: bool = IS_WINDOWS
     # Direct device-to-device transfers (direct.py, docs/p2p-transfers.md): off unless the device opts in.
     direct_enabled: bool = False
@@ -506,7 +517,8 @@ class ComputerPolicy:
 
     def _is_denied(self, path: Path, *, allow_transfer_staging: bool = False) -> bool:
         folded = Path(_fold(path))
-        if any(folded.is_relative_to(Path(_fold(root))) for root in self.private_roots):
+        # A backup repository holds images of whole disks, with every file the rest of this policy hides.
+        if any(folded.is_relative_to(Path(_fold(root))) for root in (*self.private_roots, *self.backup.repositories)):
             return True
         # Letter case is ignored on every OS: ".SSH" opens ".ssh" on a case-insensitive filesystem.
         for part in path.parts[1:]:
@@ -580,7 +592,8 @@ class ComputerPolicy:
         if source in roots:
             raise PolicyViolation(f"{source} is a configured root and cannot be moved.")
         folded = Path(_fold(source))
-        if any(Path(_fold(p)).is_relative_to(folded) for p in self.protected | self.hidden | self.private_roots):
+        if any(Path(_fold(p)).is_relative_to(folded)
+               for p in (*self.protected, *self.hidden, *self.private_roots, *self.backup.repositories)):
             raise PolicyViolation(f"{source} contains a protected path and cannot be moved.")
 
     def is_visible(self, path: Path) -> bool:
@@ -714,6 +727,7 @@ class ComputerPolicy:
             "hardware_discover": self.hardware_discover,
             "hardware_control": self.hardware_control,
             "wake_relay": self.wake_relay,
+            "backup": bool(self.backup.repositories),
             "services": {
                 "read": self.services.read,
                 "control": list(self.services.control),
@@ -1070,6 +1084,59 @@ def _load_browser(cfg: dict[str, Any]) -> BrowserPolicy:
     )
 
 
+_DISK_ID = re.compile(r"disk_[0-9a-f]{24}")
+
+
+def _load_backup(cfg: dict[str, Any], roots: tuple[Path, ...], windows: bool) -> BackupPolicy:
+    """``backup``. ``create`` is reserved and may only be false: nothing here can make a backup yet."""
+    section = cfg.get("backup") or {}
+    if not isinstance(section, dict):
+        raise PolicyError("backup must be a mapping")
+    unknown = sorted(set(section) - {"create", "sources", "repositories", "min_free_bytes"})
+    if unknown:
+        raise PolicyError(f"backup: unknown setting(s) {', '.join(unknown)}")
+    if section.get("create", False) is not False:
+        raise PolicyError("backup.create is reserved and must be false: this version cannot make backups")
+    sources = _str_list(section, "sources")
+    for source in sources:
+        if not _DISK_ID.fullmatch(source):
+            raise PolicyError(f"backup.sources: {source!r} is not a disk_id from list_disks")
+    repositories: list[Path] = []
+    for raw in _str_list(section, "repositories"):
+        problem = windows_path_problem(raw) if windows else None
+        path = Path(raw)
+        if problem or not path.is_absolute() or str(path).startswith(("\\\\", "//")):
+            raise PolicyError(f"backup.repositories: {raw} must be the full path of a folder on this computer")
+        # Every file tool compares real paths with this one, so it must be one. The folder may be missing (its
+        # drive unplugged, or no backup made yet), when a link or short name in it could not be noticed later.
+        real = _real(path)
+        if _fold(real) != _fold(path) or ".." in path.parts:
+            raise PolicyError(f"backup.repositories: {raw} leads through a link or short name; use {real}")
+        if windows and not real.exists() and any(re.search(r"~\d", part) for part in real.parts):
+            raise PolicyError(f"backup.repositories: {raw} looks like a short name; use the folder's full name")
+        if real == Path(real.anchor):
+            raise PolicyError(f"backup.repositories: {raw} is a whole drive; name a folder on it")
+        if any(Path(_fold(root)).is_relative_to(Path(_fold(real))) for root in roots):
+            raise PolicyError(f"backup.repositories: {raw} contains a filesystem root, which it would hide")
+        repositories.append(real)
+    if sources and not repositories:
+        raise PolicyError("backup.sources needs backup.repositories")
+    return BackupPolicy(
+        sources=sources, repositories=tuple(dict.fromkeys(repositories)),
+        min_free_bytes=_positive(section, "min_free_bytes", BackupPolicy.min_free_bytes),
+    )
+
+
+def _deny_patterns(fs: dict[str, Any], windows: bool) -> tuple[str, ...]:
+    """``filesystem.deny`` replaces the built-in list; ``filesystem.deny_extra`` adds to whichever applies."""
+    extra = _str_list(fs, "deny_extra")
+    for pattern in extra:
+        if not pattern.strip() or "/" in pattern or "\\" in pattern:
+            raise PolicyError(f"filesystem.deny_extra: {pattern!r} must be a file or folder name (or glob), not a path")
+    deny = _str_list(fs, "deny", DEFAULT_DENY + (WINDOWS_DEFAULT_DENY if windows else ()))
+    return tuple(dict.fromkeys((*deny, *extra)))
+
+
 def load_policy(
     cfg: dict[str, Any],
     *,
@@ -1132,6 +1199,10 @@ def load_policy(
             raise PolicyError(f"filesystem.writable_roots: {raw} must be inside a readable root")
         writable.append(root)
 
+    backup = _load_backup(cfg, (*roots, *writable), windows)
+    if backup.repositories and hardware_cfg.get("discover", True) is False:
+        raise PolicyError("backup needs hardware.discover, to tell disks apart")
+
     delete_mode = fs.get("delete", "trash")
     if delete_mode not in DELETE_MODES:
         raise PolicyError(f"filesystem.delete must be one of {', '.join(DELETE_MODES)}")
@@ -1182,7 +1253,7 @@ def load_policy(
         roots=tuple(roots),
         writable_roots=tuple(writable),
         drives=drives,
-        deny=_str_list(fs, "deny", DEFAULT_DENY + (WINDOWS_DEFAULT_DENY if windows else ())),
+        deny=_deny_patterns(fs, windows),
         protected=frozenset(_real(p) for p in (*protected, *hidden) if p),
         hidden=frozenset(_real(p) for p in hidden if p),
         max_read_bytes=_positive(fs, "max_read_bytes", 1024 * 1024),
@@ -1216,6 +1287,7 @@ def load_policy(
         registry=registry,
         scheduled_tasks=scheduled_tasks,
         crash=crash,
+        backup=backup,
         windows=windows,
         direct_enabled=direct_enabled,
         direct_networks=direct_networks,

@@ -53,6 +53,7 @@ from ..computer.audit import AuditError, ComputerAuditLog
 from ..computer.server import (
     ALL_SCOPES,
     SCOPE_ADMIN_WRITE,
+    SCOPE_BACKUP_READ,
     SCOPE_BROWSER_ACT,
     SCOPE_BROWSER_OBSERVE,
     LEGACY_SCOPES,
@@ -106,6 +107,7 @@ SCOPE_DESCRIPTIONS = {
         "Analyze crash dumps on the device. Dumps contain portions of the computer's memory, which can include "
         "passwords, keys and documents that were open"
     ),
+    SCOPE_BACKUP_READ: "Check whether approved disks can be backed up, and list existing backups (never their contents)",
 }
 
 
