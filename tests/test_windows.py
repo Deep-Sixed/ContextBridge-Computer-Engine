@@ -209,6 +209,24 @@ def test_agent_task_relaunches_an_agent_that_exits(trigger):
     assert re.search(r"^Repeat\s*:\s*PT1M\s*$", plan, re.MULTILINE), plan
 
 
+def test_a_second_agent_task_gets_its_own_log_and_no_elevation(tmp_path):
+    script = REPO / "scripts" / "install-agent.ps1"
+
+    def plan(*extra):
+        out = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-File", str(script),
+             "-Config", str(REPO / "configs" / "agent.desktop.windows.yaml"), "-Python", sys.executable, "-DryRun", *extra],
+            capture_output=True, text=True, timeout=120, check=True, cwd=tmp_path,
+        ).stdout
+        return re.sub(r"\s", "", out)  # Format-List wraps long values
+
+    second = plan("-TaskName", "ContextBridge Desktop Agent", "-LogFile", "logs\\desktop.log")
+    assert f'--log-file"{tmp_path}\\logs\\desktop.log"'.replace(" ", "") in second, second
+    assert "TaskName:ContextBridgeDesktopAgent" in second and "RunLevel:Limited" in second
+    default = plan()
+    assert f'--log-file"{REPO}\\audit\\agent.log"'.replace(" ", "") in default, default
+
+
 @pytest.mark.parametrize("preset", ["ReadOnly", "Full"])
 def test_bootstrap_writes_a_config_the_agent_loads(tmp_path, preset):
     # The one-step installer generates agent.yaml itself; both presets must load and keep their promised limits.

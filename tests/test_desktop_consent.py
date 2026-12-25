@@ -65,7 +65,7 @@ from contextbridge.computer.scopes import (
 from contextbridge.remote import agent as agent_module
 from contextbridge.remote import hub as hub_module
 from contextbridge.remote.protocol import FEATURE_DESKTOP_CONSENT
-from test_remote import DEVICE, connected_agent, events, gateway, mcp, wait_for
+from test_remote import DEVICE, allow_scopes, connected_agent, events, gateway, mcp, wait_for
 
 EXCEL = r"C:\Program Files\Office\EXCEL.EXE"
 APPS = (EXCEL.lower(),)
@@ -629,6 +629,34 @@ def test_through_a_gateway(tmp_path, workspace, remote_ui):
             assert done[0]["decision"] == "granted" and done[0]["success"] is True
             log = events(env.config.audit_path)
             assert [e["reason"] for e in log if e["event"] == "desktop_access_ended"] == ["revoked"]
+
+    asyncio.run(run())
+
+
+def test_the_prompt_names_the_assistant_not_its_id(tmp_path, workspace, remote_ui, monkeypatch):
+    """Through the server remote assistants use, and a real agent, to what the person at the computer reads."""
+    from contextbridge.computer.server import ComputerPolicyMiddleware, all_devices, build_router
+    from contextbridge.oauth.provider import RemoteSettings
+    from contextbridge.oauth.remote import create_remote_server
+    from contextbridge.oauth.store import OAuthStore
+    from fastmcp import Client
+
+    async def run():
+        async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw, **DESKTOP):
+            audit = ComputerAuditLog(gw.audit_path, echo=False)
+            store = OAuthStore(tmp_path / "state" / "oauth.json")
+            store.save_client({"client_id": "test-client", "client_name": "ChatGPT", "redirect_uris": []})
+            settings = RemoteSettings(public_url="https://mcp.example.com", allow_scopes=tuple(ALL_SCOPES),
+                                      allow_devices=("*",), allowed_redirect_hosts=("chatgpt.com",))
+            server = create_remote_server(
+                build_router(None, audit=audit, hub=gw.hub), audit=audit, settings=settings, store=store)
+            [policy] = [m for m in server.middleware if isinstance(m, ComputerPolicyMiddleware)]
+            # Stand in for a signed-in assistant; everything else is as the gateway runs it.
+            monkeypatch.setattr(policy, "_authorize", allow_scopes(*ALL_SCOPES))
+            monkeypatch.setattr(policy, "_devices", all_devices)
+            async with Client(server) as client:
+                await client.call_tool("request_desktop_access", {"device": DEVICE, "reason": "Check"})
+            assert remote_ui.prompts[0].client_name == "ChatGPT"
 
     asyncio.run(run())
 

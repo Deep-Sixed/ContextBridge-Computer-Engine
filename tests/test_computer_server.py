@@ -141,7 +141,7 @@ def test_full_policy_surface(make_policy, audit):
         | {"list_scheduled_tasks", "create_scheduled_task", "delete_scheduled_task"}
         | {"get_reboot_history", "list_system_crashes", "get_crash_details", "get_system_reliability",
            "analyze_crash_dump"}
-        | BROWSER_TOOLS
+        | BROWSER_TOOLS | {"backup_plan", "backup_list", "backup_get"}
         == SERVER_TOOLS
     )
     assert DIRECT_TOOLS <= set(TOOL_SCOPES) and not DIRECT_TOOLS & SERVER_TOOLS

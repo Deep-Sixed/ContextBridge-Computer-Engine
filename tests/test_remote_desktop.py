@@ -718,3 +718,15 @@ def test_capture_goes_on_while_a_frame_is_encoded_and_only_the_newest_is_kept(mo
             capture.take()
     capture.close()
     assert not capture._thread.is_alive()
+
+
+def test_each_agent_on_a_computer_remembers_its_own_refusals(tmp_path, workspace, monkeypatch):
+    from contextbridge.remote import agent as A
+
+    monkeypatch.setattr(R, "supported", lambda: True)
+    for name, state in (("own", tmp_path / "own-state"), ("shared", None)):
+        fake = SimpleNamespace(audit=None, _send=None, config=SimpleNamespace(
+            name=name, state_dir=state, policy=SimpleNamespace(remote_desktop=RemoteDesktopPolicy("view"))))
+        A.Agent._attach_remote_desktop(fake)
+        folder = fake.remote_desktop._refusal.parent
+        assert (folder == state) is (state is not None)

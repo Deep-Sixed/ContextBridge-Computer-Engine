@@ -101,3 +101,10 @@ wake:
 # diagnostics:
 #   crash:
 #     enabled: true
+
+# Disk backups (backup_plan, backup_list, backup_get; scope backup:read). Read-only: nothing can make, restore or
+# delete a backup yet. Repositories are hidden from every file tool. See "Disk backups" in the README.
+# backup:
+#   repositories: [/mnt/backup/images]
+#   sources: []                    # disk_id values from list_disks
+#   min_free_bytes: 10737418240

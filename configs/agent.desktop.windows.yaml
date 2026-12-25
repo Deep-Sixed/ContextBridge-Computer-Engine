@@ -1,0 +1,37 @@
+# A second ContextBridge agent for one Windows machine, just for its desktop: an AI client that is given only this
+# device can see the programs you list below, after someone at the computer allows it, and nothing else.
+# See "Two agents on one Windows machine" in the README, including what this does NOT protect against.
+# Copy to configs/agent.desktop.local.yaml and edit. Install its task WITHOUT -Elevated: an administrator could
+# replace the programs listed here, so an elevated agent refuses every one of them.
+name: thanatos-desktop     # a device of its own; must match the name used with `contextbridge-admin pair`
+
+gateway:
+  url: wss://100.101.102.103:8792   # the same gateway as the machine's other agent
+  fingerprint: sha256:REPLACE-WITH-THE-FINGERPRINT-FROM-contextbridge-admin-pair
+
+# Nothing below may be shared with the other agent.
+identity: ../state/desktop-agent-identity.json
+audit_log: ../audit/desktop-agent.audit.jsonl
+state_dir: ../state/desktop-agent   # upload records and prompt limits; the default folder is shared by the account
+
+# Only these: no files, commands or processes, whatever the gateway authorizes.
+scopes: [desktop:observe, desktop:app_capture, desktop:consent_request]
+
+filesystem:
+  roots: [C:/ContextBridge/state/desktop-empty]   # one folder is required; make an empty one
+
+commands:
+  mode: disabled
+
+processes:
+  list: false
+  allow_kill: false
+
+hardware:
+  discover: false
+
+desktop:
+  observe: false           # true also shows the titles of every window, including programs not listed below
+  capture: application
+  applications:            # full paths, in folders this account cannot write to (Program Files, not AppData)
+    - path: C:\Program Files\Microsoft Office\Root\Office16\EXCEL.EXE

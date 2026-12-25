@@ -523,3 +523,54 @@ def test_a_finished_session_closes_its_input_pipe(policy):
         assert session.proc.stdin.closed
     finally:
         sessions.shutdown()
+
+
+def test_list_processes_hides_arguments_a_program_wrote_into_its_title(monkeypatch, tmp_path):
+    # Found on "Friday" and "P70-WSL" on 2026-12-24: npm and login overwrite their argument list with one string,
+    # so argv[0], shown as the program, carried every argument.
+    spaced = tmp_path / "My App" / "tool"
+    spaced.parent.mkdir()
+    spaced.write_text("")
+    titles = [
+        (["npm exec gateway@3 --stdio node /srv/index.js --token=s3cret", "", ""], "npm exec gatewa", "npm", "npm"),
+        # psutil extends a 15-character name from argv[0], here to the whole title
+        (["npm exec gateway --token=s3cret", ""], "npm exec gateway --token=s3cret", "npm", "npm"),
+        (["/usr/bin/tool --token=s3cret", ""], "tool", "/usr/bin/tool", "tool"),
+        (["login -- s3cret", ""], "login", "login", "login"),
+        (["/no/such dir/tool s3cret"], "tool", "/no/such", "tool"),
+        ([" "], "odd", " ", "odd"),
+        ([str(spaced), "--token=s3cret"], "tool", str(spaced), "tool"),  # a real path with a space
+        (["/usr/lib/firefox", "-contentproc"], "Web Content", "/usr/lib/firefox", "Web Content"),
+        ([], "kworker/0:0", "", "kworker/0:0"),
+    ]
+    infos = [{"pid": 100 + i, "cmdline": argv, "name": name} for i, (argv, name, _, _) in enumerate(titles)]
+    monkeypatch.setattr(commands, "_process_infos", lambda attrs: infos)
+    monkeypatch.setattr(commands, "IS_WINDOWS", False)
+    rows = commands.list_processes()["processes"]
+    assert [(row["cmdline"], row["name"]) for row in rows] == [(program, name) for _, _, program, name in titles]
+    for probe in ("s3cret", "--"):  # nor can filtering confirm a guess
+        assert commands.list_processes(name_filter=probe)["matched"] == 0
+    assert commands.list_processes(name_filter="s3cret", command_lines=True)["matched"] == 6
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="overwrites its own argument list through /proc")
+def test_list_processes_hides_the_title_of_a_real_program_that_rewrites_it():
+    secret = "--token=s3cret-title"
+    code = ("import ctypes,sys\n"
+            "f = open('/proc/self/stat').read().rsplit(')', 1)[1].split()\n"
+            "start, end = int(f[45]), int(f[46])\n"  # arg_start, arg_end: fields 48 and 49
+            f"title = b'demo exec {secret}'\n"
+            "ctypes.memset(start, 0, end - start)\n"
+            "ctypes.memmove(start, title, len(title))\n"
+            "print('ready', flush=True); sys.stdin.read()\n")
+    proc = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        assert proc.stdout.readline() == b"ready\n"
+        assert secret.encode() in open(f"/proc/{proc.pid}/cmdline", "rb").read()  # the title really changed
+        assert commands.list_processes(name_filter=secret)["matched"] == 0
+        row = next(r for r in commands.list_processes(limit=100_000)["processes"] if r["pid"] == proc.pid)
+        assert row["cmdline"] == "demo"
+    finally:
+        proc.stdin.close()
+        proc.wait(10)
+        proc.stdout.close()

@@ -23,3 +23,6 @@ devices:
     checkout: C:/ContextBridge
     python: C:/ContextBridge/.venv/Scripts/python.exe
     windows_task: ContextBridge Agent                   # needs install-agent.ps1's every-minute relaunch trigger
+    # other_agents:                                     # more agents run from this checkout, by their gateway names;
+    #   p70-desktop:                                    # the machine's own agent restarts them after itself
+    #     windows_task: ContextBridge Desktop Agent

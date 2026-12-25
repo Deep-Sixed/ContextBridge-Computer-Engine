@@ -74,7 +74,8 @@ filesystem:
     - "~"
   writable_roots: []       # start read-only; add e.g. ~/ContextBridge to enable write tools
   # deny: path-component globs hidden from every file tool. Omit to use the built-in list
-  # (.ssh, .gnupg, .aws, .kube, .docker, .env*, *.pem, *.key, *.kdbx, id_rsa*, ...).
+  # (.ssh, .gnupg, .aws, .kube, .docker, .env*, *.pem, *.key, *.kdbx, id_rsa*, ...). Setting deny replaces
+  # that list; to add names and keep it, use deny_extra: ["Private", "*.bak"].
   max_read_bytes: 1048576
   max_write_bytes: 1048576
   # drives: write          # plug and play: off (default) | read | write. Opens external drives while they are
@@ -160,3 +161,10 @@ wake:
 #     scope: computer:execute
 #     tool_scopes:
 #       desktop_snapshot: desktop:observe
+
+# Disk backups (backup_plan, backup_list, backup_get; scope backup:read). Read-only: nothing can make, restore or
+# delete a backup yet. Repositories are hidden from every file tool. See "Disk backups" in the README.
+# backup:
+#   repositories: [/mnt/backup/images]
+#   sources: []                    # disk_id values from list_disks
+#   min_free_bytes: 10737418240
