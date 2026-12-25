@@ -1,6 +1,6 @@
 # Remote desktop for people (design)
 
-Status: **design, revision 3.** The owner accepted D1 and D2, declined D5 and approved D6 and R1 with a revised scope (2026-12-24): video travels over Tailscale and never through Cloudflare. R0 is measured ([results](#r0-results)). **R1 is implemented and off by default, but not accepted: its [tests on real computers](#acceptance-criteria-for-r1) have not run. R2 may not start until they pass.** Merging, agent upgrades and deployment each need separate approval.
+Status: **design, revision 3.** The owner accepted D1 and D2, declined D5 and approved D6 and R1 with a revised scope (2026-12-24): video travels over Tailscale and never through Cloudflare. R0 is measured ([results](#r0-results)). **R1 is implemented and off by default, and its [tests on real computers](#r1-test-results) have passed. The owner has not accepted it yet; R2 may not start until then.** Merging, agent upgrades and deployment each need separate approval.
 
 ## Goal
 
@@ -347,15 +347,15 @@ The rules that need no screen or tailnet (tickets, leases, identity checks, limi
 
 ## R1 test results
 
-**In progress.** 2026-12-24, a temporary gateway and agent on Thanatos (Windows 10, RTX 4070 Ti), separate from production; the viewer was headless Edge on the P70; Tailscale Serve set up by the owner.
+**The tests on real computers have passed; the limits are noted per row.** 2026-12-24 and 25, a temporary gateway and agent on Thanatos (Windows 10, RTX 4070 Ti), separate from production; the viewer was headless Edge on the P70; Tailscale Serve set up by the owner.
 
 | # | Test | Result |
 |---|---|---|
-| 1 | 1080p at 30 fps, direct | **Passed** from Thanatos: 18,432 frames in 614 s (30.0 fps), longest gap 151 ms, with a 900×560 window scrolling. Not yet run with the P70 as the device |
+| 1 | 1080p at 30 fps, direct | **Passed** from Thanatos: 18,432 frames in 614 s (30.0 fps), longest gap 151 ms, with a 900×560 window scrolling. With the P70 as the device (Quadro M3000M, Intel encoder): 30.0 fps over 82 s, longest gap 100 ms, 15 ms capture to drawn |
 | 2 | Delay, direct | Capture to drawn: 17 ms median, 20 ms 95th percentile. The wait from a screen change to the next capture, at most about 33 ms, is not included |
 | 3 | DERP | **Passed.** With direct traffic blocked, the stream opened over DERP (NYC): 27.0 fps on average over 66 s, 8.5 Mbit/s, about 60 ms capture to drawn. When the block was lifted it went direct within seconds, in the same connection, and the label changed. Longest gap in the whole run: 410 ms. Readability over DERP was not judged by eye |
 | 4 | Status line | Bitrate (11.9 shown, 12.0 counted) and FPS (30.0 and 30.0) agree. Direct and DERP agree with `tailscale status`. Latency was not compared with an independent measurement |
-| 5 | Nothing through Cloudflare | The stream's processes connected only to `127.0.0.1`. Without Serve, connecting failed with the reason and nothing else was tried. Not yet run with Tailscale stopped |
+| 5 | Nothing through Cloudflare | The stream's processes connected only to `127.0.0.1`. Without Serve, connecting failed with the reason and nothing else was tried. With Tailscale stopped on the device, refused with "Tailscale is not connected on the device" and no prompt. Not run with it stopped on the viewer |
 | 6 | Text readable | **Passed.** The owner looked at 8 to 14 point text, light and dark, in Edge on the P70's 1080p screen and judged it easy to read |
 | 7 | Other calls during a stream | **Passed.** 20 file listings through the test gateway during the DERP stream: none failed, 47 ms median, 111 ms slowest |
 | 8–10, 12–14, 16, 17 | Access and failure rules | In CI, with Tailscale and the prompt faked |
@@ -369,6 +369,9 @@ Load on Thanatos: capture and encoding 28% of one core, the agent 4%.
 
 - The person at the computer did not notice the banner, a slim grey bar. It is now larger and red.
 - A refusal was forgotten when the agent restarted. It is now saved.
+- The P70 managed 27 fps, because capturing and encoding took turns. They now overlap, and it holds 30.
+
+**Also seen:** during Ctrl+Alt+Del the viewer explained that the screen can't be shown, and the picture came back by itself. UAC could not be tested, because both computers approve administrator requests without asking. PyAV 19.1 could not use the P70's NVIDIA encoder with driver 537.70, and used the Intel one.
 
 ## Out of scope
 
