@@ -75,7 +75,7 @@ desktop:
 #   tailscale serve --bg --https=8443 http://127.0.0.1:8796
 # Someone here must click Allow each time. See "Remote desktop" in the README.
 # remote_desktop:
-#   mode: view              # off (default) | view
+#   mode: view              # off (default) | view | control (your mouse and keyboard too)
 #   port: 8796              # local listener Tailscale Serve points to
 #   max_minutes: 240        # the longest session, at most 480
 #   max_fps: 30

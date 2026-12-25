@@ -1,11 +1,13 @@
 """Captures and encodes the screen for a remote desktop session, in a process of its own (docs/remote-desktop-design.md).
 
-``python -m contextbridge.computer.stream_worker <source> <fps> <kbit>``, started and supervised by
+``python -m contextbridge.computer.stream_worker <source> <fps> <kbit> [nopointer]``, started and supervised by
 :mod:`.remote_desktop`. It has no network, no device key and no input: commands arrive on stdin, frames leave on
 stdout, and it ends when stdin closes. Nothing it captures is written anywhere else.
 
 Commands, one per line: ``f <n>`` may send n more frames; ``k`` next frame a keyframe; ``b <kbit>`` new bitrate;
-``r <n>`` forget earlier credit, then n frames starting with a keyframe (a viewer reconnected).
+``r <n>`` forget earlier credit, then n frames starting with a keyframe (a viewer reconnected); ``m <n>`` show monitor n.
+
+With ``nopointer`` the pointer is left out of the picture, for a viewer that draws it itself.
 
 Each record on stdout is ``HEADER`` (payload length, kind, capture time in microseconds by
 ``time.perf_counter``, which every process on the computer shares; Windows' ``time.monotonic`` moves in 16 ms steps
@@ -47,6 +49,7 @@ class Commands:
         self._credit = 0
         self._key = True
         self.kbit = kbit
+        self.monitor = 0
         self.closed = False
 
     def feed(self, line: str) -> None:
@@ -58,6 +61,8 @@ class Commands:
                 self._key = True
             elif name == "b":
                 self.kbit = int(value)
+            elif name == "m":
+                self.monitor = max(0, int(value))
             elif name == "r":
                 self._credit, self._key = int(value), True
             self._changed.notify_all()
@@ -86,14 +91,65 @@ class Commands:
             self._credit += 1
 
 
-def frames(source: str, fps: int) -> Iterator[Any]:
+def monitors(source: str) -> list[list[int]]:
+    """Each monitor's left, top, width and height in physical pixels, in the order capture numbers them."""
+    if source != "screen":
+        return [[0, 0, 1920, 1080]]
+    try:
+        return _windows_monitors()
+    except Exception:  # noqa: BLE001 -- watching works without this; control then maps to the picture's own size
+        return []
+
+
+def _windows_monitors() -> list[list[int]]:  # pragma: no cover - Windows
+    """The outputs of the first graphics adapter, which is the one ``ddagrab`` captures from."""
+    import ctypes
+    from ctypes import wintypes as w
+
+    class DESC(ctypes.Structure):
+        _fields_ = [("name", w.WCHAR * 32), ("rect", w.RECT), ("attached", w.BOOL), ("rotation", w.UINT),
+                    ("handle", w.HANDLE)]
+
+    def call(pointer: Any, index: int, *args: Any) -> int:
+        table = ctypes.cast(pointer, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        kinds = [type(a) if not isinstance(a, int) else w.UINT for a in args]
+        return ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, *kinds)(table[index])(pointer, *args)
+
+    iid = (ctypes.c_byte * 16).from_buffer_copy(bytes.fromhex("78ae0a776ff2ba4da829253c83d1b387"))
+    factory, adapter = ctypes.c_void_p(), ctypes.c_void_p()
+    if ctypes.WinDLL("dxgi").CreateDXGIFactory1(ctypes.byref(iid), ctypes.byref(factory)) < 0:
+        return []
+    found: list[list[int]] = []
+    try:
+        if call(factory, 12, 0, ctypes.pointer(adapter)) < 0:  # EnumAdapters1
+            return []
+        try:
+            for number in range(16):
+                output, desc = ctypes.c_void_p(), DESC()
+                if call(adapter, 7, number, ctypes.pointer(output)) < 0:  # EnumOutputs
+                    break
+                try:
+                    if call(output, 7, ctypes.pointer(desc)) >= 0:  # GetDesc
+                        r = desc.rect
+                        found.append([r.left, r.top, r.right - r.left, r.bottom - r.top])
+                finally:
+                    call(output, 2)  # Release
+        finally:
+            call(adapter, 2)
+    finally:
+        call(factory, 2)
+    return found
+
+
+def frames(source: str, fps: int, monitor: int = 0, pointer: bool = True) -> Iterator[Any]:
     """Pictures from the screen, paced to ``fps``. Ends or raises when the capture is lost (a UAC prompt, a lock, a
     changed resolution); the caller starts again."""
     from av.filter import Graph
 
     graph = Graph()
     if source == "screen":
-        chain = [("ddagrab", f"output_idx=0:draw_mouse=1:framerate={fps}"), ("hwdownload", None), ("format", "bgra")]
+        chain = [("ddagrab", f"output_idx={monitor}:draw_mouse={int(pointer)}:framerate={fps}"),
+                 ("hwdownload", None), ("format", "bgra")]
     else:
         chain = [("testsrc2", f"size=1920x1080:rate={fps}"), ("format", "bgra")]
     nodes = [graph.add(name, args) if args else graph.add(name) for name, args in (*chain, ("buffersink", None))]
@@ -113,8 +169,9 @@ class Capture:
     """Takes pictures on a thread of its own, so the next one is captured while the last is encoded: done in turn, the
     two don't fit in a frame's time on an older computer. Only the newest picture is kept."""
 
-    def __init__(self, source: str, fps: int) -> None:
-        self._source, self._fps = source, fps
+    def __init__(self, source: str, fps: int, monitor: int = 0, pointer: bool = True) -> None:
+        self._source, self._fps, self._monitor, self._pointer = source, fps, monitor, pointer
+        self.monitors: list[list[int]] = []
         self._changed = threading.Condition()
         self._newest: tuple[Any, int] | None = None
         self._error: BaseException | None = None
@@ -126,7 +183,8 @@ class Capture:
         pictures = None
         try:
             with _physical_pixels(self._source):
-                pictures = frames(self._source, self._fps)
+                self.monitors = monitors(self._source)
+                pictures = frames(self._source, self._fps, self._monitor, self._pointer)
                 while not self._stop:
                     frame = next(pictures)
                     taken = time.perf_counter_ns() // 1000
@@ -216,7 +274,8 @@ class Encoder:
                 self._candidates.pop(0)
 
 
-def run(source: str, fps: int, commands: Commands, write: Callable[[int, int, bytes], None]) -> None:
+def run(source: str, fps: int, commands: Commands, write: Callable[[int, int, bytes], None],
+        pointer: bool = True) -> None:
     encoder: Encoder | None = None
     capturing: bool | None = None
 
@@ -227,10 +286,13 @@ def run(source: str, fps: int, commands: Commands, write: Callable[[int, int, by
             write(STATUS, 0, json.dumps({"capturing": ok, **fields}).encode())
 
     while commands.wait():
-        capture = Capture(source, fps)
+        monitor = commands.monitor
+        capture = Capture(source, fps, monitor, pointer)
         try:
-            while commands.wait():
+            while commands.wait() and commands.monitor == monitor:
                 frame, taken = capture.take()
+                if monitor and monitor >= len(capture.monitors):
+                    commands.monitor = 0  # it was unplugged
                 if encoder is None or encoder.size != (frame.width, frame.height):
                     encoder = Encoder(frame.width, frame.height, fps, commands.kbit)
                 key = commands.take() or not capturing
@@ -238,22 +300,32 @@ def run(source: str, fps: int, commands: Commands, write: Callable[[int, int, by
                 if not packets:
                     commands.refund()
                 for is_key, data in packets:
-                    status(True, width=frame.width, height=frame.height, encoder=encoder.name)
+                    status(True, width=frame.width, height=frame.height, encoder=encoder.name, monitor=monitor,
+                           monitors=capture.monitors or [[0, 0, frame.width, frame.height]])
                     write(KEY if is_key else DELTA, taken, data)
                 del frame
         except BrokenPipeError:
             return
         except Exception as exc:  # noqa: BLE001 -- the screen can't be read now (UAC, lock, mode change); keep trying
+            if monitor:
+                commands.monitor = 0  # perhaps only this monitor is gone
             status(False, reason=f"{type(exc).__name__}: {exc}"[:200])
             time.sleep(RETRY_SECONDS)
         finally:
             capture.close()
+        if commands.monitor != monitor:
+            capturing = None  # say which monitor this is now
 
 
 def main() -> None:
     source, fps, kbit = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
     if source not in ("screen", "pattern"):
         raise SystemExit("source must be screen or pattern")
+    if sys.platform == "win32":  # so monitors are measured in the physical pixels that are captured
+        import ctypes
+
+        with contextlib.suppress(AttributeError, OSError):
+            ctypes.WinDLL("user32").SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
     out: BinaryIO = sys.stdout.buffer
     commands = Commands(kbit)
 
@@ -269,7 +341,7 @@ def main() -> None:
         out.flush()
 
     threading.Thread(target=read, name="commands", daemon=True).start()
-    run(source, fps, commands, write)
+    run(source, fps, commands, write, pointer="nopointer" not in sys.argv[4:])
 
 
 if __name__ == "__main__":

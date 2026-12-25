@@ -595,7 +595,8 @@ def remote_desktop_findings(policy: Any, *, supported: bool | None = None, statu
         found = tailnet_serve.find_served((status or tailnet_serve.status)(), (serve or tailnet_serve.serve_config)(), policy.port)
     except tailnet_serve.TailscaleUnavailable as exc:
         return [Finding("remote desktop", FAIL, str(exc), "see Remote desktop in the README")]
-    return [Finding("remote desktop", OK, f"view only, at {found.origin} (your own Tailscale machines only)")]
+    return [Finding("remote desktop", OK, f"{'view and control' if policy.mode == 'control' else 'view only'}, at {found.origin} (your own Tailscale "
+                    "machines only)")]
 
 
 def desktop_session_findings(session: dict[str, Any]) -> list[Finding]:

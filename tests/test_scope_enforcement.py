@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -133,6 +134,35 @@ def test_pairing_without_scopes_gets_the_legacy_set(tmp_path, capsys, monkeypatc
     assert f"Scopes:  {', '.join(LEGACY_SCOPES)}" in capsys.readouterr().out
     pending = DeviceRegistry(tmp_path / "devices.json").pending_enrollments()
     assert [e["scopes"] for e in pending] == [list(LEGACY_SCOPES)]
+
+
+def test_admin_add_scopes(tmp_path, capsys):
+    from contextbridge.remote import admin
+    from contextbridge.remote.registry import DeviceRegistry
+
+    config = tmp_path / "gateway.yaml"
+    config.write_text(
+        yaml.safe_dump({"agents": {"enabled": True, "port": 8792, "registry": "devices.json"}}), encoding="utf-8"
+    )
+    registry = DeviceRegistry(tmp_path / "devices.json")
+    key = base64.b64encode(bytes(range(32))).decode()
+    registry.register("laptop", key, [SCOPE_READ])
+    command = ["--config", str(config), "add-scopes", "laptop"]
+    for bad in ("backup:raed", "backup:read,nope", "", " , "):  # nothing is added when any is wrong
+        with pytest.raises(SystemExit) as stopped:
+            admin.main([*command, bad])
+        assert stopped.value.code not in (0, None)
+    registry.refresh()
+    assert registry.by_name("laptop").scopes == [SCOPE_READ]
+    admin.main([*command, "backup:read, desktop:lock"])
+    out = capsys.readouterr().out
+    assert "Added:   backup:read, desktop:lock" in out and "agent config" in out
+    registry.refresh()
+    assert registry.by_name("laptop").scopes == [SCOPE_READ, "backup:read", "desktop:lock"]
+    admin.main([*command, "backup:read"])
+    assert "already had" in capsys.readouterr().out
+    with pytest.raises(SystemExit, match="no active device"):
+        admin.main(["--config", str(config), "add-scopes", "desktop", "backup:read"])
 
 
 def test_oauth_client_registration_defaults_to_the_legacy_set(tmp_path, monkeypatch):

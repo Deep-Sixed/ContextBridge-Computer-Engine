@@ -11,17 +11,20 @@ import contextlib
 import socket
 
 import mcp.types
+import pytest
 import uvicorn
 from fastmcp import Client
 from fastmcp.client.messages import MessageHandler
+from fastmcp.exceptions import ToolError
 from test_federation import FAKE_TOOLS, _late_server
-from test_remote import DEVICE, allow_scopes, connected_agent, gateway, wait_for
+from test_remote import DEVICE, allow_scopes, connected_agent, events, gateway, wait_for
 
 from contextbridge.computer import federation as fed
 from contextbridge.computer.audit import ComputerAuditLog
 from contextbridge.computer.dispatch import build_federation
 from contextbridge.computer.federation import load_mcp_servers
 from contextbridge.computer.server import ALL_SCOPES, build_router, create_computer_server
+from contextbridge.remote.registry import DeviceRegistry
 
 
 class Recorder(MessageHandler):
@@ -60,6 +63,38 @@ def test_clients_hear_when_a_device_connects_and_disconnects(tmp_path, workspace
 
     before, online, after = asyncio.run(scenario())
     assert before == {"list_devices"} and "read_file" in online and after == {"list_devices"}
+
+
+def test_a_scope_added_to_a_connected_device_works_without_a_reconnect(tmp_path, workspace):
+    async def scenario():
+        async with gateway(tmp_path) as gw:
+            async with connected_agent(tmp_path, workspace, gw, scopes=["computer:read"], host_scopes=["computer:read", "computer:write"]):
+                conn = gw.hub.connection(DEVICE)
+                client, recorder = client_for(remote_server(gw))
+                write = {"device": DEVICE, "path": str(workspace / "work" / "new.txt"), "content": "x"}
+                async with client:
+                    before = {t.name for t in await client.list_tools()}
+                    with pytest.raises(ToolError, match="not authorized"):
+                        await client.call_tool("write_file", write)
+                    # As the admin CLI would, from another process. The host still does not allow computer:execute.
+                    DeviceRegistry(gw.registry.path).add_scopes(DEVICE, ["computer:write", "computer:execute"])
+                    await wait_for(lambda: recorder.changes >= 1)
+                    after = {t.name for t in await client.list_tools()}
+                    await client.call_tool("write_file", write)
+                    with pytest.raises(ToolError):
+                        await client.call_tool("run_command", {"device": DEVICE, "command": "echo hi"})
+                    await asyncio.sleep(1.5)  # more sweeps: the change is recorded once
+                assert gw.hub.connection(DEVICE) is conn
+        return before, after
+
+    before, after = asyncio.run(scenario())
+    assert "read_file" in before and "write_file" not in before
+    assert "write_file" in after and "run_command" not in after
+    assert (workspace / "work" / "new.txt").read_text(encoding="utf-8") == "x"
+    changed = [e for e in events(tmp_path / "gateway-audit.jsonl") if e["event"] == "device_scopes_changed"]
+    assert [(e["before"], e["after"]) for e in changed] == [
+        (["computer:read"], ["computer:read", "computer:write", "computer:execute"])
+    ]
 
 
 def test_clients_hear_when_a_connected_device_gains_mcp_tools(tmp_path, workspace, monkeypatch):

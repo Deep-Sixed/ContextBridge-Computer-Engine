@@ -290,32 +290,37 @@ clipboard:
 - **Private content.** What a password manager marks as private is never read; `get_clipboard_info` then says only `sensitive: true`. Not every program marks what it copies.
 - **No watching and no history.** Each call looks once at what is there now, and is refused while the session is locked. The audit log records the types and the image's size, never the content.
 - **There is no prompt.** An assistant with `clipboard:read_image` can look whenever it chooses, so grant it only to ones you trust with whatever you may copy.
-- **Setting it up.** The agent must run in the signed-in user's session (`install-agent.ps1 -AtLogOn`). The scopes must be in the agent's `scopes`, in what the device was paired with (`contextbridge-admin pair --scopes`, which replaces the default list), in `remote.allow_scopes` on the gateway, and in the assistant's own grant.
+- **Setting it up.** The agent must run in the signed-in user's session (`install-agent.ps1 -AtLogOn`). The scopes must be in the agent's `scopes`, in the device's approved scopes on the gateway (for a device already enrolled, `contextbridge-admin add-scopes <device> clipboard:observe,clipboard:read_image`), in `remote.allow_scopes` on the gateway, and in the assistant's own grant.
 
 Text, writing, copying between devices, and Linux are planned: see [`docs/clipboard-design.md`](docs/clipboard-design.md).
 
 ### Remote desktop
 
-The device's **owner** can watch a Windows device's whole screen, live, from the dashboard. It is view only and off by default. It is not a tool and has no scope: **no AI client can open, watch or see it.**
+The device's **owner** can watch a Windows device's whole screen, live, from the dashboard. With `mode: control` they can also use its mouse and keyboard. It is off by default. It is not a tool and has no scope: **no AI client can open, watch, control or see it.**
 
 The picture goes straight from the device to the owner's browser over Tailscale (direct where possible, else Tailscale's encrypted relays), never through the gateway or Cloudflare. If Tailscale can't connect the two computers, connecting fails; there is no other route.
 
 **Set up each device once:**
 
 1. In the agent's environment: `pip install "contextbridge[remote-desktop]"`. An NVIDIA, Intel or AMD graphics chip is used when it can be; a recent NVIDIA driver is needed for the first (537 was too old in testing), otherwise the next one or the processor does the work.
-2. In `agent.yaml`: `remote_desktop: {mode: view}`, then restart the agent.
+2. In `agent.yaml`: `remote_desktop: {mode: view}`, or `{mode: control}` for the mouse and keyboard as well, then restart the agent.
 3. On the device: `tailscale serve --bg --https=8443 http://127.0.0.1:8796`. This needs HTTPS certificates enabled for the tailnet, and it puts the device's Tailscale name in the public certificate log. Never use `tailscale funnel` for it: a device refuses to open sessions while Funnel publishes that address.
 4. Check it with `contextbridge-doctor desktop`.
 
-**Connecting.** On **Devices**, choose **Connect** and enter a fresh authenticator code (not the one you signed in with). Someone at the device must click **Allow viewing** with its own mouse or keyboard; a click through Parsec or another remote-control program doesn't count. The viewer then opens and shows the connection type, latency, bitrate and frame rate.
+**Connecting.** On **Devices**, choose **Connect** and enter a fresh authenticator code (not the one you signed in with). Someone at the device must click **Allow viewing** (or **Allow control**) with its own mouse or keyboard; a click through Parsec or another remote-control program doesn't count. The viewer then opens and shows the connection type, latency, bitrate and frame rate.
 
 | Rule | Detail |
 | --- | --- |
 | Who can view | The browser's computer must be signed in to Tailscale as the **same user** as the device, and hold the single-use ticket the dashboard issued. Tagged machines, other users and Funnel are refused |
 | At the device | A banner stays up for the whole session. Its Stop button and Ctrl+Alt+Shift+S end it, and new requests are refused for 5 minutes. "Don't ask again today" lasts until midnight |
 | What ends it | Stop, Disconnect, signing out of the dashboard, a passphrase change, locking the device, `max_minutes`, the viewer gone for 10 seconds, or the gateway unreachable for 10 seconds |
+| Mouse and keyboard | Only with `mode: control`, which the device checks for every message. Everything held down is let go when the viewer loses focus, disconnects or is silent for 2 seconds |
+| Who comes first | Someone using the device's own mouse or keyboard pauses remote input until a second after they stop. It is also held back while an AI client's request is on the screen, so that request can't be answered remotely |
+| Can't be controlled | Windows of programs running as administrator, unless the agent does too (not recommended). Windows ignores the input; the viewer says so |
 | Not shown | The lock screen and UAC prompts. The viewer says so until they end |
-| Recorded | Who, when, from which Tailscale machine and over which routes, and how much was sent. Never pictures |
+| Recorded | Who, when, from which Tailscale machine and over which routes, how much was sent, and how many clicks and keys. Never pictures, and never which keys |
+
+**Keys the browser keeps for itself,** such as `Alt+Tab` and `Ctrl+W`, reach the device in full screen in Edge and Chrome (hold `Esc` to leave). The toolbar has a **Windows key** button, **Type text** for characters your keyboard lacks, and a monitor picker when the device has more than one.
 
 A viewer sees **everything** on the screen: `desktop.sensitive_windows` hides windows from AI clients, not from the owner.
 
@@ -633,8 +638,11 @@ Manage devices from the gateway host:
 
 ```sh
 contextbridge-admin --config configs/computer.yaml devices
+contextbridge-admin --config configs/computer.yaml add-scopes thanatos backup:read   # keeps its pairing
 contextbridge-admin --config configs/computer.yaml revoke thanatos   # takes effect on the next call
 ```
+
+`add-scopes` gives an enrolled device more scopes (comma-separated) while it stays connected. That raises only the gateway's cap for the device. The `scopes` list in the device's own agent config must allow them too, which takes an agent restart, and each client still needs them in its grant. A client whose grant already covers them on that device (including grants from before per-device permissions, and static tokens, which cover every device) can use them at once. No command removes a single scope: take it out of the device's own `scopes`, or revoke the device and pair it again.
 
 Pairing is deliberately an admin CLI on the gateway host and not an MCP tool, so holding the MCP token never lets anyone enroll a new machine.
 
@@ -717,7 +725,7 @@ Only one gateway can use a state folder: a second one refuses to start. If the d
 - **Secrets stay hidden.** The local device can never read the TLS private key or the device registry, and an agent can never read its own identity file.
 - **Audit on both sides.**
   - **Shared request ids.** A remote call carries the same `request_id` in the gateway's audit log and the agent's.
-  - **Gateway events.** The gateway's log also records `device_enrolled`, `device_enroll_rejected`, `device_connected`, `device_disconnected`, `device_auth_failed`, `device_duplicate_refused`, `device_revoked`, `device_heartbeat_lost`, and `tailnet_admission_denied`.
+  - **Gateway events.** The gateway's log also records `device_enrolled`, `device_enroll_rejected`, `device_connected`, `device_disconnected`, `device_auth_failed`, `device_duplicate_refused`, `device_scopes_changed`, `device_revoked`, `device_heartbeat_lost`, and `tailnet_admission_denied`.
   - **`started` comes from the agent.** The agent reports `started` only after its own checks pass and its own log has recorded it.
 
 ### Windows devices (Thanatos)
@@ -1045,7 +1053,7 @@ Also delivered outside the numbered phases: [browser activation](#activating-a-d
 
 - `docs/phase-2-desktop-plan.md` plans desktop interaction. Its first step, `list_windows`, is implemented, and so are milestone 2.2 of `docs/phase-2-desktop-design.md` (`get_desktop_session`, `lock_screen` and `contextbridge-doctor desktop`; see [Desktop and media inventory](#desktop-and-media-inventory)) and the capture and viewing-consent parts of 2.3 (`capture_screen`, `request_desktop_access`, `end_desktop_access`; see [Screen capture](#screen-capture)); the rest is not. Its phase numbers are its own and don't match the [Roadmap](#roadmap) above.
 - `docs/disk-backup-design.md` proposes governed disk backup and recovery (`backup_*` tools). Its first two milestones are implemented: the disk identification in [`list_disks`](#hardware-and-storage-discovery) and the read-only [`backup_plan`, `backup_list` and `backup_get`](#disk-backups).
-- `docs/remote-desktop-design.md` is the design of the owner's live remote desktop. Its first milestone, view only on Windows, is implemented (see [Remote desktop](#remote-desktop)).
+- `docs/remote-desktop-design.md` is the design of the owner's live remote desktop. Viewing and control on Windows are implemented (see [Remote desktop](#remote-desktop)).
 - `docs/clipboard-design.md` is the design of the clipboard tools. Its first milestone, content types and images on Windows, is implemented (see [Clipboard](#clipboard)).
 - `docs/capability-roadmap.pdf` lists the capabilities ContextBridge targets, with an implementation checklist. The checklist is a blank tracker, not a status report. It is generated by `scripts/build-roadmap-pdf.py`.
 - `docs/vps-gateway.md` runs the gateway on a Linux VPS behind Cloudflare Tunnel, with agents connecting from any network without Tailscale, and migrates an existing gateway's devices and client approvals to it.

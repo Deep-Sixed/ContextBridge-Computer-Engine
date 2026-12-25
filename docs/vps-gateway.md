@@ -205,6 +205,8 @@ cb-admin pair laptop --scopes computer:read     # prints a one-time code (defaul
 
 Always pass `--scopes`: without it the device is granted the six original scopes, which include running commands. Then, on the new machine, copy `configs/agent.yaml`, set `name: laptop`, `gateway.url: wss://agents.example.com`, no fingerprint, and its own policy, run `contextbridge-agent enroll --config <file> --code <code>`, and start the agent. On Windows, `scripts/bootstrap-agent.ps1 -GatewayUrl wss://agents.example.com -Code <code> -Name laptop` does those steps with a code (see [Windows devices](../README.md#windows-devices-thanatos)). The machine needs nothing but outbound HTTPS.
 
+To give a paired machine a scope it lacks, run `cb-admin add-scopes laptop backup:read` instead of pairing again, and add it to `scopes` in the machine's own agent config.
+
 Existing ChatGPT and Claude approvals name their devices, so they can't see the new machine yet. On the dashboard's **Endpoints** page (`https://mcp.example.com/devices/endpoints`), tick its permissions for each client that should use it. This works within the permissions the client was approved for; for more, request re-authorization there.
 
 ## 8. Upgrading
