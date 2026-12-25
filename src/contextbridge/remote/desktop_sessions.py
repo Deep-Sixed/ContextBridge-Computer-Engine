@@ -49,6 +49,7 @@ class DesktopSession:
     heard: float = field(default_factory=time.monotonic)
     facts: dict[str, Any] = field(default_factory=dict)
     peer: str | None = None
+    mode: str = "view"
 
 
 def offers(conn: AgentConnection | None) -> bool:
@@ -67,6 +68,11 @@ class DesktopSessions:
     def available(self, device: str) -> bool:
         return self._device_allowed(device) and offers(self.hub.connection(device))
 
+    def mode(self, device: str) -> str:
+        """What the device says it allows; it decides again itself."""
+        conn = self.hub.connection(device)
+        return "control" if conn is not None and conn.policy.get("remote_desktop") == "control" else "view"
+
     def current(self, device: str) -> DesktopSession | None:
         return next((s for s in self._sessions.values() if s.device == device and s.state != "ended"), None)
 
@@ -82,12 +88,13 @@ class DesktopSessions:
         if self.current(device) is not None:
             raise DesktopRefused("A remote desktop session is already open on this device. Disconnect it first.")
         ticket = secrets.token_urlsafe(32)
-        session = DesktopSession(secrets.token_hex(16), device, conn.device.device_id, opened_by, ticket, peer=peer)
+        session = DesktopSession(secrets.token_hex(16), device, conn.device.device_id, opened_by, ticket, peer=peer,
+                                 mode=self.mode(device))
         # Audited before it takes effect: a session that can't be recorded doesn't open.
-        self.audit.record("remote_desktop_opened", device=device, session=session.session_id, mode="view", peer=peer,
+        self.audit.record("remote_desktop_opened", device=device, session=session.session_id, mode=session.mode, peer=peer,
                           client="owner_dashboard")
         self._sessions[session.session_id] = session
-        if not await self._send(session, "open", mode="view", ticket_sha256=hashlib.sha256(ticket.encode()).hexdigest()):
+        if not await self._send(session, "open", mode=session.mode, ticket_sha256=hashlib.sha256(ticket.encode()).hexdigest()):
             self._end(session, "the device disconnected")
             raise DesktopRefused("The device disconnected.")
         self._spawn(self._keep(session))
@@ -196,7 +203,7 @@ def _facts(message: dict[str, Any]) -> dict[str, Any]:
     routes = message.get("routes")
     if isinstance(routes, list) and routes:
         found["routes"] = [r for r in routes[:50] if isinstance(r, str) and _ROUTE.fullmatch(r)]
-    for name in ("sent_bytes", "frames_shown"):
+    for name in ("sent_bytes", "frames_shown", "clicks", "keys"):
         value = message.get(name)
         if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
             found[name] = value

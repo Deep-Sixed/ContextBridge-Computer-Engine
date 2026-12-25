@@ -1,6 +1,6 @@
 # Remote desktop for people (design)
 
-Status: **revision 4.** R1 (view only) is merged, passed its [tests on real computers](#r1-test-results), is in use on Thanatos and was confirmed by the owner from the live dashboard on 2026-12-25. **[R2](#r2-mouse-keyboard-and-signing-in-once) (mouse and keyboard, sign in once) is a plan for review and is not authorized.** Merging, agent upgrades and deployment each need separate approval.
+Status: **revision 4.** R1 (view only) is merged, passed its [tests on real computers](#r1-test-results), is in use on Thanatos and was confirmed by the owner from the live dashboard on 2026-12-25. **[R2](#r2-mouse-keyboard-and-signing-in-once) (mouse and keyboard, then signing in once) is approved by the owner and being built: R2a first.** Merging, agent upgrades and deployment each need separate approval.
 
 ## Goal
 
@@ -213,13 +213,13 @@ This is where a person's remote session and phase 2 meet, and it needs explicit 
 
 ## R2: mouse, keyboard and signing in once
 
-**Not authorized yet.** The owner's requirement (2026-12-25): "once you auth on the dashboard you shouldn't need to reauth to get into the remote machines", as in Parsec.
+**Approved by the owner on 2026-12-25.** Deployment is approved separately. The owner's requirement: "once you auth on the dashboard you shouldn't need to reauth to get into the remote machines", as in Parsec.
 
 ### Signing in once
 
 1. The owner signs in on a computer with passphrase and authenticator code, and ticks **Trust this computer for remote desktop**.
 2. From then on, that browser opens a **My computers** page directly. **Connect** goes straight to the picture: no code, and no Allow on a computer that permits it.
-3. Trust lasts 30 days from the last use. The owner sees every trusted computer in the dashboard and can remove one, which ends its sessions at once. A passphrase change removes all of them.
+3. Trust lasts 30 days from the last use. The owner sees every trusted computer in the dashboard and can remove one, which ends its session at once. A passphrase change removes all of them.
 
 **What trust does not open.** The rest of the dashboard keeps its 15-minute sign-in: files, permissions, assistants, devices and settings. A trusted computer can connect to screens and nothing else.
 
@@ -249,7 +249,7 @@ As described in [Mouse and keyboard](#mouse-and-keyboard): positions as fraction
 - **Input travels on the stream's own connection,** so it takes the same direct route and never crosses the gateway.
 - **The device checks each message itself** and drops all input with `mode: view`.
 - **The pointer is drawn by the browser,** so it doesn't lag behind the hand.
-- **The person at the computer wins:** their own mouse or keyboard pauses remote input for a second.
+- **The person at the computer wins:** their own mouse or keyboard pauses remote input until a second after they stop. Windows raw input tells a real device from input a program sent; if it can't be read, control doesn't start.
 - **An AI's consent prompt still can't be allowed remotely.** ContextBridge refuses to send input while one is open.
 
 ### Your own computers, and someone else's
@@ -327,7 +327,7 @@ The gateway writes the record, from what it decided and what the device reports.
 |---|---|---|
 | **R0** | Measure on Thanatos, ship nothing. **Done**, except over a network, which R1 covers | D1, D2 |
 | **R1** | **Approved.** View only, Windows, over Tailscale: config, sign-in step, ticket, lease, Serve listener, worker, viewer page with the status line, prompt, banner, Stop, audit, doctor check | D5, D6; phase 2.3c's prompt and banner (merged, Deep-Sixed/ContextBridge-Computer-Engine#167) |
-| **R2** | Mouse, keyboard and more than one monitor (R2a), then signing in once and unattended access (R2b). **Plan for review** | R1 accepted by the owner; the owner's go-ahead |
+| **R2** | Mouse, keyboard and more than one monitor (R2a), then signing in once and unattended access (R2b). **Approved 2026-12-25** | R1 accepted by the owner; the owner's go-ahead |
 | **R3** | Locked screen, UAC and sign-in, through the separate service | its own design and review, D4 |
 | **R4** | 1080p at 60 fps | R2 |
 | **R5** | Linux on X11; then text clipboard, off by default | R2 |

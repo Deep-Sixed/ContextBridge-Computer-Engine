@@ -1,4 +1,4 @@
-"""Remote desktop for the device's owner, on the device (milestone R1, view only; docs/remote-desktop-design.md).
+"""Remote desktop for the device's owner, on the device (milestones R1 and R2a; docs/remote-desktop-design.md).
 
 The gateway decides who may connect and sends ``remote_desktop`` messages over the agent's existing connection.
 This module asks the person at the computer, opens a listener on 127.0.0.1 that Tailscale Serve passes viewers to,
@@ -40,6 +40,7 @@ from . import tailnet_serve
 from .consent import ALLOW, DENY, DENY_TODAY, DISMISSED, HOTKEY_TEXT
 from .policy import RemoteDesktopPolicy
 from .proctree import ProcessTree
+from .remote_input import InputThread, WindowsBackend
 from .stream_worker import DELTA, HEADER, KEY, STATUS
 
 LEASE_SECONDS = 10.0
@@ -57,6 +58,9 @@ PAGES = {"/": ("viewer.html", "text/html; charset=utf-8"), "/viewer.js": ("viewe
          "/viewer.css": ("viewer.css", "text/css; charset=utf-8")}
 STREAM_PATH = "/stream"
 BANNER_TITLE = "ContextBridge: your screen is being viewed"
+CONTROL_BANNER_TITLE = "ContextBridge: your computer is being controlled"
+INPUT_MESSAGES = frozenset({"move", "button", "wheel", "key", "text", "release"})
+POINTER_SECONDS = 0.05
 
 
 def supported() -> bool:
@@ -70,8 +74,19 @@ class OwnerPrompt:
 
     minutes: int
     hotkey: bool = True
-    title: str = "ContextBridge: someone is asking to see your screen"
-    heading: str = "A person is asking to see your screen."
+    control: bool = False
+
+    @property
+    def title(self) -> str:
+        return f"ContextBridge: someone is asking to {'control your computer' if self.control else 'see your screen'}"
+
+    @property
+    def heading(self) -> str:
+        return f"A person is asking to {'control your computer' if self.control else 'see your screen'}."
+
+    @property
+    def allow_label(self) -> str:
+        return "Allow control" if self.control else "Allow viewing"
 
     @property
     def paragraphs(self) -> tuple[str, ...]:
@@ -79,8 +94,9 @@ class OwnerPrompt:
         return (
             "They signed in to ContextBridge as this device's owner, with a fresh authenticator code. This is a person, "
             "not an AI assistant.",
-            f"They will see everything on your screen, live, for up to {_duration(self.minutes)}. They cannot use your "
-            "mouse or keyboard.",
+            f"They will see everything on your screen, live, for up to {_duration(self.minutes)}. " + (
+                "They will also be able to use your mouse and keyboard, in any program." if self.control
+                else "They cannot use your mouse or keyboard."),
             "If this isn't you and nobody told you to expect it, choose Deny.",
             f"You can stop it at any time {stop}.",
         )
@@ -102,6 +118,7 @@ class Session:
     ticket: bytes  # SHA-256 of the ticket; emptied once used
     minutes: int
     lease: float
+    control: bool = False
     state: str = "asking"  # asking, ready, live, ended
     reason: str = ""
     ticket_until: float = 0.0
@@ -115,6 +132,8 @@ class Session:
     routes: list[str] = field(default_factory=list)
     sent_bytes: int = 0
     acked: int = 0
+    clicks: int = 0
+    keys: int = 0
     wake: asyncio.Event = field(default_factory=asyncio.Event)
     os_session: tuple[Any, Any] = (None, None)
 
@@ -239,6 +258,8 @@ class RemoteDesktop:
         tailnet: Callable[[], dict[str, Any]] = tailnet_serve.status,
         worker_command: Sequence[str] | None = None,
         clock: Callable[[], float] = time.perf_counter,  # the clock frames are stamped with
+        input_backend: Callable[[], Any] | None = None,
+        input_refused: Callable[[], bool] = lambda: False,  # an AI's request is on the screen, say
         state: Path | None = None,  # where a refusal is remembered, so restarting the agent doesn't forget it
     ) -> None:
         self.policy, self.ui, self.device = policy, ui, device
@@ -246,6 +267,8 @@ class RemoteDesktop:
         self._command = tuple(worker_command or (
             sys.executable, "-m", "contextbridge.computer.stream_worker", "screen", str(policy.max_fps),
             str(min(8000, policy.max_bitrate_mbit * 1000))))
+        self._input_backend, self._input_refused = input_backend, input_refused
+        self._input: InputThread | None = None
         self._session: Session | None = None
         self._used: deque[str] = deque(maxlen=1024)
         self._refusal = state / "remote-desktop-refused.json" if state is not None else None
@@ -286,8 +309,11 @@ class RemoteDesktop:
         if session_id in self._used:
             return refuse("this session was already used")
         self._used.append(session_id)
-        if self.policy.mode != "view" or message.get("mode") != "view":
+        mode = message.get("mode")
+        if self.policy.mode not in ("view", "control") or mode not in ("view", "control"):
             return refuse("remote desktop is off on this device (remote_desktop.mode)")
+        if mode == "control" and self.policy.mode != "control":
+            return refuse("this device allows viewing only (remote_desktop.mode)")
         if not isinstance(ticket, str) or len(ticket) != 64 or any(c not in "0123456789abcdef" for c in ticket):
             return refuse("the request was malformed")
         if self._session is not None:
@@ -298,7 +324,7 @@ class RemoteDesktop:
                           f"minute{'' if left == 1 else 's'}")
         limit = self.policy.max_minutes
         wanted = minutes if isinstance(minutes, int) and not isinstance(minutes, bool) and minutes > 0 else limit
-        session = Session(session_id, bytes.fromhex(ticket), min(wanted, limit), now + LEASE_SECONDS)
+        session = Session(session_id, bytes.fromhex(ticket), min(wanted, limit), now + LEASE_SECONDS, mode == "control")
         self._session = session
         self._spawn(self._run(session))
 
@@ -374,9 +400,12 @@ class RemoteDesktop:
             if session.reason:
                 return
             banner = await asyncio.to_thread(self.ui.show_banner, lambda: self._banner_text(session),
-                                             lambda why: self._end_from_thread(session, why), title=BANNER_TITLE)
+                                             lambda why: self._end_from_thread(session, why),
+                                             title=CONTROL_BANNER_TITLE if session.control else BANNER_TITLE)
             if session.reason:
                 return
+            if session.control:
+                self._input = await asyncio.to_thread(self._start_input)
             self._start_worker(session)
             await self._tell({"session": session.session_id, "state": "live", **self._summary(session)})
             await self._pump(session)
@@ -388,8 +417,12 @@ class RemoteDesktop:
             session.state = "ended"
             session.reason = session.reason or "closed"
             watch.cancel()
+            played, self._input = self._input, None
+            if played is not None:  # first of all: nothing stays pressed
+                await asyncio.to_thread(played.close)
+                session.clicks, session.keys = played.state.clicks, played.state.presses
             worker, self._worker = self._worker, None
-            if worker is not None:  # first: nothing is captured from here on
+            if worker is not None:  # nothing is captured from here on
                 await asyncio.to_thread(worker.stop)
             if session.connection is not None:
                 with contextlib.suppress(Exception):
@@ -421,7 +454,8 @@ class RemoteDesktop:
         if not desktop.get("usable"):
             raise Refused(f"nobody can answer at the device: {desktop.get('reason') or 'there is no usable desktop'}")
         await self._tell({"session": session.session_id, "state": "asking"})
-        prompt = OwnerPrompt(session.minutes, hotkey=await asyncio.to_thread(self.ui.hotkey_available))
+        prompt = OwnerPrompt(session.minutes, hotkey=await asyncio.to_thread(self.ui.hotkey_available),
+                             control=session.control)
         answer = await asyncio.to_thread(self.ui.ask, prompt, PROMPT_SECONDS, lambda: bool(session.reason))
         self._log("remote_desktop_decided", session=session.session_id, button=answer, user=desktop.get("user"))
         if session.reason:
@@ -461,11 +495,13 @@ class RemoteDesktop:
     def _banner_text(self, session: Session) -> str:
         left = max(1, math.ceil((session.deadline - self._clock()) / 60))
         where = f" from {session.viewer.name}" if session.viewer and session.viewer.name else ""
-        return f"This device's owner is watching your screen{where}. {left} minute{'' if left == 1 else 's'} left."
+        doing = "controlling your computer" if session.control else "watching your screen"
+        return f"This device's owner is {doing}{where}. {left} minute{'' if left == 1 else 's'} left."
 
     def _summary(self, session: Session) -> dict[str, Any]:
         return {"viewer": session.viewer.name if session.viewer else None, "routes": list(session.routes),
-                "sent_bytes": session.sent_bytes, "frames_shown": session.acked}
+                "sent_bytes": session.sent_bytes, "frames_shown": session.acked,
+                **({"clicks": session.clicks, "keys": session.keys} if session.control else {})}
 
     # ------------------------------------------------------------------------------------------------ the listener
 
@@ -524,6 +560,7 @@ class RemoteDesktop:
         session.resume = _digest(token)
         try:
             await connection.send(json.dumps({"type": "welcome", "device": self.device, "resume": token,
+                                              "control": session.control,
                                               "seconds": max(0, round(session.deadline - self._clock()))}))
             session.state = "live"
             session.wake.set()
@@ -536,6 +573,8 @@ class RemoteDesktop:
         finally:
             if session.connection is connection:
                 session.connection, session.left_at = None, self._clock()
+                if self._input is not None:
+                    self._input.put({"type": "release"}, None)
 
     async def _admit(self, session: Session, connection: ServerConnection, address: str) -> bool:
         try:
@@ -578,6 +617,20 @@ class RemoteDesktop:
 
     # ------------------------------------------------------------------------------------------------- streaming
 
+    def _start_input(self) -> InputThread:
+        if self._input_backend is not None:
+            backend = self._input_backend()
+        else:
+            backend = WindowsBackend()
+        return InputThread(backend, refused=self._input_refused)
+
+    def _bounds(self) -> tuple[int, int, int, int] | None:
+        """Where on the desktop the picture is, so a click lands where it was aimed."""
+        shown, found = self.capture.get("monitor"), self.capture.get("monitors")
+        if self.capture.get("capturing") is not True or not isinstance(found, list) or not isinstance(shown, int):
+            return None
+        return tuple(found[shown]) if shown < len(found) else None
+
     def _start_worker(self, session: Session) -> None:
         def record(kind: int, stamp: int, data: bytes) -> None:
             if self._session is not session or session.reason:
@@ -585,7 +638,10 @@ class RemoteDesktop:
             if kind == STATUS:
                 with contextlib.suppress(ValueError):
                     self.capture = json.loads(data)
-                    self._outgoing.put_nowait(json.dumps({"type": "capture", "ok": self.capture.get("capturing") is True}))
+                    self._outgoing.put_nowait(json.dumps({
+                        "type": "capture", "ok": self.capture.get("capturing") is True,
+                        "monitor": self.capture.get("monitor", 0),
+                        "monitors": len(self.capture.get("monitors") or [])}))
                 return
             self._flow.arrived()
             if session.connection is None or (self._waiting_for_key and kind == DELTA):
@@ -598,11 +654,12 @@ class RemoteDesktop:
             if self._session is session:
                 self.end("capture_stopped")
 
-        self._worker = Worker(self._command, record, exited)
+        self.capture = {}
+        self._worker = Worker((*self._command, *(["nopointer"] if session.control else [])), record, exited)
         self._worker.tell(f"r {self._flow.restart()}")
 
     def _heard(self, session: Session, connection: ServerConnection, raw: str | bytes) -> None:
-        """A message from the viewer. View only: nothing here can become input."""
+        """A message from the viewer. Without control, nothing here can become input."""
         try:
             message = json.loads(raw)
             kind, value = message["type"], message.get("t")
@@ -611,7 +668,15 @@ class RemoteDesktop:
         if session.connection is not connection:
             return
         worker = self._worker
-        if kind == "shown" and isinstance(value, int) and not isinstance(value, bool):
+        if self._input is not None:
+            self._input.heard()
+        if kind in INPUT_MESSAGES:
+            if session.control and self.policy.mode == "control" and self._input is not None and not session.reason:
+                self._input.put(message, self._bounds())
+        elif kind == "monitor" and isinstance(value, int) and not isinstance(value, bool) and worker is not None:
+            if 0 <= value < len(self.capture.get("monitors") or []):
+                worker.tell(f"m {value}")
+        elif kind == "shown" and isinstance(value, int) and not isinstance(value, bool):
             if self._flow.shown(value, self._clock()):
                 session.acked += 1
                 self._grant()
@@ -631,6 +696,7 @@ class RemoteDesktop:
     async def _pump(self, session: Session) -> None:
         """Send what the worker makes until the session ends."""
         beat = asyncio.ensure_future(self._beat(session))
+        pointer = asyncio.ensure_future(self._pointer(session)) if self._input is not None else None
         ending = asyncio.ensure_future(session.wake.wait())
         try:
             while not session.reason:
@@ -659,7 +725,26 @@ class RemoteDesktop:
                     session.sent_bytes += len(message)
         finally:
             beat.cancel()
+            if pointer is not None:
+                pointer.cancel()
             ending.cancel()
+
+    async def _pointer(self, session: Session) -> None:
+        """Where the pointer is and its shape, when they change: with control the viewer draws it."""
+        last = connection = None
+        while (played := self._input) is not None:
+            await asyncio.sleep(POINTER_SECONDS)
+            bounds, found = self._bounds(), None
+            with contextlib.suppress(Exception):  # the secure desktop, say
+                found = played.backend.pointer()
+            if session.connection is not connection:
+                connection, last = session.connection, None  # a new viewer hasn't heard any
+            if connection is None or bounds is None or found is None or found == last:
+                continue
+            last = found
+            x, y = (found[0] - bounds[0]) / bounds[2], (found[1] - bounds[1]) / bounds[3]
+            self._outgoing.put_nowait(json.dumps({"type": "pointer", "x": round(x, 5), "y": round(y, 5),
+                                                  "shape": found[2]}))
 
     async def _beat(self, session: Session) -> None:
         """Every second: adjust the stream, look up the route, and tell the viewer; every fifth, the gateway."""
@@ -684,9 +769,23 @@ class RemoteDesktop:
             self._outgoing.put_nowait(json.dumps({
                 "type": "stats", "route": session.viewer.route, "region": session.viewer.region,
                 "latency_ms": self._flow.latency_ms(now), "encoder": self.capture.get("encoder"),
-                "seconds": max(0, round(session.deadline - now))}))
+                "seconds": max(0, round(session.deadline - now)), **await self._hindrance()}))
             if count % 5 == 0:
                 await self._tell({"session": session.session_id, "state": "live", **self._summary(session)})
+
+    async def _hindrance(self) -> dict[str, Any]:
+        """Why remote input isn't getting through just now, if it isn't."""
+        played = self._input
+        if played is None:
+            return {}
+        if self._input_refused():
+            return {"input": "prompt"}
+        if played.yielding:
+            return {"input": "person"}
+        with contextlib.suppress(Exception):
+            if await asyncio.to_thread(played.backend.blocked):
+                return {"input": "administrator"}
+        return {"input": "ok"}
 
     @staticmethod
     def _route(session: Session, viewer: tailnet_serve.Viewer) -> None:
