@@ -93,6 +93,7 @@ SCOPE_LABELS = {
     "media:discover": ("Media", "See which cameras and microphones exist"),
     "browser:observe": ("Browser view", "Observe pages and tabs in a managed browser"),
     "browser:act": ("Browser act", "Navigate and interact in a managed browser"),
+    "backup:read": ("Backups", "Check for and list disk backups"),
 }
 
 

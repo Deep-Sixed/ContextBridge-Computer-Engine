@@ -1,6 +1,6 @@
 # Disk backup and recovery (design)
 
-Status: **revision 3**, which adds the rule for repositories on external drives (D7). Decisions D1 to D7 are accepted by the owner. Milestone S1 is implemented and merged (Deep-Sixed/ContextBridge-Computer-Engine#173); nothing later is implemented or authorized. Implementation, permission changes, agent upgrades and deployment each need separate approval, milestone by milestone.
+Status: **revision 4**. Decisions D1 to D7 are accepted by the owner. Milestone S1 is merged (Deep-Sixed/ContextBridge-Computer-Engine#173). S2 is authorized: its evaluation passed (see [S2 evaluation](#s2-evaluation)) and its read-only tools are implemented. The marker file of D7 and everything from S3 on are neither implemented nor authorized. Implementation, permission changes, agent upgrades and deployment each need separate approval, milestone by milestone.
 
 ## Goal
 
@@ -65,7 +65,7 @@ Seven tools in one `backup_*` family. Partitions are already in `list_disks`, si
 
 | Tool | Purpose | Required scopes (all) | Milestone |
 |---|---|---|---|
-| `backup_plan` | Check source, destination, space, snapshot support, encryption and rights. Changes nothing; returns a `plan_id` | `backup:read` | S2 |
+| `backup_plan` | Check source, destination, space, snapshot support, encryption and rights. Changes nothing. The `plan_id` comes with S3, since nothing can use one before | `backup:read` | S2 |
 | `backup_list` | Backups in the owner's repositories | `backup:read` | S2 |
 | `backup_get` | One backup's manifest: disk, partitions, time, tool version, last verification | `backup:read` | S2 |
 | `backup_create` | Run a plan | `backup:create` | S3 |
@@ -75,7 +75,7 @@ Seven tools in one `backup_*` family. Partitions are already in `list_disks`, si
 
 `backup:read` and `backup:create` are new scopes, each added with the first tool that uses it and never added to `LEGACY_SCOPES`.
 
-- `backup_create` takes only a `plan_id`. A plan expires after 10 minutes, and the device repeats every check at the start of the job. A changed disk, destination or layout ends it before anything is written.
+- `backup_create` takes only a `plan_id`, which `backup_plan` starts returning with it. A plan expires after 10 minutes, and the device repeats every check at the start of the job. A changed disk, destination or layout ends it before anything is written.
 - **No mount tool.** Mounting an image would expose files past `filesystem.roots` and `denied_patterns`. If it is ever proposed, it needs its own design.
 - **No delete tool.** Backups are removed by the owner.
 
@@ -85,7 +85,7 @@ Off unless the owner opts in on the device:
 
 ```yaml
 backup:
-  create: false
+  create: false          # reserved until S3: setting it to true is refused
   sources: []            # disk_id values that may be backed up
   repositories: []       # local folders; the only places a backup may be written
   min_free_bytes: 10737418240
@@ -93,11 +93,13 @@ backup:
 
 - A repository on the same **physical** disk as the source is refused, since one failure would lose both. Another partition of that disk does not count as separate.
 - **Repositories are hidden from every file tool automatically**, reads included (`read_file`, `read_file_bytes`, `copy_file`, search), even inside a readable root. Otherwise an assistant holding only `computer:read` could download an image and read every denied file from it.
+- The path of a repository must be its real one, with no link or short name in it, so that it can be hidden before its drive is connected or its folder made. A Linux bind mount of the folder elsewhere is not detected.
 - **A repository is recognized by what it is, not only by its path** (D7). `filesystem.drives` opens whatever drive is plugged in, and a path is not enough to keep a repository closed: with `E:\Backups` hidden, the same drive returning as `F:` is opened, and another computer with `drives` on never had it in its config. So:
   - Creating a repository puts a marker file in its folder. Every agent hides a folder holding the marker, and everything below it, under any letter or mount point and whether or not its own config lists the folder.
   - File tools cannot create, change, move or remove a marker, nor move or delete a folder above one.
   - If a drive cannot be checked for markers, `filesystem.drives` does not open it.
   - Once agents honor it, the owner can also place a marker by hand to protect images made with Clonezilla or Rescuezilla. No agent does yet.
+  - Until then S2 hides a repository **by path only**. The images `wbadmin` makes are always in a folder named `WindowsImageBackup`, so `filesystem.deny_extra: [WindowsImageBackup]` hides those under any letter.
 - `run_command` is not contained by this. On an unrestricted, elevated agent a caller with `computer:execute` can already read raw disks. The consent screen describes `backup:create` as "Copy everything on approved disks, including files hidden from assistants".
 - Images of BitLocker or LUKS volumes made while unlocked can hold **decrypted** data. The plan says so, and the owner is responsible for encrypting the repository.
 - Recovery keys are never read, returned or logged.
@@ -132,7 +134,7 @@ Each is a separate PR needing its own authorization.
 |---|---|---|
 | **S0** | This design | Done: D1 to D7 accepted |
 | **S1** | `list_disks`: stable IDs, full Linux tree, encryption and snapshot support. Read-only | Done: merged in Deep-Sixed/ContextBridge-Computer-Engine#173. Nested storage was tested with constructed `lsblk` output, and BitLocker state not on a protected volume |
-| **S2** | Manual `wbadmin` / `wimlib` evaluation on one Windows machine, then `backup_plan`, `backup_list`, `backup_get` | An evaluation image has **booted** on a spare disk or VM |
+| **S2** | Manual `wbadmin` / `wimlib` evaluation on one Windows machine, then `backup_plan`, `backup_list`, `backup_get`, and `filesystem.deny_extra` | Evaluation done: the `wbadmin` image **booted** in a VM. Tools implemented |
 | **S3** | Windows `backup_create`, `status`, `cancel`, `verify`, and the privileged helper | Acceptance criteria below |
 | **S4** | Linux live backup for LVM, Btrfs and ZFS | Same, on Linux; plain ext4 is refused |
 | **S5** | Schedules, retention, copies to another device | Separate design |
@@ -156,7 +158,7 @@ A disk the running system uses is always restored offline, from recovery media.
 
 ## Decisions
 
-D1 to D6 were accepted by the owner on 2026-12-23. D7 was accepted on 2026-12-24. Accepting them does not authorize S2, or building the marker.
+D1 to D6 were accepted by the owner on 2026-12-23. D7 was accepted on 2026-12-24. Accepting them did not authorize S2, which was authorized separately, and does not authorize building the marker.
 
 | | Question | Decision |
 |---|---|---|
@@ -168,10 +170,31 @@ D1 to D6 were accepted by the owner on 2026-12-23. D7 was accepted on 2026-12-24
 | D6 | Is S1 authorized? | Yes; implemented and accepted |
 | D7 | How are repositories on external drives kept hidden? | A marker file every agent honors, built before `backup_create` is offered (S3) |
 
-## To verify before S2
+## S2 evaluation
 
-- `wbadmin start backup` on the current Windows 10 and 11 releases in use, and whether it handles MBR system disks and BitLocker as expected.
-- How to create a VSS snapshot on client Windows if `wimlib` is chosen: Microsoft's page for the `Win32_ShadowCopy.Create` WMI method lists no supported client.
+Done on 2026-12-24 with `wbadmin` on one Windows 11 Pro machine (build 26300, UEFI, GPT, no BitLocker), run by hand with the owner's approval.
+
+| Question | Result |
+|---|---|
+| Does `wbadmin` image a running system disk? | Yes: `wbadmin start backup -backupTarget:D: -include:C: -allCritical -vssCopy` imaged the EFI, `C:` and Recovery partitions in about 13 minutes, without formatting the target |
+| Is the content right? | Five Windows files read from the image matched the originals, and its registry hives opened |
+| Does it survive a copy? | The 182 GiB main image had the same SHA-256 on both computers |
+| Does it boot? | **Yes.** Restored to a blank disk in a UEFI VM with networking off, Windows started and reached the desktop |
+| Can it be restored without recovery media? | No: client Windows does not support `wbadmin start recovery`. Restoring goes through Windows' recovery environment, as principle 3 wants |
+
+`wbadmin` is therefore the Windows backend, and `wimlib` was not evaluated.
+
+What the evaluation showed for the tools:
+
+- The image is written to `WindowsImageBackup\<computer>\Backup <date> <time>` at the top of the target drive, so a Windows repository must be that folder. Only the newest version has such a folder; `wbadmin` appears to keep older ones in snapshots of the target drive.
+- The folder is readable by administrators only, but the file tools of an **elevated** agent could read it until its name was denied by hand. Hiding repositories automatically is needed, not a precaution.
+- `filesystem.deny` replaces the built-in list, so denying one more name meant copying the whole list into the config, where it no longer follows updates. `filesystem.deny_extra` adds to the built-in list instead.
+
+## Still to verify
+
+- Restoring to a physical disk, and to a different computer.
+- A system disk with BitLocker, and one with MBR partitioning. `backup_plan` warns about both.
+- Whether a second backup to the same target needs much less space. `backup_plan` assumes it does not.
 - License terms of anything we would ship rather than call. Partclone is GPL, so it is run as a separate installed program and not bundled.
 
 ## Sources
