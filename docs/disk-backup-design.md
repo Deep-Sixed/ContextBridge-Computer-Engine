@@ -1,6 +1,6 @@
 # Disk backup and recovery (design)
 
-Status: **revision 6**. Decisions D1 to D8 are accepted by the owner. Milestone S1 is merged (Deep-Sixed/ContextBridge-Computer-Engine#173). S2 is authorized: its evaluation passed (see [S2 evaluation](#s2-evaluation)) and its read-only tools are implemented. S3 is authorized as draft pull requests; the marker file of D7 and the privileged helper of D8 are merged, and `backup_create`, `backup_status` and `backup_cancel` are implemented. `backup_verify` is not. S4 and later are not authorized. Implementation, permission changes, agent upgrades and deployment each need separate approval, milestone by milestone.
+Status: **revision 7**. Decisions D1 to D8 are accepted by the owner. Milestone S1 is merged (Deep-Sixed/ContextBridge-Computer-Engine#173). S2 is authorized: its evaluation passed (see [S2 evaluation](#s2-evaluation)) and its read-only tools are implemented. S3 is authorized as draft pull requests; the marker file of D7 and the privileged helper of D8 are merged along with `backup_create`, `backup_status` and `backup_cancel`, and `backup_verify` is implemented. S4 and later are not authorized. Implementation, permission changes, agent upgrades and deployment each need separate approval, milestone by milestone.
 
 ## Goal
 
@@ -123,12 +123,13 @@ The agent's code and its Python are in folders its own user can change, so nothi
 
 - **Files** go in `C:\Program Files\ContextBridge Backup Helper`, which only administrators can change: the script, `policy.json`, and `state` with a record per job. The agent's user can read them. At each start the helper checks owner and rights of all of them and refuses to run if anyone else could change one. The file tools hide the folder, so an elevated agent's file tools cannot change the policy either.
 - **The task** `ContextBridge Backup Helper` runs as SYSTEM and has no schedule. The agent's user may read and run it, not change it.
-- **A request** is one word handed over when the task is started, so there is no folder that both sides write to: `start.<job>.<disk_id>.<letter>` or `cancel.<job>`. Anything else ends with no effect. A job ID works once.
+- **A request** is one word handed over when the task is started, so there is no folder that both sides write to: `start.<job>.<disk_id>.<letter>`, `verify.<job>.<letter>` or `cancel.<job>`. Anything else ends with no effect. A job ID works once.
 - **`policy.json`** is the only source of what is allowed: disk IDs, repositories, and the space to keep free. Each repository is recorded with the disk it is on, so another drive that gets the same letter is refused. The agent's config cannot widen it.
 - **Checks.** The helper finds the disks itself and repeats the checks of `backup_plan` that protect data. It also refuses a repository that others than administrators and Backup Operators can open, or that is a link. It marks the repository (D7) before the backup and checks the marker while it runs.
 - **One program.** It runs `wbadmin start backup` with arguments it builds: every readable partition of the approved disk, and `-allCritical` only for the disk Windows starts from.
 - **Only the approved disk.** `-allCritical` lets Windows add volumes, on other disks too. `wbadmin` lists the volumes before it copies; one that is not on the approved disk, or no such list, stops the job.
 - **Stopping.** Cancelling, too little free space, a lost drive or 24 hours end the job through `wbadmin stop job`, and by killing `wbadmin` only if that has no effect in five minutes. A job cut off by a crash is recorded as `interrupted` when the helper next runs.
+- **Verifying.** After `wbadmin` succeeds, the helper reads the image back and writes the size and SHA-256 of each file to `state\manifest-<letter>.json`, where whoever can change the drive cannot change it. If reading back fails, so does the job. A verification reads the image again and compares; the outcome is kept in the manifest. The manifest is removed before the next backup starts, since Windows updates images in place. It covers the image's own folder, not Windows' catalog beside it. A verification only reads, so revoking the caller does not stop it.
 - **It never deletes anything in a repository**, not even a partial image, because Windows updates images in place and an earlier backup could be lost with it. Windows settles its own image, and the job's record says that it did not finish.
 
 ## Jobs
@@ -215,6 +216,7 @@ What the evaluation showed for the tools:
 - Whether a second backup to the same target needs much less space. `backup_plan` assumes it does not.
 - Whether `wbadmin` leaves a marker in `WindowsImageBackup` alone when it writes there, and when that folder holds only a marker.
 - The helper on a real computer: `wbadmin` run by SYSTEM, into a folder the helper made, and stopped halfway. Nothing but its refusals has run outside tests.
+- How long reading a real image back takes, and whether anything but a backup changes an image's files.
 - License terms of anything we would ship rather than call. Partclone is GPL, so it is run as a separate installed program and not bundled.
 
 ## Sources

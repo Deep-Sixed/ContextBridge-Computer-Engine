@@ -6,6 +6,7 @@ Windows CI machine only, install it for real.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -28,6 +29,7 @@ pytestmark = pytest.mark.skipif(POWERSHELL is None, reason="needs PowerShell")
 windows_only = pytest.mark.skipif(not WINDOWS, reason="Windows rights")
 
 JOB, OTHER = "a" * 32, "b" * 32
+IMAGE = "Backup 2026-12-26 101112"
 SYSTEM, BACKUPS, DATA = "disk_" + "1" * 24, "disk_" + "2" * 24, "disk_" + "3" * 24
 GUID = "31bf4202-6ce3-4f13-b40f-5ea707b56d3d"
 POLICY = {"version": 1, "sources": [SYSTEM, DATA], "min_free_bytes": 100,
@@ -67,6 +69,9 @@ function Test-Administrator { $true }
 function Test-Trusted([string]$Path) { $true }
 function Test-PrivateFolder([string]$Path) { -not (Test-Path (Join-Path $T 'open')) }
 function Initialize-Repository([string]$Path) { }
+function Assert-Repository([string]$Path) { }
+function Get-RepositoryFolder($Repository) { Join-Path $T 'repo' }
+function Get-ComputerFolder { 'PC' }
 function Set-Marker([string]$Folder) { $false }
 function Get-FreeBytes([string]$Letter) { [long](Get-Content (Join-Path $T 'free')) }
 function Get-Disks { (Get-Content -Raw (Join-Path $T 'disks.json') | ConvertFrom-Json) | ForEach-Object { $_ } }
@@ -113,6 +118,10 @@ def helper(tmp_path):
     (folder / "state").mkdir(parents=True)
     shutil.copy(HELPER, folder)
     (folder / "fake.py").write_text(FAKE)
+    for name, files in (("Backup 2026-12-24 071617", ("old.vhdx",)), (IMAGE, ("c.vhdx", "Esp.vhdx", "BackupSpecs.xml"))):
+        (folder / "repo" / "PC" / name).mkdir(parents=True)
+        for file in files:
+            (folder / "repo" / "PC" / name / file).write_bytes(file.encode() * 1000)
     wrapper = folder / "wbadmin.cmd"
     if WINDOWS:
         wrapper.write_text(f'@"{sys.executable}" "{folder / "fake.py"}" %*\n')
@@ -186,7 +195,7 @@ def test_a_wbadmin_that_ends_at_once_is_still_judged_by_what_it_did(helper):
 def test_what_is_not_exactly_a_request_does_nothing(helper):
     bad = ["", "start", f"start.{JOB}", START + ".x", START + " ", START.replace("D", "d"), START.replace("D", "DD"),
            f"start.{JOB.upper()}.{SYSTEM}.D", f"start.{JOB}.{SYSTEM[:-1]}.D", f"stop.{JOB}", f"cancel.{JOB}",
-           "cancel...\\policy", f"start.{JOB}.{SYSTEM}.D -allCritical", "START" + START[5:]]
+           "cancel...\\policy", f"start.{JOB}.{SYSTEM}.D -allCritical", f"verify.{JOB}", f"verify.{JOB}.D.x", f"verify.{JOB}.d", "START" + START[5:]]
     assert helper(*bad) == [2] * len(bad)
     assert helper.calls() == [] and list((helper.path / "state").iterdir()) == []
 
@@ -320,6 +329,87 @@ def test_a_job_that_was_cut_off_is_not_left_running(helper, request_):
     assert ["stop", "job", "-quiet"] not in helper.calls()
     assert len([p for p in state.iterdir() if re.fullmatch(r"[0-9a-f]{32}\.json", p.name)]) <= 51
     assert (state / "keep.json").exists() and not (state / f"{0:032x}.json").exists()
+
+
+# ------------------------------------------------------------------------------------------- verifying
+
+
+VERIFY = f"verify.{OTHER}.D"
+
+
+def manifest(helper):
+    return json.loads((helper.path / "state" / "manifest-D.json").read_text())
+
+
+def test_the_newest_image_is_read_back_and_can_be_verified(helper):
+    assert helper(START, VERIFY) == [0, 0]
+    made = manifest(helper)
+    image = helper.path / "repo" / "PC" / IMAGE
+    assert (made["computer"], made["folder"], made["source"], made["job_id"]) == ("PC", IMAGE, SYSTEM, JOB)
+    assert {f["name"]: (f["size"], f["sha256"]) for f in made["files"]} == {
+        p.name: (p.stat().st_size, hashlib.sha256(p.read_bytes()).hexdigest()) for p in image.iterdir()}
+    assert made["last_verified"] and made["problem"] is None
+    record = helper.record(OTHER)
+    assert (record["kind"], record["state"], record["folder"], record["percent"]) == ("verify", "succeeded", IMAGE, 100)
+    assert helper.record()["kind"] == "backup" and helper.record()["folder"] == IMAGE
+    assert [c[0] for c in helper.calls()] == ["start"]
+
+
+@pytest.mark.parametrize("damage", ["flip", "shorten", "remove", "replace"])
+def test_one_changed_byte_fails(helper, damage):
+    assert helper(START) == [0]
+    image = helper.path / "repo" / "PC" / IMAGE
+    file = image / "c.vhdx"
+    data = bytearray(file.read_bytes())
+    if damage == "flip":
+        data[3456] ^= 1
+        file.write_bytes(data)
+    elif damage == "shorten":
+        file.write_bytes(data[:-1])
+    elif damage == "remove":
+        file.unlink()
+    else:
+        image.rename(image.with_name("Backup 2026-12-27 000000"))
+    assert helper(VERIFY) == [1]
+    code = "image_missing" if damage == "replace" else "image_changed"
+    assert helper.record(OTHER)["error_code"] == code and manifest(helper)["problem"] == code
+    assert manifest(helper)["last_verified"] is None
+
+
+def test_a_damaged_image_stays_so_and_a_new_backup_starts_over(helper):
+    assert helper(START, VERIFY) == [0, 0]
+    # A backup that fails may have changed the image, so nothing vouches for it any more.
+    assert helper(f"start.{'c' * 32}.{SYSTEM}.D", exit=3) == [1]
+    assert not (helper.path / "state" / "manifest-D.json").exists()
+    assert helper(f"verify.{'d' * 32}.D") == [1]
+    assert helper.record("d" * 32)["error_code"] == "no_manifest"
+
+
+def test_verifying_checks_the_drive_too(helper):
+    assert helper(START) == [0]
+    assert helper(VERIFY, disks=_with(1, Id=DATA)) == [1]
+    assert helper.record(OTHER)["error_code"] == "repository_changed"
+    assert helper(f"verify.{'c' * 32}.F") == [1]
+    assert helper.record("c" * 32)["error_code"] == "repository_not_approved"
+    assert manifest(helper)["problem"] is None  # says nothing about the image
+
+
+def test_success_without_an_image_is_no_success(helper):
+    shutil.rmtree(helper.path / "repo")
+    assert helper(START) == [1]
+    assert helper.record()["error_code"] == "image_missing"
+
+
+def test_reading_can_be_cancelled(helper):
+    helper()
+    (helper.path / "state" / f"cancel-{OTHER}").touch()
+    script = STANDINS + f"""
+$script:State = Join-Path $T 'state'
+$files = @([pscustomobject]@{{ name = 'c.vhdx'; size = 6000 }})
+try {{ [void](Read-ImageFiles ([ordered]@{{ job_id = '{OTHER}' }}) (Join-Path $T 'repo/PC/{IMAGE}') $files) }}
+catch {{ $_.Exception.Data['code'] }}
+"""
+    assert ps(script, helper.path).split() == ["cancelled"]
 
 
 # ----------------------------------------------------------------------------------- the same disk IDs

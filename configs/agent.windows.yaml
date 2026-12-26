@@ -132,9 +132,9 @@ wake:
 #   crash:
 #     enabled: true
 
-# Disk backups (backup_plan, backup_list, backup_get; scope backup:read). `create: true` adds backup_create and
-# backup_cancel (scope backup:create) and backup_status; it also needs scripts/install-backup-helper.ps1, run as
-# administrator. Nothing can restore or delete a backup. Repositories are hidden from every file tool. See "Disk
+# Disk backups (backup_plan, backup_list, backup_get; scope backup:read). `create: true` adds backup_create,
+# backup_cancel (scope backup:create), backup_status and backup_verify; it also needs
+# scripts/install-backup-helper.ps1, run as administrator. Nothing can restore or delete a backup. Repositories are hidden from every file tool. See "Disk
 # backups" in the README.
 # backup:
 #   repositories: [D:\WindowsImageBackup]
