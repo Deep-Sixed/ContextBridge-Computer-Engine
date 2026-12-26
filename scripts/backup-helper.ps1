@@ -492,6 +492,13 @@ function Get-NewestImage([string]$Repository) {
     }
 }
 
+function Get-Percent([long]$Done, [long]$Total) {
+    # Every number is typed: given an int and a long, Windows PowerShell can pick the int version of a method,
+    # which fails on anything over 2 GB.
+    if ($Total -le 0) { return 100 }
+    [int][Math]::Min([double]100, [Math]::Floor([double]100 * $Done / $Total))
+}
+
 function Read-ImageFiles($Record, [string]$Folder, $Files) {
     # The SHA-256 of each file, reading it all. A file that is gone or cannot be read has none.
     $total = [long]0
@@ -513,7 +520,7 @@ function Read-ImageFiles($Record, [string]$Folder, $Files) {
                     $done += $count
                     if ([DateTime]::UtcNow -lt $nextBeat) { continue }
                     $nextBeat = [DateTime]::UtcNow.AddSeconds($HeartbeatSeconds)
-                    $Record['percent'] = [int][Math]::Min(100, [Math]::Floor(100 * $done / [Math]::Max(1, $total)))
+                    $Record['percent'] = Get-Percent $done $total
                     Write-Record $Record
                     if (Test-Path -LiteralPath $cancel) { Deny-Job 'cancelled' 'The job was cancelled.' }
                     if ([DateTime]::UtcNow -gt $deadline) { Deny-Job 'too_slow' "Reading the image took more than $MaxHours hours." }

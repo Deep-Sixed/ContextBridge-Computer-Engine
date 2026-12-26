@@ -209,14 +209,26 @@ What the evaluation showed for the tools:
 - The folder is readable by administrators only, but the file tools of an **elevated** agent could read it until its name was denied by hand. Hiding repositories automatically is needed, not a precaution.
 - `filesystem.deny` replaces the built-in list, so denying one more name meant copying the whole list into the config, where it no longer follows updates. `filesystem.deny_extra` adds to the built-in list instead.
 
+## S3 trial
+
+Begun on 2026-12-26 with the installed helper on the machine of the S2 evaluation, with the owner's approval, to an empty 240 GB disk. It found faults that made-up disks and small files had hidden; each is fixed, with a test.
+
+| Question | Result |
+|---|---|
+| Can the helper make an image as SYSTEM, in a folder it made? | Yes: `wbadmin` ended with code 0 after about 16 minutes, for an image of 200 GB |
+| Does `wbadmin` leave the marker alone? | Yes, also in a folder that held only the marker |
+| Does stopping work before Windows has begun? | Yes, in 39 seconds, leaving nothing. The first version asked only once, too early, and Windows ignored it |
+| Does stopping work during the copy? | Yes, in 11 seconds. The unfinished image stays, and nothing more is written |
+| Does killing `wbadmin` end a backup? | No: a Windows service went on copying until it was asked to stop |
+
+A second full image does not fit beside the first on a disk of about the source's size, so `backup_plan` refuses it.
+
 ## Still to verify
 
 - Restoring to a physical disk, and to a different computer.
 - A system disk with BitLocker, and one with MBR partitioning. `backup_plan` warns about both.
 - Whether a second backup to the same target needs much less space. `backup_plan` assumes it does not.
-- Whether `wbadmin` leaves a marker in `WindowsImageBackup` alone when it writes there, and when that folder holds only a marker.
-- The helper on a real computer: `wbadmin` run by SYSTEM, into a folder the helper made, and stopped halfway. Nothing but its refusals has run outside tests.
-- How long reading a real image back takes, and whether anything but a backup changes an image's files.
+- Whether anything but a backup changes an image's files.
 - License terms of anything we would ship rather than call. Partclone is GPL, so it is run as a separate installed program and not bundled.
 
 ## Sources
