@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -47,6 +48,10 @@ plan = json.load(open(os.path.join(here, "plan.json")))
 with open(os.path.join(here, "calls"), "a") as f:
     f.write(json.dumps(sys.argv[1:]) + "\\n")
 if sys.argv[1] == "stop":
+    # Windows ignores this until it has begun the backup, some time after wbadmin starts.
+    stops = [x for x in open(os.path.join(here, "calls")) if '"stop"' in x]
+    if len(stops) <= plan["deaf"]:
+        sys.exit(2)
     open(os.path.join(here, "stopped"), "w").close()
     sys.exit(0)
 for line in plan["output"]:
@@ -65,6 +70,7 @@ $T = [Environment]::GetEnvironmentVariable('CB_TEST')
 . (Join-Path $T 'backup-helper.ps1')
 $HeartbeatSeconds = 0
 $StopWaitSeconds = 20
+$StopRetrySeconds = 1
 function Test-Administrator { $true }
 function Test-Trusted([string]$Path) { $true }
 function Test-PrivateFolder([string]$Path) { -not (Test-Path (Join-Path $T 'open')) }
@@ -106,7 +112,7 @@ def disk(id_, number, *partitions, bus="NVMe", system=False, **extra):
 
 def machine():
     """The P70 as evaluated: Windows on one disk, the repository on another, and a data disk."""
-    return [disk(SYSTEM, 0, part("System", fs="FAT32"), part("Reserved", fs=""), part(letter="C", used=300),
+    return [disk(SYSTEM, 0, part("System", fs="FAT32"), {**part("Reserved", fs=""), "Path": None}, part(letter="C", used=300),
                  part("Recovery", guid=GUID), system=True),
             disk(BACKUPS, 1, part(letter="D", free=1000)),
             disk(DATA, 2, part(letter="E"), part(guid=GUID))]
@@ -132,9 +138,9 @@ def helper(tmp_path):
     class Helper:
         path = folder
 
-        def __call__(self, *requests, disks=None, policy=POLICY, output=OUTPUT, hang=0, exit=0, free=1000):
+        def __call__(self, *requests, disks=None, policy=POLICY, output=OUTPUT, hang=0, exit=0, free=1000, deaf=0):
             for name, value in (("disks.json", disks or machine()), ("policy.json", policy),
-                                ("plan.json", {"output": output, "hang": hang, "exit": exit})):
+                                ("plan.json", {"output": output, "hang": hang, "exit": exit, "deaf": deaf})):
                 (folder / name).write_text(json.dumps(value))
             (folder / "free").write_text(str(free))
             for name in ("calls", "stopped"):
@@ -175,6 +181,26 @@ def test_a_backup_of_the_system_disk(helper):
     assert (record["state"], record["error"], record["exit_code"]) == ("succeeded", None, 0)
     assert record["volume_percent"] == 94 and record["finished_at"] and record["repository"] == "D:\\WindowsImageBackup"
     assert helper.calls() == [["start", "backup", "-backupTarget:D:", "-include:C:", "-allCritical", "-vssCopy", "-quiet"]]
+
+
+def test_a_stop_that_comes_too_early_is_repeated(helper):
+    began = time.monotonic()
+    assert helper(START, hang=60, free=1, deaf=2) == [1]
+    assert helper.record()["error_code"] == "low_space"
+    assert [c[0] for c in helper.calls()] == ["start", "stop", "stop", "stop"]
+    assert time.monotonic() - began < 30
+
+
+def test_the_backup_is_stopped_also_when_wbadmin_had_to_be_killed(helper):
+    """Another process does the copying, and goes on without wbadmin."""
+    script = STANDINS + f"$StopWaitSeconds = 2\n[void](Invoke-Helper '{START}' $T)\n"
+    helper()
+    (helper.path / "free").write_text("1")
+    (helper.path / "plan.json").write_text(json.dumps({"output": OUTPUT, "hang": 60, "exit": 0, "deaf": 99}))
+    (helper.path / "calls").unlink(missing_ok=True)
+    ps(script, helper.path)
+    assert helper.record()["error_code"] == "low_space"
+    assert helper.calls()[-1][0] == "stop" and len(helper.calls()) >= 3
 
 
 def test_a_data_disk_is_backed_up_without_the_parts_windows_starts_from(helper):
@@ -497,6 +523,25 @@ def test_the_installer_refuses_what_it_cannot_approve():
 
 
 @windows_only
+@windows_only
+def test_the_disks_windows_reports_can_be_worked_with(tmp_path):
+    """Made-up disks hide what Windows really returns, such as no path at all for a reserved partition."""
+    shutil.copy(HELPER, tmp_path)
+    script = """
+$ErrorActionPreference = 'Stop'
+. (Join-Path $env:CB_TEST 'backup-helper.ps1')
+foreach ($disk in @(Get-Disks)) {
+    if (@($disk.Partitions | Where-Object { $_.Path -isnot [string] }).Count) { "path of disk $($disk.Number)" }
+    $source = [pscustomobject]@{ Disk = $disk; Include = @() }
+    $listing = @($disk.Partitions | Where-Object { $_.Path } | ForEach-Object { "($($_.Path))" }) -join ','
+    if (Find-ForeignVolume $listing $source) { "foreign volume on disk $($disk.Number)" }
+    if (-not (Find-ForeignVolume '(\\\\?\\Volume{00000000-0000-0000-0000-000000000000}\\)' $source)) { 'nothing is foreign' }
+}
+'done'
+"""
+    assert ps(script, tmp_path).split("\n")[0].strip() == "done"
+
+
 @pytest.mark.skipif(not os.environ.get("GITHUB_ACTIONS"), reason="installs a SYSTEM task: only on a throwaway CI machine")
 def test_the_installed_task_runs_as_system_for_a_user_who_cannot_change_it(tmp_path, make_policy):
     """The disks of a CI machine have no usable IDs, so the installer runs with made-up ones; the task it

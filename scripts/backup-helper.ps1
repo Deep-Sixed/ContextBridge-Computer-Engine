@@ -33,6 +33,7 @@ $Marker = '.contextbridge-repository'
 $KeepRecords = 50
 $HeartbeatSeconds = 5
 $StopWaitSeconds = 300
+$StopRetrySeconds = 10
 $MaxHours = 24
 $TrustedSids = @(
     'S-1-5-18',                                                          # SYSTEM
@@ -211,7 +212,7 @@ function Get-Disks {
             $path = @($p.AccessPaths) | Where-Object { $_ -and $volumes.ContainsKey([string]$_) } | Select-Object -First 1
             $volume = if ($path) { $volumes[[string]$path] } else { $null }
             [pscustomobject]@{
-                Type = [string]$p.Type; Size = [long]$p.Size; Path = [string]$path
+                Type = [string]$p.Type; Size = [long]$p.Size; Path = "$path"  # '' without a volume
                 Letter = $(if ([string]$p.DriveLetter -match '^[A-Za-z]$') { ([string]$p.DriveLetter).ToUpperInvariant() } else { '' })
                 FileSystem = $(if ($volume) { [string]$volume.FileSystemType } else { '' })
                 Used = $(if ($volume -and $volume.Size) { [long]$volume.Size - [long]$volume.SizeRemaining } else { [long]$p.Size })
@@ -354,24 +355,33 @@ function Start-Wbadmin([string]$Arguments) {
     $process
 }
 
-function Stop-Wbadmin($Process) {
-    # Windows' own way first, so it can remove its snapshot and settle the image. Killing is the last resort.
+function Request-Stop {
+    # Windows' own way, so it can remove its snapshot and settle the image. It answers once the backup has ended.
     try {
         $stop = Start-Wbadmin 'stop job -quiet'
         [void]$stop.StandardOutput.ReadToEndAsync()
         [void]$stop.StandardError.ReadToEndAsync()
         [void]$stop.WaitForExit(60000)
     } catch { Write-Verbose "stop job: $_" }
-    if (-not $Process.WaitForExit($StopWaitSeconds * 1000)) {
-        $Process.Kill()
-        [void]$Process.WaitForExit(30000)
-    }
+}
+
+function Stop-Wbadmin($Process) {
+    # Windows ignores a request until it has begun the backup, which can be half a minute after wbadmin starts,
+    # so it is repeated. Killing wbadmin is the last resort, and does not end the backup: a service makes it.
+    $until = [DateTime]::UtcNow.AddSeconds($StopWaitSeconds)
+    do {
+        Request-Stop
+        if ($Process.WaitForExit($StopRetrySeconds * 1000)) { return }
+    } while ([DateTime]::UtcNow -lt $until)
+    $Process.Kill()
+    [void]$Process.WaitForExit(30000)
+    Request-Stop
 }
 
 function Find-ForeignVolume([string]$Line, $Source) {
     # The first volume a line of wbadmin's output names, as (X:) or \\?\Volume{...}, that is not on the source.
     $letters = @($Source.Disk.Partitions | Where-Object { $_.Letter } | ForEach-Object { $_.Letter })
-    $paths = @($Source.Disk.Partitions | ForEach-Object { $_.Path.ToLowerInvariant() }) -join '|'
+    $paths = @($Source.Disk.Partitions | Where-Object { $_.Path } | ForEach-Object { $_.Path.ToLowerInvariant() }) -join '|'
     foreach ($match in [regex]::Matches($Line, '\(([A-Za-z]):\)|Volume(\{[0-9A-Fa-f-]{36}\})')) {
         if ($match.Groups[1].Success) {
             if ($letters -notcontains $match.Groups[1].Value) { return $match.Value }
