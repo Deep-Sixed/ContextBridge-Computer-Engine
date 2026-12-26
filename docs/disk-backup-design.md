@@ -1,6 +1,6 @@
 # Disk backup and recovery (design)
 
-Status: **revision 4**. Decisions D1 to D7 are accepted by the owner. Milestone S1 is merged (Deep-Sixed/ContextBridge-Computer-Engine#173). S2 is authorized: its evaluation passed (see [S2 evaluation](#s2-evaluation)) and its read-only tools are implemented. The marker file of D7 and everything from S3 on are neither implemented nor authorized. Implementation, permission changes, agent upgrades and deployment each need separate approval, milestone by milestone.
+Status: **revision 5**. Decisions D1 to D7 are accepted by the owner. Milestone S1 is merged (Deep-Sixed/ContextBridge-Computer-Engine#173). S2 is authorized: its evaluation passed (see [S2 evaluation](#s2-evaluation)) and its read-only tools are implemented. S3 is authorized as draft pull requests; its first part, the marker file of D7, is implemented. S4 and later are not authorized. Implementation, permission changes, agent upgrades and deployment each need separate approval, milestone by milestone.
 
 ## Goal
 
@@ -95,11 +95,13 @@ backup:
 - **Repositories are hidden from every file tool automatically**, reads included (`read_file`, `read_file_bytes`, `copy_file`, search), even inside a readable root. Otherwise an assistant holding only `computer:read` could download an image and read every denied file from it.
 - The path of a repository must be its real one, with no link or short name in it, so that it can be hidden before its drive is connected or its folder made. A Linux bind mount of the folder elsewhere is not detected.
 - **A repository is recognized by what it is, not only by its path** (D7). `filesystem.drives` opens whatever drive is plugged in, and a path is not enough to keep a repository closed: with `E:\Backups` hidden, the same drive returning as `F:` is opened, and another computer with `drives` on never had it in its config. So:
-  - Creating a repository puts a marker file in its folder. Every agent hides a folder holding the marker, and everything below it, under any letter or mount point and whether or not its own config lists the folder.
+  - Creating a repository puts a marker file, `.contextbridge-repository`, in its folder (this part comes with `backup_create`). Every agent hides a folder holding the marker, and everything below it, under any letter or mount point and whether or not its own config lists the folder.
   - File tools cannot create, change, move or remove a marker, nor move or delete a folder above one.
   - If a drive cannot be checked for markers, `filesystem.drives` does not open it.
-  - Once agents honor it, the owner can also place a marker by hand to protect images made with Clonezilla or Rescuezilla. No agent does yet.
-  - Until then S2 hides a repository **by path only**. The images `wbadmin` makes are always in a folder named `WindowsImageBackup`, so `filesystem.deny_extra: [WindowsImageBackup]` hides those under any letter.
+  - The owner can also place a marker by hand, to protect images made with Clonezilla or Rescuezilla.
+  - A folder that cannot be checked counts as marked. One that the agent's user may not enter (POSIX) still shows by name, but cannot be moved or deleted.
+  - The marker's name is all that counts, and a new one is honored within a second. The separate filesystem route does not honor it.
+  - An agent from before the marker hides a repository **by path only**. The images `wbadmin` makes are always in a folder named `WindowsImageBackup`, so `filesystem.deny_extra: [WindowsImageBackup]` hides those under any letter.
 - `run_command` is not contained by this. On an unrestricted, elevated agent a caller with `computer:execute` can already read raw disks. The consent screen describes `backup:create` as "Copy everything on approved disks, including files hidden from assistants".
 - Images of BitLocker or LUKS volumes made while unlocked can hold **decrypted** data. The plan says so, and the owner is responsible for encrypting the repository.
 - Recovery keys are never read, returned or logged.
@@ -195,6 +197,7 @@ What the evaluation showed for the tools:
 - Restoring to a physical disk, and to a different computer.
 - A system disk with BitLocker, and one with MBR partitioning. `backup_plan` warns about both.
 - Whether a second backup to the same target needs much less space. `backup_plan` assumes it does not.
+- Whether `wbadmin` leaves a marker in `WindowsImageBackup` alone when it writes there, and when that folder holds only a marker.
 - License terms of anything we would ship rather than call. Partclone is GPL, so it is run as a separate installed program and not bundled.
 
 ## Sources
