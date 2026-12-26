@@ -1,3 +1,5 @@
+#Requires -Version 5.1
+#Requires -PSEdition Desktop
 <#
 .SYNOPSIS
     Installs the backup helper: a scheduled task that runs approved disk backups as SYSTEM.

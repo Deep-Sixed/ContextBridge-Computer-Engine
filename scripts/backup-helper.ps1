@@ -519,5 +519,7 @@ function Invoke-Helper([string]$Text, [string]$Root) {
 
 if ($MyInvocation.InvocationName -ne '.') {
     if ($args.Count -gt 0) { exit 2 }
+    # Commands come only from Windows' own modules, wherever else this computer is set to look for them.
+    $env:PSModulePath = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\Modules'
     try { exit [int]@(Invoke-Helper $Request $PSScriptRoot)[-1] } catch { exit 3 }
 }

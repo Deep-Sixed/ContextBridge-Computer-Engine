@@ -73,9 +73,13 @@ function Get-Wbadmin { Join-Path $T 'wbadmin.cmd' }
 """
 
 
+def _environment(**extra) -> dict[str, str]:
+    # CI starts the tests from PowerShell 7, whose module folders Windows PowerShell must not inherit.
+    return {**{k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}, **extra}
+
+
 def ps(script: str, folder: Path, timeout: float = 90) -> str:
-    env = {**os.environ, "CB_TEST": str(folder), "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT": "1",
-           "POWERSHELL_TELEMETRY_OPTOUT": "1"}
+    env = _environment(CB_TEST=str(folder), DOTNET_SYSTEM_GLOBALIZATION_INVARIANT="1", POWERSHELL_TELEMETRY_OPTOUT="1")
     path = folder / "run.ps1"
     path.write_text(script, encoding="ascii")
     done = subprocess.run([POWERSHELL, "-NoProfile", "-NonInteractive", *(["-ExecutionPolicy", "Bypass"] if WINDOWS else []),
@@ -389,7 +393,8 @@ def _is_admin() -> bool:
 def _install(*args, check=True):
     return subprocess.run(
         [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
-         str(SCRIPTS / "install-backup-helper.ps1"), *args], capture_output=True, text=True, timeout=120, check=check)
+         str(SCRIPTS / "install-backup-helper.ps1"), *args], capture_output=True, text=True, timeout=120, check=check,
+        env=_environment())
 
 
 @windows_only
