@@ -26,11 +26,13 @@ SCOPE_BROWSER_OBSERVE = "browser:observe"
 SCOPE_BROWSER_ACT = "browser:act"
 # Checking for and listing disk backups (docs/disk-backup-design.md, milestone S2); never their contents.
 SCOPE_BACKUP_READ = "backup:read"
+# Starting and cancelling a disk backup (milestone S3). The image holds files no file tool may read.
+SCOPE_BACKUP_CREATE = "backup:create"
 ALL_SCOPES = (
     SCOPE_READ, SCOPE_WRITE, SCOPE_EXECUTE, SCOPE_PROCESS, SCOPE_DESKTOP_OBSERVE, SCOPE_MEDIA_DISCOVER,
     SCOPE_ADMIN_WRITE, SCOPE_LOGS_READ, SCOPE_LOGS_SECURITY, SCOPE_REGISTRY_READ, SCOPE_DIAGNOSTICS_CRASH,
     SCOPE_DESKTOP_LOCK, SCOPE_DESKTOP_APP_CAPTURE, SCOPE_DESKTOP_CONSENT_REQUEST, SCOPE_BROWSER_OBSERVE,
-    SCOPE_BROWSER_ACT, SCOPE_BACKUP_READ,
+    SCOPE_BROWSER_ACT, SCOPE_BACKUP_READ, SCOPE_BACKUP_CREATE,
 )
 
 # The scopes that existed before phase 1 (docs/phase-1-system-admin-design.md). Every default that once

@@ -131,4 +131,4 @@ $service.GetFolder('\').GetTask($taskName).SetSecurityDescriptor($taskRights, 0)
 
 Write-Output "Installed the task '$taskName' and $folder."
 Write-Output "Helper SHA-256: $((Get-FileHash -LiteralPath $script -Algorithm SHA256).Hash)"
-Write-Output 'It runs only when the agent asks for a backup. No version of the agent does that yet.'
+Write-Output 'It runs only when the agent asks for a backup, which needs backup.create: true in the agent config.'

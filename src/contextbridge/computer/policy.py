@@ -355,6 +355,7 @@ class BackupPolicy:
     sources: tuple[str, ...] = ()  # disk_id values from list_disks
     repositories: tuple[Path, ...] = ()  # real paths; hidden from every file tool, reads included
     min_free_bytes: int = 10 * 1024**3
+    create: bool = False  # backup_create, backup_status and backup_cancel (backup_jobs.py; Windows)
 
 
 @dataclass(frozen=True)
@@ -1133,15 +1134,18 @@ _DISK_ID = re.compile(r"disk_[0-9a-f]{24}")
 
 
 def _load_backup(cfg: dict[str, Any], roots: tuple[Path, ...], windows: bool) -> BackupPolicy:
-    """``backup``. ``create`` is reserved and may only be false: nothing here can make a backup yet."""
+    """``backup``. ``create`` lets assistants ask the privileged helper for a backup; Windows only."""
     section = cfg.get("backup") or {}
     if not isinstance(section, dict):
         raise PolicyError("backup must be a mapping")
     unknown = sorted(set(section) - {"create", "sources", "repositories", "min_free_bytes"})
     if unknown:
         raise PolicyError(f"backup: unknown setting(s) {', '.join(unknown)}")
-    if section.get("create", False) is not False:
-        raise PolicyError("backup.create is reserved and must be false: this version cannot make backups")
+    create = section.get("create", False)
+    if not isinstance(create, bool):
+        raise PolicyError("backup.create must be true or false")
+    if create and not windows:
+        raise PolicyError("backup.create works on Windows only: this version cannot back up a running Linux system")
     sources = _str_list(section, "sources")
     for source in sources:
         if not _DISK_ID.fullmatch(source):
@@ -1166,10 +1170,18 @@ def _load_backup(cfg: dict[str, Any], roots: tuple[Path, ...], windows: bool) ->
         repositories.append(real)
     if sources and not repositories:
         raise PolicyError("backup.sources needs backup.repositories")
+    if create and not sources:
+        raise PolicyError("backup.create needs backup.sources and backup.repositories")
     return BackupPolicy(
         sources=sources, repositories=tuple(dict.fromkeys(repositories)),
         min_free_bytes=_positive(section, "min_free_bytes", BackupPolicy.min_free_bytes),
+        create=create,
     )
+
+
+def backup_helper_path() -> Path:
+    """Where ``scripts/install-backup-helper.ps1`` puts the privileged backup helper."""
+    return Path(os.environ.get("ProgramW6432") or r"C:\Program Files") / "ContextBridge Backup Helper"
 
 
 def _backup_helper_folder() -> frozenset[Path]:
@@ -1180,7 +1192,7 @@ def _backup_helper_folder() -> frozenset[Path]:
     """
     if not IS_WINDOWS:
         return frozenset()
-    return frozenset({_real(Path(os.environ.get("ProgramW6432") or r"C:\Program Files") / "ContextBridge Backup Helper")})
+    return frozenset({_real(backup_helper_path())})
 
 
 def _deny_patterns(fs: dict[str, Any], windows: bool) -> tuple[str, ...]:

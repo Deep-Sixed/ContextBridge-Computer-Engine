@@ -53,6 +53,7 @@ from ..computer.audit import AuditError, ComputerAuditLog
 from ..computer.server import (
     ALL_SCOPES,
     SCOPE_ADMIN_WRITE,
+    SCOPE_BACKUP_CREATE,
     SCOPE_BACKUP_READ,
     SCOPE_BROWSER_ACT,
     SCOPE_BROWSER_OBSERVE,
@@ -108,6 +109,7 @@ SCOPE_DESCRIPTIONS = {
         "passwords, keys and documents that were open"
     ),
     SCOPE_BACKUP_READ: "Check whether approved disks can be backed up, and list existing backups (never their contents)",
+    SCOPE_BACKUP_CREATE: "Copy everything on approved disks, including files hidden from assistants, to the owner's backup folder",
 }
 
 

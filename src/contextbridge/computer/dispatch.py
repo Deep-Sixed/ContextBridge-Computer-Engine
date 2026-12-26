@@ -18,6 +18,7 @@ from pydantic import ValidationError, validate_call
 
 from . import (
     backup,
+    backup_jobs,
     browser,
     capture,
     commands,
@@ -115,11 +116,15 @@ DUMP_TOOL = "analyze_crash_dump"
 CRASH_TOOLS = CRASH_LOG_TOOLS | {CRASH_READ_TOOL, DUMP_TOOL}
 # Disk backups (backup.py): offered only where the device's policy names a repository.
 BACKUP_READ_TOOLS = frozenset({"backup_plan", "backup_list", "backup_get"})
+# Starting and following one (backup_jobs.py): only where the policy also sets backup.create.
+BACKUP_STATUS_TOOL = "backup_status"
+BACKUP_CREATE_TOOL = "backup_create"
+BACKUP_CREATE_TOOLS = frozenset({BACKUP_CREATE_TOOL, "backup_cancel"})
 ENGINE_TOOLS = (
     READ_TOOLS | WRITE_TOOLS | COMMAND_TOOLS | DESKTOP_TOOLS | ACCESS_TOOLS | MEDIA_TOOLS
     | HARDWARE_READ_TOOLS | HARDWARE_CONTROL_TOOLS | DOCUMENT_READ_TOOLS | DOCUMENT_WRITE_TOOLS
     | SERVICE_TOOLS | {LOG_TOOL} | REGISTRY_TOOLS | TASK_TOOLS | CRASH_TOOLS | BROWSER_TOOLS
-    | BACKUP_READ_TOOLS
+    | BACKUP_READ_TOOLS | BACKUP_CREATE_TOOLS | {BACKUP_STATUS_TOOL}
     | {PROCESS_LIST_TOOL, PROCESS_KILL_TOOL, DELETE_TOOL, TRASH_READ_TOOL, TRASH_RESTORE_TOOL, TRASH_EMPTY_TOOL}
     | INTERNAL_TOOLS
 )
@@ -235,6 +240,8 @@ def available_tools(policy: ComputerPolicy) -> frozenset[str]:
             names.add(DUMP_TOOL)
     if policy.backup.repositories:
         names |= BACKUP_READ_TOOLS
+        if policy.backup.create:
+            names |= BACKUP_CREATE_TOOLS | {BACKUP_STATUS_TOOL}
     return frozenset(names)
 
 
@@ -273,6 +280,7 @@ class Engine:
         state = Path(transfer_dir if transfer_dir is not None else transfer.default_state_dir()).resolve()
         self.policy = replace(policy, private_roots=policy.private_roots | {state})
         self.uploads = transfer.Uploads(self.policy, state)
+        self.backups = backup_jobs.BackupJobs(self.policy)
         self.direct: Any = None  # a DirectService, attached by an agent whose policy enables direct transfers
         self.browser = (
             browser.BrowserManager(self.policy.browser, state / "browser", worker_cmd=browser_worker_cmd)
@@ -850,7 +858,22 @@ def _read_logs(
 
 @_handler("backup_plan")
 def _backup_plan(engine: Any, source: str, repository: str) -> dict[str, Any]:
-    return backup.backup_plan(engine.policy, source, repository)
+    return engine.backups.plan(source, repository)
+
+
+@_handler("backup_create")
+def _backup_create(engine: Any, plan_id: str) -> dict[str, Any]:
+    return engine.backups.create(plan_id)
+
+
+@_handler("backup_status")
+def _backup_status(engine: Any, job_id: str | None = None) -> dict[str, Any]:
+    return engine.backups.status(job_id)
+
+
+@_handler("backup_cancel")
+def _backup_cancel(engine: Any, job_id: str) -> dict[str, Any]:
+    return engine.backups.cancel(job_id)
 
 
 @_handler("backup_list")

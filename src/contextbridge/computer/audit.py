@@ -69,6 +69,8 @@ _AUDITED_ARGS = (
     "output_path",
     "repository",
     "backup_id",
+    "plan_id",
+    "job_id",
 )
 _DIGESTED_ARGS = ("data", "content", "old_string", "new_string", "input", "old_text", "new_text", "rows", "text")
 _OUTCOME_FIELDS = ("pid", "session_id", "exit_code", "timed_out", "stdout_truncated", "stderr_truncated", "decision", "access_id")
@@ -249,6 +251,9 @@ class CallAudit:
 
     caller_key: str | None = None
     """Opaque key of the client itself, the same for all its grants; consent prompt limits count by it."""
+
+    listener: str | None = None
+    """On the gateway, the listener ``client`` signed in to; client IDs mean something only within one."""
 
     def emit(self, event: str, **fields: Any) -> None:
         self.log.record(
