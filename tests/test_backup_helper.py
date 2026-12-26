@@ -523,7 +523,6 @@ def test_the_installer_refuses_what_it_cannot_approve():
 
 
 @windows_only
-@windows_only
 def test_the_disks_windows_reports_can_be_worked_with(tmp_path):
     """Made-up disks hide what Windows really returns, such as no path at all for a reserved partition."""
     shutil.copy(HELPER, tmp_path)
@@ -542,6 +541,7 @@ foreach ($disk in @(Get-Disks)) {
     assert ps(script, tmp_path).split("\n")[0].strip() == "done"
 
 
+@windows_only
 @pytest.mark.skipif(not os.environ.get("GITHUB_ACTIONS"), reason="installs a SYSTEM task: only on a throwaway CI machine")
 def test_the_installed_task_runs_as_system_for_a_user_who_cannot_change_it(tmp_path, make_policy):
     """The disks of a CI machine have no usable IDs, so the installer runs with made-up ones; the task it
