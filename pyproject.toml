@@ -11,7 +11,7 @@ requires-python = ">=3.11"
 # that API (it also removed fastmcp.tools.tool). anyio 4.1 added abandon_on_cancel.
 dependencies = [
     "fastmcp>=3,<4",
-    "mcp>=1.24,<2",
+    "mcp>=1.24,<3",
     "anyio>=4.1",
     "pyyaml",
     "starlette",
