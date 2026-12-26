@@ -383,7 +383,8 @@ function Invoke-Backup($Record, $Source, $Repository, [long]$MinFree) {
     $problem = $null
     try {
         $Record['process_id'] = $process.Id
-        $Record['process_started'] = $process.StartTime.ToUniversalTime().Ticks
+        # Unknown when wbadmin has already ended, and then there is nothing left to recognize it by.
+        $Record['process_started'] = try { $process.StartTime.ToUniversalTime().Ticks } catch { $null }
         $Record['phase'] = 'preparing'
         [void]$process.StandardError.ReadToEndAsync()
         $reading = $process.StandardOutput.ReadLineAsync()

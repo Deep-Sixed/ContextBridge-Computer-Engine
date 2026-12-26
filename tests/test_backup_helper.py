@@ -169,6 +169,15 @@ def test_a_data_disk_is_backed_up_without_the_parts_windows_starts_from(helper):
     assert helper.calls()[0][3:] == [f"-include:E:,\\\\?\\Volume{{{GUID}}}", "-vssCopy", "-quiet"]
 
 
+def test_a_wbadmin_that_ends_at_once_is_still_judged_by_what_it_did(helper):
+    """Seen in CI: the helper asked for the start time of a process that was already gone."""
+    (helper.path / "out").write_text("\n".join(OUTPUT) + "\n")
+    show = f'@type "{helper.path / "out"}"\n' if WINDOWS else f'#!/bin/sh\ncat "{helper.path / "out"}"\n'
+    (helper.path / "wbadmin.cmd").write_text(show)
+    jobs = [f"{n:032x}" for n in range(15)]
+    assert helper(*(f"start.{job}.{SYSTEM}.D" for job in jobs)) == [0] * 15, [helper.record(j)["error"] for j in jobs]
+
+
 def test_what_is_not_exactly_a_request_does_nothing(helper):
     bad = ["", "start", f"start.{JOB}", START + ".x", START + " ", START.replace("D", "d"), START.replace("D", "DD"),
            f"start.{JOB.upper()}.{SYSTEM}.D", f"start.{JOB}.{SYSTEM[:-1]}.D", f"stop.{JOB}", f"cancel.{JOB}",
