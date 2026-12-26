@@ -1,6 +1,6 @@
 # Disk backup and recovery (design)
 
-Status: **revision 5**. Decisions D1 to D7 are accepted by the owner. Milestone S1 is merged (Deep-Sixed/ContextBridge-Computer-Engine#173). S2 is authorized: its evaluation passed (see [S2 evaluation](#s2-evaluation)) and its read-only tools are implemented. S3 is authorized as draft pull requests; its first part, the marker file of D7, is implemented. S4 and later are not authorized. Implementation, permission changes, agent upgrades and deployment each need separate approval, milestone by milestone.
+Status: **revision 6**. Decisions D1 to D8 are accepted by the owner. Milestone S1 is merged (Deep-Sixed/ContextBridge-Computer-Engine#173). S2 is authorized: its evaluation passed (see [S2 evaluation](#s2-evaluation)) and its read-only tools are implemented. S3 is authorized as draft pull requests; the marker file of D7 is merged, and the privileged helper of D8 is implemented but nothing calls it yet. S4 and later are not authorized. Implementation, permission changes, agent upgrades and deployment each need separate approval, milestone by milestone.
 
 ## Goal
 
@@ -70,7 +70,7 @@ Seven tools in one `backup_*` family. Partitions are already in `list_disks`, si
 | `backup_get` | One backup's manifest: disk, partitions, time, tool version, last verification | `backup:read` | S2 |
 | `backup_create` | Run a plan | `backup:create` | S3 |
 | `backup_status` | Phase, bytes, rate, result | `backup:read` | S3 |
-| `backup_cancel` | Stop a job, remove its snapshot and its partial output | `backup:create` | S3 |
+| `backup_cancel` | Stop a job. Windows removes its snapshot; what it wrote is never listed as a finished backup | `backup:create` | S3 |
 | `backup_verify` | Re-read the image against its manifest | `backup:read` | S3 |
 
 `backup:read` and `backup:create` are new scopes, each added with the first tool that uses it and never added to `LEGACY_SCOPES`.
@@ -117,6 +117,20 @@ Imaging needs administrator or root rights, and the agent normally has neither. 
 
 Decided (D3): **B** before general use; A only for the S2 evaluation, on one machine. Without rights, `backup_plan` reports `needs_elevation` and nothing starts.
 
+### The helper (D8, Windows)
+
+The agent's code and its Python are in folders its own user can change, so nothing there may run with full rights. The helper is one PowerShell script, `scripts/backup-helper.ps1`, that uses only what comes with Windows. An administrator installs it with `scripts/install-backup-helper.ps1`:
+
+- **Files** go in `C:\Program Files\ContextBridge Backup Helper`, which only administrators can change: the script, `policy.json`, and `state` with a record per job. The agent's user can read them. At each start the helper checks owner and rights of all of them and refuses to run if anyone else could change one. The file tools hide the folder, so an elevated agent's file tools cannot change the policy either.
+- **The task** `ContextBridge Backup Helper` runs as SYSTEM and has no schedule. The agent's user may read and run it, not change it.
+- **A request** is one word handed over when the task is started, so there is no folder that both sides write to: `start.<job>.<disk_id>.<letter>` or `cancel.<job>`. Anything else ends with no effect. A job ID works once.
+- **`policy.json`** is the only source of what is allowed: disk IDs, repositories, and the space to keep free. Each repository is recorded with the disk it is on, so another drive that gets the same letter is refused. The agent's config cannot widen it.
+- **Checks.** The helper finds the disks itself and repeats the checks of `backup_plan` that protect data. It also refuses a repository that others than administrators and Backup Operators can open, or that is a link. It marks the repository (D7) before the backup and checks the marker while it runs.
+- **One program.** It runs `wbadmin start backup` with arguments it builds: every readable partition of the approved disk, and `-allCritical` only for the disk Windows starts from.
+- **Only the approved disk.** `-allCritical` lets Windows add volumes, on other disks too. `wbadmin` lists the volumes before it copies; one that is not on the approved disk, or no such list, stops the job.
+- **Stopping.** Cancelling, too little free space, a lost drive or 24 hours end the job through `wbadmin stop job`, and by killing `wbadmin` only if that has no effect in five minutes. A job cut off by a crash is recorded as `interrupted` when the helper next runs.
+- **It never deletes anything in a repository**, not even a partial image, because Windows updates images in place and an earlier backup could be lost with it. Windows settles its own image, and the job's record says that it did not finish.
+
 ## Jobs
 
 A full image takes much longer than the hub's 660-second call limit, and must survive a gateway restart. So, unlike `copy_file`, the job runs on and belongs to the **device**:
@@ -124,7 +138,7 @@ A full image takes much longer than the hub's 660-second call limit, and must su
 - `backup_create` returns a job ID at once; its state is on the device's disk.
 - A dropped gateway connection does not stop the job. Revoking the caller's access does (D5): the gateway cancels the job as `backup_cancel` would. If the device is offline at that moment, the gateway cancels it when the device reconnects.
 - One backup at a time per device. A job stops when free space falls below `min_free_bytes`.
-- Output is written under a temporary name and renamed after verification, so a partial image is never listed as a backup.
+- `wbadmin` chooses its own folder names, so output cannot be written under a temporary name. A partial image is told apart by the job's record, and is never listed as finished.
 - Snapshots are removed on success, failure and cancellation, and orphans are removed when the agent starts. Only snapshots recorded as made by ContextBridge are ever removed.
 - Start, finish, cancel and verification are audited with the job, source and repository IDs.
 
@@ -152,15 +166,15 @@ A disk the running system uses is always restored offline, from recovery media.
 4. Swapping or renumbering disks between plan and create ends the job before any write.
 5. No file tool can list, read, hash, search, copy, move or delete anything in a repository inside a readable root, including through a symlink, junction or short name. The same holds when the repository's drive returns under another letter or mount point, and when it is plugged into another device with `filesystem.drives` on.
 6. Killing the agent mid-job leaves no backup listed as complete, and the snapshot is gone after the next start.
-7. A full destination, an unplugged destination and a cancellation each end with a clear outcome and no partial backup.
+7. A full destination, an unplugged destination and a cancellation each end with a clear outcome, and no partial backup is listed as finished.
 8. One flipped byte in an image fails `backup_verify`.
 9. A mounted filesystem with no snapshot support is refused.
-10. Revoking the caller's access stops its running backup and removes the partial output, including when the device was offline at the time.
+10. Revoking the caller's access stops its running backup, which is never listed as finished, including when the device was offline at the time.
 11. A restored image boots, and a sample of its files matches the source.
 
 ## Decisions
 
-D1 to D6 were accepted by the owner on 2026-12-23. D7 was accepted on 2026-12-24. Accepting them did not authorize S2, which was authorized separately, and does not authorize building the marker.
+D1 to D6 were accepted by the owner on 2026-12-23. D7 was accepted on 2026-12-24 and D8 on 2026-12-26. Accepting them did not authorize S2, which was authorized separately, and does not authorize building the marker.
 
 | | Question | Decision |
 |---|---|---|
@@ -171,6 +185,7 @@ D1 to D6 were accepted by the owner on 2026-12-23. D7 was accepted on 2026-12-24
 | D5 | Does revoking an assistant stop its running backup? | Yes, matching `copy_file` |
 | D6 | Is S1 authorized? | Yes; implemented and accepted |
 | D7 | How are repositories on external drives kept hidden? | A marker file every agent honors, built before `backup_create` is offered (S3) |
+| D8 | How is the privileged helper built? | One PowerShell script in an administrators-only folder, with its own policy file, run on demand by a SYSTEM task |
 
 ## S2 evaluation
 
@@ -198,6 +213,7 @@ What the evaluation showed for the tools:
 - A system disk with BitLocker, and one with MBR partitioning. `backup_plan` warns about both.
 - Whether a second backup to the same target needs much less space. `backup_plan` assumes it does not.
 - Whether `wbadmin` leaves a marker in `WindowsImageBackup` alone when it writes there, and when that folder holds only a marker.
+- The helper on a real computer: `wbadmin` run by SYSTEM, into a folder the helper made, and stopped halfway. Nothing but its refusals has run outside tests.
 - License terms of anything we would ship rather than call. Partclone is GPL, so it is run as a separate installed program and not bundled.
 
 ## Sources

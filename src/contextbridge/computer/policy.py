@@ -1172,6 +1172,17 @@ def _load_backup(cfg: dict[str, Any], roots: tuple[Path, ...], windows: bool) ->
     )
 
 
+def _backup_helper_folder() -> frozenset[Path]:
+    """The privileged backup helper's folder (docs/disk-backup-design.md, D8), hidden from every file tool.
+
+    Only administrators can change what is in it, but an agent may run as one, and then a file tool could
+    widen what the helper is allowed to back up.
+    """
+    if not IS_WINDOWS:
+        return frozenset()
+    return frozenset({_real(Path(os.environ.get("ProgramW6432") or r"C:\Program Files") / "ContextBridge Backup Helper")})
+
+
 def _deny_patterns(fs: dict[str, Any], windows: bool) -> tuple[str, ...]:
     """``filesystem.deny`` replaces the built-in list; ``filesystem.deny_extra`` adds to whichever applies."""
     extra = _str_list(fs, "deny_extra")
@@ -1340,5 +1351,6 @@ def load_policy(
         direct_networks=direct_networks,
         direct_tailscale=direct_tailscale,
         wake_relay=wake_cfg.get("relay", False) is True,
+        private_roots=_backup_helper_folder(),
     )
     return policy
