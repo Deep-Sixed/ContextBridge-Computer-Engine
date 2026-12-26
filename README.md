@@ -462,6 +462,14 @@ backup:
   - A folder that the agent's user may not enter can no longer be moved or deleted, because a marker inside it could not be seen.
   - A new marker takes effect within a second. Only agents of this version or later honor it: until every computer the drive visits is updated, add the folder's name to `filesystem.deny_extra` there.
 
+**The backup helper (Windows, not used yet).** Making an image needs administrator rights, which the agent should not have. `scripts/install-backup-helper.ps1` installs a small separate script that runs as SYSTEM and can only back up the disks you name to the drives you name:
+
+```powershell
+.\scripts\install-backup-helper.ps1 -Source disk_0123456789abcdef01234567 -Repository 'D:\WindowsImageBackup' -DryRun
+```
+
+Run it in an elevated PowerShell, without `-DryRun` to install; `-AgentUser` names the agent's account if it is not yours, and `-Uninstall` removes everything but the backups. **No version of the agent starts a backup yet**, so there is no reason to install it so far. How it is kept safe is in [the design](docs/disk-backup-design.md#the-helper-d8-windows).
+
 ### Scheduled tasks
 
 `admin.scheduled_tasks` is `off` (the default), `read` or `manage` (Windows only):
