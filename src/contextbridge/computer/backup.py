@@ -26,7 +26,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
-from . import hardware
+from . import hardware, markers
 from .audit import mark_started
 from .policy import ComputerPolicy, PolicyViolation, _is_plain_entry
 
@@ -67,6 +67,17 @@ def _state(repository: Path) -> str:
         return "access_denied"
     except OSError:
         return "missing"
+
+
+def _marked(repository: Path) -> bool | None:
+    """Whether the repository holds its marker file (markers.py); None if this agent cannot tell."""
+    try:
+        os.lstat(repository / markers.MARKER)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
 
 
 def _free_bytes(path: Path) -> int | None:
@@ -157,6 +168,8 @@ def backup_list(policy: ComputerPolicy) -> dict[str, Any]:
         repositories.append({
             "path": str(repository), "state": state,
             "free_bytes": _free_bytes(repository) if state in ("available", "access_denied") else None,
+            # Whether other computers, and this one if the drive returns under another letter, hide it too.
+            "marked": _marked(repository) if state in ("available", "access_denied") else None,
         })
     backups.sort(key=lambda b: b["created_at"], reverse=True)
     return {

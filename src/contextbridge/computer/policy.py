@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
+from . import markers
 from .oscompat import (
     IS_WINDOWS,
     SHELL_PRESETS,
@@ -536,16 +537,20 @@ class ComputerPolicy:
         # Letter case is ignored on every OS: ".SSH" opens ".ssh" on a case-insensitive filesystem.
         for part in path.parts[1:]:
             name = part.casefold()
-            if name == TRASH_DIRNAME or (name.endswith(".cbpart") and not allow_transfer_staging):
+            if name in (TRASH_DIRNAME, markers.MARKER) or (name.endswith(".cbpart") and not allow_transfer_staging):
                 return True
             for pattern in self.deny:
                 if fnmatch.fnmatchcase(name, pattern.casefold()):
                     return True
-        return False
+        # Last, because it looks at the disk: a repository on a drive this config does not know by its path.
+        return markers.hidden(path)
 
     def is_untouchable(self, path: Path) -> bool:
-        """True for a path no file tool may read, write, or delete (denied, hidden, or protected)."""
-        return self._is_denied(path) or _listed(path, self.protected)
+        """True for a path no file tool may read, write, or delete (denied, hidden, or protected).
+
+        Also true for a folder that cannot be entered: moving or deleting it could take a marked repository along.
+        """
+        return self._is_denied(path) or _listed(path, self.protected) or markers.state(path) != markers.CLEAR
 
     def resolve(
         self, raw: str, *, write: bool = False, follow_symlinks: bool = True,
@@ -608,6 +613,8 @@ class ComputerPolicy:
         if any(Path(_fold(p)).is_relative_to(folded)
                for p in (*self.protected, *self.hidden, *self.private_roots, *self.backup.repositories)):
             raise PolicyViolation(f"{source} contains a protected path and cannot be moved.")
+        if _is_plain_entry(source) and markers.state(source) != markers.CLEAR:
+            raise PolicyViolation(f"{source} cannot be checked for a backup repository, so it cannot be moved.")
 
     def is_visible(self, path: Path) -> bool:
         """True when ``path`` (already absolute) may be shown in listings and searches."""

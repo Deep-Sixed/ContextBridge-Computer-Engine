@@ -1491,8 +1491,8 @@ def create_computer_server(
     @server.tool(annotations=_READ_ONLY)
     async def backup_list(device: str = LOCAL_DEVICE) -> dict[str, Any]:
         """List the disk backups in the repositories the computer's owner configured, newest first, with each
-        repository's state and free space, and sources, the disks that may be backed up. Recognizes Windows
-        system images. status is incomplete when files are missing and otherwise unverified: only a restore
+        repository's state, free space and whether it is marked (holds the marker file that hides it on every
+        computer), and sources, the disks that may be backed up. Recognizes Windows system images. status is incomplete when files are missing and otherwise unverified: only a restore
         shows that a backup works. The backups' contents cannot be read with any tool. Needs the backup:read
         scope. Read-only."""
         return await run(device, "backup_list", {})
