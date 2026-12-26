@@ -393,6 +393,18 @@ class DeviceRouter:
             return self.local is not None
         return self.hub is not None and self.hub.connection(device) is not None
 
+    async def answers(self, device: str) -> bool:
+        """Whether ``device`` is connected and answers now; ``connected`` lags when a computer falls asleep."""
+        if device == LOCAL_DEVICE:
+            return self.local is not None
+        return self.hub is not None and await self.hub.answers(device)
+
+    def heard_since(self, device: str, moment: float) -> bool:
+        """Whether ``device`` is connected and was heard from after ``moment`` (time.monotonic)."""
+        if device == LOCAL_DEVICE:
+            return self.local is not None
+        return self.hub is not None and self.hub.heard_since(device, moment)
+
     def offline(self, device: str) -> bool:
         """Whether ``device`` is an enrolled remote device that is not connected."""
         if device == LOCAL_DEVICE or self.hub is None:

@@ -330,7 +330,7 @@ These need `computer:read` and are on by default; `hardware.discover: false` rem
 
 ### Wake-on-LAN
 
-A computer that is asleep or powered off runs no agent, so the gateway cannot reach it. **`wake_device`** wakes it with Wake-on-LAN: the gateway asks another device on the same network, a *relay*, to broadcast the magic packet for it. It returns `state`: `already_online` (nothing was sent), `sent`, or `online` when the computer's agent connected within `wait_seconds` (at most 120), with which relays sent the packet. `list_devices` marks each computer that can be woken with `wakeable: true`.
+A computer that is asleep or powered off runs no agent, so the gateway cannot reach it. **`wake_device`** wakes it with Wake-on-LAN: the gateway asks another device on the same network, a *relay*, to broadcast the magic packet for it. It returns `state`: `already_online` (the computer answered, so nothing was sent), `sent`, or `online` when the computer's agent connected within `wait_seconds` (at most 120), with which relays sent the packet. `list_devices` marks each computer that can be woken with `wakeable: true`. A computer that just fell asleep can stay listed as online for up to a minute; `wake_device` checks that it answers, so it can be woken straight away.
 
 It is off until two owners opt in. The gateway's config names each computer that may be woken, its adapter's MAC address, the broadcast address to send to, and the devices allowed to relay for it, in order:
 

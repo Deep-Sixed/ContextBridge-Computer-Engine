@@ -703,6 +703,50 @@ def test_restarted_agent_takes_over_a_connection_that_stopped_answering(tmp_path
     assert served == ["read_file"]
 
 
+def test_wake_device_wakes_a_computer_whose_connection_went_silent(tmp_path, workspace):
+    """Asleep but still in the table: it must be sent a packet, and only news from it counts as online."""
+    from contextbridge.computer.copyjobs import Caller
+    from contextbridge.computer.server import DeviceRouter
+    from contextbridge.computer.wake import Waker, WakeTarget
+
+    async def scenario():
+        async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw) as remote:
+            gw.hub.takeover_probe_seconds = 0.5
+            router = DeviceRouter(None, gw.hub)
+            target = WakeTarget(DEVICE, "e0:3f:49:7a:ad:e6", ("relay",))
+            waker = Waker(router, gw.hub.audit, {DEVICE: target}, poll_seconds=0.05)
+            sent = []
+
+            async def send(caller, target, relay):
+                sent.append(relay)
+                return {"relay": relay, "sent": True, "packets_sent": 3}
+
+            waker._send = send
+            caller = Caller("assistant-1", lambda device, scope: True, "test")
+            assert (await waker.wake(caller, DEVICE))["state"] == "already_online" and sent == []
+
+            stale = gw.hub.connection(DEVICE)
+            stale.ws.transport.pause_reading()  # asleep: nothing from it reaches the gateway
+            assert router.connected(DEVICE)
+            asleep = await waker.wake(caller, DEVICE, wait_seconds=0.3)
+            assert asleep["state"] == "sent" and asleep["online"] is False and sent == ["relay"]
+            assert gw.hub.connection(DEVICE) is stale and not stale.dropped  # its calls are left alone
+
+            woken = duplicate_of(remote, tmp_path)
+            waiting = asyncio.create_task(waker.wake(caller, DEVICE, wait_seconds=10))
+            await wait_for(lambda: len(sent) == 2)
+            task = asyncio.create_task(woken.run())
+            try:
+                assert (await waiting)["state"] == "online"
+                assert gw.hub.connection(DEVICE) is not stale
+            finally:
+                stale.ws.transport.resume_reading()
+                woken.stop()
+                await asyncio.wait_for(task, 10)
+
+    asyncio.run(scenario())
+
+
 def test_only_one_newcomer_takes_over_a_stale_connection(tmp_path, workspace):
     async def scenario():
         async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw) as remote:

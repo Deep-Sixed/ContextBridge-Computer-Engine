@@ -746,6 +746,21 @@ class AgentHub:
             return False
         return True
 
+    async def answers(self, name: str) -> bool:
+        """Whether the device named ``name`` is connected and answers a ping now.
+
+        A computer that fell asleep or lost its network stays in the table until its heartbeats are
+        missed. A connection that does not answer is left alone: it may only be slow, and its calls
+        still running.
+        """
+        conn = self.connection(name)
+        return conn is not None and await self._answers(conn)
+
+    def heard_since(self, name: str, moment: float) -> bool:
+        """Whether the device is connected and has connected or sent anything after ``moment`` (time.monotonic)."""
+        conn = self.connection(name)
+        return conn is not None and conn.last_seen > moment
+
     def _drop(self, conn: AgentConnection, reason: str) -> None:
         if conn.dropped:
             return
