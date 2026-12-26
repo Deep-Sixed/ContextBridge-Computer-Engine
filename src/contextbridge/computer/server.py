@@ -92,6 +92,7 @@ from .direct import DIRECT_TOOLS
 from .consent import client_key
 from .dispatch import (
     ACCESS_TOOLS,
+    BACKUP_CREATE_TOOL,
     BROWSER_TOOLS,
     COMMAND_TOOLS,
     DELETE_TOOL,
@@ -126,6 +127,7 @@ from .federation import (
 )
 from .files import FileOperationError
 from .backup import BackupError
+from .backup_watch import BackupWatch
 from .hardware import HardwareError
 from .logs import LogError
 from .registry import RegistryError
@@ -139,6 +141,7 @@ from .scopes import (
     ALL_SCOPES,
     LEGACY_SCOPES,
     SCOPE_ADMIN_WRITE,
+    SCOPE_BACKUP_CREATE,
     SCOPE_BACKUP_READ,
     SCOPE_BROWSER_ACT,
     SCOPE_BROWSER_OBSERVE,
@@ -333,6 +336,7 @@ class DeviceRouter:
         # Who started each upload session; only they may continue, finish or cancel it (transfer_owners.py).
         self.owners = owners if owners is not None else TransferOwners()
         self.copies: CopyJobs | None = None  # set by build_router
+        self.backups: BackupWatch | None = None  # set by build_router; stops a revoked assistant's backup
         self.waker: Waker | None = None  # set by build_router when the config lists wake targets
         self.notifier = ToolListNotifier()
         if hub is not None:
@@ -445,6 +449,10 @@ class DeviceRouter:
         # Every caller reaches devices through here, authorized and bound to a call: MCP tools, the
         # dashboard and copy jobs. A refusal is a PolicyViolation, audited as denied.
         self.owners.check(device, tool, args, client)
+        if tool == BACKUP_CREATE_TOOL:
+            if self.backups is None:
+                raise PolicyViolation("this gateway could not stop a backup, so it starts none")
+            self.backups.begin(device, args, call)
         if device == LOCAL_DEVICE:
             result = await anyio.to_thread.run_sync(self.local.execute, tool, args)
         else:
@@ -809,7 +817,7 @@ class ComputerPolicyMiddleware(Middleware):
             raise ToolError(str(exc)) from exc
 
         call = CallAudit(self._audit, request_id, name, client, device=device, scopes=authorized,
-                         transfer_owner=owner)
+                         transfer_owner=owner, listener=self._listener)
         if name in ACCESS_TOOLS:
             call.caller_key = client_key(self._listener, client)
             call.caller_name = (self._client_name(client) if self._client_name is not None else None) or client
@@ -949,6 +957,7 @@ def build_router(
     federation: Federation | None = None,
     transfer_owners: str | Path | None = None,
     sync_state: str | Path | None = None,
+    backup_jobs: str | Path | None = None,
     wake_targets: dict[str, WakeTarget] | None = None,
 ) -> DeviceRouter:
     """The devices one or more MCP servers share: ``local`` under ``policy`` (if any) plus the hub's agents.
@@ -969,6 +978,7 @@ def build_router(
     local = Engine(policy, on_exit=report_exit, federation=federation) if policy is not None else None
     router = DeviceRouter(local, hub, TransferOwners(transfer_owners))
     router.copies = CopyJobs(router, audit, SyncStates(sync_state))
+    router.backups = BackupWatch(router, audit, backup_jobs)
     if wake_targets:
         router.waker = Waker(router, audit, wake_targets)
     return router
@@ -1484,8 +1494,9 @@ def create_computer_server(
         disk_id and repository a path, both as backup_list returns them. ready is true when nothing stands in
         the way; otherwise blockers says what does (such as needs_elevation, same_disk, no_snapshot or
         not_enough_space), and warnings what to know first, such as an image of an unlocked encrypted drive
-        holding its files unencrypted. Changes nothing, and no tool can start a backup yet. Needs the
-        backup:read scope. Read-only."""
+        holding its files unencrypted. On a computer whose owner allows backups to be made, a ready plan has a
+        plan_id for backup_create, good once and for ten minutes. Changes nothing. Needs the backup:read
+        scope. Read-only."""
         return await run(device, "backup_plan", {"source": source, "repository": repository})
 
     @server.tool(annotations=_READ_ONLY)
@@ -1503,6 +1514,30 @@ def create_computer_server(
         image sizes, and includes_system, whether it was made with everything Windows needs to start. Never
         its contents. Needs the backup:read scope. Read-only."""
         return await run(device, "backup_get", {"backup_id": backup_id})
+
+    @server.tool(annotations=_WRITE)
+    async def backup_create(plan_id: str, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """Start the backup a ready backup_plan described: an image of the whole disk, including files no tool
+        may read, written to the owner's repository. Windows may replace its previous image there. Show the
+        user the plan and its warnings first. It runs on the computer, often for hours, without this
+        connection; follow it with backup_status and the job_id returned. One runs at a time. It is
+        stopped if this client's access is revoked. Needs the backup:create scope."""
+        return await run(device, "backup_create", {"plan_id": plan_id})
+
+    @server.tool(annotations=_READ_ONLY)
+    async def backup_status(job_id: str | None = None, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """The backups started with backup_create, newest first, or the one with job_id: state (starting,
+        running, succeeded, failed, cancelled, or unknown when it stopped reporting), phase, volume_percent
+        (of the volume being copied, not of the whole disk), error_code and error. succeeded means Windows
+        finished the image, not that a restore was tested. Needs the backup:read scope. Read-only."""
+        return await run(device, "backup_status", {"job_id": job_id})
+
+    @server.tool(annotations=_WRITE)
+    async def backup_cancel(job_id: str, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """Stop a running backup, whoever started it. Windows can take a few minutes to stop; check
+        backup_status. An unfinished image is of no use, and nothing in the repository is deleted. Needs the
+        backup:create scope."""
+        return await run(device, "backup_cancel", {"job_id": job_id})
 
     # ------------------------------------------------------------ registry (milestone 1.4, Windows)
 
@@ -2439,6 +2474,7 @@ def _run_gateway(
         policy, audit=audit, hub=hub, federation=federation,
         transfer_owners=state_home / "transfer-owners.json" if state_home is not None else None,
         sync_state=state_home / "sync-state" if state_home is not None else None,
+        backup_jobs=state_home / "backup-jobs.json" if state_home is not None else None,
         wake_targets=wake_targets,
     )
     for warning in wake_warnings(wake_targets, policy, hub.registry if hub is not None else None):
@@ -2570,6 +2606,7 @@ def _run_gateway(
                     tg.start_soon(serve, srv, options)
                 tg.start_soon(stop_together)
                 tg.start_soon(prune_daily)
+                tg.start_soon(router.backups.run)
         finally:
             if hub is not None:
                 with contextlib.suppress(Exception):

@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from contextbridge.computer import hardware
+from contextbridge.computer.backup_jobs import BackupJobs
 from contextbridge.computer.policy import PolicyViolation
 
 WINDOWS = os.name == "nt"
@@ -461,6 +462,13 @@ Get-Content $log
                      "record failed source_missing"):
             assert line in out, out
         assert out.split()[-1] == "SYSTEM"
+        # The agent's own way of asking, and of reading how it ended (backup_jobs.py).
+        jobs = BackupJobs(make_policy())
+        jobs._request(f"start.{OTHER}.{SYSTEM}.D")
+        assert jobs._wait(OTHER, 60, lambda record: record["state"] != "running") is not None
+        found = jobs.status(f"job_{OTHER}")["jobs"][0]
+        assert (found["state"], found["error_code"]) == ("failed", "source_missing")
+        assert jobs.cancel(f"job_{OTHER}")["state"] == "failed" and jobs.status()["count"] == 2
         with pytest.raises(PolicyViolation):  # an elevated agent's file tools cannot reach it either
             make_policy(filesystem={"roots": [os.environ["ProgramFiles"]], "writable_roots": []}).resolve(str(folder / "policy.json"))
     finally:

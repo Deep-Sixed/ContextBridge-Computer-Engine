@@ -1,6 +1,6 @@
 # Disk backup and recovery (design)
 
-Status: **revision 6**. Decisions D1 to D8 are accepted by the owner. Milestone S1 is merged (Deep-Sixed/ContextBridge-Computer-Engine#173). S2 is authorized: its evaluation passed (see [S2 evaluation](#s2-evaluation)) and its read-only tools are implemented. S3 is authorized as draft pull requests; the marker file of D7 is merged, and the privileged helper of D8 is implemented but nothing calls it yet. S4 and later are not authorized. Implementation, permission changes, agent upgrades and deployment each need separate approval, milestone by milestone.
+Status: **revision 6**. Decisions D1 to D8 are accepted by the owner. Milestone S1 is merged (Deep-Sixed/ContextBridge-Computer-Engine#173). S2 is authorized: its evaluation passed (see [S2 evaluation](#s2-evaluation)) and its read-only tools are implemented. S3 is authorized as draft pull requests; the marker file of D7 and the privileged helper of D8 are merged, and `backup_create`, `backup_status` and `backup_cancel` are implemented. `backup_verify` is not. S4 and later are not authorized. Implementation, permission changes, agent upgrades and deployment each need separate approval, milestone by milestone.
 
 ## Goal
 
@@ -65,7 +65,7 @@ Seven tools in one `backup_*` family. Partitions are already in `list_disks`, si
 
 | Tool | Purpose | Required scopes (all) | Milestone |
 |---|---|---|---|
-| `backup_plan` | Check source, destination, space, snapshot support, encryption and rights. Changes nothing. The `plan_id` comes with S3, since nothing can use one before | `backup:read` | S2 |
+| `backup_plan` | Check source, destination, space, snapshot support, encryption and rights. Changes nothing. Returns a `plan_id` when ready and `create` is on | `backup:read` | S2 |
 | `backup_list` | Backups in the owner's repositories | `backup:read` | S2 |
 | `backup_get` | One backup's manifest: disk, partitions, time, tool version, last verification | `backup:read` | S2 |
 | `backup_create` | Run a plan | `backup:create` | S3 |
@@ -75,7 +75,7 @@ Seven tools in one `backup_*` family. Partitions are already in `list_disks`, si
 
 `backup:read` and `backup:create` are new scopes, each added with the first tool that uses it and never added to `LEGACY_SCOPES`.
 
-- `backup_create` takes only a `plan_id`, which `backup_plan` starts returning with it. A plan expires after 10 minutes, and the device repeats every check at the start of the job. A changed disk, destination or layout ends it before anything is written.
+- `backup_create` takes only a `plan_id`. A plan works once and expires after 10 minutes, and the device repeats every check at the start of the job. A changed disk, destination or layout ends it before anything is written.
 - **No mount tool.** Mounting an image would expose files past `filesystem.roots` and `denied_patterns`. If it is ever proposed, it needs its own design.
 - **No delete tool.** Backups are removed by the owner.
 
@@ -85,7 +85,7 @@ Off unless the owner opts in on the device:
 
 ```yaml
 backup:
-  create: false          # reserved until S3: setting it to true is refused
+  create: false          # Windows only; also needs the helper (D8)
   sources: []            # disk_id values that may be backed up
   repositories: []       # local folders; the only places a backup may be written
   min_free_bytes: 10737418240
@@ -95,7 +95,7 @@ backup:
 - **Repositories are hidden from every file tool automatically**, reads included (`read_file`, `read_file_bytes`, `copy_file`, search), even inside a readable root. Otherwise an assistant holding only `computer:read` could download an image and read every denied file from it.
 - The path of a repository must be its real one, with no link or short name in it, so that it can be hidden before its drive is connected or its folder made. A Linux bind mount of the folder elsewhere is not detected.
 - **A repository is recognized by what it is, not only by its path** (D7). `filesystem.drives` opens whatever drive is plugged in, and a path is not enough to keep a repository closed: with `E:\Backups` hidden, the same drive returning as `F:` is opened, and another computer with `drives` on never had it in its config. So:
-  - Creating a repository puts a marker file, `.contextbridge-repository`, in its folder (this part comes with `backup_create`). Every agent hides a folder holding the marker, and everything below it, under any letter or mount point and whether or not its own config lists the folder.
+  - Creating a repository puts a marker file, `.contextbridge-repository`, in its folder (the helper does). Every agent hides a folder holding the marker, and everything below it, under any letter or mount point and whether or not its own config lists the folder.
   - File tools cannot create, change, move or remove a marker, nor move or delete a folder above one.
   - If a drive cannot be checked for markers, `filesystem.drives` does not open it.
   - The owner can also place a marker by hand, to protect images made with Clonezilla or Rescuezilla.
@@ -136,7 +136,8 @@ The agent's code and its Python are in folders its own user can change, so nothi
 A full image takes much longer than the hub's 660-second call limit, and must survive a gateway restart. So, unlike `copy_file`, the job runs on and belongs to the **device**:
 
 - `backup_create` returns a job ID at once; its state is on the device's disk.
-- A dropped gateway connection does not stop the job. Revoking the caller's access does (D5): the gateway cancels the job as `backup_cancel` would. If the device is offline at that moment, the gateway cancels it when the device reconnects.
+- A dropped gateway connection does not stop the job. Revoking the caller's access does (D5): the gateway cancels the job as `backup_cancel` would. If the device is offline at that moment, the gateway cancels it when the device reconnects. The gateway notes who starts a job before it asks the device to, in a file, so a restart or a lost answer does not lose track of it; the job's ID is the plan's, so it is known beforehand. What counts is whether the client still holds `backup:create` on the device through any sign-in, not whether the one token is still valid. A device removed from the gateway cannot be reached, so its backup goes on.
+- Any client with `backup:create` on the device can cancel any job there, and one with `backup:read` can see it.
 - One backup at a time per device. A job stops when free space falls below `min_free_bytes`.
 - `wbadmin` chooses its own folder names, so output cannot be written under a temporary name. A partial image is told apart by the job's record, and is never listed as finished.
 - Snapshots are removed on success, failure and cancellation, and orphans are removed when the agent starts. Only snapshots recorded as made by ContextBridge are ever removed.

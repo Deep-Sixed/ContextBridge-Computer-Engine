@@ -101,7 +101,8 @@ def test_calls_are_audited_with_what_they_named():
 @pytest.mark.parametrize("section, message", [
     ("yes", "must be a mapping"),
     ({"repository": []}, "unknown setting"),
-    ({"create": True}, "reserved"),
+    ({"create": "yes"}, "true or false"),
+    ({"create": True}, "Windows only" if os.name != "nt" else "needs backup.sources"),
     ({"sources": ["disk_" + "a" * 24]}, "needs backup.repositories"),
     ({"sources": ["Disk 1"]}, "not a disk_id"),
     ({"repositories": ["images"]}, "full path"),
@@ -283,7 +284,7 @@ def plan(policy, monkeypatch):
     """Plan a backup of the first disk to a repository on ``mount``, through the real list_disks."""
 
     def run(disks, mount, *, windows, free=400 * GIB, used=100 * GIB, state="missing", elevated=True, wbadmin=True,
-            repository=None, source=None):
+            repository=None, source=None, fingerprint=False):
         monkeypatch.setattr(hardware, "_machine_key", lambda: KEY)
         monkeypatch.setattr(hardware, "IS_WINDOWS", windows)
         if windows:
@@ -306,6 +307,8 @@ def plan(policy, monkeypatch):
         allowed = replace(policy, backup=BackupPolicy(sources=(chosen,), repositories=(target,)))
         # The repository's parent folder, which a test cannot have on both systems.
         monkeypatch.setattr(type(target), "is_dir", lambda self: True)
+        if fingerprint:
+            return backup.examine(allowed, chosen, str(target))[1]
         return backup.backup_plan(allowed, chosen, str(target))
 
     return run
@@ -337,6 +340,18 @@ def test_windows_ready(plan):
     assert result["estimated_bytes"] == 102 * GIB  # C:'s used space; whole partitions where that is unknown
     assert result["source"]["name"] == "Disk 0" and result["source"]["system_disk"] is True
     assert "SERIAL" not in json.dumps(result)
+
+
+def test_a_plan_is_tied_to_the_layout_of_both_disks(plan):
+    def of(*disks):
+        return plan(list(disks), "D:\\", windows=True, fingerprint=True)
+
+    same = of(system_disk(), target_disk())
+    other = win_disk(2, "SERIAL-CCC3", partitions=[part(1, "E:")])
+    assert of(system_disk(), target_disk()) == same == of(system_disk(), target_disk(), other)
+    assert of(system_disk(c=part(3, "C:", size=100 * GIB)), target_disk()) != same
+    assert of(system_disk(part(5, "F:")), target_disk()) != same
+    assert of(system_disk(), win_disk(1, "SERIAL-DDD4", partitions=[part(1, "D:")])) != same  # another drive, same letter
 
 
 @pytest.mark.parametrize("disks, options, code", [
@@ -459,6 +474,7 @@ def test_descriptions_name_only_real_fields_and_calls_need_the_scope(held, plan,
     tools, listed, got = anyio.run(connect, (SCOPE_BACKUP_READ,), explore)
     planned = plan([system_disk(), target_disk()], "D:\\", windows=True)
     known = {*listed, *listed["backups"][0], *listed["repositories"][0], *got, *planned, *planned["source"], *tools}
+    known |= {"plan_id", "backup_create"}  # only where backups may be made (test_backup_jobs.py)
     known |= set(re.findall(r'out\.block\("(\w+)"', Path(backup.__file__).read_text(encoding="utf-8")))
     for name in BACKUP_READ_TOOLS:
         assert tools[name].annotations.readOnlyHint is True

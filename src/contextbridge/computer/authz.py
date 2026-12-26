@@ -24,7 +24,9 @@ from typing import Any
 from .dispatch import (
     ACCESS_END_TOOL,
     ACCESS_REQUEST_TOOL,
+    BACKUP_CREATE_TOOLS,
     BACKUP_READ_TOOLS,
+    BACKUP_STATUS_TOOL,
     BROWSER_ACT_TOOLS,
     BROWSER_OBSERVE_TOOLS,
     BROWSER_TABS_TOOL,
@@ -68,6 +70,7 @@ from .scopes import (
     ALL_SCOPES,
     LEGACY_SCOPES,
     SCOPE_ADMIN_WRITE,
+    SCOPE_BACKUP_CREATE,
     SCOPE_BACKUP_READ,
     SCOPE_BROWSER_ACT,
     SCOPE_BROWSER_OBSERVE,
@@ -142,8 +145,9 @@ _BASE_SCOPE: dict[str, str] = {
     # Crash records (milestone 1.7a): boot history under computer:read, crash records under logs:read.
     CRASH_READ_TOOL: SCOPE_READ,
     **{name: SCOPE_LOGS_READ for name in CRASH_LOG_TOOLS},
-    # Disk backups (docs/disk-backup-design.md): a scope no existing grant has.
-    **{name: SCOPE_BACKUP_READ for name in BACKUP_READ_TOOLS},
+    # Disk backups (docs/disk-backup-design.md): scopes no existing grant has.
+    **{name: SCOPE_BACKUP_READ for name in BACKUP_READ_TOOLS | {BACKUP_STATUS_TOOL}},
+    **{name: SCOPE_BACKUP_CREATE for name in BACKUP_CREATE_TOOLS},
     **{name: SCOPE_READ for name in DIRECT_READ_TOOLS},
     **{name: SCOPE_WRITE for name in DIRECT_WRITE_TOOLS},
 }

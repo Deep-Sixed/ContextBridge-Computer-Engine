@@ -1,8 +1,8 @@
-"""Disk backups, read-only part (docs/disk-backup-design.md, milestone S2).
+"""Disk backups, the part that only looks (docs/disk-backup-design.md, milestone S2).
 
 ``backup_plan`` checks whether one disk could be backed up to one of the owner's repositories.
 ``backup_list`` and ``backup_get`` report the backups those repositories hold. Nothing here creates,
-restores, mounts, changes or deletes a backup, and no tool that could exists yet.
+restores, mounts, changes or deletes a backup; :mod:`.backup_jobs` has the tools that start one.
 
 ``backup.repositories`` in the device's config names the only folders these tools look in. A disk image holds
 every file of the disk, so :meth:`ComputerPolicy._is_denied` hides those folders from every file tool, and
@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -28,7 +29,7 @@ from typing import Any
 
 from . import hardware, markers
 from .audit import mark_started
-from .policy import ComputerPolicy, PolicyViolation, _is_plain_entry
+from .policy import ComputerPolicy, PolicyViolation, _is_plain_entry, backup_helper_path
 
 FORMAT_WINDOWS_IMAGE = "windows_image"
 WINDOWS_IMAGE_DIR = "WindowsImageBackup"
@@ -371,8 +372,36 @@ def _check_repository(
     return ", ".join(names)
 
 
+def _check_helper(source: str, repository: Path, out: _Findings) -> None:
+    """Whether the privileged helper (D8) is installed and its own policy allows this backup. It checks again."""
+    try:
+        policy = json.loads((backup_helper_path() / "policy.json").read_text(encoding="utf-8"))
+        sources, repositories = policy["sources"], [r["path"].casefold() for r in policy["repositories"]]
+    except FileNotFoundError:
+        out.block("helper_missing", "The backup helper is not installed. The owner installs it as administrator with "
+                                    "scripts/install-backup-helper.ps1.")
+        return
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        out.block("helper_unreadable", "The backup helper's policy cannot be read by this agent. It may have been "
+                                       "installed for another user.")
+        return
+    if source not in sources or str(repository).casefold() not in repositories:
+        out.block("helper_not_approved", "The backup helper's own policy does not allow this disk or repository. The "
+                                         "owner changes it by installing the helper again.")
+
+
 def backup_plan(policy: ComputerPolicy, source: str, repository: str) -> dict[str, Any]:
     """Whether the disk with ID ``source`` could be backed up to ``repository`` now. Changes nothing."""
+    return examine(policy, source, repository)[0]
+
+
+def _layout(disk: dict[str, Any]) -> list[Any]:
+    return [disk["disk_id"], disk.get("table_id"), disk.get("size_bytes"),
+            [[v.get(k) for k in ("number", "type", "size_bytes", "filesystem", "mount")] for v in _leaves(disk)]]
+
+
+def examine(policy: ComputerPolicy, source: str, repository: str) -> tuple[dict[str, Any], str]:
+    """The plan, and a fingerprint of the disks it is about, which changes when their layout does."""
     if source not in policy.backup.sources:
         raise PolicyViolation("that disk is not listed in backup.sources on this computer")
     target = next((r for r in policy.backup.repositories if str(r).casefold() == repository.strip().casefold()), None)
@@ -402,12 +431,16 @@ def backup_plan(policy: ComputerPolicy, source: str, repository: str) -> dict[st
     if backend is None:
         out.block("no_backend", "This computer has no wbadmin." if hardware.IS_WINDOWS else
                   "Backing up a running Linux system is not supported yet. Use Rescuezilla or Clonezilla media.")
-    if not _elevated():
+    if policy.backup.create:
+        _check_helper(source, target, out)
+    elif not _elevated():
         out.block("needs_elevation", "Imaging a disk needs administrator rights, which this agent does not have.")
+    involved = [d for d in disks if d is disk or d["name"] in (where or "").split(", ")]
+    fingerprint = json.dumps([_layout(d) for d in involved], sort_keys=True, default=str)
     return {
         "ready": not out.blockers, "blockers": out.blockers, "warnings": out.warnings,
         "source": None if disk is None else {
             k: disk.get(k) for k in ("disk_id", "name", "model", "size_bytes", "partition_style", "system_disk")},
         "repository": str(target), "repository_disk": where, "backend": backend,
         "estimated_bytes": estimate, "free_bytes": free, "min_free_bytes": policy.backup.min_free_bytes,
-    }
+    }, fingerprint

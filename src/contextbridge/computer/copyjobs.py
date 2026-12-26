@@ -65,7 +65,8 @@ MAX_FILES = 20000
 MAX_PROBLEMS_SHOWN = 20
 DIRECT_POLL_SECONDS = 1.0  # how often the gateway follows (and re-authorizes) a direct transfer
 DIRECT_STALL_SECONDS = 15.0  # no progress for this long: fall back to the relay
-GATEWAY_ONLY_TOOLS = frozenset({"direct_abort"})  # calls the gateway makes on its own authority (CopyJobs._gateway_call)
+# Calls the gateway makes on its own authority (gateway_call).
+GATEWAY_ONLY_TOOLS = frozenset({"direct_abort", "backup_status", "backup_cancel"})
 MAX_CHANGES_SHOWN = 200
 CONFLICT_POLICIES = ("skip", "newer", "source", "destination", "both")
 KEEP_FINISHED_SECONDS = 3600
@@ -155,7 +156,7 @@ async def authorized_call(
     except _device_errors() as exc:
         _quiet(audit, "failed", **common, reason=str(exc))
         raise CallFailed(str(exc), "unavailable") from exc
-    call = CallAudit(audit, request_id, tool, caller.client, device=device, scopes=tuple(needs),
+    call = CallAudit(audit, request_id, tool, caller.client, device=device, scopes=tuple(needs), listener=caller.listener,
                      transfer_owner=upload_owner or transfer_owner_key(caller.listener, caller.client))
     binding = bind_call(call)
     try:
@@ -175,6 +176,37 @@ async def authorized_call(
         unbind_call(binding)
     with contextlib.suppress(AuditError):
         call.emit("completed", success=True, elapsed_ms=_elapsed_ms(started), **context, **outcome_fields(result))
+    return result
+
+
+async def gateway_call(
+    router: Any, audit: ComputerAuditLog, device: str, tool: str, args: dict[str, Any], **context: Any
+) -> dict[str, Any]:
+    """A call the gateway makes on its own authority, not a caller's: only :data:`GATEWAY_ONLY_TOOLS`.
+
+    Stopping a transfer or a backup must work after the caller's credential is revoked (that is when it
+    matters most), and it only ever reduces what happens, so it needs no caller. It is audited as the gateway's.
+    """
+    from fastmcp.exceptions import ToolError
+
+    from .server import _invoke
+
+    if tool not in GATEWAY_ONLY_TOOLS:
+        raise CallFailed(f"'{tool}' is not a gateway operation.", "denied")
+    request_id = uuid.uuid4().hex[:16]
+    common = {"request_id": request_id, "tool": tool, "device": device, "client": "gateway", **context}
+    _quiet(audit, "requested", listener="gateway", **common, **summarize_args(args))
+    call = CallAudit(audit, request_id, tool, "gateway", device=device, scopes=required_scopes(tool, args))
+    binding = bind_call(call)
+    try:
+        result = await _invoke(router, device, tool, args)
+    except ToolError as exc:
+        _quiet(audit, "failed", **common, reason=str(exc)[:500])
+        cause = exc.__cause__ or exc
+        raise CallFailed(str(exc), "unavailable" if _unreachable(cause) else "failed") from exc
+    finally:
+        unbind_call(binding)
+    _quiet(audit, "completed", **common, success=True)
     return result
 
 
@@ -1144,33 +1176,7 @@ class CopyJobs:
                 and all(offers(dst, t) for t in ("direct_listen", "direct_renew_receiver")))
 
     async def _gateway_call(self, job: CopyJob, device: str, tool: str, args: dict[str, Any]) -> dict[str, Any]:
-        """A call the gateway makes on its own authority, not the caller's: only ``direct_abort``.
-
-        Stopping a transfer must work after the caller's credential is revoked (that is when it matters
-        most), and it only ever reduces what happens, so it needs no caller. It is audited as the gateway's.
-        """
-        from fastmcp.exceptions import ToolError
-
-        from .server import _invoke
-
-        if tool not in GATEWAY_ONLY_TOOLS:
-            raise CallFailed(f"'{tool}' is not a gateway operation.", "denied")
-        request_id = uuid.uuid4().hex[:16]
-        common = {"request_id": request_id, "tool": tool, "device": device, "client": "gateway", "job": job.job_id,
-                  "on_behalf_of": job.client}
-        _quiet(self.audit, "requested", listener="gateway", **common, **summarize_args(args))
-        call = CallAudit(self.audit, request_id, tool, "gateway", device=device, scopes=required_scopes(tool, args))
-        binding = bind_call(call)
-        try:
-            result = await _invoke(self.router, device, tool, args)
-        except ToolError as exc:
-            _quiet(self.audit, "failed", **common, reason=str(exc)[:500])
-            cause = exc.__cause__ or exc
-            raise CallFailed(str(exc), "unavailable" if _unreachable(cause) else "failed") from exc
-        finally:
-            unbind_call(binding)
-        _quiet(self.audit, "completed", **common, success=True)
-        return result
+        return await gateway_call(self.router, self.audit, device, tool, args, job=job.job_id, on_behalf_of=job.client)
 
     async def _direct_fence(self, job: CopyJob, src: str, dst: str, ticket_id: str) -> bool:
         """Stop both sides with the gateway's own authority; True only if the receiver confirms it is fenced.

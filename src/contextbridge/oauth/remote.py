@@ -171,6 +171,17 @@ def create_remote_server(
         for client_id, grant_id, rev in triples:
             router.revoke_owner(browser_owner_key("remote", client_id, grant_id, rev))
 
+    def _still_holds(client: str, device: str, scope: str) -> bool:
+        """Whether any of the client's sign-ins still gives it ``scope`` on ``device`` (for a running backup)."""
+        now = time.time()
+        return scope in settings.allow_scopes and settings.device_allowed(device) and any(
+            grant["client_id"] == client and grant.get("revoked_at") is None and grant["refresh_expires_at"] > now
+            and scope in grant["scopes"] and scope in store.device_scopes(grant).get(device, ())
+            for grant in store.state["grants"].values()
+        )
+
+    if router.backups is not None:
+        router.backups.holds["remote"] = _still_holds
     store.add_revoke_listener(_on_grants_revoked)
     if router.hub is not None:
         router.hub.watch_oauth_store(store, _on_grants_revoked)
