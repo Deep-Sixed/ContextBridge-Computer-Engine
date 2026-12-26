@@ -426,6 +426,22 @@ def test_success_without_an_image_is_no_success(helper):
     assert helper.record()["error_code"] == "image_missing"
 
 
+def test_an_image_of_real_size_can_be_read(helper):
+    """The size of the first image made on a real computer. Only the size is claimed; the file is small."""
+    helper()
+    script = STANDINS + f"""
+$script:State = Join-Path $T 'state'
+$record = [ordered]@{{ job_id = '{OTHER}' }}
+$files = @([pscustomobject]@{{ name = 'c.vhdx'; size = [long]198693617664 }}, [pscustomobject]@{{ name = 'Esp.vhdx'; size = [long]58720256 }})
+@(Read-ImageFiles $record (Join-Path $T 'repo/PC/{IMAGE}') $files | Where-Object {{ $_.sha256 }}).Count
+Get-Percent 99844524688 199689049376
+Get-Percent 199689049375 199689049376
+Get-Percent 199689049376 3
+Get-Percent 0 0
+"""
+    assert ps(script, helper.path).split() == ["2", "50", "99", "100", "100"]
+
+
 def test_reading_can_be_cancelled(helper):
     helper()
     (helper.path / "state" / f"cancel-{OTHER}").touch()
