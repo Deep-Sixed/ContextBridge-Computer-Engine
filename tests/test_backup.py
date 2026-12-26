@@ -474,7 +474,7 @@ def test_descriptions_name_only_real_fields_and_calls_need_the_scope(held, plan,
     tools, listed, got = anyio.run(connect, (SCOPE_BACKUP_READ,), explore)
     planned = plan([system_disk(), target_disk()], "D:\\", windows=True)
     known = {*listed, *listed["backups"][0], *listed["repositories"][0], *got, *planned, *planned["source"], *tools}
-    known |= {"plan_id", "backup_create"}  # only where backups may be made (test_backup_jobs.py)
+    known |= {"plan_id", "backup_create", "backup_verify"}  # only where backups may be made (test_backup_jobs.py)
     known |= set(re.findall(r'out\.block\("(\w+)"', Path(backup.__file__).read_text(encoding="utf-8")))
     for name in BACKUP_READ_TOOLS:
         assert tools[name].annotations.readOnlyHint is True

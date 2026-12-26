@@ -1,4 +1,4 @@
-"""Starting, watching and cancelling a disk backup (docs/disk-backup-design.md, milestone S3; Windows).
+"""Starting, watching, cancelling and verifying a disk backup (docs/disk-backup-design.md, milestone S3; Windows).
 
 The agent has no administrator rights and makes no backup itself. ``backup_create`` hands one word to the
 privileged helper's scheduled task (``scripts/backup-helper.ps1``, D8), which checks everything again against
@@ -39,7 +39,7 @@ STALE_SECONDS = 900
 FINISHED = frozenset({"succeeded", "failed", "cancelled"})
 _ID = re.compile(r"(?:plan|job)_([0-9a-f]{32})")
 _RECORD = re.compile(r"([0-9a-f]{32})\.json")
-_FIELDS = ("state", "phase", "volume_percent", "source", "repository", "started_at", "updated_at", "finished_at",
+_FIELDS = ("kind", "state", "phase", "volume_percent", "percent", "source", "repository", "started_at", "updated_at", "finished_at",
            "error_code", "error", "exit_code")
 
 _RUN_TASK = (
@@ -86,9 +86,11 @@ def _public(job: str, record: dict[str, Any]) -> dict[str, Any]:
             silent = STALE_SECONDS + 1
         if silent > STALE_SECONDS:
             result["state"] = "unknown"
-            result["note"] = "The helper stopped reporting, so the backup was probably cut off. Do not count on it."
+            result["note"] = "The helper stopped reporting, so the job was probably cut off. Do not count on it."
     elif result["state"] == "succeeded":
-        result["note"] = "Windows finished the image. Only a restore shows that it works."
+        result["note"] = (
+            "The image is what it was when the backup was made. Only a restore shows that it works."
+            if result["kind"] == "verify" else "Windows finished the image. Only a restore shows that it works.")
     return result
 
 
@@ -132,11 +134,25 @@ class BackupJobs:
         job = _hex(job_id)
         mark_started(job_id=job_id, source=source, repository=repository)
         # Checked above: the repository is WindowsImageBackup at the top of a drive.
-        self._request(f"start.{job}.{source}.{repository[0].upper()}")
+        return self._start(job, "backup", f"start.{job}.{source}.{repository[0].upper()}", source, repository)
+
+    def verify(self, repository: str) -> dict[str, Any]:
+        if not self.policy.backup.create:
+            raise PolicyViolation("backup.create is off on this computer")
+        wanted = repository.strip().casefold()
+        target = next((str(r) for r in self.policy.backup.repositories if str(r).casefold() == wanted), None)
+        if target is None:
+            raise PolicyViolation("that repository is not listed in backup.repositories on this computer")
+        job = secrets.token_hex(16)
+        mark_started(job_id=f"job_{job}", repository=target)
+        return self._start(job, "verify", f"verify.{job}.{target[0].upper()}", None, target)
+
+    def _start(self, job: str, kind: str, word: str, source: str | None, repository: str) -> dict[str, Any]:
+        self._request(word)
         found = self._wait(job, START_WAIT_SECONDS, lambda record: True)
         if found is None:
             return {
-                "job_id": job_id, **dict.fromkeys(_FIELDS), "state": "starting", "source": source,
+                "job_id": f"job_{job}", **dict.fromkeys(_FIELDS), "kind": kind, "state": "starting", "source": source,
                 "repository": repository, "note": "The helper has not reported yet. Check backup_status in a minute.",
             }
         return _public(job, found)

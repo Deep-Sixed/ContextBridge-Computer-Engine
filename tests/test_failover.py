@@ -97,7 +97,7 @@ NOT_EXERCISED = {
     **{name: "reads crash records; the device policies leave diagnostics.crash off"
        for name in ("get_reboot_history", "list_system_crashes", "get_crash_details", "get_system_reliability",
                     "analyze_crash_dump")},
-    **{name: "the device policies configure no backup repository" for name in ("backup_plan", "backup_list", "backup_get", "backup_create", "backup_status", "backup_cancel")},
+    **{name: "the device policies configure no backup repository" for name in ("backup_plan", "backup_list", "backup_get", "backup_create", "backup_status", "backup_cancel", "backup_verify")},
     **{name: "optional Playwright browser; the device policies leave browser off"
        for name in ("browser_navigate", "browser_snapshot", "browser_click", "browser_type",
                     "browser_press_key", "browser_tabs", "browser_take_screenshot", "browser_close")},

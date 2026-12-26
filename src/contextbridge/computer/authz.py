@@ -26,7 +26,7 @@ from .dispatch import (
     ACCESS_REQUEST_TOOL,
     BACKUP_CREATE_TOOLS,
     BACKUP_READ_TOOLS,
-    BACKUP_STATUS_TOOL,
+    BACKUP_STATUS_TOOLS,
     BROWSER_ACT_TOOLS,
     BROWSER_OBSERVE_TOOLS,
     BROWSER_TABS_TOOL,
@@ -146,7 +146,7 @@ _BASE_SCOPE: dict[str, str] = {
     CRASH_READ_TOOL: SCOPE_READ,
     **{name: SCOPE_LOGS_READ for name in CRASH_LOG_TOOLS},
     # Disk backups (docs/disk-backup-design.md): scopes no existing grant has.
-    **{name: SCOPE_BACKUP_READ for name in BACKUP_READ_TOOLS | {BACKUP_STATUS_TOOL}},
+    **{name: SCOPE_BACKUP_READ for name in BACKUP_READ_TOOLS | BACKUP_STATUS_TOOLS},
     **{name: SCOPE_BACKUP_CREATE for name in BACKUP_CREATE_TOOLS},
     **{name: SCOPE_READ for name in DIRECT_READ_TOOLS},
     **{name: SCOPE_WRITE for name in DIRECT_WRITE_TOOLS},

@@ -1503,8 +1503,11 @@ def create_computer_server(
     async def backup_list(device: str = LOCAL_DEVICE) -> dict[str, Any]:
         """List the disk backups in the repositories the computer's owner configured, newest first, with each
         repository's state, free space and whether it is marked (holds the marker file that hides it on every
-        computer), and sources, the disks that may be backed up. Recognizes Windows system images. status is incomplete when files are missing and otherwise unverified: only a restore
-        shows that a backup works. The backups' contents cannot be read with any tool. Needs the backup:read
+        computer), and sources, the disks that may be backed up. Recognizes Windows system images.
+        status is incomplete when files are missing, damaged when backup_verify found a change, and otherwise
+        unverified: only a restore shows that a backup works. last_verified is when backup_verify last found
+        no change. A repository's recorded is what is known of the image backup_create made there, also
+        where this agent has no right to look. The backups' contents cannot be read with any tool. Needs the backup:read
         scope. Read-only."""
         return await run(device, "backup_list", {})
 
@@ -1526,15 +1529,25 @@ def create_computer_server(
 
     @server.tool(annotations=_READ_ONLY)
     async def backup_status(job_id: str | None = None, device: str = LOCAL_DEVICE) -> dict[str, Any]:
-        """The backups started with backup_create, newest first, or the one with job_id: state (starting,
-        running, succeeded, failed, cancelled, or unknown when it stopped reporting), phase, volume_percent
-        (of the volume being copied, not of the whole disk), error_code and error. succeeded means Windows
-        finished the image, not that a restore was tested. Needs the backup:read scope. Read-only."""
+        """The jobs started with backup_create and backup_verify (kind), newest first, or the one with job_id:
+        state (starting, running, succeeded, failed, cancelled, or unknown when it stopped reporting), phase,
+        volume_percent (copying: of the volume being copied, not of the whole disk), percent (reading an
+        image: of all of it), error_code and error. succeeded means Windows finished the image, or that a
+        verified one is unchanged, not that a restore was tested. Needs the backup:read scope. Read-only."""
         return await run(device, "backup_status", {"job_id": job_id})
+
+    @server.tool(annotations=_READ_ONLY)
+    async def backup_verify(repository: str, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """Read the image backup_create last made in a repository again and compare every file with the
+        checksums taken when it was made, to find damage. Runs on the computer like a backup, often for an
+        hour or more, and no backup can start meanwhile; follow it with backup_status. It fails with
+        image_changed or image_missing when the image is no longer what was made. It cannot show that the
+        image can be restored. Changes nothing in the repository. Needs the backup:read scope. Read-only."""
+        return await run(device, "backup_verify", {"repository": repository})
 
     @server.tool(annotations=_WRITE)
     async def backup_cancel(job_id: str, device: str = LOCAL_DEVICE) -> dict[str, Any]:
-        """Stop a running backup, whoever started it. Windows can take a few minutes to stop; check
+        """Stop a running backup or verification, whoever started it. Windows can take a few minutes to stop; check
         backup_status. An unfinished image is of no use, and nothing in the repository is deleted. Needs the
         backup:create scope."""
         return await run(device, "backup_cancel", {"job_id": job_id})

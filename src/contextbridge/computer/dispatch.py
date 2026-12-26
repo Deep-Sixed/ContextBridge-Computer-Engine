@@ -117,14 +117,14 @@ CRASH_TOOLS = CRASH_LOG_TOOLS | {CRASH_READ_TOOL, DUMP_TOOL}
 # Disk backups (backup.py): offered only where the device's policy names a repository.
 BACKUP_READ_TOOLS = frozenset({"backup_plan", "backup_list", "backup_get"})
 # Starting and following one (backup_jobs.py): only where the policy also sets backup.create.
-BACKUP_STATUS_TOOL = "backup_status"
+BACKUP_STATUS_TOOLS = frozenset({"backup_status", "backup_verify"})
 BACKUP_CREATE_TOOL = "backup_create"
 BACKUP_CREATE_TOOLS = frozenset({BACKUP_CREATE_TOOL, "backup_cancel"})
 ENGINE_TOOLS = (
     READ_TOOLS | WRITE_TOOLS | COMMAND_TOOLS | DESKTOP_TOOLS | ACCESS_TOOLS | MEDIA_TOOLS
     | HARDWARE_READ_TOOLS | HARDWARE_CONTROL_TOOLS | DOCUMENT_READ_TOOLS | DOCUMENT_WRITE_TOOLS
     | SERVICE_TOOLS | {LOG_TOOL} | REGISTRY_TOOLS | TASK_TOOLS | CRASH_TOOLS | BROWSER_TOOLS
-    | BACKUP_READ_TOOLS | BACKUP_CREATE_TOOLS | {BACKUP_STATUS_TOOL}
+    | BACKUP_READ_TOOLS | BACKUP_CREATE_TOOLS | BACKUP_STATUS_TOOLS
     | {PROCESS_LIST_TOOL, PROCESS_KILL_TOOL, DELETE_TOOL, TRASH_READ_TOOL, TRASH_RESTORE_TOOL, TRASH_EMPTY_TOOL}
     | INTERNAL_TOOLS
 )
@@ -241,7 +241,7 @@ def available_tools(policy: ComputerPolicy) -> frozenset[str]:
     if policy.backup.repositories:
         names |= BACKUP_READ_TOOLS
         if policy.backup.create:
-            names |= BACKUP_CREATE_TOOLS | {BACKUP_STATUS_TOOL}
+            names |= BACKUP_CREATE_TOOLS | BACKUP_STATUS_TOOLS
     return frozenset(names)
 
 
@@ -869,6 +869,11 @@ def _backup_create(engine: Any, plan_id: str) -> dict[str, Any]:
 @_handler("backup_status")
 def _backup_status(engine: Any, job_id: str | None = None) -> dict[str, Any]:
     return engine.backups.status(job_id)
+
+
+@_handler("backup_verify")
+def _backup_verify(engine: Any, repository: str) -> dict[str, Any]:
+    return engine.backups.verify(repository)
 
 
 @_handler("backup_cancel")

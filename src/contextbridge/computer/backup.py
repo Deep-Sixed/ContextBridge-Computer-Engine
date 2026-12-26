@@ -9,8 +9,8 @@ every file of the disk, so :meth:`ComputerPolicy._is_denied` hides those folders
 these tools return facts about a backup, never its contents.
 
 The format recognized is the one ``wbadmin`` writes: ``WindowsImageBackup/<computer>/Backup <date> <time>``,
-with one VHDX per volume. Whether an image is sound can only be told by restoring it, so ``last_verified`` is
-null and no backup is called complete.
+with one VHDX per volume. Whether an image is sound can only be told by restoring it, so no backup is called
+complete. ``last_verified`` is when the backup helper last found an image unchanged since it was made.
 """
 
 from __future__ import annotations
@@ -88,6 +88,24 @@ def _free_bytes(path: Path) -> int | None:
         return None
 
 
+def _manifest(repository: Path) -> dict[str, Any] | None:
+    """What the backup helper recorded of the image it made in ``repository`` (scripts/backup-helper.ps1)."""
+    try:
+        path = backup_helper_path() / "state" / f"manifest-{str(repository)[0].upper()}.json"
+        found = json.loads(path.read_text(encoding="utf-8"))
+        if found["repository"].casefold() != str(repository).casefold():
+            return None
+        made = datetime.strptime(found["folder"], "Backup %Y-%m-%d %H%M%S")
+        return {
+            "job_id": f"job_{found['job_id']}", "source": found["source"], "computer": found["computer"],
+            "created_at": made.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "size_bytes": sum(f["size"] for f in found["files"]),
+            "last_verified": found["last_verified"], "problem": found["problem"],
+        }
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
 def _entries(folder: Path) -> list[Path]:
     """What ``folder`` holds, without links and junctions, which could lead out of the repository."""
     with os.scandir(folder) as found:
@@ -119,12 +137,18 @@ def _summary(repository: Path, computer: str, folder: Path, made: datetime) -> t
     files = _entries(folder)
     images = [p for p in files if p.suffix.lower() in _IMAGE_SUFFIXES]
     complete = bool(images) and any(p.name == _SPEC_FILE for p in files)
+    created = made.isoformat().replace("+00:00", "Z")
+    recorded = _manifest(repository)
+    if recorded is not None and (recorded["computer"], recorded["created_at"]) != (computer, created):
+        recorded = None
+    damaged = recorded is not None and recorded["problem"] is not None
     return {
         "backup_id": _backup_id(folder), "repository": str(repository), "computer": computer,
-        "created_at": made.isoformat().replace("+00:00", "Z"), "format": FORMAT_WINDOWS_IMAGE,
+        "created_at": created, "format": FORMAT_WINDOWS_IMAGE,
         "size_bytes": sum(p.stat().st_size for p in images),
         # Not "complete": files being present does not show that the backup finished or can be restored.
-        "status": "unverified" if complete else "incomplete", "last_verified": None,
+        "status": "damaged" if damaged else "unverified" if complete else "incomplete",
+        "last_verified": recorded["last_verified"] if recorded else None,
     }, images
 
 
@@ -171,6 +195,8 @@ def backup_list(policy: ComputerPolicy) -> dict[str, Any]:
             "free_bytes": _free_bytes(repository) if state in ("available", "access_denied") else None,
             # Whether other computers, and this one if the drive returns under another letter, hide it too.
             "marked": _marked(repository) if state in ("available", "access_denied") else None,
+            # The image backup_create made there, which this agent usually has no right to look at itself.
+            "recorded": _manifest(repository),
         })
     backups.sort(key=lambda b: b["created_at"], reverse=True)
     return {

@@ -22,7 +22,7 @@ from contextbridge.computer.authz import HostScopeDenied, host_authorize, load_h
 from contextbridge.computer.backup import BackupError
 from contextbridge.computer.backup_jobs import BackupJobs, job_for_plan
 from contextbridge.computer.backup_watch import BackupWatch
-from contextbridge.computer.dispatch import BACKUP_CREATE_TOOLS, BACKUP_STATUS_TOOL, available_tools
+from contextbridge.computer.dispatch import BACKUP_CREATE_TOOLS, BACKUP_STATUS_TOOLS, available_tools
 from contextbridge.computer.policy import BackupPolicy, PolicyError, PolicyViolation, _load_backup
 from contextbridge.computer.scopes import ALL_SCOPES, LEGACY_SCOPES, SCOPE_BACKUP_CREATE, SCOPE_BACKUP_READ
 from contextbridge.computer.server import build_router, create_computer_server
@@ -64,6 +64,8 @@ class Helper:
             verb, job = word.split(".")[:2]
             if verb == "start":
                 self.write(job)
+            elif verb == "verify":
+                self.write(job, kind="verify", phase="verifying", percent=3)
             else:
                 self.write(job, state="cancelled", error_code="cancelled", finished_at=now())
         return True
@@ -106,7 +108,7 @@ def test_backup_create_is_a_new_scope_no_existing_grant_gains():
     assert SCOPE_BACKUP_CREATE not in LEGACY_SCOPES and SCOPE_BACKUP_CREATE not in load_host_scopes(None)
     said = "Copy everything on approved disks, including files hidden from assistants"
     assert SCOPE_DESCRIPTIONS[SCOPE_BACKUP_CREATE].startswith(said) and SCOPE_LABELS[SCOPE_BACKUP_CREATE][1] == said
-    assert tool_scopes(BACKUP_STATUS_TOOL) == (SCOPE_BACKUP_READ,)
+    assert {tool_scopes(t) for t in BACKUP_STATUS_TOOLS} == {(SCOPE_BACKUP_READ,)}
     others = tuple(s for s in ALL_SCOPES if s != SCOPE_BACKUP_CREATE)
     for tool in BACKUP_CREATE_TOOLS:
         assert tool_scopes(tool) == (SCOPE_BACKUP_CREATE,)
@@ -117,7 +119,7 @@ def test_backup_create_is_a_new_scope_no_existing_grant_gains():
 
 
 def test_offered_only_where_the_owner_turned_it_on(policy, allowed, helper, disks):
-    tools = BACKUP_CREATE_TOOLS | {BACKUP_STATUS_TOOL}
+    tools = BACKUP_CREATE_TOOLS | BACKUP_STATUS_TOOLS
     reading = replace(allowed, backup=replace(allowed.backup, create=False))
     assert not tools & available_tools(policy) and not tools & available_tools(reading)
     assert tools <= available_tools(allowed)
@@ -242,6 +244,52 @@ def test_cancel(allowed, helper):
     helper.answers = False
     slow = jobs.cancel(JOB)
     assert slow["state"] == "running" and "Asked to stop" in slow["note"]
+
+
+def test_verify(allowed, helper):
+    jobs = BackupJobs(allowed)
+    started = jobs.verify(REPOSITORY.lower())
+    assert (started["kind"], started["state"], started["percent"]) == ("verify", "running", 3)
+    job = started["job_id"]
+    assert helper.requests == [f"verify.{job[4:]}.D"]
+    helper.write(job[4:], kind="verify", state="succeeded")
+    assert "what it was when" in jobs.status(job)["jobs"][0]["note"]
+    helper.answers = False
+    late = jobs.verify(REPOSITORY)
+    assert (late["kind"], late["state"]) == ("verify", "starting")
+    with pytest.raises(PolicyViolation, match="not listed"):
+        jobs.verify("E:\\WindowsImageBackup")
+    with pytest.raises(PolicyViolation, match="is off"):
+        BackupJobs(replace(allowed, backup=replace(allowed.backup, create=False))).verify(REPOSITORY)
+    assert len(helper.requests) == 2
+
+
+def test_what_the_helper_recorded_of_an_image(allowed, tmp_path, monkeypatch):
+    monkeypatch.setattr(backup, "backup_helper_path", lambda: tmp_path)
+    (tmp_path / "state").mkdir()
+    path = tmp_path / "state" / "manifest-D.json"
+    repository = Path(REPOSITORY)
+    assert backup._manifest(repository) is None
+    found = {"version": 1, "job_id": HEX, "source": SOURCE, "repository": REPOSITORY, "computer": "PC",
+             "folder": "Backup 2026-12-26 101112", "files": [{"name": "a.vhdx", "size": 5, "sha256": "x"},
+             {"name": "b.vhdx", "size": 6, "sha256": "y"}], "last_verified": "2026-12-27T00:00:00Z", "problem": None}
+    path.write_text(json.dumps(found))
+    assert backup._manifest(repository) == {
+        "job_id": JOB, "source": SOURCE, "computer": "PC", "created_at": "2026-12-26T10:11:12Z", "size_bytes": 11,
+        "last_verified": "2026-12-27T00:00:00Z", "problem": None}
+    assert backup._manifest(Path("D:\\Other")) is None
+    folder = tmp_path / "images" / "PC" / "Backup 2026-12-26 101112"
+    folder.mkdir(parents=True)
+    for name in ("a.vhdx", "BackupSpecs.xml"):
+        (folder / name).write_text("x")
+    made = backup.datetime(2026, 12, 26, 10, 11, 12, tzinfo=backup.timezone.utc)
+    assert backup._summary(repository, "PC", folder, made)[0]["last_verified"] == "2026-12-27T00:00:00Z"
+    assert backup._summary(repository, "OTHER", folder, made)[0]["last_verified"] is None
+    path.write_text(json.dumps({**found, "last_verified": None, "problem": "image_changed"}))
+    assert backup._summary(repository, "PC", folder, made)[0]["status"] == "damaged"
+    for text in ("{", "[]", json.dumps({**found, "files": None})):
+        path.write_text(text)
+        assert backup._manifest(repository) is None
 
 
 def test_without_a_helper_there_are_no_jobs(allowed, tmp_path):

@@ -9,11 +9,15 @@
     It trusts nothing the agent says. A request is one short word that names a job, a disk and a drive letter:
 
         start.<job>.<disk_id>.<letter>      back that disk up to <letter>:\WindowsImageBackup
+        verify.<job>.<letter>               read the newest image there again and compare it with what was made
         cancel.<job>                        stop that job
 
     Which disks and which drives are allowed comes only from policy.json beside this script, and everything is
     checked again here. It runs one program, wbadmin.exe, with arguments it builds itself. It never deletes
     anything in a repository: Windows manages the images it writes.
+
+    After a backup it reads the image back and keeps a SHA-256 of each file in state\manifest-<letter>.json, out
+    of reach of whoever could change the image's drive. Verifying compares the image with that.
 
     The outcome of each job is in state\<job>.json. Exit codes: 0 done, 1 failed, 2 the request was not
     understood or does not apply, 3 the installation is not safe to run.
@@ -92,22 +96,27 @@ function Read-Policy([string]$Path) {
 
 function Get-Now { [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ') }
 
-function Write-Record($Record, [int]$Tries = 1) {
+function Write-State([string]$Name, $Value, [int]$Tries) {
     # Written in place: a reader that keeps the file open would block replacing it. A reader that sees half a
-    # record reads it again.
-    $Record['updated_at'] = Get-Now
-    $bytes = [System.Text.Encoding]::UTF8.GetBytes(($Record | ConvertTo-Json -Compress))
-    $path = Join-Path $script:State ($Record['job_id'] + '.json')
+    # record reads it again. Returns whether it was written.
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes(($Value | ConvertTo-Json -Compress -Depth 5))
+    $path = Join-Path $script:State $Name
     for ($try = 1; $try -le $Tries; $try++) {
         try {
             $file = [System.IO.File]::Open($path, 'OpenOrCreate', 'Write', 'ReadWrite')
             try { $file.SetLength(0); $file.Write($bytes, 0, $bytes.Length) } finally { $file.Dispose() }
-            return
+            return $true
         } catch [System.IO.IOException] {
             # Progress can wait for the next write; the last one is tried for longer.
             if ($try -lt $Tries) { Start-Sleep -Milliseconds 500 }
         }
     }
+    $false
+}
+
+function Write-Record($Record, [int]$Tries = 1) {
+    $Record['updated_at'] = Get-Now
+    [void](Write-State ($Record['job_id'] + '.json') $Record $Tries)
 }
 
 function Read-Record([string]$Path) {
@@ -142,7 +151,7 @@ function Repair-Records {
         if ($orphan) { Stop-Wbadmin $orphan }
         $record['state'] = 'failed'
         $record['error_code'] = 'interrupted'
-        $record['error'] = 'The backup was cut off before it finished.'
+        $record['error'] = 'The job was cut off before it finished.'
         $record['finished_at'] = Get-Now
         Write-Record $record 20
     }
@@ -248,8 +257,8 @@ function Get-Source($Disks, [string]$Id) {
     [pscustomobject]@{ Disk = $disk; Include = $include; Needed = $needed; Critical = $disk.System }
 }
 
-function Get-Target($Disks, $Repository, $Source, [long]$MinFree) {
-    # The volume the repository is on. Its disk must be the one the owner approved, not whatever has the letter now.
+function Get-RepositoryDisk($Disks, $Repository) {
+    # The disk the repository is on. It must be the one the owner approved, not whatever has the letter now.
     $letter = $Repository.path.Substring(0, 1)
     $disk = @($Disks | Where-Object { @($_.Partitions | Where-Object { $_.Letter -ceq $letter }).Count -gt 0 })
     if ($disk.Count -ne 1) { Deny-Job 'repository_missing' "Drive ${letter}: is not connected." }
@@ -257,6 +266,13 @@ function Get-Target($Disks, $Repository, $Source, [long]$MinFree) {
     if ($disk.Id -cne $Repository.disk_id) {
         Deny-Job 'repository_changed' "Drive ${letter}: is not on the disk that was approved for backups."
     }
+    $disk
+}
+
+function Get-Target($Disks, $Repository, $Source, [long]$MinFree) {
+    # The volume the repository is on, once a backup of the source can go there.
+    $letter = $Repository.path.Substring(0, 1)
+    $disk = Get-RepositoryDisk $Disks $Repository
     if ($disk.Number -eq $Source.Disk.Number) { Deny-Job 'same_disk' 'The repository is on the disk being backed up.' }
     if (@('file backed virtual', 'virtual', 'spaces', 'storage spaces') -contains $disk.Bus.ToLowerInvariant()) {
         Deny-Job 'repository_disk_unknown' 'The repository is on a virtual disk, which might be stored on the source.'
@@ -301,10 +317,10 @@ function Set-Marker([string]$Folder) {
     }
 }
 
-function Initialize-Repository([string]$Path) {
+function Assert-Repository([string]$Path) {
     # An image holds every file of the disk, so nobody but administrators may be able to open the folder. An
     # ordinary user can make a folder at the top of a drive, and would own it.
-    if (-not (Test-Path -LiteralPath $Path)) { New-PrivateFolder $Path }
+    if (-not (Test-Path -LiteralPath $Path)) { Deny-Job 'repository_missing' 'The repository folder does not exist.' }
     $item = Get-Item -LiteralPath $Path -Force
     if (-not $item.PSIsContainer -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
         Deny-Job 'repository_redirected' 'The repository is a link or a file, not a folder.'
@@ -312,6 +328,11 @@ function Initialize-Repository([string]$Path) {
     if (-not (Test-PrivateFolder $Path)) {
         Deny-Job 'repository_open' 'Other users than administrators can open the repository, and an image holds every file of the disk.'
     }
+}
+
+function Initialize-Repository([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { New-PrivateFolder $Path }
+    Assert-Repository $Path
     [void](Set-Marker $Path)
 }
 
@@ -438,40 +459,142 @@ function Invoke-Backup($Record, $Source, $Repository, [long]$MinFree) {
     if (Set-Marker $Repository.path) { $Record['marker_restored'] = $true }
     if ($process.ExitCode -ne 0) { Deny-Job 'backup_failed' "wbadmin ended with code $($process.ExitCode). Its log is in Windows\Logs\WindowsBackup." }
     if (-not $listed) { Deny-Job 'unknown_output' 'Windows did not say which volumes it backed up.' }
+    $Record['process_id'] = $null
     if (-not (Test-PrivateFolder $Repository.path)) {
         Deny-Job 'repository_open' 'The backup was made, but others than administrators can open its folder.'
     }
 }
 
+# --------------------------------------------------------------------------------------- the image's files
+
+function Get-RepositoryFolder($Repository) { $Repository.path }
+
+function Get-ComputerFolder { [Environment]::MachineName }
+
+function Get-NewestImage([string]$Repository) {
+    # The newest image of this computer, as wbadmin names it: <computer>\Backup <date> <time>.
+    $computer = Join-Path $Repository (Get-ComputerFolder)
+    if (Test-Path -LiteralPath $computer) {
+        Get-ChildItem -LiteralPath $computer -Directory |
+            Where-Object { $_.Name -cmatch '^Backup \d{4}-\d{2}-\d{2} \d{6}\z' -and
+                -not ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) } |
+            Sort-Object Name | Select-Object -Last 1
+    }
+}
+
+function Read-ImageFiles($Record, [string]$Folder, $Files) {
+    # The SHA-256 of each file, reading it all. A file that is gone or cannot be read has none.
+    $total = [long]0
+    foreach ($file in $Files) { $total += $file.size }
+    $done = [long]0
+    $buffer = New-Object byte[] (4MB)
+    $cancel = Join-Path $script:State ('cancel-' + $Record['job_id'])
+    $deadline = [DateTime]::UtcNow.AddHours($MaxHours)
+    $nextBeat = [DateTime]::MinValue
+    foreach ($file in $Files) {
+        $digest = $null
+        # Windows' own implementation: the one [SHA256]::Create() gives in Windows PowerShell is far slower.
+        $sha = New-Object System.Security.Cryptography.SHA256CryptoServiceProvider
+        try {
+            $stream = New-Object System.IO.FileStream((Join-Path $Folder $file.name), 'Open', 'Read', 'Read', 4096, 'SequentialScan')
+            try {
+                while (($count = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                    [void]$sha.TransformBlock($buffer, 0, $count, $null, 0)
+                    $done += $count
+                    if ([DateTime]::UtcNow -lt $nextBeat) { continue }
+                    $nextBeat = [DateTime]::UtcNow.AddSeconds($HeartbeatSeconds)
+                    $Record['percent'] = [int][Math]::Min(100, [Math]::Floor(100 * $done / [Math]::Max(1, $total)))
+                    Write-Record $Record
+                    if (Test-Path -LiteralPath $cancel) { Deny-Job 'cancelled' 'The job was cancelled.' }
+                    if ([DateTime]::UtcNow -gt $deadline) { Deny-Job 'too_slow' "Reading the image took more than $MaxHours hours." }
+                }
+                [void]$sha.TransformFinalBlock($buffer, 0, 0)
+                $digest = [BitConverter]::ToString($sha.Hash).Replace('-', '').ToLowerInvariant()
+            } finally { $stream.Dispose() }
+        } catch {
+            $cause = $_.Exception
+            while ($cause.InnerException) { $cause = $cause.InnerException }
+            if ($cause -isnot [System.IO.IOException]) { throw }
+        } finally { $sha.Dispose() }
+        [pscustomobject]@{ name = $file.name; size = $file.size; sha256 = $digest }
+    }
+    $Record['percent'] = 100
+}
+
+function Save-Manifest($Record, [string]$Repository, [string]$Letter) {
+    # What the image is now that Windows has finished it, for a later check that it did not change.
+    $image = Get-NewestImage $Repository
+    if (-not $image) { Deny-Job 'image_missing' 'Windows reported success, but the image is not in the repository.' }
+    $Record['computer'] = Get-ComputerFolder
+    $Record['folder'] = $image.Name
+    $Record['phase'] = 'reading_back'
+    $files = @(Get-ChildItem -LiteralPath $image.FullName -File -Force | Sort-Object Name |
+        ForEach-Object { [pscustomobject]@{ name = $_.Name; size = [long]$_.Length } })
+    $read = @(Read-ImageFiles $Record $image.FullName $files)
+    foreach ($file in $read) {
+        if (-not $file.sha256) { Deny-Job 'image_unreadable' "The image was written, but $($file.name) cannot be read back." }
+    }
+    $manifest = [ordered]@{
+        version = 1; job_id = $Record['job_id']; source = $Record['source']; repository = $Record['repository']
+        computer = $Record['computer']; folder = $image.Name; files = $read; last_verified = $null; problem = $null
+    }
+    if (-not (Write-State "manifest-$Letter.json" $manifest 20)) {
+        Deny-Job 'helper_error' 'The image was made, but what it holds could not be recorded.'
+    }
+}
+
+function Test-Image($Record, [string]$Repository, [string]$Letter) {
+    $path = Join-Path $script:State "manifest-$Letter.json"
+    if (-not (Test-Path -LiteralPath $path)) {
+        Deny-Job 'no_manifest' 'There is no record of what the image held when it was made, so it cannot be verified.'
+    }
+    $manifest = Read-Record $path
+    $Record['source'] = $manifest['source']
+    $Record['computer'] = $manifest['computer']
+    $Record['folder'] = $manifest['folder']
+    $Record['phase'] = 'verifying'
+    $folder = Join-Path (Join-Path $Repository $manifest['computer']) $manifest['folder']
+    $problem = $null
+    if (-not (Test-Path -LiteralPath $folder)) {
+        $problem = 'image_missing', 'The image is not there any more. A newer backup made without this helper replaces it.'
+    } else {
+        $files = @($manifest['files'])
+        $read = @(Read-ImageFiles $Record $folder $files)
+        for ($n = 0; $n -lt $files.Count; $n++) {
+            if ($read[$n].sha256 -cne $files[$n].sha256) {
+                $problem = 'image_changed', "$($files[$n].name) is not what it was when the backup was made, or cannot be read."
+                break
+            }
+        }
+    }
+    $manifest['problem'] = $(if ($problem) { $problem[0] } else { $null })
+    $manifest['last_verified'] = $(if ($problem) { $null } else { Get-Now })
+    if (-not (Write-State "manifest-$Letter.json" $manifest 20)) { Deny-Job 'helper_error' 'The result could not be recorded.' }
+    if ($problem) { Deny-Job $problem[0] $problem[1] }
+}
+
 # -------------------------------------------------------------------------------------------- one request
 
-function Invoke-Start([string]$Job, [string]$DiskId, [string]$Letter, $Policy) {
-    $path = Join-Path $script:State "$Job.json"
-    if (Test-Path -LiteralPath $path) { return 2 }  # each job runs once, whatever is sent again
+function Invoke-Job([string]$Kind, [string]$Job, $DiskId, [string]$Letter, $Policy, [scriptblock]$Work) {
+    # Runs $Work, given the record and the approved repository, alone and with its outcome on record.
+    if (Test-Path -LiteralPath (Join-Path $script:State "$Job.json")) { return 2 }  # each job runs once
     $record = [ordered]@{
-        version = $HelperVersion; job_id = $Job; state = 'running'; phase = 'checking'; volume_percent = $null
-        source = $DiskId; repository = "${Letter}:\$ImageFolder"; started_at = Get-Now; updated_at = $null
-        finished_at = $null; error_code = $null; error = $null; exit_code = $null; marker_restored = $false
+        version = $HelperVersion; job_id = $Job; kind = $Kind; state = 'running'; phase = 'checking'
+        volume_percent = $null; percent = $null; source = $DiskId; repository = "${Letter}:\$ImageFolder"
+        computer = $null; folder = $null; started_at = Get-Now; updated_at = $null; finished_at = $null
+        error_code = $null; error = $null; exit_code = $null; marker_restored = $false
         process_id = $null; process_started = $null
     }
     $lock = Open-Lock
     try {
-        if (-not $lock) { Deny-Job 'busy' 'Another backup is running on this computer.' }
+        if (-not $lock) { Deny-Job 'busy' 'Another backup or verification is running on this computer.' }
         Repair-Records
         Write-Record $record 20
-        if (@($Policy.sources) -cnotcontains $DiskId) {
-            Deny-Job 'source_not_approved' "This disk is not in the backup helper's policy."
-        }
         $repository = @($Policy.repositories | Where-Object { $_.path -ceq $record['repository'] })
         if ($repository.Count -ne 1) {
             Deny-Job 'repository_not_approved' "This repository is not in the backup helper's policy."
         }
-        $minFree = [long]$Policy.min_free_bytes
-        $disks = @(Get-Disks)
-        $source = Get-Source $disks $DiskId
-        [void](Get-Target $disks $repository[0] $source $minFree)
-        Initialize-Repository $repository[0].path
-        Invoke-Backup $record $source $repository[0] $minFree
+        [void](& $Work $record $repository[0])
         $record['state'] = 'succeeded'
         $record['phase'] = $null
     } catch {
@@ -486,6 +609,36 @@ function Invoke-Start([string]$Job, [string]$DiskId, [string]$Letter, $Policy) {
         if ($lock) { $lock.Dispose() }
     }
     if ($record['state'] -ceq 'succeeded') { 0 } else { 1 }
+}
+
+function Invoke-Start([string]$Job, [string]$DiskId, [string]$Letter, $Policy) {
+    Invoke-Job 'backup' $Job $DiskId $Letter $Policy {
+        param($Record, $Repository)
+        if (@($Policy.sources) -cnotcontains $DiskId) {
+            Deny-Job 'source_not_approved' "This disk is not in the backup helper's policy."
+        }
+        $minFree = [long]$Policy.min_free_bytes
+        $disks = @(Get-Disks)
+        $source = Get-Source $disks $DiskId
+        [void](Get-Target $disks $Repository $source $minFree)
+        Initialize-Repository $Repository.path
+        # Windows updates the image in place, so what is known of the previous one ends here.
+        Remove-Item -LiteralPath (Join-Path $script:State "manifest-$Letter.json") -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath (Join-Path $script:State "manifest-$Letter.json")) {
+            Deny-Job 'helper_error' 'The record of the previous image could not be removed.'
+        }
+        Invoke-Backup $Record $source $Repository $minFree
+        Save-Manifest $Record (Get-RepositoryFolder $Repository) $Letter
+    }
+}
+
+function Invoke-Verify([string]$Job, [string]$Letter, $Policy) {
+    Invoke-Job 'verify' $Job $null $Letter $Policy {
+        param($Record, $Repository)
+        [void](Get-RepositoryDisk @(Get-Disks) $Repository)
+        Assert-Repository $Repository.path
+        Test-Image $Record (Get-RepositoryFolder $Repository) $Letter
+    }
 }
 
 function Invoke-Cancel([string]$Job) {
@@ -513,6 +666,7 @@ function Invoke-Helper([string]$Text, [string]$Root) {
     if ($Text -cmatch '^start\.([0-9a-f]{32})\.(disk_[0-9a-f]{24})\.([A-Z])\z') {
         return Invoke-Start $Matches[1] $Matches[2] $Matches[3] $policy
     }
+    if ($Text -cmatch '^verify\.([0-9a-f]{32})\.([A-Z])\z') { return Invoke-Verify $Matches[1] $Matches[2] $policy }
     if ($Text -cmatch '^cancel\.([0-9a-f]{32})\z') { return Invoke-Cancel $Matches[1] }
     2
 }
