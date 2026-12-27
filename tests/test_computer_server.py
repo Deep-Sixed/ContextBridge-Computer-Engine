@@ -321,6 +321,20 @@ def test_scopes_are_enforced_per_call(policy, audit, audit_path, workspace):
     ]
 
 
+def test_reading_does_not_allow_starting_a_duplicate_scan(policy, audit):
+    server = create_computer_server(policy, audit=audit, authorize=allow_scopes(*LEGACY_SCOPES))
+
+    async def calls(client):
+        names = {t.name for t in await client.list_tools()}
+        assert {"get_duplicate_scan_status", "get_duplicate_report"} <= names
+        assert not {"start_duplicate_scan", "resume_duplicate_scan", "stop_duplicate_scan"} & names
+        with pytest.raises(ToolError, match="not authorized"):
+            await client.call_tool("start_duplicate_scan", {"path": "docs"})
+        assert (await client.call_tool("get_duplicate_scan_status", {})).structured_content["count"] == 0
+
+    run(server, calls)
+
+
 def test_tools_outside_policy_are_rejected(workspace, audit, audit_path):
     policy = load_policy({"filesystem": {"roots": [str(workspace)]}})
     server = create_computer_server(policy, audit=audit, authorize=allow_scopes(*ALL_SCOPES))

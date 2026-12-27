@@ -16,11 +16,21 @@ from types import SimpleNamespace
 import pytest
 
 from contextbridge.computer import duplicate_engine, duplicates
-from contextbridge.computer.authz import TOOL_SCOPES
-from contextbridge.computer.dispatch import DUPLICATE_SAVE_TOOL, DUPLICATE_TOOLS, Engine, available_tools
+from contextbridge.computer.authz import TOOL_SCOPES, load_host_scopes, needs_explicit_authorization
+from contextbridge.computer.dispatch import (
+    DUPLICATE_READ_TOOLS,
+    DUPLICATE_SAVE_TOOL,
+    DUPLICATE_SCAN_TOOLS,
+    DUPLICATE_TOOLS,
+    Engine,
+    available_tools,
+)
 from contextbridge.computer.duplicate_engine import Comparison, FileChanged, FileRef, PythonEngine, ReadControl, ScanStopped
 from contextbridge.computer.duplicates import DuplicateScanError, DuplicateScans
 from contextbridge.computer.policy import PolicyViolation, load_policy
+from contextbridge.computer.scopes import ALL_SCOPES, LEGACY_SCOPES, SCOPE_DUPLICATE_SCAN
+from contextbridge.oauth.dashboard import SCOPE_LABELS
+from contextbridge.oauth.provider import SCOPE_DESCRIPTIONS
 
 posix_only = pytest.mark.skipif(os.name == "nt", reason="POSIX files")
 BIG = 3 * duplicate_engine.SAMPLE_BYTES
@@ -456,18 +466,42 @@ def test_a_report_hides_what_the_policy_hides_now(scans, tree, tmp_path):
     scan_id = scan(scans, tree)["scan_id"]
     tighter = load_policy({"filesystem": {"roots": [str(tree)], "writable_roots": [str(tree)], "deny_extra": ["x", "a.jpg"]}})
     later = DuplicateScans(tighter, tmp_path / "state")
-    assert later.report(scan_id)["groups"] == []
+    hidden = later.report(scan_id)
+    assert hidden["groups"] == [] and set(hidden["totals"].values()) == {0}
+    assert "2" not in json.dumps(hidden["totals"]) and later.report(scan_id, offset=1)["next_offset"] is None
     tighter = load_policy({"filesystem": {"roots": [str(tree)], "writable_roots": [str(tree)], "deny_extra": ["a.jpg"]}})
     later = DuplicateScans(tighter, tmp_path / "state")
-    group = later.report(scan_id)["groups"][0]
+    seen = later.report(scan_id)
+    assert seen["totals"] == {"groups": 2, "extra_copies": 2, "recoverable_bytes": 7, "review_groups": 0, "review_bytes": 0}
+    assert [g["group"] for g in seen["groups"]] == [1, 2] and [g["size"] for g in seen["groups"]] == [4, 3]
+    later.save(scan_id, str(tree / "seen.json"), format="json")
+    saved = json.loads((tree / "seen.json").read_text(encoding="utf-8"))
+    assert (saved["totals"], saved["groups"]) == (
+        seen["totals"], [{k: v for k, v in g.items() if k != "files_omitted"} for g in seen["groups"]])
+    group = seen["groups"][1]
     assert [(Path(f["path"]).name, f["suggestion"]) for f in group["files"]] == [("b.jpg", "keep"), ("c.jpg", "extra")]
     assert group["recoverable_bytes"] == 3
     elsewhere = load_policy({"filesystem": {"roots": [str(tree / "x")]}})
     later = DuplicateScans(elsewhere, tmp_path / "state")
-    assert later.status()["scans"] == []
-    for refused in (later.report, later.status):
-        with pytest.raises(PolicyViolation):
-            refused(scan_id)
+    assert later.status()["scans"][0]["path"] is None and str(tree) not in json.dumps(later.status())
+    with pytest.raises(PolicyViolation) as refused:
+        later.report(scan_id)
+    assert str(tree) not in str(refused.value)
+
+
+def test_a_scan_of_an_unplugged_drive_does_not_say_what_it_scanned(policy, tree, tmp_path):
+    """The folder is gone and no longer allowed: whether access was taken away cannot be told from the disk."""
+    scans, scan_id = stopped_scan(policy, tree, tmp_path / "state")
+    scans.stop(scan_id)
+    tree.rename(tmp_path / "unplugged")
+    (tmp_path / "other").mkdir()
+    revoked = DuplicateScans(load_policy({"filesystem": {"roots": [str(tmp_path / "other")]}}), tmp_path / "state")
+    shown = [revoked.status(), revoked.status(scan_id), revoked.stop(scan_id)]
+    assert shown[0]["scans"][0]["state"] == "stopped" and shown[0]["scans"][0]["path"] is None
+    assert tree.name not in json.dumps(shown) and "progress" not in shown[2]
+    with pytest.raises(PolicyViolation) as refused:
+        revoked.resume(scan_id)
+    assert tree.name not in str(refused.value)
 
 
 def test_save_writes_a_new_file_only(scans, tree):
@@ -521,7 +555,13 @@ def test_bad_options_are_refused(scans, tree, options):
 
 
 def test_scopes_and_availability(tree):
-    assert all(TOOL_SCOPES[name] == ("computer:read",) for name in DUPLICATE_TOOLS)
+    assert all(TOOL_SCOPES[name] == ("computer:read",) for name in DUPLICATE_READ_TOOLS)
+    assert DUPLICATE_SCAN_TOOLS == {"start_duplicate_scan", "resume_duplicate_scan", "stop_duplicate_scan"}
+    assert all(TOOL_SCOPES[name] == ("computer:read", SCOPE_DUPLICATE_SCAN) for name in DUPLICATE_SCAN_TOOLS)
+    # Nobody has the new scope without being given it, and an owner can see what it means where they give it.
+    assert SCOPE_DUPLICATE_SCAN in ALL_SCOPES and SCOPE_DUPLICATE_SCAN not in {*LEGACY_SCOPES, *load_host_scopes(None)}
+    assert SCOPE_DUPLICATE_SCAN in SCOPE_LABELS and SCOPE_DUPLICATE_SCAN in SCOPE_DESCRIPTIONS
+    assert all(needs_explicit_authorization(name) for name in DUPLICATE_TOOLS)
     assert TOOL_SCOPES[DUPLICATE_SAVE_TOOL] == ("computer:read", "computer:write")
     read_only = available_tools(load_policy({"filesystem": {"roots": [str(tree)]}}))
     assert DUPLICATE_TOOLS <= read_only and DUPLICATE_SAVE_TOOL not in read_only

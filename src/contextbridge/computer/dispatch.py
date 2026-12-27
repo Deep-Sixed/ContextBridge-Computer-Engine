@@ -122,8 +122,9 @@ BACKUP_STATUS_TOOLS = frozenset({"backup_status", "backup_verify"})
 BACKUP_CREATE_TOOL = "backup_create"
 BACKUP_CREATE_TOOLS = frozenset({BACKUP_CREATE_TOOL, "backup_cancel"})
 # Duplicate files (duplicates.py): background scans that only read. Saving a report writes one new file.
-DUPLICATE_TOOLS = frozenset({"start_duplicate_scan", "get_duplicate_scan_status", "stop_duplicate_scan",
-                             "resume_duplicate_scan", "get_duplicate_report"})
+DUPLICATE_READ_TOOLS = frozenset({"get_duplicate_scan_status", "get_duplicate_report"})
+DUPLICATE_SCAN_TOOLS = frozenset({"start_duplicate_scan", "resume_duplicate_scan", "stop_duplicate_scan"})
+DUPLICATE_TOOLS = DUPLICATE_READ_TOOLS | DUPLICATE_SCAN_TOOLS
 DUPLICATE_SAVE_TOOL = "save_duplicate_report"
 ENGINE_TOOLS = (
     READ_TOOLS | WRITE_TOOLS | COMMAND_TOOLS | DESKTOP_TOOLS | ACCESS_TOOLS | MEDIA_TOOLS

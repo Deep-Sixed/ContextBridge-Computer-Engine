@@ -158,6 +158,7 @@ from .scopes import (
     SCOPE_READ,
     SCOPE_REGISTRY_READ,
     SCOPE_DIAGNOSTICS_CRASH,
+    SCOPE_DUPLICATE_SCAN,
     SCOPE_WRITE,
 )
 from .sync_state import SyncStates
@@ -1581,7 +1582,8 @@ def create_computer_server(
         get_duplicate_report. One scan runs at a time. min_size skips smaller files (bytes); exclude skips
         files and folders by name or glob, such as *.iso; max_mb_per_second leaves the disk free for other
         work. System and program folders, credentials, links and online-only cloud files are never read.
-        Check a failing disk with get_disk_health first and scan its backup instead: a scan reads a lot."""
+        Check a failing disk with get_disk_health first and scan its backup instead: a scan reads a lot.
+        Needs its own permission (Duplicate scans) besides reading files."""
         return await run(device, "start_duplicate_scan", {
             "path": path, "min_size": min_size, "exclude": exclude, "max_mb_per_second": max_mb_per_second,
         })
@@ -1591,14 +1593,16 @@ def create_computer_server(
         """The last few duplicate scans, newest first, or the one with scan_id: state (running, stopped,
         interrupted when the computer or agent restarted, failed with an error, or completed), phase
         (listing, sampling, comparing, reporting), progress, mb_per_second read, eta_seconds while
-        comparing, and what was skipped and why. All but a running or completed scan can be continued with
+        comparing, and what was skipped and why. path is null and the details are left out while the scanned
+        folder cannot be read, such as when its drive is unplugged. All but a running or completed scan can be continued with
         resume_duplicate_scan. Read-only."""
         return await run(device, "get_duplicate_scan_status", {"scan_id": scan_id})
 
     @server.tool(annotations=_RESTORE)
     async def stop_duplicate_scan(scan_id: str, device: str = LOCAL_DEVICE) -> dict[str, Any]:
         """Stop a running duplicate scan, whoever started it, and keep its progress: resume_duplicate_scan
-        continues it. Only the group of files being compared at that moment is read again."""
+        continues it. Only the group of files being compared at that moment is read again.
+        Needs its own permission (Duplicate scans) besides reading files."""
         return await run(device, "stop_duplicate_scan", {"scan_id": scan_id})
 
     @server.tool(annotations=_RESTORE)
@@ -1607,7 +1611,8 @@ def create_computer_server(
     ) -> dict[str, Any]:
         """Continue a duplicate scan that was stopped, interrupted or failed, such as when its drive was
         unplugged. Files are listed again, and only new, changed and unfinished ones are read.
-        max_mb_per_second changes the speed limit; without it the scan keeps the one it had."""
+        max_mb_per_second changes the speed limit; without it the scan keeps the one it had.
+        Needs its own permission (Duplicate scans) besides reading files."""
         return await run(device, "resume_duplicate_scan", {"scan_id": scan_id, "max_mb_per_second": max_mb_per_second})
 
     @server.tool(annotations=_READ_ONLY)

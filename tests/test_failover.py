@@ -54,6 +54,7 @@ from helpers import (
 )
 from test_oauth import PASSPHRASE, REDIRECT, form_fields, next_code, pkce
 
+from contextbridge.computer.scopes import LEGACY_SCOPES, SCOPE_DUPLICATE_SCAN
 from contextbridge.computer.server import LIST_DEVICES_TOOL, SCOPE_READ, SERVER_TOOLS
 from contextbridge.failover import (
     PROBE_COMMANDS,
@@ -70,6 +71,8 @@ TRIPWIRES = ("npx", "node")
 THANATOS = "thanatos"
 # Computer tools the deployment below leaves off, and why. Every other tool must
 # work on both devices.
+# What the owner grants the token, the pairing and the device: the defaults, and what must be asked for.
+SCOPES = [*LEGACY_SCOPES, SCOPE_DUPLICATE_SCAN]
 NOT_EXERCISED = {
     "list_windows": "needs a graphical session; the device policies leave desktop observation off",
     "get_desktop_session": "the device policies leave desktop observation off",
@@ -546,6 +549,7 @@ def test_failover(tmp_path, jail):
         yaml.safe_dump(
             {
                 "serve": {"host": "127.0.0.1", "port": local_port, "audit_log": "audit/gateway.jsonl"},
+                "auth": {"scopes": SCOPES},
                 **device_policy(friday),
                 "agents": {
                     "enabled": True,
@@ -580,7 +584,7 @@ def test_failover(tmp_path, jail):
         tls = cli(*admin, "tls-init", "--hostname", "localhost", "--ip", "127.0.0.1", env=env)
         assert tls.returncode == 0, tls.stderr
         fingerprint = re.search(r"fingerprint: (sha256:[0-9A-F:]+)", tls.stdout).group(1)
-        pair = cli(*admin, "pair", THANATOS, env=env)
+        pair = cli(*admin, "pair", THANATOS, "--scopes", ",".join(SCOPES), env=env)
         assert pair.returncode == 0, pair.stderr
         enrollment = re.search(rf"Enrollment code for {THANATOS}: (\S+)", pair.stdout).group(1)
         owner = subprocess.run(
@@ -605,6 +609,7 @@ def test_failover(tmp_path, jail):
                     "gateway": {"url": f"wss://127.0.0.1:{agent_port}", "fingerprint": fingerprint},
                     "identity": "state/identity.json",
                     "audit_log": "audit/agent.jsonl",
+                    "scopes": SCOPES,
                     **device_policy(thanatos),
                 }
             ),

@@ -51,6 +51,7 @@ MAX_FILES = 3_000_000
 MAX_NOTED = 200  # paths kept per kind of skipped file; the counts are always complete
 MAX_DISK_ERRORS = 50
 MAX_GROUPS = 200
+PERMITTED_SECONDS = 60.0  # how long a report checked against the policy is reused while it is paged through
 MAX_LISTED = 100  # files shown per group; save_duplicate_report writes them all
 SAVE_SECONDS = 5.0
 STOP_SECONDS = 10.0
@@ -96,6 +97,10 @@ _WORSE_COPIES = (
     (20, re.compile(r"[\\/][^\\/]*(downloads?|torrents?)[^\\/]*[\\/]", re.I), "in a downloads folder"),
     (10, re.compile(r"(\(\d+\)|[ _-]copy( \d+)?|[\\/]copy of [^\\/]*)(\.[^.\\/]*)?$", re.I), "named like a copy"),
 )
+
+
+_NOT_READABLE = ("that scan's folder is not readable on this computer now. If it is on an external drive, connect the "
+                 "drive and try again")
 
 
 class DuplicateScanError(ValueError):
@@ -384,8 +389,6 @@ class _Scan:
         self._phase("reporting")
         report = self._report(identical, links)
         _atomic_write(self.folder / "report.json", json.dumps(report, separators=(",", ":")).encode("utf-8"))
-        with self._lock:
-            self.record["result"] = report["totals"]
 
     def _files(self) -> Iterator[FileRef]:
         """Every file under the root that a scan may read, in an order that keeps a hard disk's arm calm."""
@@ -479,10 +482,7 @@ class _Scan:
                     self._skip("changed", file.path, "it changed after it was compared")
             if len(copies) > 1:
                 groups.append(_group(sha256, copies, str(self.root)))
-        groups.sort(key=lambda g: (-g["recoverable_bytes"], g["files"][0]["path"]))
-        for number, group in enumerate(groups, 1):
-            group["group"] = number
-        return {"version": 1, "totals": _totals(groups), "groups": groups}
+        return {"version": 1, "groups": _numbered(groups)}
 
 
 # ------------------------------------------------------------------ reports
@@ -527,6 +527,12 @@ def _counted(group: dict[str, Any]) -> dict[str, Any]:
              for f in group["files"]]
     return {**group, "copies": len(frees), "files": files,
             "recoverable_bytes": group["size"] * sum(free for copy, free in frees.items() if copy != kept)}
+
+
+def _numbered(groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """``groups`` with the most space to gain first, numbered from 1."""
+    ordered = sorted(groups, key=lambda g: (-g["recoverable_bytes"], g["files"][0]["path"]))
+    return [{**group, "group": number} for number, group in enumerate(ordered, 1)]
 
 
 def _totals(groups: list[dict[str, Any]]) -> dict[str, Any]:
@@ -589,6 +595,7 @@ class DuplicateScans:
         self._engine = engine
         self._current: _Scan | None = None
         self._closed = False
+        self._checked: tuple[str, float, list[dict[str, Any]], dict[str, Any]] | None = None
         self._lock = threading.Lock()
 
     # ---------------------------------------------------------------- start, stop, resume
@@ -611,7 +618,7 @@ class DuplicateScans:
             record = {
                 "scan_id": scan, "path": str(root), "state": "running", "phase": "listing", "options": options,
                 "started_at": _now(), "updated_at": _now(), "finished_at": None, "error": None, "runs": 1,
-                "bytes_read": 0, "progress": {}, "skipped": {}, "result": None,
+                "bytes_read": 0, "progress": {}, "skipped": {},
             }
             self._make_folder()
             self._forget_old()
@@ -623,6 +630,8 @@ class DuplicateScans:
             record = self._load(scan_id)
             if record["state"] not in RESUMABLE:
                 raise DuplicateScanError("that scan is complete; start a new one to look again")
+            if not self._readable(record["path"]):
+                raise PolicyViolation(_NOT_READABLE)
             self._root(record["path"])
             if max_mb_per_second is not None:
                 record["options"]["max_mb_per_second"] = _speed(max_mb_per_second)
@@ -665,26 +674,22 @@ class DuplicateScans:
         else:
             records = [self._load(name) for name in self._names()]
             records.sort(key=lambda r: r["started_at"], reverse=True)
-        # A scan of a drive that is gone is still shown: that is when its error matters.
-        shown = [self._public(r) for r in records if self._readable(r["path"]) or not os.path.lexists(r["path"])]
-        if scan_id is not None and not shown:
-            raise PolicyViolation("that scan's folder is not readable on this computer now.")
-        return {"scans": shown, "count": len(shown)}
+        return {"scans": [self._public(r) for r in records], "count": len(records)}
 
     def report(self, scan_id: str, *, offset: int = 0, limit: int = 20) -> dict[str, Any]:
         if offset < 0 or limit < 1:
             raise DuplicateScanError("offset must be 0 or more, and limit at least 1")
-        record, report = self._finished(scan_id)
+        record = self._finished(scan_id)
         mark_started(scan_id=scan_id)
-        groups = report["groups"]
-        limit = min(limit, MAX_GROUPS)
+        groups, totals = self._permitted(scan_id)
+        after = offset + min(limit, MAX_GROUPS)
         page = []
-        for group in self._allowed(groups[offset : offset + limit]):
+        # The totals may be a minute old; what is shown is checked every time.
+        for group in self._allowed(groups[offset:after]):
             listed = group["files"][:MAX_LISTED]
             page.append({**group, "files": listed, "files_omitted": len(group["files"]) - len(listed)})
-        after = offset + limit
         return {
-            "scan_id": scan_id, "path": record["path"], "finished_at": record["finished_at"], "totals": report["totals"],
+            "scan_id": scan_id, "path": record["path"], "finished_at": record["finished_at"], "totals": totals,
             "skipped": {kind: entry["count"] for kind, entry in record["skipped"].items()},
             "groups": page, "offset": offset, "next_offset": after if after < len(groups) else None,
             "note": "The files in a group were identical in every byte when the scan compared them. Which copy to keep "
@@ -694,14 +699,14 @@ class DuplicateScans:
     def save(self, scan_id: str, path: str, *, format: str = "csv") -> dict[str, Any]:
         if format not in ("csv", "json"):
             raise DuplicateScanError("format must be 'csv' or 'json'")
-        record, report = self._finished(scan_id)
+        record = self._finished(scan_id)
         target = self.policy.resolve(path, write=True)
         if not target.parent.is_dir():
             raise DuplicateScanError(f"Parent directory of {path} does not exist; create it first.")
         if os.path.lexists(target):
             raise DuplicateScanError(f"{path} already exists; choose another name")
         mark_started(path=str(target), scan_id=scan_id)
-        groups = list(self._allowed(report["groups"]))
+        groups, totals = self._permitted(scan_id, fresh=True)
         # A byte order mark, so that Excel reads names in every language.
         fh = target.open("x", encoding="utf-8-sig" if format == "csv" else "utf-8", newline="")
         try:
@@ -710,7 +715,7 @@ class DuplicateScans:
                     csv.writer(fh).writerows(_csv_rows(groups))
                 else:
                     json.dump({"scan_id": scan_id, "path": record["path"], "finished_at": record["finished_at"],
-                               "totals": _totals(groups), "groups": groups,
+                               "totals": totals, "groups": groups,
                                "skipped": {
                                    kind: {**entry, "first": [p for p in entry["first"] if self._readable(p["path"])]}
                                    for kind, entry in record["skipped"].items()}},
@@ -801,17 +806,28 @@ class DuplicateScans:
                 pass
         return record
 
-    def _finished(self, scan_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    def _finished(self, scan_id: str) -> dict[str, Any]:
         record = self._load(scan_id)
         if not self._readable(record["path"]):
-            raise PolicyViolation("that scan's folder is not readable on this computer now. If it is on an external "
-                                  "drive, check that the drive is connected.")
+            raise PolicyViolation(_NOT_READABLE)
         if record["state"] != "completed":
             raise DuplicateScanError(f"that scan is {record['state']}, so it has no report yet")
+        return record
+
+    def _permitted(self, scan_id: str, *, fresh: bool = False) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """A report's groups and totals as the policy allows them now: nothing in them, not even a count, tells of
+        files it hides."""
+        known = self._checked
+        if not fresh and known and known[0] == scan_id and time.monotonic() - known[1] < PERMITTED_SECONDS:
+            return known[2], known[3]
         try:
-            return record, json.loads((self.folder / scan_id / "report.json").read_text(encoding="utf-8"))
+            report = json.loads((self.folder / scan_id / "report.json").read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             raise DuplicateScanError("that scan's report cannot be read; start a new scan") from exc
+        groups = _numbered(list(self._allowed(report["groups"])))
+        totals = _totals(groups)
+        self._checked = (scan_id, time.monotonic(), groups, totals)
+        return groups, totals
 
     def _allowed(self, groups: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
         """``groups`` without the files the policy hides now, which may be more than when the scan ran."""
@@ -835,13 +851,19 @@ class DuplicateScans:
                 shutil.rmtree(self.folder / record["scan_id"], ignore_errors=True)
 
     def _public(self, record: dict[str, Any]) -> dict[str, Any]:
+        if not self._readable(record["path"]):
+            # Its drive is unplugged, or the owner has closed the folder since. Which one cannot be told without
+            # the drive, so neither the path nor anything that was found is shown.
+            return {**{key: record[key] for key in ("scan_id", "state", "started_at", "updated_at", "finished_at")},
+                    "path": None, "note": _NOT_READABLE}
         result = {key: record.get(key) for key in (
-            "scan_id", "path", "state", "phase", "progress", "mb_per_second", "eta_seconds", "error", "result", "options",
+            "scan_id", "path", "state", "phase", "progress", "mb_per_second", "eta_seconds", "error", "options",
             "runs", "bytes_read", "started_at", "updated_at", "finished_at")}
         result["skipped"] = {
             kind: {"count": entry["count"], "first": [p for p in entry["first"][:10] if self._readable(p["path"])]}
             for kind, entry in record["skipped"].items()}
-        result["note"] = ("Nothing was lost: resume_duplicate_scan continues it." if record["state"] in RESUMABLE else None)
+        result["note"] = ("Nothing was lost: resume_duplicate_scan continues it." if record["state"] in RESUMABLE
+                          else "Read the result with get_duplicate_report." if record["state"] == "completed" else None)
         return result
 
 
