@@ -27,6 +27,7 @@ from . import (
     dumps,
     desktop,
     documents,
+    duplicates,
     files,
     hardware,
     logs,
@@ -120,11 +121,15 @@ BACKUP_READ_TOOLS = frozenset({"backup_plan", "backup_list", "backup_get"})
 BACKUP_STATUS_TOOLS = frozenset({"backup_status", "backup_verify"})
 BACKUP_CREATE_TOOL = "backup_create"
 BACKUP_CREATE_TOOLS = frozenset({BACKUP_CREATE_TOOL, "backup_cancel"})
+# Duplicate files (duplicates.py): background scans that only read. Saving a report writes one new file.
+DUPLICATE_TOOLS = frozenset({"start_duplicate_scan", "get_duplicate_scan_status", "stop_duplicate_scan",
+                             "resume_duplicate_scan", "get_duplicate_report"})
+DUPLICATE_SAVE_TOOL = "save_duplicate_report"
 ENGINE_TOOLS = (
     READ_TOOLS | WRITE_TOOLS | COMMAND_TOOLS | DESKTOP_TOOLS | ACCESS_TOOLS | MEDIA_TOOLS
     | HARDWARE_READ_TOOLS | HARDWARE_CONTROL_TOOLS | DOCUMENT_READ_TOOLS | DOCUMENT_WRITE_TOOLS
     | SERVICE_TOOLS | {LOG_TOOL} | REGISTRY_TOOLS | TASK_TOOLS | CRASH_TOOLS | BROWSER_TOOLS
-    | BACKUP_READ_TOOLS | BACKUP_CREATE_TOOLS | BACKUP_STATUS_TOOLS
+    | BACKUP_READ_TOOLS | BACKUP_CREATE_TOOLS | BACKUP_STATUS_TOOLS | DUPLICATE_TOOLS | {DUPLICATE_SAVE_TOOL}
     | {PROCESS_LIST_TOOL, PROCESS_KILL_TOOL, DELETE_TOOL, TRASH_READ_TOOL, TRASH_RESTORE_TOOL, TRASH_EMPTY_TOOL}
     | INTERNAL_TOOLS
 )
@@ -182,12 +187,12 @@ def call_succeeded(tool: str, result: Any) -> bool:
 
 def available_tools(policy: ComputerPolicy) -> frozenset[str]:
     """The exact tool surface ``policy`` permits."""
-    names = set(READ_TOOLS)
+    names = set(READ_TOOLS | DUPLICATE_TOOLS)
     docs = documents_available()
     if docs:
         names |= DOCUMENT_READ_TOOLS
     if policy.can_write:
-        names |= WRITE_TOOLS
+        names |= WRITE_TOOLS | {DUPLICATE_SAVE_TOOL}
         if docs:
             names |= DOCUMENT_WRITE_TOOLS
     if policy.can_delete:
@@ -281,6 +286,7 @@ class Engine:
         self.policy = replace(policy, private_roots=policy.private_roots | {state})
         self.uploads = transfer.Uploads(self.policy, state)
         self.backups = backup_jobs.BackupJobs(self.policy)
+        self.duplicates = duplicates.DuplicateScans(self.policy, state)
         self.direct: Any = None  # a DirectService, attached by an agent whose policy enables direct transfers
         self.browser = (
             browser.BrowserManager(self.policy.browser, state / "browser", worker_cmd=browser_worker_cmd)
@@ -358,6 +364,7 @@ class Engine:
         return 0
 
     def shutdown(self) -> None:
+        self.duplicates.shutdown()
         if self.access is not None:
             self.access.shutdown()
         if self.browser is not None:
@@ -889,6 +896,38 @@ def _backup_list(engine: Any) -> dict[str, Any]:
 @_handler("backup_get")
 def _backup_get(engine: Any, backup_id: str) -> dict[str, Any]:
     return backup.backup_get(engine.policy, backup_id)
+
+
+@_handler("start_duplicate_scan")
+def _start_duplicate_scan(
+    engine: Any, path: str, min_size: int = 1, exclude: list[str] | None = None, max_mb_per_second: float | None = None
+) -> dict[str, Any]:
+    return engine.duplicates.start(path, min_size=min_size, exclude=exclude, max_mb_per_second=max_mb_per_second)
+
+
+@_handler("get_duplicate_scan_status")
+def _get_duplicate_scan_status(engine: Any, scan_id: str | None = None) -> dict[str, Any]:
+    return engine.duplicates.status(scan_id)
+
+
+@_handler("stop_duplicate_scan")
+def _stop_duplicate_scan(engine: Any, scan_id: str) -> dict[str, Any]:
+    return engine.duplicates.stop(scan_id)
+
+
+@_handler("resume_duplicate_scan")
+def _resume_duplicate_scan(engine: Any, scan_id: str, max_mb_per_second: float | None = None) -> dict[str, Any]:
+    return engine.duplicates.resume(scan_id, max_mb_per_second=max_mb_per_second)
+
+
+@_handler("get_duplicate_report")
+def _get_duplicate_report(engine: Any, scan_id: str, offset: int = 0, limit: int = 20) -> dict[str, Any]:
+    return engine.duplicates.report(scan_id, offset=offset, limit=limit)
+
+
+@_handler(DUPLICATE_SAVE_TOOL)
+def _save_duplicate_report(engine: Any, scan_id: str, path: str, format: str = "csv") -> dict[str, Any]:
+    return engine.duplicates.save(scan_id, path, format=format)
 
 
 @_handler("read_registry")

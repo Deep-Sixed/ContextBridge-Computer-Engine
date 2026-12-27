@@ -50,6 +50,8 @@ from .dispatch import (
     CRASH_READ_TOOL,
     CRASH_LOG_TOOLS,
     DUMP_TOOL,
+    DUPLICATE_SAVE_TOOL,
+    DUPLICATE_TOOLS,
     PROCESS_KILL_TOOL,
     PROCESS_LIST_TOOL,
     READ_TOOLS,
@@ -148,6 +150,8 @@ _BASE_SCOPE: dict[str, str] = {
     # Disk backups (docs/disk-backup-design.md): scopes no existing grant has.
     **{name: SCOPE_BACKUP_READ for name in BACKUP_READ_TOOLS | BACKUP_STATUS_TOOLS},
     **{name: SCOPE_BACKUP_CREATE for name in BACKUP_CREATE_TOOLS},
+    # A duplicate scan reads files, and its report names them: nothing a reader could not already do.
+    **{name: SCOPE_READ for name in DUPLICATE_TOOLS},
     **{name: SCOPE_READ for name in DIRECT_READ_TOOLS},
     **{name: SCOPE_WRITE for name in DIRECT_WRITE_TOOLS},
 }
@@ -164,6 +168,8 @@ _MULTI_SCOPE: dict[str, tuple[str, ...]] = {
     **{name: (SCOPE_ADMIN_WRITE, SCOPE_EXECUTE) for name in TASK_WRITE_TOOLS},
     # Putting a prompt on someone's screen, plus what it asks for: viewing only, until milestone 2.4.
     ACCESS_REQUEST_TOOL: (SCOPE_DESKTOP_CONSENT_REQUEST, SCOPE_DESKTOP_APP_CAPTURE),
+    # The report names files the caller must be allowed to read, and is written as a new file.
+    DUPLICATE_SAVE_TOOL: (SCOPE_READ, SCOPE_WRITE),
     # Dump analysis reads memory, and its findings include what the crash records show (addendum).
     DUMP_TOOL: (SCOPE_DIAGNOSTICS_CRASH, SCOPE_LOGS_READ),
 }
@@ -298,7 +304,7 @@ def host_allows(scopes: Iterable[str], ceiling: Collection[str]) -> bool:
 
 # Tools added after devices began checking scopes themselves that need only a legacy scope: no gateway that
 # sends no authorized scopes ever offered them, so a device never runs them for one.
-EXPLICIT_LEGACY_SCOPE_TOOLS = frozenset({"get_desktop_session", ACCESS_END_TOOL})
+EXPLICIT_LEGACY_SCOPE_TOOLS = frozenset({"get_desktop_session", ACCESS_END_TOOL}) | DUPLICATE_TOOLS
 
 
 def needs_explicit_authorization(tool: str, needs: tuple[str, ...] | None = None) -> bool:

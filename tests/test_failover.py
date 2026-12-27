@@ -447,6 +447,22 @@ async def exercise_tools(client, device: str, used: dict[str, set[str]]) -> None
     assert base64.b64decode(got["data"]) == blob and got["eof"] is True
     dropped = await call("upload_begin", path="work/failover/dropped.bin", size=5)
     assert (await call("upload_cancel", transfer_id=dropped["transfer_id"]))["cancelled"] is True
+    # duplicate scan: stopped, resumed, then reported and saved. Slow enough at first that the stop finds it running.
+    await call("create_directory", path="work/twins")
+    for name in ("one.txt", "two.txt"):
+        await call("write_file", path=f"work/twins/{name}", content="twin " * 100_000)
+    scan_id = (await call("start_duplicate_scan", path="work/twins", max_mb_per_second=0.1))["scan_id"]
+    assert (await call("stop_duplicate_scan", scan_id=scan_id))["state"] == "stopped"
+    await call("resume_duplicate_scan", scan_id=scan_id, max_mb_per_second=1000)
+    for _ in range(200):
+        scan = (await call("get_duplicate_scan_status", scan_id=scan_id))["scans"][0]
+        if scan["state"] != "running":
+            break
+        await anyio.sleep(0.1)
+    assert scan["state"] == "completed", scan
+    report = await call("get_duplicate_report", scan_id=scan_id)
+    assert (report["totals"]["groups"], report["totals"]["recoverable_bytes"]) == (1, 500_000)
+    assert (await call("save_duplicate_report", scan_id=scan_id, path="work/twins/report.csv"))["groups"] == 1
     # get_system_info: the device's policy
     assert (await call("get_system_info"))["policy"]["command_mode"] == "allowlist"
     # hardware discovery: works without any file or command permission
