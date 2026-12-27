@@ -21,6 +21,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import xml.etree.ElementTree as ElementTree
 from collections.abc import Iterator
 from datetime import datetime, timezone
@@ -340,19 +341,38 @@ def _check_source(disk: dict[str, Any], out: _Findings) -> None:
         out.warn("not_evaluated", "Restoring an image of a BitLocker disk has not been tested.")
 
 
+def _skipped_bytes(root: str) -> int:
+    """What a volume holds that Windows leaves out of an image: its paging and hibernation files."""
+    total = 0
+    for name in ("pagefile.sys", "hiberfil.sys"):
+        try:
+            found = os.lstat(os.path.join(root, name))
+        except OSError:
+            continue
+        if stat.S_ISREG(found.st_mode):
+            total += found.st_size
+    return total
+
+
 def _estimate(disk: dict[str, Any]) -> int:
-    """At most this much data: used space where it can be read, else the whole partition."""
+    """At most this much data: used space where it can be read, else the whole partition, and a twentieth more.
+
+    An image is a little larger than what it holds. The backup helper counts the same way.
+    """
     total = 0
     for volume in _leaves(disk):
         size = int(volume.get("size_bytes") or 0)
         mounts = _mounts(volume)
         if mounts:
             try:
-                size = shutil.disk_usage(mounts[0] + ("\\" if hardware.IS_WINDOWS else "")).used
+                root = mounts[0] + ("\\" if hardware.IS_WINDOWS else "")
+                size = shutil.disk_usage(root).used
+                if hardware.IS_WINDOWS:
+                    size = max(0, size - _skipped_bytes(root))
             except OSError:
                 pass
         total += size
-    return total
+    return total + total // 20
 
 
 def _check_repository(

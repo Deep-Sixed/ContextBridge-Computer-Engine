@@ -221,7 +221,14 @@ Begun on 2026-12-26 with the installed helper on the machine of the S2 evaluatio
 | Does stopping work during the copy? | Yes, in 11 seconds. The unfinished image stays, and nothing more is written |
 | Does killing `wbadmin` end a backup? | No: a Windows service went on copying until it was asked to stop |
 
-A second full image does not fit beside the first on a disk of about the source's size, so `backup_plan` refuses it.
+The trial then ended with one complete run by the installed helper: image, read-back and check, without a fault.
+
+| Step | Result |
+|---|---|
+| Image and read-back | 205 GB, in 18 and 21 minutes |
+| `verify` | No difference, in 21 minutes |
+
+**Space.** The image was about 32 GB smaller than what the disk held. Windows leaves its paging and hibernation files out of a backup (`FilesNotToBackup` in the registry), and its snapshots. `backup_plan` and the helper now leave out those two files and add 5%. They still count the snapshots, whose size only an administrator can read. A second full image does not fit beside the first on a disk of about the source's size, so `backup_plan` refuses it.
 
 ## Still to verify
 

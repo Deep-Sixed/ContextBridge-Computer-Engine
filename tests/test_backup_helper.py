@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from contextbridge.computer import hardware
+from contextbridge.computer import backup, hardware
 from contextbridge.computer.backup_jobs import BackupJobs
 from contextbridge.computer.policy import PolicyViolation
 
@@ -271,7 +271,7 @@ REFUSED = {
     "repository_disk_unknown": {"disks": _with(1, Bus="File Backed Virtual")},
     "repository_read_only": {"disks": _with(1, ReadOnly=True)},
     "repository_filesystem": {"disks": _with(1, Partitions=[part(letter="D", fs="exFAT", free=1000)])},
-    "not_enough_space": {"disks": _with(1, Partitions=[part(letter="D", free=425)])},
+    "not_enough_space": {"disks": _with(1, Partitions=[part(letter="D", free=440)])},
     "same_disk": _on_source(),
 }
 
@@ -424,6 +424,33 @@ def test_success_without_an_image_is_no_success(helper):
     shutil.rmtree(helper.path / "repo")
     assert helper(START) == [1]
     assert helper.record()["error_code"] == "image_missing"
+
+
+def test_paging_and_hibernation_files_are_not_counted(helper):
+    helper()
+    root = helper.path / "drive"
+    (root / "hiberfil.sys").mkdir(parents=True)
+    (root / "pagefile.sys").write_bytes(b"p" * 300)
+    (root / "swapfile.sys").write_bytes(b"s" * 50)
+    script = STANDINS + """
+Get-SkippedBytes (Join-Path $T 'drive')
+Get-SkippedBytes (Join-Path $T 'none')
+$volume = [pscustomobject]@{ Size = [uint64]510000000000; SizeRemaining = [uint64]272229465088 }
+function Get-SkippedBytes([string]$Root) { if ($Root -ceq 'C:\\') { [long]26554322944 } else { throw $Root } }
+Get-UsedBytes $volume 'C'
+Get-UsedBytes $volume ''
+$volume.SizeRemaining = [uint64]509999999999
+Get-UsedBytes $volume 'C'
+"""
+    assert ps(script, helper.path).split() == ["300", "0", "211216211968", "237770534912", "0"]
+
+
+@windows_only
+def test_locked_system_files_can_be_measured(helper):
+    """The agent and the helper must count alike, on this computer's own paging file."""
+    helper()
+    script = STANDINS + "Get-SkippedBytes ($env:SystemDrive + '\\')"
+    assert int(ps(script, helper.path)) == backup._skipped_bytes(os.environ["SYSTEMDRIVE"] + "\\")
 
 
 def test_an_image_of_real_size_can_be_read(helper):
