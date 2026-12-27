@@ -284,9 +284,12 @@ def test_what_the_helper_recorded_of_an_image(allowed, tmp_path, monkeypatch):
         (folder / name).write_text("x")
     made = backup.datetime(2026, 12, 26, 10, 11, 12, tzinfo=backup.timezone.utc)
     assert backup._summary(repository, "PC", folder, made)[0]["last_verified"] == "2026-12-27T00:00:00Z"
+    assert backup._summary(repository, "Pc", folder, made)[0]["last_verified"] == "2026-12-27T00:00:00Z"
     assert backup._summary(repository, "OTHER", folder, made)[0]["last_verified"] is None
     path.write_text(json.dumps({**found, "last_verified": None, "problem": "image_changed"}))
     assert backup._summary(repository, "PC", folder, made)[0]["status"] == "damaged"
+    # Windows names the folder after the computer in another case than the name it gives the helper.
+    assert backup._summary(repository, "Pc", folder, made)[0]["status"] == "damaged"
     for text in ("{", "[]", json.dumps({**found, "files": None})):
         path.write_text(text)
         assert backup._manifest(repository) is None
