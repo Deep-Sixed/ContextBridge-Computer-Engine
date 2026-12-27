@@ -472,6 +472,8 @@ class ComputerPolicy:
     hardware_discover: bool = True
     # Enabling and disabling devices (Windows); also needs the computer:execute scope.
     hardware_control: bool = False
+    # Read SMART data on Linux through the owner's sudo rule for that one smartctl command.
+    hardware_smart_sudo: bool = False
     # admin.services: service inspection and control (milestone 1.2); everything off unless configured.
     services: ServicePolicy = ServicePolicy()
     # admin.logs: read_logs (milestone 1.3); off unless configured.
@@ -748,6 +750,7 @@ class ComputerPolicy:
             "media_discover": self.media_discover,
             "hardware_discover": self.hardware_discover,
             "hardware_control": self.hardware_control,
+            "hardware_smart_sudo": self.hardware_smart_sudo,
             "wake_relay": self.wake_relay,
             "backup": bool(self.backup.repositories),
             "services": {
@@ -1352,6 +1355,7 @@ def load_policy(
         media_discover=media_cfg.get("discover", False) is True,
         hardware_discover=hardware_cfg.get("discover", True) is not False,
         hardware_control=hardware_cfg.get("control", False) is True,
+        hardware_smart_sudo=hardware_cfg.get("smart_sudo", False) is True,
         services=services,
         logs=logs,
         registry=registry,

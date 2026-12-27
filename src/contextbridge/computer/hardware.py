@@ -22,11 +22,14 @@ import hashlib
 import hmac
 import json
 import os
+import plistlib
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path, PurePath, PureWindowsPath
 from typing import Any
+from xml.parsers.expat import ExpatError
 
 import psutil
 
@@ -34,6 +37,7 @@ from .audit import mark_started
 from .policy import ComputerPolicy, PolicyViolation
 
 IS_WINDOWS = os.name == "nt"
+IS_MAC = sys.platform == "darwin"
 SYS = Path("/sys")
 PROC = Path("/proc")
 QUERY_TIMEOUT_SECONDS = 60
@@ -1043,6 +1047,17 @@ def list_gpus(policy: ComputerPolicy) -> dict[str, Any]:
 
 # Fixed places smartctl (smartmontools) is run from; PATH is never searched.
 SMARTCTL_CANDIDATES: tuple[str, ...] = ("/usr/sbin/smartctl", "/usr/bin/smartctl", "/sbin/smartctl")
+# macOS has no smartctl of its own: Homebrew (Apple silicon, then Intel), the smartmontools package, MacPorts.
+MAC_SMARTCTL_CANDIDATES: tuple[str, ...] = (
+    "/opt/homebrew/sbin/smartctl", "/opt/homebrew/bin/smartctl", "/usr/local/sbin/smartctl",
+    "/usr/local/bin/smartctl", "/opt/local/sbin/smartctl",
+)
+DISKUTIL = "/usr/sbin/diskutil"
+_MAC_DISK_NAME = re.compile(r"^disk\d{1,3}$")
+# The command the owner's sudo rule allows, disk by disk, word for word as remote-linux.sh writes it. The agent
+# cannot end a program sudo started, so ``timeout`` runs as root with it.
+SUDO_CANDIDATES: tuple[str, ...] = ("/usr/bin/sudo", "/bin/sudo")
+SMART_SUDO_TIMEOUT = ("/usr/bin/timeout", "-k", "5", str(QUERY_TIMEOUT_SECONDS))
 # A disk is given this long on Windows, where all of them are read one after another in a single call and
 # a sleeping USB drive can stall; what Windows itself reports is used for one that does not answer.
 WINDOWS_SMARTCTL_TIMEOUT_SECONDS = 20
@@ -1280,11 +1295,18 @@ def _nvme_temperature(disk: str) -> int | None:
     return None
 
 
-def _run_smartctl(exe: str, device: str, timeout: float, env: dict[str, str]) -> tuple[dict[str, Any] | None, str]:
+SMARTCTL_FAILED = "smartctl could not read this disk."
+
+
+def _smart_denied() -> str:
+    return f"Reading SMART data needs {'administrator rights' if IS_WINDOWS else 'root'} here; the agent does not elevate."
+
+
+def _run_smartctl(command: list[str], device: str, timeout: float, env: dict[str, str]) -> tuple[dict[str, Any] | None, str]:
     """``smartctl -j -a`` for one device: its output, or None and why the disk could not be read."""
-    failed = "smartctl could not read this disk."
+    failed = SMARTCTL_FAILED
     try:
-        proc = subprocess.run([exe, "-j", "-a", "--", device], capture_output=True, text=True, encoding="utf-8",
+        proc = subprocess.run([*command, "-j", "-a", "--", device], capture_output=True, text=True, encoding="utf-8",
                               errors="replace", timeout=timeout, check=False, env=env,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         data = json.loads(proc.stdout) if proc.stdout.strip() else None
@@ -1296,23 +1318,94 @@ def _run_smartctl(exe: str, device: str, timeout: float, env: dict[str, str]) ->
     if (_int(info.get("exit_status")) or 0) & 0x03:
         messages = " ".join(str(m.get("string", "")) for m in _as_list(info.get("messages")) if isinstance(m, dict))
         if re.search(r"permission denied|operation not permitted|requires root|access is denied", messages, re.IGNORECASE):
-            return None, f"Reading SMART data needs {'administrator rights' if IS_WINDOWS else 'root'} here; the agent does not elevate."
+            return None, _smart_denied()
         return None, failed
     return data, ""
 
 
-def _linux_disk_health(disk: str) -> dict[str, Any]:
+def _linux_disk_health(disk: str, smart_sudo: bool = False) -> dict[str, Any]:
     exe = next((c for c in SMARTCTL_CANDIDATES if os.path.isfile(c) and os.access(c, os.X_OK)), None)
     if exe is None:
         data, note = None, "smartctl (smartmontools) is not installed."
     else:
-        data, note = _run_smartctl(exe, f"/dev/{disk}", QUERY_TIMEOUT_SECONDS,
-                                   {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"})
+        env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
+        data, note = _run_smartctl([exe], f"/dev/{disk}", QUERY_TIMEOUT_SECONDS, env)
+        sudo = next((c for c in SUDO_CANDIDATES if os.path.isfile(c)), None)
+        if note == _smart_denied() and smart_sudo and sudo:
+            # -n: never ask for a password. Without the owner's rule for this exact command, sudo refuses.
+            data, note = _run_smartctl([sudo, "-n", *SMART_SUDO_TIMEOUT, exe], f"/dev/{disk}",
+                                       QUERY_TIMEOUT_SECONDS + 10, env)
+            if data is None:
+                note = "smartctl could not read this disk through sudo; check the sudo rule for it."
     report: dict[str, Any] = (smart_report(data, disk) if data is not None
                               else {"disk": disk, "assessment": "unknown", "reasons": [], "note": note})
     if report.get("temperature_c") is None and disk.startswith("nvme"):
         report["temperature_c"] = _nvme_temperature(disk)
     return report
+
+
+def _diskutil(*args: str) -> dict[str, Any]:
+    """A ``diskutil ... -plist`` answer (macOS). It reads without root."""
+    try:
+        proc = subprocess.run([DISKUTIL, *args], capture_output=True, timeout=QUERY_TIMEOUT_SECONDS, check=False,
+                              env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"})
+        data = plistlib.loads(proc.stdout)
+    except (subprocess.TimeoutExpired, OSError, ValueError, plistlib.InvalidFileException, ExpatError) as exc:
+        raise HardwareError("diskutil did not return a usable answer") from exc
+    return data if isinstance(data, dict) else {}
+
+
+def _mac_disk_names() -> list[str]:
+    names = [n for n in _as_list(_diskutil("list", "-plist", "physical").get("WholeDisks"))
+             if isinstance(n, str) and _MAC_DISK_NAME.match(n)]
+    return sorted(names, key=lambda n: int(n[4:]))
+
+
+def _only_root_can_change(path: str) -> bool:
+    """Whether a program and every folder above it belong to root and nobody else may write to them."""
+    real = Path(os.path.realpath(path))
+    try:
+        found = [p.stat() for p in (real, *real.parents)]
+    except OSError:
+        return False
+    return all(st.st_uid == 0 and not st.st_mode & 0o022 for st in found)
+
+
+def _mac_smartctl() -> str | None:
+    """smartctl where Homebrew, MacPorts or its own package puts it. Homebrew's belongs to the user who
+    installed it, so an agent running as root does not run it."""
+    for exe in MAC_SMARTCTL_CANDIDATES:
+        if os.path.isfile(exe) and os.access(exe, os.X_OK) and (os.geteuid() != 0 or _only_root_can_change(exe)):
+            return exe
+    return None
+
+
+def _mac_disk_health(disk: str, smartctl: str | None) -> dict[str, Any]:
+    """One disk from smartctl if it is installed and can read it, else the overall status macOS keeps."""
+    try:
+        info = _diskutil("info", "-plist", disk)
+    except HardwareError:
+        info = {}
+    status = str(info.get("SMARTStatus") or "")
+    failing = ["predictive_failure"] if "fail" in status.lower() else []
+    solid = info.get("SolidState")
+    result: dict[str, Any] = {
+        "disk": disk, "model": info.get("MediaName") or None, "bus": info.get("BusProtocol") or None,
+        "media_type": ("SSD" if solid else "HDD") if isinstance(solid, bool) else None,
+        "os_health": status or None, "assessment": _assess(failing, [], status == "Verified"), "reasons": failing,
+        "source": "diskutil",
+    }
+    why = "Installing smartmontools on this computer adds temperature, wear and error counts."
+    if smartctl:
+        data, why = _run_smartctl([smartctl], f"/dev/{disk}", QUERY_TIMEOUT_SECONDS,
+                                  {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"})
+        if data is not None:
+            smart = smart_report(data, disk)
+            if smart["assessment"] != "unknown" or smart.get("attributes"):
+                return _with_smart(result, smart, "smartctl")
+            why = "smartctl found no SMART data on this disk."
+    result["note"] = f"macOS reports only an overall SMART status, and not for every disk. {why}"
+    return result
 
 
 def _windows_smartctl() -> str | None:
@@ -1326,10 +1419,10 @@ _ASSESSMENTS = ("failing", "warning", "ok", "unknown")  # worst first; unknown g
 
 
 def _with_smart(result: dict[str, Any], smart: dict[str, Any], source: str) -> dict[str, Any]:
-    """Windows' own report on a disk, completed with what its SMART data says."""
+    """The operating system's own report on a disk, completed with what its SMART data says."""
     merged = {**result, "source": source}
     for key, value in smart.items():
-        # Windows names the disk and its bus; everything else SMART gives is the better reading.
+        # The system names the disk and its bus; everything else SMART gives is the better reading.
         if key not in ("disk", "model", "bus", "assessment", "reasons") and value is not None:
             merged[key] = value
     merged["assessment"] = min(result["assessment"], smart["assessment"], key=_ASSESSMENTS.index)
@@ -1346,7 +1439,7 @@ def _windows_disk_report(row: dict[str, Any], smartctl: str | None) -> dict[str,
     why = ""
     if smartctl and re.fullmatch(r"[0-9]{1,3}", number):
         root = os.environ.get("SYSTEMROOT") or r"C:\Windows"
-        data, why = _run_smartctl(smartctl, f"/dev/pd{number}", WINDOWS_SMARTCTL_TIMEOUT_SECONDS,
+        data, why = _run_smartctl([smartctl], f"/dev/pd{number}", WINDOWS_SMARTCTL_TIMEOUT_SECONDS,
                                   {"SYSTEMROOT": root, "PATH": rf"{root}\System32"})
         if data is not None:
             smart = smart_report(data, result["disk"])
@@ -1375,12 +1468,17 @@ def get_disk_health(policy: ComputerPolicy, disk: str | None = None) -> dict[str
         smartctl = _windows_smartctl()
         disks = [_windows_disk_report(r, smartctl) for r in rows]
     else:
-        names = _linux_disk_names()
+        names = _mac_disk_names() if IS_MAC else _linux_disk_names()
         if disk is not None:
             if disk not in names:
-                raise PolicyViolation("disk must be a disk name from list_disks (sda, nvme0n1...)")
+                raise PolicyViolation("disk must be a disk name this tool reports (disk0, disk4...)" if IS_MAC else
+                                      "disk must be a disk name from list_disks (sda, nvme0n1...)")
             names = [disk]
-        disks = [_linux_disk_health(name) for name in names]
+        if IS_MAC:
+            smartctl = _mac_smartctl()
+            disks = [_mac_disk_health(name, smartctl) for name in names]
+        else:
+            disks = [_linux_disk_health(name, policy.hardware_smart_sudo) for name in names]
     worst = next((a for a in ("failing", "warning", "unknown", "ok") if any(d["assessment"] == a for d in disks)), None)
     return {"disks": disks, "count": len(disks), "worst": worst}
 

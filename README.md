@@ -326,6 +326,10 @@ Seeing what a machine has is separate from reading its files. These tools report
   - `windows_smart`: the raw SMART table of an ATA (SATA) disk, which Windows gives an administrator through WMI. Nothing needs to be installed. It has the counts many SSDs leave out of Windows' summary.
   - `windows`: `Get-PhysicalDisk` and `Get-StorageReliabilityCounter` alone.
 
+  macOS uses `smartctl` from Homebrew, MacPorts or the smartmontools package if it is there (`brew install smartmontools`), at fixed paths, and otherwise `diskutil`, which has only the overall SMART status (`source` is `smartctl` or `diskutil`). An agent running as root does not run a `smartctl` that another user could replace, as Homebrew's can be. `list_disks` does not work on macOS yet, so take disk names from this tool.
+
+  **Disk health on Linux** needs root, which the agent does not have. Run the installer with `--disk-health` to allow just this: it installs smartmontools, adds `/etc/sudoers.d/contextbridge-disk-health-<user>`, and sets `hardware.smart_sudo: true` in `agent.yaml`. The rule lets that user run one read-only command as root, `timeout -k 5 60 smartctl -j -a -- /dev/<disk>`, for `sda` to `sdz` and `nvme0n1` to `nvme9n1`, each written out without wildcards. Anything that user runs can use the rule, not only the agent; what it gives away is the SMART report, serial number included. The agent tries sudo only with `smart_sudo` on, and only after a direct read is refused. Delete the file to undo it.
+
   `attributes` holds an ATA disk's own counts, such as `reallocated_sectors`, `pending_sectors`, `interface_crc_errors` and `command_timeouts`; the last two are lifetime totals and do not change the assessment. The counters and the SMART data usually need administrator rights, and the OS health status is reported either way. A disk whose counters come back blank is read once more; with no counters at all it is `unknown`, not `ok`, unless Windows itself reports a problem. `uncorrected_errors` is null, with a note, for a drive that gives Windows no error counts (many SSDs). A drive that reports no temperature (Windows gives 0) has `temperature_c` null. No self-test is ever started.
 
 These need `computer:read` and are on by default; `hardware.discover: false` removes them. Serial numbers are not reported.
@@ -686,7 +690,7 @@ The gateway serves installers at `/install/...` with its own addresses (`remote.
 curl -fsSL https://mcp.example.com/install/remote-linux.sh | sh
 ```
 
-Options go after `sh -s --`, for example `| sh -s -- --name laptop --policy full`. It installs into `~/.local/share/contextbridge` and runs the agent as a systemd user service, `contextbridge-agent.service`. It asks for sudo only to install missing packages (Python 3.11+ with venv, Git) and to enable lingering, so the agent keeps running while that user is signed out (`--no-linger` skips that). Presets: `readonly` (the default: read the home folder, run a few diagnostic programs) and `full` (read and write the home folder, run any command, end processes).
+Options go after `sh -s --`, for example `| sh -s -- --name laptop --policy full`. It installs into `~/.local/share/contextbridge` and runs the agent as a systemd user service, `contextbridge-agent.service`. It asks for sudo only to install missing packages (Python 3.11+ with venv, Git) and to enable lingering, so the agent keeps running while that user is signed out (`--no-linger` skips that), and with `--disk-health` to add a sudo rule for reading disk health (SMART; see `get_disk_health`). Presets: `readonly` (the default: read the home folder, run a few diagnostic programs) and `full` (read and write the home folder, run any command, end processes).
 
 **Windows:** in PowerShell as Administrator:
 
@@ -696,7 +700,7 @@ irm -ErrorAction Stop 'https://mcp.example.com/install/remote-windows.ps1' | iex
 
 or download `https://mcp.example.com/install/ContextBridgeSetup.cmd` and double-click it; it asks for administrator approval (UAC) and runs the same thing. Either runs `scripts/bootstrap-agent.ps1` with `-Server` and `-GatewayUrl` set; pass its options with `& ([scriptblock]::Create((irm '<url>'))) -Policy Full -AtLogOn`. Installing needs administrator rights; the agent itself runs with a standard token unless you pass `-Elevated`. The `.cmd` file is not signed, so SmartScreen may warn about it and Smart App Control may block it; the PowerShell command works either way.
 
-macOS is not supported by the installers yet.
+macOS is not supported by the installers yet; for disk health there, run `brew install smartmontools`.
 
 ### Owner dashboard
 

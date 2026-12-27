@@ -56,6 +56,7 @@ media:
 hardware:
   discover: true
   control: false     # true: enable_device / disable_device (Windows; Linux PCI/USB, needs root; needs computer:execute)
+  smart_sudo: false  # true: get_disk_health may use a sudo rule for smartctl (Linux; see "Disk health" in the README)
 
 # Wake-on-LAN relay (send_wake_packet): send the magic packet for the gateway's wake_device when the gateway's
 # wake.targets names this device as a relay. Only the gateway calls it; needs computer:execute. See "Wake-on-LAN".

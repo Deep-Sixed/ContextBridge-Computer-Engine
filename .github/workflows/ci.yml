@@ -55,3 +55,17 @@ jobs:
           ./scripts/install-agent.ps1 -Uninstall -DryRun
           ./scripts/bootstrap-agent.ps1 -GatewayUrl wss://agents.example.com -Code TEST -Name ci -InstallDir $env:RUNNER_TEMP/cb-bootstrap -DryRun
           ./scripts/bootstrap-agent.ps1 -Policy Full -AtLogOn -Elevated -InstallDir $env:RUNNER_TEMP/cb-bootstrap -DryRun
+
+  macos-disk-health:
+    # Only what is macOS-specific: diskutil and Homebrew's smartctl, on a real Mac.
+    name: macos-latest / disk health
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: python -m pip install -e ".[test]"
+      - run: brew install smartmontools
+      - run: python -m pytest -q -rP tests/test_hardware.py -k "disk_health or smart or mac"
