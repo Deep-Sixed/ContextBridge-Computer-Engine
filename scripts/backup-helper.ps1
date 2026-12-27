@@ -197,6 +197,24 @@ function Get-DiskId([string]$Key, [string]$HardwareId) {
     'disk_' + ([BitConverter]::ToString($digest) -replace '-', '').ToLowerInvariant().Substring(0, 24)
 }
 
+function Get-SkippedBytes([string]$Root) {
+    # What a volume holds that Windows leaves out of an image: its paging and hibernation files.
+    # Listed, not opened: Windows keeps them locked. The agent's plan counts the same way (backup.py).
+    $total = [long]0
+    foreach ($name in 'pagefile.sys', 'hiberfil.sys') {
+        foreach ($file in @(Get-ChildItem -LiteralPath $Root -Filter $name -Force -File -ErrorAction SilentlyContinue)) {
+            if (-not ($file.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { $total += [long]$file.Length }
+        }
+    }
+    $total
+}
+
+function Get-UsedBytes($Volume, [string]$Letter) {
+    $used = [long]$Volume.Size - [long]$Volume.SizeRemaining
+    if ($Letter) { $used -= [long](Get-SkippedBytes "${Letter}:\") }
+    [Math]::Max([long]0, [long]$used)
+}
+
 function Get-Disks {
     # Every disk with its disk_id, or null when it cannot be told apart from another. Raw identifiers stay here.
     $key = Get-MachineKey
@@ -211,11 +229,12 @@ function Get-Disks {
         $own = @(foreach ($p in @($partitions | Where-Object { $_.DiskNumber -eq $d.Number })) {
             $path = @($p.AccessPaths) | Where-Object { $_ -and $volumes.ContainsKey([string]$_) } | Select-Object -First 1
             $volume = if ($path) { $volumes[[string]$path] } else { $null }
+            $letter = if ([string]$p.DriveLetter -match '^[A-Za-z]$') { ([string]$p.DriveLetter).ToUpperInvariant() } else { '' }
             [pscustomobject]@{
                 Type = [string]$p.Type; Size = [long]$p.Size; Path = "$path"  # '' without a volume
-                Letter = $(if ([string]$p.DriveLetter -match '^[A-Za-z]$') { ([string]$p.DriveLetter).ToUpperInvariant() } else { '' })
+                Letter = $letter
                 FileSystem = $(if ($volume) { [string]$volume.FileSystemType } else { '' })
-                Used = $(if ($volume -and $volume.Size) { [long]$volume.Size - [long]$volume.SizeRemaining } else { [long]$p.Size })
+                Used = $(if ($volume -and $volume.Size) { Get-UsedBytes $volume $letter } else { [long]$p.Size })
                 Free = $(if ($volume) { [long]$volume.SizeRemaining } else { [long]0 })
             }
         })
@@ -255,6 +274,7 @@ function Get-Source($Disks, [string]$Id) {
     if ($include.Count -eq 0) { Deny-Job 'source_empty' 'The disk has nothing to back up.' }
     $needed = [long]0
     foreach ($p in $disk.Partitions) { $needed += $p.Used }
+    $needed = [long]($needed + [Math]::Floor([double]$needed / 20))  # an image is a little larger than its files
     [pscustomobject]@{ Disk = $disk; Include = $include; Needed = $needed; Critical = $disk.System }
 }
 

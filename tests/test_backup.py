@@ -284,7 +284,7 @@ def plan(policy, monkeypatch):
     """Plan a backup of the first disk to a repository on ``mount``, through the real list_disks."""
 
     def run(disks, mount, *, windows, free=400 * GIB, used=100 * GIB, state="missing", elevated=True, wbadmin=True,
-            repository=None, source=None, fingerprint=False):
+            repository=None, source=None, fingerprint=False, skipped=0):
         monkeypatch.setattr(hardware, "_machine_key", lambda: KEY)
         monkeypatch.setattr(hardware, "IS_WINDOWS", windows)
         if windows:
@@ -301,6 +301,7 @@ def plan(policy, monkeypatch):
         monkeypatch.setattr(backup, "_elevated", lambda: elevated)
         monkeypatch.setattr(backup, "_wbadmin", lambda: Path(__file__ if wbadmin else __file__ + ".none"))
         monkeypatch.setattr(backup.shutil, "disk_usage", lambda path: SimpleNamespace(used=used))
+        monkeypatch.setattr(backup, "_skipped_bytes", lambda root: skipped)
         target = Path(repository or ("D:\\WindowsImageBackup" if windows else "/mnt/usb/images"))
         ids = [d["disk_id"] for d in hardware.list_disks(policy)["disks"]]
         chosen = source or ids[0] or "disk_" + "0" * 24
@@ -337,9 +338,32 @@ def test_windows_ready(plan):
     result = plan([system_disk(), target_disk()], "D:\\", windows=True)
     assert result["ready"] is True and result["blockers"] == [] and result["warnings"] == []
     assert result["backend"] == "wbadmin" and result["repository_disk"] == "Disk 1"
-    assert result["estimated_bytes"] == 102 * GIB  # C:'s used space; whole partitions where that is unknown
+    assert result["estimated_bytes"] == 102 * GIB * 21 // 20  # C:'s used space; whole partitions where that is unknown
     assert result["source"]["name"] == "Disk 0" and result["source"]["system_disk"] is True
     assert "SERIAL" not in json.dumps(result)
+
+
+def test_paging_and_hibernation_files_are_not_counted(plan):
+    """With the numbers of the S3 trial (in GiB): Windows left these files out, and the image fitted."""
+    disks = [system_disk(), target_disk()]
+    assert codes(plan(disks, "D:\\", windows=True, used=221 * GIB, free=223 * GIB)) == ["not_enough_space"]
+    result = plan(disks, "D:\\", windows=True, used=221 * GIB, free=223 * GIB, skipped=24 * GIB)
+    assert result["ready"] is True and result["estimated_bytes"] == (221 - 24 + 2) * GIB * 21 // 20
+    assert plan(disks, "D:\\", windows=True, used=GIB, skipped=5 * GIB)["estimated_bytes"] == 2 * GIB * 21 // 20
+
+
+def test_only_real_paging_and_hibernation_files_are_skipped(tmp_path):
+    (tmp_path / "pagefile.sys").write_bytes(b"p" * 300)
+    (tmp_path / "hiberfil.sys").mkdir()
+    (tmp_path / "swapfile.sys").write_bytes(b"s" * 50)  # not on Windows' own list of files to leave out
+    assert backup._skipped_bytes(str(tmp_path)) == 300
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows' own files")
+def test_locked_system_files_can_be_measured():
+    root = os.environ["SYSTEMDRIVE"] + "\\"
+    here = [n for n in os.listdir(root) if n.lower() in ("pagefile.sys", "hiberfil.sys")]
+    assert (backup._skipped_bytes(root) > 0) == bool(here)
 
 
 def test_a_plan_is_tied_to_the_layout_of_both_disks(plan):
