@@ -16,6 +16,8 @@ comes from sysfs and ``lsblk``.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -1041,22 +1043,37 @@ def list_gpus(policy: ComputerPolicy) -> dict[str, Any]:
 
 # Fixed places smartctl (smartmontools) is run from; PATH is never searched.
 SMARTCTL_CANDIDATES: tuple[str, ...] = ("/usr/sbin/smartctl", "/usr/bin/smartctl", "/sbin/smartctl")
+# A disk is given this long on Windows, where all of them are read one after another in a single call and
+# a sleeping USB drive can stall; what Windows itself reports is used for one that does not answer.
+WINDOWS_SMARTCTL_TIMEOUT_SECONDS = 20
 _DISK_NAME = re.compile(r"^(sd[a-z]{1,3}|nvme\d{1,3}n\d{1,3}|vd[a-z]{1,3}|hd[a-z]{1,3}|mmcblk\d{1,3})$")
 # ATA attributes that matter for health, by id: a non-zero raw value of the first group is a warning.
 _ATA_BAD = {5: "reallocated_sectors", 187: "reported_uncorrectable", 196: "reallocation_events",
             197: "pending_sectors", 198: "offline_uncorrectable"}
-_ATA_INFO = {9: "power_on_hours", 12: "power_cycles", 194: "temperature_c", 199: "interface_crc_errors"}
+_ATA_INFO = {9: "power_on_hours", 12: "power_cycles", 188: "command_timeouts", 194: "temperature_c",
+             199: "interface_crc_errors"}
 WEAR_WARNING_PERCENT = 90
 
 # A drive's counters can come back blank on one read and filled in on the next, so a blank read is
-# tried once more.
+# tried once more. The raw SMART tables come from the disk driver through WMI: ATA disks only (not NVMe, and
+# not most USB adapters), and only for an administrator.
 _WIN_DISK_HEALTH = r"""
+$smart = @{}; $limits = @{}; $predict = @{}; $names = @{}
+try {
+  Get-CimInstance Win32_DiskDrive | ForEach-Object { $names[[string]$_.Index] = [string]$_.PNPDeviceID + '_0' }
+  Get-CimInstance -Namespace root/wmi -ClassName MSStorageDriver_ATAPISmartData |
+    ForEach-Object { $smart[$_.InstanceName] = [Convert]::ToBase64String([byte[]]$_.VendorSpecific) }
+  Get-CimInstance -Namespace root/wmi -ClassName MSStorageDriver_FailurePredictThresholds |
+    ForEach-Object { $limits[$_.InstanceName] = [Convert]::ToBase64String([byte[]]$_.VendorSpecific) }
+  Get-CimInstance -Namespace root/wmi -ClassName MSStorageDriver_FailurePredictStatus |
+    ForEach-Object { $predict[$_.InstanceName] = [bool]$_.PredictFailure }
+} catch { }
 function Test-Blank($c) {
   -not $c -or ($null -eq $c.PowerOnHours -and $null -eq $c.ReadErrorsUncorrected -and
     $null -eq $c.WriteErrorsUncorrected -and -not $c.Temperature -and -not $c.Wear)
 }
 $out = foreach ($d in (Get-PhysicalDisk | Sort-Object DeviceId)) {
-  $c = $null; $denied = $false
+  $c = $null; $denied = $false; $name = [string]$names[[string]$d.DeviceId]
   try {
     $c = $d | Get-StorageReliabilityCounter -ErrorAction Stop
     if (Test-Blank $c) {
@@ -1072,7 +1089,8 @@ $out = foreach ($d in (Get-PhysicalDisk | Sort-Object DeviceId)) {
     wear_percent = if ($c) { $c.Wear } else { $null }; power_on_hours = if ($c) { $c.PowerOnHours } else { $null };
     read_errors_uncorrected = if ($c) { $c.ReadErrorsUncorrected } else { $null };
     write_errors_uncorrected = if ($c) { $c.WriteErrorsUncorrected } else { $null };
-    start_stop_cycles = if ($c) { $c.StartStopCycleCount } else { $null }
+    start_stop_cycles = if ($c) { $c.StartStopCycleCount } else { $null };
+    smart_data = $smart[$name]; smart_thresholds = $limits[$name]; smart_predict_failure = $predict[$name]
   }
 }
 ConvertTo-Json -InputObject @($out) -Depth 3 -Compress
@@ -1138,6 +1156,53 @@ def windows_disk_health(row: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _smart_entries(encoded: Any) -> dict[int, bytes]:
+    """The 12-byte entries of a 512-byte ATA SMART data or threshold sector, by attribute id."""
+    try:
+        sector = base64.b64decode(encoded or "", validate=True)
+    except (TypeError, ValueError, binascii.Error):
+        return {}
+    entries = (sector[i:i + 12] for i in range(2, 362, 12))
+    return {e[0]: e for e in entries if len(e) == 12 and e[0]}
+
+
+def parse_windows_smart(row: dict[str, Any]) -> dict[str, Any] | None:
+    """The raw ATA SMART table Windows holds for a disk, in the shape of ``smartctl -j -a`` output."""
+    data = _smart_entries(row.get("smart_data"))
+    if not data:
+        return None
+    limits = _smart_entries(row.get("smart_thresholds"))
+    table: list[dict[str, Any]] = []
+    raws: dict[int, int] = {}
+    exit_status = 0
+    for aid, entry in data.items():
+        value, worst = entry[3], entry[4]
+        threshold = limits[aid][1] if aid in limits else 0
+        raw = int.from_bytes(entry[5:11], "little")
+        if aid == 9:
+            raw &= 0xFFFFFF  # some drives keep minutes in the upper bytes
+        # A normalized value is 1 to 253, and a threshold of 0 never trips.
+        failed = ""
+        if threshold and 1 <= value <= 253 and value <= threshold:
+            failed = "now"
+            exit_status |= 0x10
+        elif threshold and 1 <= worst <= 253 and worst <= threshold:
+            failed = "past"
+            exit_status |= 0x20
+        raws[aid] = raw
+        table.append({"id": aid, "value": value, "worst": worst, "thresh": threshold, "when_failed": failed,
+                      "raw": {"value": raw}})
+    predict = row.get("smart_predict_failure")
+    temperature = raws.get(194, raws.get(190))
+    return {
+        "smartctl": {"exit_status": exit_status}, "model_name": row.get("model"),
+        "smart_status": {"passed": not predict} if isinstance(predict, bool) else {},
+        "temperature": {"current": (temperature & 0xFF) or None if temperature is not None else None},
+        "power_on_time": {"hours": raws.get(9)}, "power_cycle_count": raws.get(12),
+        "ata_smart_attributes": {"table": table},
+    }
+
+
 def smart_report(data: dict[str, Any], disk: str) -> dict[str, Any]:
     """A disk's health from ``smartctl -j -a`` output: fixed fields only, never the serial number."""
     failing: list[str] = []
@@ -1190,6 +1255,8 @@ def smart_report(data: dict[str, Any], disk: str) -> dict[str, Any]:
                 attributes[_ATA_BAD[aid]] = raw
                 if raw:
                     warnings.append(_ATA_BAD[aid])
+            elif aid == 188 and raw is not None and re.match(r"(?i)(seagate\s+)?ST\d", str(report["model"] or "")):
+                attributes[_ATA_INFO[aid]] = raw & 0xFFFF  # Seagate packs three counters into this one
             elif aid in _ATA_INFO:
                 attributes[_ATA_INFO[aid]] = raw if aid != 194 else (raw & 0xFF if raw is not None else None)
         report["attributes"] = attributes
@@ -1213,34 +1280,85 @@ def _nvme_temperature(disk: str) -> int | None:
     return None
 
 
+def _run_smartctl(exe: str, device: str, timeout: float, env: dict[str, str]) -> tuple[dict[str, Any] | None, str]:
+    """``smartctl -j -a`` for one device: its output, or None and why the disk could not be read."""
+    failed = "smartctl could not read this disk."
+    try:
+        proc = subprocess.run([exe, "-j", "-a", "--", device], capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=timeout, check=False, env=env,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        data = json.loads(proc.stdout) if proc.stdout.strip() else None
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        return None, failed
+    if not isinstance(data, dict):
+        return None, failed
+    info = data.get("smartctl") if isinstance(data.get("smartctl"), dict) else {}
+    if (_int(info.get("exit_status")) or 0) & 0x03:
+        messages = " ".join(str(m.get("string", "")) for m in _as_list(info.get("messages")) if isinstance(m, dict))
+        if re.search(r"permission denied|operation not permitted|requires root|access is denied", messages, re.IGNORECASE):
+            return None, f"Reading SMART data needs {'administrator rights' if IS_WINDOWS else 'root'} here; the agent does not elevate."
+        return None, failed
+    return data, ""
+
+
 def _linux_disk_health(disk: str) -> dict[str, Any]:
     exe = next((c for c in SMARTCTL_CANDIDATES if os.path.isfile(c) and os.access(c, os.X_OK)), None)
     if exe is None:
-        report: dict[str, Any] = {"disk": disk, "assessment": "unknown", "reasons": [],
-                                  "note": "smartctl (smartmontools) is not installed."}
+        data, note = None, "smartctl (smartmontools) is not installed."
     else:
-        try:
-            proc = subprocess.run([exe, "-j", "-a", "--", f"/dev/{disk}"], capture_output=True, text=True,
-                                  timeout=QUERY_TIMEOUT_SECONDS, check=False,
-                                  env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"})
-            data = json.loads(proc.stdout) if proc.stdout.strip() else {}
-        except subprocess.TimeoutExpired:
-            data = {}
-        except (OSError, ValueError):
-            data = {}
-        exit_status = _int((data.get("smartctl") or {}).get("exit_status")) if isinstance(data, dict) else None
-        if not isinstance(data, dict) or (exit_status is not None and exit_status & 0x03):
-            messages = " ".join(m.get("string", "") for m in ((data.get("smartctl") or {}).get("messages") or [])
-                                if isinstance(m, dict)) if isinstance(data, dict) else ""
-            denied = re.search(r"permission denied|operation not permitted|requires root", messages, re.IGNORECASE)
-            report = {"disk": disk, "assessment": "unknown", "reasons": [],
-                      "note": ("Reading SMART data needs root here; the agent does not elevate." if denied
-                               else "smartctl could not read this disk.")}
-        else:
-            report = smart_report(data, disk)
+        data, note = _run_smartctl(exe, f"/dev/{disk}", QUERY_TIMEOUT_SECONDS,
+                                   {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"})
+    report: dict[str, Any] = (smart_report(data, disk) if data is not None
+                              else {"disk": disk, "assessment": "unknown", "reasons": [], "note": note})
     if report.get("temperature_c") is None and disk.startswith("nvme"):
         report["temperature_c"] = _nvme_temperature(disk)
     return report
+
+
+def _windows_smartctl() -> str | None:
+    """smartctl.exe where the smartmontools installer puts it, which only an administrator can write to."""
+    root = os.environ.get("PROGRAMFILES") or r"C:\Program Files"
+    exe = Path(root) / "smartmontools" / "bin" / "smartctl.exe"
+    return str(exe) if exe.is_file() else None
+
+
+_ASSESSMENTS = ("failing", "warning", "ok", "unknown")  # worst first; unknown gives way to any reading
+
+
+def _with_smart(result: dict[str, Any], smart: dict[str, Any], source: str) -> dict[str, Any]:
+    """Windows' own report on a disk, completed with what its SMART data says."""
+    merged = {**result, "source": source}
+    for key, value in smart.items():
+        # Windows names the disk and its bus; everything else SMART gives is the better reading.
+        if key not in ("disk", "model", "bus", "assessment", "reasons") and value is not None:
+            merged[key] = value
+    merged["assessment"] = min(result["assessment"], smart["assessment"], key=_ASSESSMENTS.index)
+    merged["reasons"] = list(dict.fromkeys(result["reasons"] + smart["reasons"]))
+    merged.pop("note", None)
+    return merged
+
+
+def _windows_disk_report(row: dict[str, Any], smartctl: str | None) -> dict[str, Any]:
+    """One disk from smartctl if it is installed and can read it, else the SMART table Windows holds, else
+    Windows' reliability counters alone. ``source`` says which."""
+    result = {**windows_disk_health(row), "source": "windows"}
+    number = str(row.get("number"))
+    why = ""
+    if smartctl and re.fullmatch(r"[0-9]{1,3}", number):
+        root = os.environ.get("SYSTEMROOT") or r"C:\Windows"
+        data, why = _run_smartctl(smartctl, f"/dev/pd{number}", WINDOWS_SMARTCTL_TIMEOUT_SECONDS,
+                                  {"SYSTEMROOT": root, "PATH": rf"{root}\System32"})
+        if data is not None:
+            smart = smart_report(data, result["disk"])
+            if smart["assessment"] != "unknown" or smart.get("attributes"):
+                return _with_smart(result, smart, "smartctl")
+            why = "smartctl found no SMART data on this disk."
+    data = parse_windows_smart(row)
+    if data is not None:
+        return _with_smart(result, smart_report(data, result["disk"]), "windows_smart")
+    if "note" in result and not row.get("counters_unavailable"):
+        result["note"] += " " + (why or "Installing smartmontools on this computer may let its SMART data be read.")
+    return result
 
 
 def get_disk_health(policy: ComputerPolicy, disk: str | None = None) -> dict[str, Any]:
@@ -1251,7 +1369,11 @@ def get_disk_health(policy: ComputerPolicy, disk: str | None = None) -> dict[str
         raise PolicyViolation("disk must be a disk name from list_disks")
     mark_started()
     if IS_WINDOWS:
-        disks = [windows_disk_health(r) for r in _as_list(_powershell(policy, _WIN_DISK_HEALTH)) if isinstance(r, dict)]
+        rows = [r for r in _as_list(_powershell(policy, _WIN_DISK_HEALTH)) if isinstance(r, dict)]
+        if disk is not None:
+            rows = [r for r in rows if f"Disk {r.get('number')}".casefold() == disk.casefold()]
+        smartctl = _windows_smartctl()
+        disks = [_windows_disk_report(r, smartctl) for r in rows]
     else:
         names = _linux_disk_names()
         if disk is not None:
@@ -1259,8 +1381,6 @@ def get_disk_health(policy: ComputerPolicy, disk: str | None = None) -> dict[str
                 raise PolicyViolation("disk must be a disk name from list_disks (sda, nvme0n1...)")
             names = [disk]
         disks = [_linux_disk_health(name) for name in names]
-    if IS_WINDOWS and disk is not None:
-        disks = [d for d in disks if d["disk"].casefold() == disk.casefold()]
     worst = next((a for a in ("failing", "warning", "unknown", "ok") if any(d["assessment"] == a for d in disks)), None)
     return {"disks": disks, "count": len(disks), "worst": worst}
 

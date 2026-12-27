@@ -1389,8 +1389,9 @@ def create_computer_server(
         """Each physical disk's health (SMART): an assessment (ok, warning, failing or unknown) with
         reasons, temperature, wear, power-on hours, and error counts such as reallocated or pending sectors
         and uncorrected errors. disk limits it to one disk from list_disks. Serial numbers are not
-        reported and no self-test is started. Linux reads SMART with smartctl, which usually needs root;
-        Windows reliability counters usually need administrator rights. Read-only."""
+        reported and no self-test is started. smartctl (smartmontools) reads the disks where it is installed;
+        without it, Windows still gives ATA disks' SMART attributes. Usually needs root or administrator
+        rights. On Windows, source says where each disk's reading came from. Read-only."""
         return await run(device, "get_disk_health", {"disk": disk})
 
     @server.tool(annotations=_READ_ONLY)
