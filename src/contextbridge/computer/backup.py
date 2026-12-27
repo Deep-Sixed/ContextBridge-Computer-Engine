@@ -98,7 +98,7 @@ def _manifest(repository: Path) -> dict[str, Any] | None:
             return None
         made = datetime.strptime(found["folder"], "Backup %Y-%m-%d %H%M%S")
         return {
-            "job_id": f"job_{found['job_id']}", "source": found["source"], "computer": found["computer"],
+            "job_id": f"job_{found['job_id']}", "source": found["source"], "computer": str(found["computer"]),
             "created_at": made.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "size_bytes": sum(f["size"] for f in found["files"]),
             "last_verified": found["last_verified"], "problem": found["problem"],
@@ -140,7 +140,9 @@ def _summary(repository: Path, computer: str, folder: Path, made: datetime) -> t
     complete = bool(images) and any(p.name == _SPEC_FILE for p in files)
     created = made.isoformat().replace("+00:00", "Z")
     recorded = _manifest(repository)
-    if recorded is not None and (recorded["computer"], recorded["created_at"]) != (computer, created):
+    # Windows may write the computer's name in another case in the folder than in what the helper recorded.
+    if recorded is not None and (recorded["computer"].casefold(), recorded["created_at"]) != (
+            computer.casefold(), created):
         recorded = None
     damaged = recorded is not None and recorded["problem"] is not None
     return {
