@@ -84,6 +84,7 @@ SCOPE_LABELS = {
     "browser:act": ("Browser act", "Navigate and interact in a managed browser"),
     "backup:read": ("Backups", "Check for and list disk backups"),
     "backup:create": ("Make backups", "Copy everything on approved disks, including files hidden from assistants"),
+    "computer:duplicate_scan": ("Duplicate scans", "With Read, scan disks for duplicate files, which can take hours"),
     "admin:write": ("Admin", "Stop approved services; with Execute, start and configure them"),
     "logs:read": ("Logs", "Read system and application logs"),
     "logs:security": ("Security logs", "Read security and sign-in logs"),

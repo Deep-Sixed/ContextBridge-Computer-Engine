@@ -54,6 +54,7 @@ from helpers import (
 )
 from test_oauth import PASSPHRASE, REDIRECT, form_fields, next_code, pkce
 
+from contextbridge.computer.scopes import LEGACY_SCOPES, SCOPE_DUPLICATE_SCAN
 from contextbridge.computer.server import LIST_DEVICES_TOOL, SCOPE_READ, SERVER_TOOLS
 from contextbridge.failover import (
     PROBE_COMMANDS,
@@ -70,6 +71,8 @@ TRIPWIRES = ("npx", "node")
 THANATOS = "thanatos"
 # Computer tools the deployment below leaves off, and why. Every other tool must
 # work on both devices.
+# What the owner grants the token, the pairing and the device: the defaults, and what must be asked for.
+SCOPES = [*LEGACY_SCOPES, SCOPE_DUPLICATE_SCAN]
 NOT_EXERCISED = {
     "list_windows": "needs a graphical session; the device policies leave desktop observation off",
     "get_desktop_session": "the device policies leave desktop observation off",
@@ -447,6 +450,22 @@ async def exercise_tools(client, device: str, used: dict[str, set[str]]) -> None
     assert base64.b64decode(got["data"]) == blob and got["eof"] is True
     dropped = await call("upload_begin", path="work/failover/dropped.bin", size=5)
     assert (await call("upload_cancel", transfer_id=dropped["transfer_id"]))["cancelled"] is True
+    # duplicate scan: stopped, resumed, then reported and saved. Slow enough at first that the stop finds it running.
+    await call("create_directory", path="work/twins")
+    for name in ("one.txt", "two.txt"):
+        await call("write_file", path=f"work/twins/{name}", content="twin " * 100_000)
+    scan_id = (await call("start_duplicate_scan", path="work/twins", max_mb_per_second=0.1))["scan_id"]
+    assert (await call("stop_duplicate_scan", scan_id=scan_id))["state"] == "stopped"
+    await call("resume_duplicate_scan", scan_id=scan_id, max_mb_per_second=1000)
+    for _ in range(200):
+        scan = (await call("get_duplicate_scan_status", scan_id=scan_id))["scans"][0]
+        if scan["state"] != "running":
+            break
+        await anyio.sleep(0.1)
+    assert scan["state"] == "completed", scan
+    report = await call("get_duplicate_report", scan_id=scan_id)
+    assert (report["totals"]["groups"], report["totals"]["recoverable_bytes"]) == (1, 500_000)
+    assert (await call("save_duplicate_report", scan_id=scan_id, path="work/twins/report.csv"))["groups"] == 1
     # get_system_info: the device's policy
     assert (await call("get_system_info"))["policy"]["command_mode"] == "allowlist"
     # hardware discovery: works without any file or command permission
@@ -530,6 +549,7 @@ def test_failover(tmp_path, jail):
         yaml.safe_dump(
             {
                 "serve": {"host": "127.0.0.1", "port": local_port, "audit_log": "audit/gateway.jsonl"},
+                "auth": {"scopes": SCOPES},
                 **device_policy(friday),
                 "agents": {
                     "enabled": True,
@@ -564,7 +584,7 @@ def test_failover(tmp_path, jail):
         tls = cli(*admin, "tls-init", "--hostname", "localhost", "--ip", "127.0.0.1", env=env)
         assert tls.returncode == 0, tls.stderr
         fingerprint = re.search(r"fingerprint: (sha256:[0-9A-F:]+)", tls.stdout).group(1)
-        pair = cli(*admin, "pair", THANATOS, env=env)
+        pair = cli(*admin, "pair", THANATOS, "--scopes", ",".join(SCOPES), env=env)
         assert pair.returncode == 0, pair.stderr
         enrollment = re.search(rf"Enrollment code for {THANATOS}: (\S+)", pair.stdout).group(1)
         owner = subprocess.run(
@@ -589,6 +609,7 @@ def test_failover(tmp_path, jail):
                     "gateway": {"url": f"wss://127.0.0.1:{agent_port}", "fingerprint": fingerprint},
                     "identity": "state/identity.json",
                     "audit_log": "audit/agent.jsonl",
+                    "scopes": SCOPES,
                     **device_policy(thanatos),
                 }
             ),

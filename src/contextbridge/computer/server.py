@@ -127,6 +127,7 @@ from .federation import (
 )
 from .files import FileOperationError
 from .backup import BackupError
+from .duplicates import DuplicateScanError
 from .backup_watch import BackupWatch
 from .hardware import HardwareError
 from .logs import LogError
@@ -157,6 +158,7 @@ from .scopes import (
     SCOPE_READ,
     SCOPE_REGISTRY_READ,
     SCOPE_DIAGNOSTICS_CRASH,
+    SCOPE_DUPLICATE_SCAN,
     SCOPE_WRITE,
 )
 from .sync_state import SyncStates
@@ -521,7 +523,7 @@ async def _invoke(router: DeviceRouter, device: str, tool: str, args: dict[str, 
     except (
         FileNotFoundError, FileOperationError, CommandError, UnicodeDecodeError, InvalidArguments, FederationError,
         BackupError, HardwareError, ServiceError, LogError, RegistryError, TaskError, CrashError, DesktopUnavailable, WakeError,
-        BrowserError,
+        BrowserError, DuplicateScanError,
     ) as exc:
         raise ToolError(str(exc)) from exc
     except _device_errors() as exc:
@@ -1563,6 +1565,75 @@ def create_computer_server(
         backup_status. An unfinished image is of no use, and nothing in the repository is deleted. Needs the
         backup:create scope."""
         return await run(device, "backup_cancel", {"job_id": job_id})
+
+    # ------------------------------------------------------------ duplicate files (duplicates.py)
+
+    @server.tool(annotations=_RESTORE)
+    async def start_duplicate_scan(
+        path: str,
+        min_size: int = 1,
+        exclude: list[str] | None = None,
+        max_mb_per_second: float | None = None,
+        device: str = LOCAL_DEVICE,
+    ) -> dict[str, Any]:
+        """Start looking for files under a folder or drive that are identical in every byte. It runs on the
+        computer without this connection, for hours on a large hard disk, and only reads: nothing is
+        changed or deleted. Follow it with get_duplicate_scan_status and the scan_id returned, then read
+        get_duplicate_report. One scan runs at a time. min_size skips smaller files (bytes); exclude skips
+        files and folders by name or glob, such as *.iso; max_mb_per_second leaves the disk free for other
+        work. System and program folders, credentials, links and online-only cloud files are never read.
+        Check a failing disk with get_disk_health first and scan its backup instead: a scan reads a lot.
+        Needs its own permission (Duplicate scans) besides reading files."""
+        return await run(device, "start_duplicate_scan", {
+            "path": path, "min_size": min_size, "exclude": exclude, "max_mb_per_second": max_mb_per_second,
+        })
+
+    @server.tool(annotations=_READ_ONLY)
+    async def get_duplicate_scan_status(scan_id: str | None = None, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """The last few duplicate scans, newest first, or the one with scan_id: state (running, stopped,
+        interrupted when the computer or agent restarted, failed with an error, or completed), phase
+        (listing, sampling, comparing, reporting), progress, mb_per_second read, eta_seconds while
+        comparing, and what was skipped and why. path is null and the details are left out while the scanned
+        folder cannot be read, such as when its drive is unplugged. All but a running or completed scan can be continued with
+        resume_duplicate_scan. Read-only."""
+        return await run(device, "get_duplicate_scan_status", {"scan_id": scan_id})
+
+    @server.tool(annotations=_RESTORE)
+    async def stop_duplicate_scan(scan_id: str, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """Stop a running duplicate scan, whoever started it, and keep its progress: resume_duplicate_scan
+        continues it. Only the group of files being compared at that moment is read again.
+        Needs its own permission (Duplicate scans) besides reading files."""
+        return await run(device, "stop_duplicate_scan", {"scan_id": scan_id})
+
+    @server.tool(annotations=_RESTORE)
+    async def resume_duplicate_scan(
+        scan_id: str, max_mb_per_second: float | None = None, device: str = LOCAL_DEVICE
+    ) -> dict[str, Any]:
+        """Continue a duplicate scan that was stopped, interrupted or failed, such as when its drive was
+        unplugged. Files are listed again, and only new, changed and unfinished ones are read.
+        max_mb_per_second changes the speed limit; without it the scan keeps the one it had.
+        Needs its own permission (Duplicate scans) besides reading files."""
+        return await run(device, "resume_duplicate_scan", {"scan_id": scan_id, "max_mb_per_second": max_mb_per_second})
+
+    @server.tool(annotations=_READ_ONLY)
+    async def get_duplicate_report(
+        scan_id: str, offset: int = 0, limit: int = 20, device: str = LOCAL_DEVICE
+    ) -> dict[str, Any]:
+        """The identical files a completed scan found, most recoverable space first, with totals. Read on from
+        next_offset. Every group was compared byte for byte. Each file's suggestion is keep, extra, or
+        review for kinds of file a program may need a copy of; it comes from names alone (see reasons), so
+        judge it yourself and let the user decide. Files with the same copy number are hard links to one
+        file, not copies; frees_space is false where another name elsewhere would keep the space in use.
+        Large reports: save_duplicate_report writes a file. Read-only."""
+        return await run(device, "get_duplicate_report", {"scan_id": scan_id, "offset": offset, "limit": limit})
+
+    @server.tool(annotations=_RESTORE)
+    async def save_duplicate_report(
+        scan_id: str, path: str, format: Literal["csv", "json"] = "csv", device: str = LOCAL_DEVICE
+    ) -> dict[str, Any]:
+        """Write a completed scan's whole report to a new file in a writable folder, as csv (opens in Excel) or
+        json. An existing file is never replaced. Needs the computer:read and computer:write scopes."""
+        return await run(device, "save_duplicate_report", {"scan_id": scan_id, "path": path, "format": format})
 
     # ------------------------------------------------------------ registry (milestone 1.4, Windows)
 

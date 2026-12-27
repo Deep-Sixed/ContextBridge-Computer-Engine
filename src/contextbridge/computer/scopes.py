@@ -28,11 +28,13 @@ SCOPE_BROWSER_ACT = "browser:act"
 SCOPE_BACKUP_READ = "backup:read"
 # Starting and cancelling a disk backup (milestone S3). The image holds files no file tool may read.
 SCOPE_BACKUP_CREATE = "backup:create"
+# Starting, resuming and stopping a duplicate scan (duplicates.py): it only reads, but can keep a disk busy for hours.
+SCOPE_DUPLICATE_SCAN = "computer:duplicate_scan"
 ALL_SCOPES = (
     SCOPE_READ, SCOPE_WRITE, SCOPE_EXECUTE, SCOPE_PROCESS, SCOPE_DESKTOP_OBSERVE, SCOPE_MEDIA_DISCOVER,
     SCOPE_ADMIN_WRITE, SCOPE_LOGS_READ, SCOPE_LOGS_SECURITY, SCOPE_REGISTRY_READ, SCOPE_DIAGNOSTICS_CRASH,
     SCOPE_DESKTOP_LOCK, SCOPE_DESKTOP_APP_CAPTURE, SCOPE_DESKTOP_CONSENT_REQUEST, SCOPE_BROWSER_OBSERVE,
-    SCOPE_BROWSER_ACT, SCOPE_BACKUP_READ, SCOPE_BACKUP_CREATE,
+    SCOPE_BROWSER_ACT, SCOPE_BACKUP_READ, SCOPE_BACKUP_CREATE, SCOPE_DUPLICATE_SCAN,
 )
 
 # The scopes that existed before phase 1 (docs/phase-1-system-admin-design.md). Every default that once

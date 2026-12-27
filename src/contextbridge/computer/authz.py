@@ -50,6 +50,9 @@ from .dispatch import (
     CRASH_READ_TOOL,
     CRASH_LOG_TOOLS,
     DUMP_TOOL,
+    DUPLICATE_SAVE_TOOL,
+    DUPLICATE_READ_TOOLS,
+    DUPLICATE_SCAN_TOOLS,
     PROCESS_KILL_TOOL,
     PROCESS_LIST_TOOL,
     READ_TOOLS,
@@ -86,6 +89,7 @@ from .scopes import (
     SCOPE_READ,
     SCOPE_REGISTRY_READ,
     SCOPE_DIAGNOSTICS_CRASH,
+    SCOPE_DUPLICATE_SCAN,
     SCOPE_WRITE,
 )
 
@@ -148,6 +152,8 @@ _BASE_SCOPE: dict[str, str] = {
     # Disk backups (docs/disk-backup-design.md): scopes no existing grant has.
     **{name: SCOPE_BACKUP_READ for name in BACKUP_READ_TOOLS | BACKUP_STATUS_TOOLS},
     **{name: SCOPE_BACKUP_CREATE for name in BACKUP_CREATE_TOOLS},
+    # A duplicate report names files its reader could list and compare anyway.
+    **{name: SCOPE_READ for name in DUPLICATE_READ_TOOLS},
     **{name: SCOPE_READ for name in DIRECT_READ_TOOLS},
     **{name: SCOPE_WRITE for name in DIRECT_WRITE_TOOLS},
 }
@@ -164,6 +170,10 @@ _MULTI_SCOPE: dict[str, tuple[str, ...]] = {
     **{name: (SCOPE_ADMIN_WRITE, SCOPE_EXECUTE) for name in TASK_WRITE_TOOLS},
     # Putting a prompt on someone's screen, plus what it asks for: viewing only, until milestone 2.4.
     ACCESS_REQUEST_TOOL: (SCOPE_DESKTOP_CONSENT_REQUEST, SCOPE_DESKTOP_APP_CAPTURE),
+    # A scan reads for the caller, and can keep a disk busy for hours, so the owner chooses who may start one.
+    **{name: (SCOPE_READ, SCOPE_DUPLICATE_SCAN) for name in DUPLICATE_SCAN_TOOLS},
+    # The report names files the caller must be allowed to read, and is written as a new file.
+    DUPLICATE_SAVE_TOOL: (SCOPE_READ, SCOPE_WRITE),
     # Dump analysis reads memory, and its findings include what the crash records show (addendum).
     DUMP_TOOL: (SCOPE_DIAGNOSTICS_CRASH, SCOPE_LOGS_READ),
 }
@@ -298,7 +308,7 @@ def host_allows(scopes: Iterable[str], ceiling: Collection[str]) -> bool:
 
 # Tools added after devices began checking scopes themselves that need only a legacy scope: no gateway that
 # sends no authorized scopes ever offered them, so a device never runs them for one.
-EXPLICIT_LEGACY_SCOPE_TOOLS = frozenset({"get_desktop_session", ACCESS_END_TOOL})
+EXPLICIT_LEGACY_SCOPE_TOOLS = frozenset({"get_desktop_session", ACCESS_END_TOOL}) | DUPLICATE_READ_TOOLS
 
 
 def needs_explicit_authorization(tool: str, needs: tuple[str, ...] | None = None) -> bool:

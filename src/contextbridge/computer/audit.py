@@ -71,6 +71,7 @@ _AUDITED_ARGS = (
     "backup_id",
     "plan_id",
     "job_id",
+    "scan_id",
 )
 _DIGESTED_ARGS = ("data", "content", "old_string", "new_string", "input", "old_text", "new_text", "rows", "text")
 _OUTCOME_FIELDS = ("pid", "session_id", "exit_code", "timed_out", "stdout_truncated", "stderr_truncated", "decision", "access_id")
