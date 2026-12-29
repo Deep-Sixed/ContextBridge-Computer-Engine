@@ -1,34 +1,36 @@
-"""Disk backups, read-only part (docs/disk-backup-design.md, milestone S2).
+"""Disk backups, the part that only looks (docs/disk-backup-design.md, milestone S2).
 
 ``backup_plan`` checks whether one disk could be backed up to one of the owner's repositories.
 ``backup_list`` and ``backup_get`` report the backups those repositories hold. Nothing here creates,
-restores, mounts, changes or deletes a backup, and no tool that could exists yet.
+restores, mounts, changes or deletes a backup; :mod:`.backup_jobs` has the tools that start one.
 
 ``backup.repositories`` in the device's config names the only folders these tools look in. A disk image holds
 every file of the disk, so :meth:`ComputerPolicy._is_denied` hides those folders from every file tool, and
 these tools return facts about a backup, never its contents.
 
 The format recognized is the one ``wbadmin`` writes: ``WindowsImageBackup/<computer>/Backup <date> <time>``,
-with one VHDX per volume. Whether an image is sound can only be told by restoring it, so ``last_verified`` is
-null and no backup is called complete.
+with one VHDX per volume. Whether an image is sound can only be told by restoring it, so no backup is called
+complete. ``last_verified`` is when the backup helper last found an image unchanged since it was made.
 """
 
 from __future__ import annotations
 
 import ctypes
 import hashlib
+import json
 import os
 import re
 import shutil
+import stat
 import xml.etree.ElementTree as ElementTree
 from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
-from . import hardware
+from . import hardware, markers
 from .audit import mark_started
-from .policy import ComputerPolicy, PolicyViolation, _is_plain_entry
+from .policy import ComputerPolicy, PolicyViolation, _is_plain_entry, backup_helper_path
 
 FORMAT_WINDOWS_IMAGE = "windows_image"
 WINDOWS_IMAGE_DIR = "WindowsImageBackup"
@@ -69,10 +71,39 @@ def _state(repository: Path) -> str:
         return "missing"
 
 
+def _marked(repository: Path) -> bool | None:
+    """Whether the repository holds its marker file (markers.py); None if this agent cannot tell."""
+    try:
+        os.lstat(repository / markers.MARKER)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+
+
 def _free_bytes(path: Path) -> int | None:
     try:
         return shutil.disk_usage(path).free
     except OSError:
+        return None
+
+
+def _manifest(repository: Path) -> dict[str, Any] | None:
+    """What the backup helper recorded of the image it made in ``repository`` (scripts/backup-helper.ps1)."""
+    try:
+        path = backup_helper_path() / "state" / f"manifest-{str(repository)[0].upper()}.json"
+        found = json.loads(path.read_text(encoding="utf-8"))
+        if found["repository"].casefold() != str(repository).casefold():
+            return None
+        made = datetime.strptime(found["folder"], "Backup %Y-%m-%d %H%M%S")
+        return {
+            "job_id": f"job_{found['job_id']}", "source": found["source"], "computer": str(found["computer"]),
+            "created_at": made.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "size_bytes": sum(f["size"] for f in found["files"]),
+            "last_verified": found["last_verified"], "problem": found["problem"],
+        }
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
 
 
@@ -107,12 +138,20 @@ def _summary(repository: Path, computer: str, folder: Path, made: datetime) -> t
     files = _entries(folder)
     images = [p for p in files if p.suffix.lower() in _IMAGE_SUFFIXES]
     complete = bool(images) and any(p.name == _SPEC_FILE for p in files)
+    created = made.isoformat().replace("+00:00", "Z")
+    recorded = _manifest(repository)
+    # Windows may write the computer's name in another case in the folder than in what the helper recorded.
+    if recorded is not None and (recorded["computer"].casefold(), recorded["created_at"]) != (
+            computer.casefold(), created):
+        recorded = None
+    damaged = recorded is not None and recorded["problem"] is not None
     return {
         "backup_id": _backup_id(folder), "repository": str(repository), "computer": computer,
-        "created_at": made.isoformat().replace("+00:00", "Z"), "format": FORMAT_WINDOWS_IMAGE,
+        "created_at": created, "format": FORMAT_WINDOWS_IMAGE,
         "size_bytes": sum(p.stat().st_size for p in images),
         # Not "complete": files being present does not show that the backup finished or can be restored.
-        "status": "unverified" if complete else "incomplete", "last_verified": None,
+        "status": "damaged" if damaged else "unverified" if complete else "incomplete",
+        "last_verified": recorded["last_verified"] if recorded else None,
     }, images
 
 
@@ -157,6 +196,10 @@ def backup_list(policy: ComputerPolicy) -> dict[str, Any]:
         repositories.append({
             "path": str(repository), "state": state,
             "free_bytes": _free_bytes(repository) if state in ("available", "access_denied") else None,
+            # Whether other computers, and this one if the drive returns under another letter, hide it too.
+            "marked": _marked(repository) if state in ("available", "access_denied") else None,
+            # The image backup_create made there, which this agent usually has no right to look at itself.
+            "recorded": _manifest(repository),
         })
     backups.sort(key=lambda b: b["created_at"], reverse=True)
     return {
@@ -300,19 +343,38 @@ def _check_source(disk: dict[str, Any], out: _Findings) -> None:
         out.warn("not_evaluated", "Restoring an image of a BitLocker disk has not been tested.")
 
 
+def _skipped_bytes(root: str) -> int:
+    """What a volume holds that Windows leaves out of an image: its paging and hibernation files."""
+    total = 0
+    for name in ("pagefile.sys", "hiberfil.sys"):
+        try:
+            found = os.lstat(os.path.join(root, name))
+        except OSError:
+            continue
+        if stat.S_ISREG(found.st_mode):
+            total += found.st_size
+    return total
+
+
 def _estimate(disk: dict[str, Any]) -> int:
-    """At most this much data: used space where it can be read, else the whole partition."""
+    """At most this much data: used space where it can be read, else the whole partition, and a twentieth more.
+
+    An image is a little larger than what it holds. The backup helper counts the same way.
+    """
     total = 0
     for volume in _leaves(disk):
         size = int(volume.get("size_bytes") or 0)
         mounts = _mounts(volume)
         if mounts:
             try:
-                size = shutil.disk_usage(mounts[0] + ("\\" if hardware.IS_WINDOWS else "")).used
+                root = mounts[0] + ("\\" if hardware.IS_WINDOWS else "")
+                size = shutil.disk_usage(root).used
+                if hardware.IS_WINDOWS:
+                    size = max(0, size - _skipped_bytes(root))
             except OSError:
                 pass
         total += size
-    return total
+    return total + total // 20
 
 
 def _check_repository(
@@ -358,8 +420,36 @@ def _check_repository(
     return ", ".join(names)
 
 
+def _check_helper(source: str, repository: Path, out: _Findings) -> None:
+    """Whether the privileged helper (D8) is installed and its own policy allows this backup. It checks again."""
+    try:
+        policy = json.loads((backup_helper_path() / "policy.json").read_text(encoding="utf-8"))
+        sources, repositories = policy["sources"], [r["path"].casefold() for r in policy["repositories"]]
+    except FileNotFoundError:
+        out.block("helper_missing", "The backup helper is not installed. The owner installs it as administrator with "
+                                    "scripts/install-backup-helper.ps1.")
+        return
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        out.block("helper_unreadable", "The backup helper's policy cannot be read by this agent. It may have been "
+                                       "installed for another user.")
+        return
+    if source not in sources or str(repository).casefold() not in repositories:
+        out.block("helper_not_approved", "The backup helper's own policy does not allow this disk or repository. The "
+                                         "owner changes it by installing the helper again.")
+
+
 def backup_plan(policy: ComputerPolicy, source: str, repository: str) -> dict[str, Any]:
     """Whether the disk with ID ``source`` could be backed up to ``repository`` now. Changes nothing."""
+    return examine(policy, source, repository)[0]
+
+
+def _layout(disk: dict[str, Any]) -> list[Any]:
+    return [disk["disk_id"], disk.get("table_id"), disk.get("size_bytes"),
+            [[v.get(k) for k in ("number", "type", "size_bytes", "filesystem", "mount")] for v in _leaves(disk)]]
+
+
+def examine(policy: ComputerPolicy, source: str, repository: str) -> tuple[dict[str, Any], str]:
+    """The plan, and a fingerprint of the disks it is about, which changes when their layout does."""
     if source not in policy.backup.sources:
         raise PolicyViolation("that disk is not listed in backup.sources on this computer")
     target = next((r for r in policy.backup.repositories if str(r).casefold() == repository.strip().casefold()), None)
@@ -389,12 +479,16 @@ def backup_plan(policy: ComputerPolicy, source: str, repository: str) -> dict[st
     if backend is None:
         out.block("no_backend", "This computer has no wbadmin." if hardware.IS_WINDOWS else
                   "Backing up a running Linux system is not supported yet. Use Rescuezilla or Clonezilla media.")
-    if not _elevated():
+    if policy.backup.create:
+        _check_helper(source, target, out)
+    elif not _elevated():
         out.block("needs_elevation", "Imaging a disk needs administrator rights, which this agent does not have.")
+    involved = [d for d in disks if d is disk or d["name"] in (where or "").split(", ")]
+    fingerprint = json.dumps([_layout(d) for d in involved], sort_keys=True, default=str)
     return {
         "ready": not out.blockers, "blockers": out.blockers, "warnings": out.warnings,
         "source": None if disk is None else {
             k: disk.get(k) for k in ("disk_id", "name", "model", "size_bytes", "partition_style", "system_disk")},
         "repository": str(target), "repository_disk": where, "backend": backend,
         "estimated_bytes": estimate, "free_bytes": free, "min_free_bytes": policy.backup.min_free_bytes,
-    }
+    }, fingerprint

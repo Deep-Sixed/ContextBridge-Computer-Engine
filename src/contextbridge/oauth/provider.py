@@ -53,6 +53,7 @@ from ..computer.audit import AuditError, ComputerAuditLog
 from ..computer.server import (
     ALL_SCOPES,
     SCOPE_ADMIN_WRITE,
+    SCOPE_BACKUP_CREATE,
     SCOPE_BACKUP_READ,
     SCOPE_BROWSER_ACT,
     SCOPE_BROWSER_OBSERVE,
@@ -69,6 +70,7 @@ from ..computer.server import (
     SCOPE_DESKTOP_LOCK,
     SCOPE_DESKTOP_OBSERVE,
     SCOPE_MEDIA_DISCOVER,
+    SCOPE_DUPLICATE_SCAN,
     SCOPE_WRITE,
 )
 from ..remote.registry import NAME_PATTERN
@@ -96,6 +98,7 @@ SCOPE_DESCRIPTIONS = {
     SCOPE_BROWSER_OBSERVE: "Observe pages and tabs inside a managed headless browser on authorized devices",
     SCOPE_BROWSER_ACT: "Navigate and interact with approved websites inside a managed headless browser on authorized devices",
     SCOPE_MEDIA_DISCOVER: "Inspect media-device availability without recording",
+    SCOPE_DUPLICATE_SCAN: 'Start and stop scans for duplicate files, which can keep a disk busy for hours. Also needs "Read files"',
     SCOPE_WRITE: "Create, edit, move, and delete files and documents in writable folders",
     SCOPE_EXECUTE: "Run commands and interactive sessions",
     SCOPE_PROCESS: "Terminate processes",
@@ -108,6 +111,7 @@ SCOPE_DESCRIPTIONS = {
         "passwords, keys and documents that were open"
     ),
     SCOPE_BACKUP_READ: "Check whether approved disks can be backed up, and list existing backups (never their contents)",
+    SCOPE_BACKUP_CREATE: "Copy everything on approved disks, including files hidden from assistants, to the owner's backup folder",
 }
 
 

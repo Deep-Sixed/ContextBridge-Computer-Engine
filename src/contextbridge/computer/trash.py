@@ -31,6 +31,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from . import markers
 from .audit import mark_started
 from .files import FileOperationError
 from .policy import TRASH_DIRNAME, ComputerPolicy, PolicyViolation, _is_plain_entry
@@ -168,7 +169,7 @@ def _manifests(policy: ComputerPolicy) -> list[tuple[Path, dict[str, Any]]]:
     drives = policy.drive_roots()
     for root in policy.all_writable_roots():
         trash = root / TRASH_DIRNAME
-        if not trash.is_dir():
+        if not trash.is_dir() or markers.hidden(root):
             continue
         for manifest in trash.glob("*.json"):
             if not _TRASH_ID.match(manifest.stem):
@@ -234,6 +235,15 @@ def restore_deleted(policy: ComputerPolicy, trash_id: str) -> dict[str, Any]:
     return {"path": str(destination), "trash_id": trash_id, "type": record.get("type"), "restored": True}
 
 
+def _refuse_repository(holder: Path, trash_id: str) -> None:
+    """An agent from before markers may have put a marked backup repository in the trash: never destroy one."""
+    folders = [holder, *(Path(base) / name for base, names, _ in os.walk(holder, followlinks=False) for name in names)]
+    if any(_kind(folder) == "directory" and markers.state(folder) != markers.CLEAR for folder in folders):
+        raise FileOperationError(
+            f"Trash entry {trash_id} may hold a backup repository; it was left in place. Restore it instead."
+        )
+
+
 def empty_trash(policy: ComputerPolicy, *, trash_id: str | None = None, all_items: bool = False) -> dict[str, Any]:
     """Permanently remove one trash entry (``trash_id``) or every entry (``all_items``).
 
@@ -261,6 +271,7 @@ def empty_trash(policy: ComputerPolicy, *, trash_id: str | None = None, all_item
             # The holder is a folder ContextBridge made; a link or junction in its place is never followed.
             if _kind(holder) != "directory" or holder.parent != trash:
                 raise FileOperationError(f"Trash entry {tid} is damaged; it was left in place.")
+            _refuse_repository(holder, tid)
             _remove_tree(holder)
             (trash / f"{tid}.json").unlink(missing_ok=True)
         except (OSError, FileOperationError) as exc:

@@ -103,6 +103,9 @@ The computer route serves files, search, commands, processes, and documents on t
 |---|---|
 | `list_directory`, `read_file`, `get_file_info`, `search_files`, `search_code`, `get_system_info` | always (read-only) |
 | `file_checksum`, `read_file_bytes` | always (read-only): download any file type in chunks, with SHA-256 (see [Binary transfer](docs/binary-transfer.md)) |
+| `get_duplicate_scan_status`, `get_duplicate_report` | always (read-only): follow and read scans for files that are identical in every byte (see [Duplicate files](#duplicate-files)) |
+| `start_duplicate_scan`, `resume_duplicate_scan`, `stop_duplicate_scan` | `computer:duplicate_scan` in the device's `scopes` (not there by default) |
+| `save_duplicate_report` | writable roots: writes a scan's report to a new CSV or JSON file |
 | `write_file`, `edit_block`, `create_directory`, `move_file` | `filesystem.writable_roots` is non-empty, or `filesystem.drives: write` (the same goes for "writable roots" below) |
 | `upload_begin`, `upload_chunk`, `upload_status`, `upload_commit`, `upload_cancel` | `filesystem.writable_roots` is non-empty: resumable uploads of any file type, verified with SHA-256 and placed atomically |
 | `copy_file`, `sync_folders`, `copy_status`, `copy_cancel`, `copy_resume` | Gateway tools: copy a file, or a folder with `recursive=true`, between devices (or within one) in the background, or keep folders in sync, one way or both ways (incremental, with conflict handling and a dry-run preview), needing read on the source and write on the destination (see [Device-to-device copies](docs/binary-transfer.md#device-to-device-copies)) |
@@ -120,6 +123,7 @@ The computer route serves files, search, commands, processes, and documents on t
 | `media_inventory` | `media.discover: true` |
 | `list_hardware`, `list_disks`, `list_volumes` | `hardware.discover` is not `false` (on by default; read-only) |
 | `backup_plan`, `backup_list`, `backup_get` | `backup.repositories` is non-empty (off by default; read-only; see [Disk backups](#disk-backups)) |
+| `backup_create`, `backup_status`, `backup_cancel`, `backup_verify` | `backup.create: true`, on Windows (see [Making a backup](#making-a-backup-windows)) |
 | `enable_device`, `disable_device` | `hardware.control: true`, on Windows or Linux (see [Hardware and storage discovery](#hardware-and-storage-discovery)) |
 | `wake_device` | Gateway tool: wakes an offline computer listed under `wake.targets` in the gateway's config, through a relay device on its network that set `wake.relay: true` (see [Wake-on-LAN](#wake-on-lan)) |
 | `browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_press_key`, `browser_tabs`, `browser_take_screenshot`, `browser_close` | `browser.enabled: true` (off by default) with `playwright` installed (`pip install 'contextbridge[browser]'`) and explicit `browser.allowed_sites` (see [Managed browser](#managed-browser)). `browser_take_screenshot` also requires `browser.screenshots: true`. |
@@ -149,7 +153,7 @@ There is no unauthenticated mode. Every MCP request is checked against the token
 
 These checks run on **every tool call**, at the moment it executes:
 
-1. **Token scope.** The bearer token must carry the tool's scope: `computer:read` (file reading, search, system info, hardware and storage discovery, process listing, `list_devices`), `computer:write` (file changes), `computer:execute` (commands and sessions, and `enable_device`/`disable_device`), `computer:process` (`kill_process`), `desktop:observe` (`list_windows`, `get_desktop_session`), `desktop:lock` (`lock_screen`), `desktop:app_capture` (`capture_screen`), `desktop:consent_request` (with `desktop:app_capture`, `request_desktop_access`; `end_desktop_access` needs `desktop:observe`), `media:discover` (`media_inventory`), `admin:write` (`stop_service`; starting, restarting and reconfiguring services also need `computer:execute`; see [Services](#services)), `logs:read` (`read_logs`), `logs:security` (with `logs:read`, the security log; see [Logs](#logs)), `registry:read` (`read_registry`; `write_registry` needs `admin:write` and `computer:execute`; see [Registry](#registry)), `backup:read` (`backup_plan`, `backup_list`, `backup_get`; see [Disk backups](#disk-backups)), `browser:observe` (`browser_snapshot`, `browser_take_screenshot`, `browser_tabs` with `action: "list"`), or `browser:act` (`browser_navigate`, `browser_click`, `browser_type`, `browser_press_key`, `browser_close`, and `browser_tabs` with `new`/`select`/`close`; see [Managed browser](#managed-browser)). `auth.scopes` in the config sets what the token carries; without it the token carries the first six (the fixed `LEGACY_SCOPES` set: a scope added in a later release is never granted by default and must be listed), but the shipped `configs/computer.yaml` grants only the four `computer:*` scopes. When a tool needs more than one scope, the token must carry all of them. Tools outside those scopes are hidden from the tool list and refused if called anyway.
+1. **Token scope.** The bearer token must carry the tool's scope: `computer:read` (file reading, search, duplicate reports, system info, hardware and storage discovery, process listing, `list_devices`), `computer:write` (file changes), `computer:execute` (commands and sessions, and `enable_device`/`disable_device`), `computer:process` (`kill_process`), `computer:duplicate_scan` (with `computer:read`, starting, resuming and stopping scans; see [Duplicate files](#duplicate-files)), `desktop:observe` (`list_windows`, `get_desktop_session`), `desktop:lock` (`lock_screen`), `desktop:app_capture` (`capture_screen`), `desktop:consent_request` (with `desktop:app_capture`, `request_desktop_access`; `end_desktop_access` needs `desktop:observe`), `media:discover` (`media_inventory`), `admin:write` (`stop_service`; starting, restarting and reconfiguring services also need `computer:execute`; see [Services](#services)), `logs:read` (`read_logs`), `logs:security` (with `logs:read`, the security log; see [Logs](#logs)), `registry:read` (`read_registry`; `write_registry` needs `admin:write` and `computer:execute`; see [Registry](#registry)), `backup:read` (`backup_plan`, `backup_list`, `backup_get`, `backup_status`, `backup_verify`; see [Disk backups](#disk-backups)), `backup:create` (`backup_create`, `backup_cancel`), `browser:observe` (`browser_snapshot`, `browser_take_screenshot`, `browser_tabs` with `action: "list"`), or `browser:act` (`browser_navigate`, `browser_click`, `browser_type`, `browser_press_key`, `browser_close`, and `browser_tabs` with `new`/`select`/`close`; see [Managed browser](#managed-browser)). `auth.scopes` in the config sets what the token carries; without it the token carries the first six (the fixed `LEGACY_SCOPES` set: a scope added in a later release is never granted by default and must be listed), but the shipped `configs/computer.yaml` grants only the four `computer:*` scopes. When a tool needs more than one scope, the token must carry all of them. Tools outside those scopes are hidden from the tool list and refused if called anyway.
 2. **Device.** A remote (OAuth) client may only use the devices its grant names. The local token reaches every device. The device must exist and be online. Its policy must enable the tool. A remote device must also have been granted the tool's scope when it was paired.
 3. **Device's own scope check.** A remote device's agent checks every call's scopes again itself, independently of the gateway. It works out what the call needs from the tool and its arguments, and refuses it unless every scope is within the device's own `scopes` list in `agent.yaml` and was authorized by the gateway for that call. `scopes` is set only by the device's owner, never by the gateway; without it the device allows the six scopes above, and a scope added in a later release must be listed there. Tools needing a scope outside it are not offered. A gateway that skips a check, disagrees about what a call needs, or is compromised therefore cannot get more on a device than that device's owner allows. What the device does *not* do is authenticate the AI client or check its OAuth grant: it trusts the gateway's statement of which scopes it authorized, so a compromised gateway could claim any scope within the device's list. Keep each device's `scopes` as narrow as its use allows, and treat `computer:execute` as administrative access: commands can do much of what narrower tools do. Details: [trust boundary](docs/phase-1-system-admin-design.md#trust-boundary).
 4. **Policy checks.** The device's engine re-validates every path, command, working directory, and limit before acting. For a remote device, that's the agent on that machine, under its own policy.
@@ -202,6 +206,37 @@ Writing needs a writable root:
 Documents go through the same path policy as every file tool. Files over `max_document_bytes` (20 MiB) are not opened. Word and Excel files are checked for zip bombs before parsing, and XML is parsed without entity expansion. The libraries (pypdf, python-docx, openpyxl, reportlab, defusedxml) are dependencies. A device without them doesn't offer the document tools.
 
 **Know the boundary.** The command allowlist controls *which programs* run, not *what they touch*. `git diff --no-index` can read any file the OS user can, for example. Allowing a program that can run other programs makes allowlist mode equivalent to unrestricted: a shell, an interpreter, or git, whose `-c` options and aliases run any command, so the example configs leave git out. They also leave out `ps`: `ps e` prints the environment of every process the OS user runs, and that is where other programs keep their tokens and API keys (`list_processes` shows processes without their environment). At startup the servers warn about any allowlisted program that reaches past the allowlist: one that runs other programs (a shell, an interpreter, `env`, `xargs`, `find`, `git`, `ssh`, ...), a coding agent (`claude`, `codex`), one that runs programs as another user (`sudo`, `su`, `doas`, `runas`, ...), one that changes the machine itself (disks, power, services, users, firewall, boot or scheduled tasks: `dd`, `mkfs`, `systemctl`, `reg`, `schtasks`, ...), and `ps`. A coding agent's caller writes its command line, so it also picks the agent's tools and permission mode: `claude --dangerously-skip-permissions` or `codex --dangerously-bypass-approvals-and-sandbox` runs anything. The warning only reports this; it does not restrict the agent. The filesystem deny list applies to the file tools, not to commands. For a hard boundary, run the computer route as a dedicated OS user that can only reach what you intend to share.
+
+### Duplicate files
+
+These tools find files that are identical in every byte, and report them. **They only read: no tool here deletes, moves or changes anything.**
+
+Reading a scan's status and report needs `computer:read`. `save_duplicate_report` also needs `computer:write`, since it writes the report as a new file. **Starting, resuming and stopping a scan needs `computer:duplicate_scan` too**, because a scan can keep a disk busy for hours. No existing token, device or assistant has it. To allow it, add it to:
+
+1. `auth.scopes` (the local token) or `remote.allow_scopes` (remote assistants) in the gateway's config;
+2. the device's own `scopes` in `agent.yaml`, and its grant: `contextbridge-admin --config configs/computer.yaml add-scopes <device> computer:duplicate_scan`;
+3. each assistant that may start scans, in the owner dashboard or when it is approved.
+
+- **`start_duplicate_scan`** starts a scan of a folder or drive (`path`) in the background. It belongs to the computer, so it goes on when the client or the gateway disconnects. One runs at a time. `min_size` skips smaller files, `exclude` skips names or globs, and `max_mb_per_second` limits how fast it reads.
+- **`get_duplicate_scan_status`** shows the phase, progress, reading speed, an estimate of the time left while files are being compared, and what was skipped. While the scanned folder cannot be read, because its drive is unplugged or the policy has closed it, only the state and times are shown.
+- **`stop_duplicate_scan`** stops a scan and keeps its progress. **`resume_duplicate_scan`** continues one that was stopped, failed, or was interrupted by a restart. A scan does not resume by itself.
+- **`get_duplicate_report`** returns the groups of a completed scan, the most recoverable space first. Files the policy hides now are left out of the groups, the totals and the numbering, whatever it allowed when the scan ran. **`save_duplicate_report`** writes all of it as CSV or JSON.
+
+How a scan decides:
+
+1. It lists the files and sets aside those whose size no other file has.
+2. Files over 128 KB are told apart by a SHA-256 of their first and last 64 KB.
+3. What still looks alike is read in full, side by side: every byte is compared, and the SHA-256 is computed in the same pass, so each file is normally read once. Groups of more than 32 files are read in batches, and one file per batch is read again to join them.
+4. Before the report is written, each file is checked again. One that changed during the scan is left out and counted under `changed`.
+
+What to know about the results:
+
+- **Hard links** are names of one file, not copies. They share a `copy` number, and count for no recoverable space. `frees_space` is `false` for a copy that also has a name the scan did not see. Space shared in other ways (Windows deduplication, copy-on-write clones on btrfs or APFS) cannot be seen, so there the estimate can be too high.
+- **Suggestions** (`keep`, `extra`) come from file and folder names alone: a copy in a trash, backup or downloads folder ranks lower. Groups with other than photos, videos, music, documents and archives are marked `review`, because programs can need their own copy. An export can also use the same photo in two albums.
+- **Never read:** what the device's policy hides, the built-in credential names (even where `filesystem.deny` replaces that list), system folders, links, and online-only cloud files, which reading would download. Program folders (`Program Files`, `AppData`, `node_modules`, `.git` and similar) are skipped unless the scan starts inside one.
+- **A failing disk:** a scan reads a lot, so scan a healthy copy of the drive instead. A scan stops itself after 50 read errors from the disk, or when its drive is unplugged.
+
+The last five scans are kept in the agent's private state folder, which no file tool can read. The files are compared by a `ContentEngine` (`computer/duplicate_engine.py`), currently in Python, which can be replaced without changing the rest.
 
 ### Desktop and media inventory
 
@@ -336,7 +371,7 @@ These need `computer:read` and are on by default; `hardware.discover: false` rem
 
 ### Wake-on-LAN
 
-A computer that is asleep or powered off runs no agent, so the gateway cannot reach it. **`wake_device`** wakes it with Wake-on-LAN: the gateway asks another device on the same network, a *relay*, to broadcast the magic packet for it. It returns `state`: `already_online` (nothing was sent), `sent`, or `online` when the computer's agent connected within `wait_seconds` (at most 120), with which relays sent the packet. `list_devices` marks each computer that can be woken with `wakeable: true`.
+A computer that is asleep or powered off runs no agent, so the gateway cannot reach it. **`wake_device`** wakes it with Wake-on-LAN: the gateway asks another device on the same network, a *relay*, to broadcast the magic packet for it. It returns `state`: `already_online` (the computer answered, so nothing was sent), `sent`, or `online` when the computer's agent connected within `wait_seconds` (at most 120), with which relays sent the packet. `list_devices` marks each computer that can be woken with `wakeable: true`. A computer that just fell asleep can stay listed as online for up to a minute; `wake_device` checks that it answers, so it can be woken straight away.
 
 It is off until two owners opt in. The gateway's config names each computer that may be woken, its adapter's MAC address, the broadcast address to send to, and the devices allowed to relay for it, in order:
 
@@ -449,7 +484,7 @@ Writing needs `computer:execute` because a registry value can start a program (R
 
 ### Disk backups
 
-These tools check whether a whole disk could be backed up, and list the backups that exist. **Nothing here can create, restore, mount or delete a backup.** They need the `backup:read` scope and are off until the device's owner names at least one repository:
+These tools check whether a whole disk could be backed up, and list the backups that exist. **No tool can restore, mount or delete a backup**, and making one is a [separate switch](#making-a-backup-windows). They need the `backup:read` scope and are off until the device's owner names at least one repository:
 
 ```yaml
 backup:
@@ -458,11 +493,39 @@ backup:
   min_free_bytes: 10737418240                  # must stay free on the repository's drive (10 GiB)
 ```
 
-- **`backup_list`** shows each repository's state and free space, the allowed `sources`, and the Windows system images found (`WindowsImageBackup\<computer>\Backup <date> <time>`). Windows keeps older versions of an image in snapshots of its drive; those are not listed. An image's folder is normally readable only by administrators, so without those rights the repository is `access_denied`.
+- **`backup_list`** shows each repository's state and free space, whether it is `marked` (below), the allowed `sources`, and the Windows system images found (`WindowsImageBackup\<computer>\Backup <date> <time>`). Windows keeps older versions of an image in snapshots of its drive; those are not listed. An image's folder is normally readable only by administrators, so without those rights the repository is `access_denied`.
 - **`backup_get`** shows one backup's volumes and their sizes, and `includes_system`: whether Windows was asked to include everything it needs to start.
-- **`backup_plan`** takes a `source` and a `repository` and reports `ready`, `blockers` and `warnings`. It is blocked by, among others, a repository on the source's own physical disk, or on one that can't be told apart; a file system in use that can't be frozen in a snapshot; a locked volume; too little space (counting everything the disk holds, not what an existing image could reuse); and an agent without administrator rights. On Linux it is always blocked (`no_backend`): use Rescuezilla or Clonezilla media.
-- **A backup is never called good.** `last_verified` is null and `status` is `unverified`, or `incomplete` when files are missing. Only a restore shows that an image works.
-- **Repositories are hidden from every file tool**, reads included, even inside a readable root or behind a link, because an image holds every file on the disk, including the denied ones. The folder may not exist yet, but its path may not lead through a link. This does not contain commands: on an agent running as administrator, a client with `computer:execute` can reach the folder, or the disk itself. The folder is hidden by its path: if its drive returns under another letter, or is plugged into another computer, and `filesystem.drives` is on there, it is not hidden until a planned marker file exists, so add its name to `filesystem.deny_extra` on those computers. Nor does hiding cover a Linux bind mount of the folder somewhere else, or the separate [filesystem route](#filesystem-route).
+- **`backup_plan`** takes a `source` and a `repository` and reports `ready`, `blockers` and `warnings`. It is blocked by, among others, a repository on the source's own physical disk, or on one that can't be told apart; a file system in use that can't be frozen in a snapshot; a locked volume; too little space (counting what the disk holds plus 5%, without Windows' paging and hibernation files, which an image leaves out; what an existing image could reuse is not counted); and an agent without administrator rights. On Linux it is always blocked (`no_backend`): use Rescuezilla or Clonezilla media.
+- **A backup is never called good.** `status` is `unverified`, `incomplete` when files are missing, or `damaged` when `backup_verify` found a change. `last_verified` is when it last found none. Only a restore shows that an image works.
+- **Repositories are hidden from every file tool**, reads included, even inside a readable root or behind a link, because an image holds every file on the disk, including the denied ones. The folder may not exist yet, but its path may not lead through a link. This does not contain commands: on an agent running as administrator, a client with `computer:execute` can reach the folder, or the disk itself. Nor does hiding cover a Linux bind mount of the folder somewhere else, or the separate [filesystem route](#filesystem-route).
+- **A marker file hides a repository wherever its drive turns up.** The config hides a folder by its path only. Its drive can return under another letter, or be plugged into a computer whose config never named it. So the file tools also hide any folder holding an entry named `.contextbridge-repository`, with everything below it:
+  - `backup_create` puts one in the repository it writes to. Put one in any other by hand; it can be empty. In PowerShell as administrator: `New-Item 'D:\WindowsImageBackup\.contextbridge-repository'`. It also protects images made with Clonezilla or Rescuezilla.
+  - The file tools can't create, change, move or remove a marker, or move or delete a folder above one. A folder that can't be checked counts as marked, and `filesystem.drives` doesn't open a drive that is marked at its top or can't be checked.
+  - A folder that the agent's user may not enter can no longer be moved or deleted, because a marker inside it could not be seen.
+  - A new marker takes effect within a second. Only agents of this version or later honor it: until every computer the drive visits is updated, add the folder's name to `filesystem.deny_extra` there.
+
+#### Making a backup (Windows)
+
+`backup_create` makes an image of a whole disk with Windows' own `wbadmin`. **An image holds every file on the disk, including those no file tool may read**, so it takes three separate steps by the owner:
+
+1. **Install the backup helper.** Making an image needs administrator rights, which the agent should not have. This installs a small separate script that runs as SYSTEM and can only back up the disks you name to the drives you name. Run it in an elevated PowerShell; `-DryRun` shows what it would do:
+
+   ```powershell
+   .\scripts\install-backup-helper.ps1 -Source disk_0123456789abcdef01234567 -Repository 'D:\WindowsImageBackup' -DryRun
+   ```
+
+   `-AgentUser` names the agent's account if it is not yours, and `-Uninstall` removes everything but the backups. Changing the agent's config can't widen what the helper allows. How it is kept safe is in [the design](docs/disk-backup-design.md#the-helper-d8-windows).
+2. **Turn it on in the agent's config:** `create: true` under `backup`, with the same `sources` and `repositories`, and `backup:create` in the device's `scopes`.
+3. **Grant `backup:create`** to the device and to the assistant. No existing grant has it.
+
+Then:
+
+- **`backup_plan`** returns a `plan_id` when it is `ready`. It works once, within ten minutes, and only while the disks are laid out as they were.
+- **`backup_create`** takes only that `plan_id` and returns a `job_id`. The backup runs on the computer, for up to 24 hours, whether or not the agent and the gateway stay connected. One runs at a time.
+- **`backup_status`** shows how it is going and how it ended. `succeeded` means that Windows finished the image, not that a restore was tested. `unknown` means that the job stopped reporting, for example because the computer was turned off.
+- **`backup_verify`** finds damage. After each backup the helper reads the whole image back and keeps a SHA-256 of every file in its own folder. `backup_verify` reads the newest image again and compares: it fails with `image_changed` or `image_missing` if anything differs. No backup can run meanwhile. The checksums cover the files in the image's own folder, not Windows' catalog beside it, and only a restore shows that an image works. Opening an image in Windows can change it, and then it no longer matches.
+- **`backup_cancel`** stops a job, whoever started it. Windows can take some minutes. Nothing in the repository is deleted, not even an unfinished image.
+- **Revoking an assistant stops its backup**, within seconds if the device is connected, and otherwise when it connects again. So does taking `backup:create` from it or from the device, or connecting the assistant anew in a way that ends its earlier access. Removing the device from the gateway does not: the gateway can't reach it any more. Then stop the backup on the computer itself, with `wbadmin stop job` as administrator.
 
 ### Scheduled tasks
 

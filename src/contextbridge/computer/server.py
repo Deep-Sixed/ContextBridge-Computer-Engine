@@ -92,6 +92,7 @@ from .direct import DIRECT_TOOLS
 from .consent import client_key
 from .dispatch import (
     ACCESS_TOOLS,
+    BACKUP_CREATE_TOOL,
     BROWSER_TOOLS,
     COMMAND_TOOLS,
     DELETE_TOOL,
@@ -126,6 +127,8 @@ from .federation import (
 )
 from .files import FileOperationError
 from .backup import BackupError
+from .duplicates import DuplicateScanError
+from .backup_watch import BackupWatch
 from .hardware import HardwareError
 from .logs import LogError
 from .registry import RegistryError
@@ -139,6 +142,7 @@ from .scopes import (
     ALL_SCOPES,
     LEGACY_SCOPES,
     SCOPE_ADMIN_WRITE,
+    SCOPE_BACKUP_CREATE,
     SCOPE_BACKUP_READ,
     SCOPE_BROWSER_ACT,
     SCOPE_BROWSER_OBSERVE,
@@ -154,6 +158,7 @@ from .scopes import (
     SCOPE_READ,
     SCOPE_REGISTRY_READ,
     SCOPE_DIAGNOSTICS_CRASH,
+    SCOPE_DUPLICATE_SCAN,
     SCOPE_WRITE,
 )
 from .sync_state import SyncStates
@@ -333,6 +338,7 @@ class DeviceRouter:
         # Who started each upload session; only they may continue, finish or cancel it (transfer_owners.py).
         self.owners = owners if owners is not None else TransferOwners()
         self.copies: CopyJobs | None = None  # set by build_router
+        self.backups: BackupWatch | None = None  # set by build_router; stops a revoked assistant's backup
         self.waker: Waker | None = None  # set by build_router when the config lists wake targets
         self.notifier = ToolListNotifier()
         if hub is not None:
@@ -388,6 +394,18 @@ class DeviceRouter:
         if device == LOCAL_DEVICE:
             return self.local is not None
         return self.hub is not None and self.hub.connection(device) is not None
+
+    async def answers(self, device: str) -> bool:
+        """Whether ``device`` is connected and answers now; ``connected`` lags when a computer falls asleep."""
+        if device == LOCAL_DEVICE:
+            return self.local is not None
+        return self.hub is not None and await self.hub.answers(device)
+
+    def heard_since(self, device: str, moment: float) -> bool:
+        """Whether ``device`` is connected and was heard from after ``moment`` (time.monotonic)."""
+        if device == LOCAL_DEVICE:
+            return self.local is not None
+        return self.hub is not None and self.hub.heard_since(device, moment)
 
     def offline(self, device: str) -> bool:
         """Whether ``device`` is an enrolled remote device that is not connected."""
@@ -445,6 +463,10 @@ class DeviceRouter:
         # Every caller reaches devices through here, authorized and bound to a call: MCP tools, the
         # dashboard and copy jobs. A refusal is a PolicyViolation, audited as denied.
         self.owners.check(device, tool, args, client)
+        if tool == BACKUP_CREATE_TOOL:
+            if self.backups is None:
+                raise PolicyViolation("this gateway could not stop a backup, so it starts none")
+            self.backups.begin(device, args, call)
         if device == LOCAL_DEVICE:
             result = await anyio.to_thread.run_sync(self.local.execute, tool, args)
         else:
@@ -501,7 +523,7 @@ async def _invoke(router: DeviceRouter, device: str, tool: str, args: dict[str, 
     except (
         FileNotFoundError, FileOperationError, CommandError, UnicodeDecodeError, InvalidArguments, FederationError,
         BackupError, HardwareError, ServiceError, LogError, RegistryError, TaskError, CrashError, DesktopUnavailable, WakeError,
-        BrowserError,
+        BrowserError, DuplicateScanError,
     ) as exc:
         raise ToolError(str(exc)) from exc
     except _device_errors() as exc:
@@ -809,7 +831,7 @@ class ComputerPolicyMiddleware(Middleware):
             raise ToolError(str(exc)) from exc
 
         call = CallAudit(self._audit, request_id, name, client, device=device, scopes=authorized,
-                         transfer_owner=owner)
+                         transfer_owner=owner, listener=self._listener)
         if name in ACCESS_TOOLS:
             call.caller_key = client_key(self._listener, client)
             call.caller_name = (self._client_name(client) if self._client_name is not None else None) or client
@@ -949,6 +971,7 @@ def build_router(
     federation: Federation | None = None,
     transfer_owners: str | Path | None = None,
     sync_state: str | Path | None = None,
+    backup_jobs: str | Path | None = None,
     wake_targets: dict[str, WakeTarget] | None = None,
 ) -> DeviceRouter:
     """The devices one or more MCP servers share: ``local`` under ``policy`` (if any) plus the hub's agents.
@@ -969,6 +992,7 @@ def build_router(
     local = Engine(policy, on_exit=report_exit, federation=federation) if policy is not None else None
     router = DeviceRouter(local, hub, TransferOwners(transfer_owners))
     router.copies = CopyJobs(router, audit, SyncStates(sync_state))
+    router.backups = BackupWatch(router, audit, backup_jobs)
     if wake_targets:
         router.waker = Waker(router, audit, wake_targets)
     return router
@@ -1484,16 +1508,20 @@ def create_computer_server(
         disk_id and repository a path, both as backup_list returns them. ready is true when nothing stands in
         the way; otherwise blockers says what does (such as needs_elevation, same_disk, no_snapshot or
         not_enough_space), and warnings what to know first, such as an image of an unlocked encrypted drive
-        holding its files unencrypted. Changes nothing, and no tool can start a backup yet. Needs the
-        backup:read scope. Read-only."""
+        holding its files unencrypted. On a computer whose owner allows backups to be made, a ready plan has a
+        plan_id for backup_create, good once and for ten minutes. Changes nothing. Needs the backup:read
+        scope. Read-only."""
         return await run(device, "backup_plan", {"source": source, "repository": repository})
 
     @server.tool(annotations=_READ_ONLY)
     async def backup_list(device: str = LOCAL_DEVICE) -> dict[str, Any]:
         """List the disk backups in the repositories the computer's owner configured, newest first, with each
-        repository's state and free space, and sources, the disks that may be backed up. Recognizes Windows
-        system images. status is incomplete when files are missing and otherwise unverified: only a restore
-        shows that a backup works. The backups' contents cannot be read with any tool. Needs the backup:read
+        repository's state, free space and whether it is marked (holds the marker file that hides it on every
+        computer), and sources, the disks that may be backed up. Recognizes Windows system images.
+        status is incomplete when files are missing, damaged when backup_verify found a change, and otherwise
+        unverified: only a restore shows that a backup works. last_verified is when backup_verify last found
+        no change. A repository's recorded is what is known of the image backup_create made there, also
+        where this agent has no right to look. The backups' contents cannot be read with any tool. Needs the backup:read
         scope. Read-only."""
         return await run(device, "backup_list", {})
 
@@ -1503,6 +1531,109 @@ def create_computer_server(
         image sizes, and includes_system, whether it was made with everything Windows needs to start. Never
         its contents. Needs the backup:read scope. Read-only."""
         return await run(device, "backup_get", {"backup_id": backup_id})
+
+    @server.tool(annotations=_WRITE)
+    async def backup_create(plan_id: str, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """Start the backup a ready backup_plan described: an image of the whole disk, including files no tool
+        may read, written to the owner's repository. Windows may replace its previous image there. Show the
+        user the plan and its warnings first. It runs on the computer, often for hours, without this
+        connection; follow it with backup_status and the job_id returned. One runs at a time. It is
+        stopped if this client's access is revoked. Needs the backup:create scope."""
+        return await run(device, "backup_create", {"plan_id": plan_id})
+
+    @server.tool(annotations=_READ_ONLY)
+    async def backup_status(job_id: str | None = None, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """The jobs started with backup_create and backup_verify (kind), newest first, or the one with job_id:
+        state (starting, running, succeeded, failed, cancelled, or unknown when it stopped reporting), phase,
+        volume_percent (copying: of the volume being copied, not of the whole disk), percent (reading an
+        image: of all of it), error_code and error. succeeded means Windows finished the image, or that a
+        verified one is unchanged, not that a restore was tested. Needs the backup:read scope. Read-only."""
+        return await run(device, "backup_status", {"job_id": job_id})
+
+    @server.tool(annotations=_READ_ONLY)
+    async def backup_verify(repository: str, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """Read the image backup_create last made in a repository again and compare every file with the
+        checksums taken when it was made, to find damage. Runs on the computer like a backup, often for an
+        hour or more, and no backup can start meanwhile; follow it with backup_status. It fails with
+        image_changed or image_missing when the image is no longer what was made. It cannot show that the
+        image can be restored. Changes nothing in the repository. Needs the backup:read scope. Read-only."""
+        return await run(device, "backup_verify", {"repository": repository})
+
+    @server.tool(annotations=_WRITE)
+    async def backup_cancel(job_id: str, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """Stop a running backup or verification, whoever started it. Windows can take a few minutes to stop; check
+        backup_status. An unfinished image is of no use, and nothing in the repository is deleted. Needs the
+        backup:create scope."""
+        return await run(device, "backup_cancel", {"job_id": job_id})
+
+    # ------------------------------------------------------------ duplicate files (duplicates.py)
+
+    @server.tool(annotations=_RESTORE)
+    async def start_duplicate_scan(
+        path: str,
+        min_size: int = 1,
+        exclude: list[str] | None = None,
+        max_mb_per_second: float | None = None,
+        device: str = LOCAL_DEVICE,
+    ) -> dict[str, Any]:
+        """Start looking for files under a folder or drive that are identical in every byte. It runs on the
+        computer without this connection, for hours on a large hard disk, and only reads: nothing is
+        changed or deleted. Follow it with get_duplicate_scan_status and the scan_id returned, then read
+        get_duplicate_report. One scan runs at a time. min_size skips smaller files (bytes); exclude skips
+        files and folders by name or glob, such as *.iso; max_mb_per_second leaves the disk free for other
+        work. System and program folders, credentials, links and online-only cloud files are never read.
+        Check a failing disk with get_disk_health first and scan its backup instead: a scan reads a lot.
+        Needs its own permission (Duplicate scans) besides reading files."""
+        return await run(device, "start_duplicate_scan", {
+            "path": path, "min_size": min_size, "exclude": exclude, "max_mb_per_second": max_mb_per_second,
+        })
+
+    @server.tool(annotations=_READ_ONLY)
+    async def get_duplicate_scan_status(scan_id: str | None = None, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """The last few duplicate scans, newest first, or the one with scan_id: state (running, stopped,
+        interrupted when the computer or agent restarted, failed with an error, or completed), phase
+        (listing, sampling, comparing, reporting), progress, mb_per_second read, eta_seconds while
+        comparing, and what was skipped and why. path is null and the details are left out while the scanned
+        folder cannot be read, such as when its drive is unplugged. All but a running or completed scan can be continued with
+        resume_duplicate_scan. Read-only."""
+        return await run(device, "get_duplicate_scan_status", {"scan_id": scan_id})
+
+    @server.tool(annotations=_RESTORE)
+    async def stop_duplicate_scan(scan_id: str, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """Stop a running duplicate scan, whoever started it, and keep its progress: resume_duplicate_scan
+        continues it. Only the group of files being compared at that moment is read again.
+        Needs its own permission (Duplicate scans) besides reading files."""
+        return await run(device, "stop_duplicate_scan", {"scan_id": scan_id})
+
+    @server.tool(annotations=_RESTORE)
+    async def resume_duplicate_scan(
+        scan_id: str, max_mb_per_second: float | None = None, device: str = LOCAL_DEVICE
+    ) -> dict[str, Any]:
+        """Continue a duplicate scan that was stopped, interrupted or failed, such as when its drive was
+        unplugged. Files are listed again, and only new, changed and unfinished ones are read.
+        max_mb_per_second changes the speed limit; without it the scan keeps the one it had.
+        Needs its own permission (Duplicate scans) besides reading files."""
+        return await run(device, "resume_duplicate_scan", {"scan_id": scan_id, "max_mb_per_second": max_mb_per_second})
+
+    @server.tool(annotations=_READ_ONLY)
+    async def get_duplicate_report(
+        scan_id: str, offset: int = 0, limit: int = 20, device: str = LOCAL_DEVICE
+    ) -> dict[str, Any]:
+        """The identical files a completed scan found, most recoverable space first, with totals. Read on from
+        next_offset. Every group was compared byte for byte. Each file's suggestion is keep, extra, or
+        review for kinds of file a program may need a copy of; it comes from names alone (see reasons), so
+        judge it yourself and let the user decide. Files with the same copy number are hard links to one
+        file, not copies; frees_space is false where another name elsewhere would keep the space in use.
+        Large reports: save_duplicate_report writes a file. Read-only."""
+        return await run(device, "get_duplicate_report", {"scan_id": scan_id, "offset": offset, "limit": limit})
+
+    @server.tool(annotations=_RESTORE)
+    async def save_duplicate_report(
+        scan_id: str, path: str, format: Literal["csv", "json"] = "csv", device: str = LOCAL_DEVICE
+    ) -> dict[str, Any]:
+        """Write a completed scan's whole report to a new file in a writable folder, as csv (opens in Excel) or
+        json. An existing file is never replaced. Needs the computer:read and computer:write scopes."""
+        return await run(device, "save_duplicate_report", {"scan_id": scan_id, "path": path, "format": format})
 
     # ------------------------------------------------------------ registry (milestone 1.4, Windows)
 
@@ -2439,6 +2570,7 @@ def _run_gateway(
         policy, audit=audit, hub=hub, federation=federation,
         transfer_owners=state_home / "transfer-owners.json" if state_home is not None else None,
         sync_state=state_home / "sync-state" if state_home is not None else None,
+        backup_jobs=state_home / "backup-jobs.json" if state_home is not None else None,
         wake_targets=wake_targets,
     )
     for warning in wake_warnings(wake_targets, policy, hub.registry if hub is not None else None):
@@ -2570,6 +2702,7 @@ def _run_gateway(
                     tg.start_soon(serve, srv, options)
                 tg.start_soon(stop_together)
                 tg.start_soon(prune_daily)
+                tg.start_soon(router.backups.run)
         finally:
             if hub is not None:
                 with contextlib.suppress(Exception):

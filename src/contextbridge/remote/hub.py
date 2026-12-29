@@ -107,11 +107,12 @@ class RemoteDenied(PolicyViolation):
 
 
 class RemoteFailed(RuntimeError):
-    """The call failed on the agent, or the agent did not answer."""
+    """The call failed on the agent (``answered``), or the agent did not answer."""
 
-    def __init__(self, message: str, *, started: bool) -> None:
+    def __init__(self, message: str, *, started: bool, answered: bool = False) -> None:
         super().__init__(message)
         self.started = started
+        self.answered = answered
 
 
 class FailureLimiter:
@@ -426,7 +427,7 @@ class AgentHub:
         message = f"Device '{name}': {str(problem.get('message', 'call failed'))[:_MAX_ERROR_TEXT]}"
         if problem.get("kind") == "denied":
             raise RemoteDenied(message)
-        raise RemoteFailed(message, started=bool(reply.get("started")) or bool(call and call.started))
+        raise RemoteFailed(message, started=bool(reply.get("started")) or bool(call and call.started), answered=True)
 
     # ------------------------------------------------------------ handshake
 
@@ -744,6 +745,21 @@ class AgentHub:
         except (TimeoutError, ConnectionClosed, OSError):
             return False
         return True
+
+    async def answers(self, name: str) -> bool:
+        """Whether the device named ``name`` is connected and answers a ping now.
+
+        A computer that fell asleep or lost its network stays in the table until its heartbeats are
+        missed. A connection that does not answer is left alone: it may only be slow, and its calls
+        still running.
+        """
+        conn = self.connection(name)
+        return conn is not None and await self._answers(conn)
+
+    def heard_since(self, name: str, moment: float) -> bool:
+        """Whether the device is connected and has connected or sent anything after ``moment`` (time.monotonic)."""
+        conn = self.connection(name)
+        return conn is not None and conn.last_seen > moment
 
     def _drop(self, conn: AgentConnection, reason: str) -> None:
         if conn.dropped:
