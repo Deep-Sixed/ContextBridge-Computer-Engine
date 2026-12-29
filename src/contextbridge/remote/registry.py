@@ -27,6 +27,8 @@ from typing import Any
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+from ..computer.policy import valid_prompt_limit
+
 try:
     import fcntl
 except ImportError:  # Windows: the gateway runs on Linux; agents never touch the registry
@@ -300,6 +302,7 @@ class DeviceRegistry:
             for device_id, raw in state["devices"].items():
                 if raw["revoked_at"] is None and name_or_id in (device_id, raw["name"]):
                     raw["revoked_at"] = _iso(_now())
+                    state.get("prompt_limits", {}).pop(device_id, None)
                     return f"device {raw['name']} ({device_id})"
             removed = [h for h, e in state["enrollments"].items() if e["name"] == name_or_id]
             for h in removed:
@@ -307,6 +310,22 @@ class DeviceRegistry:
             if removed:
                 return f"pending enrollment for {name_or_id}"
         raise RegistryError(f"no active device or pending enrollment named {name_or_id!r}")
+
+    # Beside the devices, not in their records: an older gateway ignores an unknown section but not an unknown field.
+    def prompt_limit(self, device_id: str) -> int | None:
+        """How many consent prompts an hour the owner chose for a device; None if they didn't."""
+        limits = self.state.get("prompt_limits")
+        value = limits.get(device_id) if isinstance(limits, dict) else None
+        return value if valid_prompt_limit(value) else None
+
+    def set_prompt_limit(self, device_id: str, limit: int) -> None:
+        if not valid_prompt_limit(limit):
+            raise RegistryError("the prompt limit is out of range")
+        with self._locked() as state:
+            raw = state["devices"].get(device_id)
+            if raw is None or raw["revoked_at"] is not None:
+                raise RegistryError("no such active device")
+            state.setdefault("prompt_limits", {})[device_id] = limit
 
     @staticmethod
     def _prune(state: dict[str, Any]) -> None:

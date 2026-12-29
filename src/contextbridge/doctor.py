@@ -712,6 +712,16 @@ class DesktopDoctor(Doctor):
                              f"add {', '.join(missing)} to scopes in the agent config" if missing else None))
         else:
             self.add(Finding("policy", INFO, "desktop.capture is off, so capture_screen is not offered"))
+        clipboard = config.policy.clipboard
+        enabled = {"clipboard:observe": clipboard.observe, "clipboard:read_image": clipboard.read_image}
+        if any(enabled.values()):
+            missing = sorted(s for s, on in enabled.items() if on and s not in config.scopes)
+            self.add(Finding("policy", WARN if missing else OK,
+                             f"the clipboard is on for {', '.join(s for s, on in enabled.items() if on)}" + (
+                                 f", but scopes does not include {', '.join(missing)}" if missing else ""),
+                             f"add {', '.join(missing)} to scopes in the agent config" if missing else None))
+        else:
+            self.add(Finding("policy", INFO, "clipboard is off, so the clipboard tools are not offered"))
         self.add(*remote_desktop_findings(config.policy.remote_desktop))
         return self.findings
 
