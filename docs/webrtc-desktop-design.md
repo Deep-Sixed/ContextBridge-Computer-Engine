@@ -1,6 +1,6 @@
 # Live desktop over WebRTC, for AI and for people (design)
 
-Status: **proposal, revision 2.** The owner has allowed live viewing by an AI, with its own permission and prompt (Q1, 2026-12-29). The other [decisions](#decisions-for-the-owner) are open and nothing is implemented. Each milestone needs its own approval.
+Status: **proposal, revision 3.** On 2026-12-29 the owner allowed live viewing by an AI with its own permission and prompt, then set the goal: an AI such as Claude or ChatGPT sees **the whole desktop** live and can **take control**, like a live technician (Q1, Q2, Q6). W0 is half done: [two computers at home](#w0-first-part-two-real-computers) are measured, the route to the gateway is not. The other [decisions](#decisions-for-the-owner) are open and nothing is implemented. Each milestone needs its own approval.
 
 ## Goal
 
@@ -34,8 +34,23 @@ Today an AI works in turns: it asks for a screenshot, waits, acts, and asks agai
 | One TCP connection, 1% dropped | 11 / 12 ms | 68 ms | not measured |
 
 - Sending cost 4% of a core besides encoding; receiving and decoding cost 14%. The first picture came 0.2 s after the offer arrived.
-- **The loss rows had no added network delay,** which favours TCP: it repairs a loss almost at once. Over a long route the result may turn around. The test machine could not simulate delay, so W0 measures it.
-- Not tested: Windows, a browser as the viewer, NAT, TURN, changing bitrate.
+- **The loss rows had no added network delay,** which favours TCP: it repairs a loss almost at once. Over a long route the result may turn around. The test machine could not simulate delay, so W0 has to measure it on a real long route.
+- Not tested there: Windows (see below), a browser as the viewer, NAT, TURN, changing bitrate.
+
+### W0, first part: two real computers
+
+Measured on 2026-12-29 from Thanatos (Windows 11, `h264_nvenc`) to the P70 (Windows 11, software decoding), on one home network. The picture was generated, not the screen; 30 fps, 10 seconds per row, no STUN or TURN. The delay runs from capture to decoded picture, across two clocks matched over the connection, so it is good to about 1 ms.
+
+| Route | Bitrate | Delay, median / 95th / worst | Longest gap | Input there and back, median / 95th |
+|---|---|---|---|---|
+| Tailscale, direct | 4 Mbit/s | 20 / 26 / 53 ms | 66 ms | 2.5 / 8.9 ms over both rates |
+| Tailscale, direct | 12 Mbit/s | 24 / 31 / 34 ms | 47 ms | |
+| Home network, no Tailscale | 4 Mbit/s | 21 / 26 / 40 ms | 49 ms | 2.1 / 9.4 ms over both rates |
+| Home network, no Tailscale | 12 Mbit/s | 23 / 31 / 39 ms | 45 ms | |
+
+- **No frame was lost, and no keyframe had to be asked for.** The first picture came within 50 ms of connecting. The peer used 33 to 37% of one core, the device's sending 11 to 12%.
+- **WebRTC connected where TCP could not.** The P70's firewall blocks incoming connections to Python, so the TCP comparison never connected. WebRTC did, because both sides send first. The rule was already there and wasn't changed. A TCP comparison between these computers is therefore missing.
+- **Not measured yet: the route that decides the goal,** from a device to the gateway on its server over the internet, against pictures on the existing agent connection. Loss, NAT and a long route only occur there.
 
 **An AI doesn't watch video.** It is given pictures, a few per second at most:
 
@@ -79,7 +94,9 @@ A chat service such as claude.ai can't open a WebRTC connection; it calls Contex
 | B | On the gateway | Works with every connected assistant, claude.ai included | The gateway sees decrypted pictures, as it already does with `capture_screen`. The agent's existing connection reaches the gateway anyway, so WebRTC only saves the trip through Cloudflare |
 | C | The AI service itself, for example OpenAI Realtime | No program in between | One vendor; the screen goes to it continuously; the model's actions would bypass the gateway's checks unless the device repeats all of them |
 
-**Recommended: A first.** B only if W0 shows a clear gain over sending changed pictures on the existing agent connection. C is out of scope for now.
+**B is needed for the goal,** because the Claude and ChatGPT apps reach ContextBridge only through the gateway. A can follow for agents the owner runs. C is out of scope for now.
+
+With B, how the pictures reach the gateway is a separate choice: WebRTC, or changed pictures on the existing agent connection. W0 decides it. The tools the model gets are the same either way.
 
 ### What the model gets
 
@@ -117,17 +134,17 @@ The gateway still issues a single-use ticket and renews a lease; the stream stop
 
 | Rule | How |
 |---|---|
-| Separate permission | New scope `desktop:live`, never in `LEGACY_SCOPES`, **in addition to** the capture scopes; for control also `desktop:app_act` and `computer:execute` |
-| A human authorizes it | The prompt says an AI will see the screen **continuously**. A grant for `capture_screen` doesn't cover it |
-| Chosen applications only | Other windows and sensitive windows are blanked **before encoding**, in every frame |
+| Separate permission | New scope `desktop:live`, never in `LEGACY_SCOPES`, **in addition to** `desktop:app_capture` and `desktop:capture`; for control also `desktop:app_act`, `desktop:act` and `computer:execute` |
+| A human authorizes it | The prompt says an AI will see **everything on the screen, continuously**, and whether it may control the computer. A grant for `capture_screen` doesn't cover it |
+| All applications, except sensitive windows | Password managers and the owner's other `sensitive_windows` are blanked **before encoding**, in every frame, and refuse input |
 | Visible, stoppable | Red banner naming the AI client, Stop, the hotkey, time limit, one session per device |
 | The person wins | Their mouse or keyboard pauses the AI's input; the model is told |
-| Locked screen, UAC, open consent prompt | No picture and no input |
+| Locked screen, UAC, open consent prompt | No picture and no input. Programs running as administrator can be seen but not controlled. A technician's work often needs these; they wait for the separate service in `remote-desktop-design.md` (R3) |
 | Audit | Counts and outcomes of actions, route and duration. Never pictures or typed text |
 
 **Blanking is the hardest part.** `capture_screen` reads the window list before and after copying, and retries if anything moved. A live session must do that for every frame and drop any frame in between. The current worker captures the whole screen and never blanks, so it **can't be reused as it is for AI**. A low frame rate (up to 5 fps) makes the check affordable.
 
-**Text on the screen can instruct the model.** A live view gives a hostile page more chances. ContextBridge can't prevent that; confinement, scopes and Stop limit the damage.
+**Text on the screen can instruct the model.** A live view gives a hostile page more chances. ContextBridge can't prevent that; and with the whole desktop under control there is no confinement to limit the damage: what remains is the person watching, Stop, the time limit and the audit log.
 
 ## What can be reused
 
@@ -146,8 +163,8 @@ aiortc would be an optional extra (BSD-3-Clause). Two gaps found in its code: wh
 | | Milestone | Needs |
 |---|---|---|
 | **W0** | Measure between two real computers, ship nothing: delay, loss, LAN, tailnet, NAT. Compare with pictures over the existing agent connection | Q1 and Q2 |
-| **W1** | Peer2AI, view only: scope, prompt, signed signalling, per-frame blanking, `live_view`, direct routes only | W0 |
-| **W2** | Peer2AI control: `live_act` | W1; phase 2.4 |
+| **W1** | Peer2AI, view only, whole desktop: scope, prompt, signed signalling, per-frame blanking of sensitive windows, `live_view`, direct routes only | W0 |
+| **W2** | Peer2AI control: `live_act` | W1; phases 2.4 and 2.6 (consent for control, whole desktop) |
 | **W3** | STUN and an owner-run TURN relay | W1 |
 | **W4** | Peer2Peer: a browser without Tailscale | W3 and its own security review |
 
@@ -168,11 +185,12 @@ W0 stops the project if a live connection isn't clearly better than the simple a
 
 | | Question | Decision or recommendation |
 |---|---|---|
-| **Q1** | Allow continuous viewing by an AI at all? | **Accepted** (2026-12-29): yes, as a separate scope with its own prompt, chosen applications only. This covers viewing; control (W2) is approved separately |
-| **Q2** | Where does the AI peer run first? | Recommended: A, beside the owner's own agent |
-| **Q3** | Allow it on the gateway later, which then sees the pictures? | Recommended: decide after W0 |
+| **Q1** | Allow continuous viewing by an AI at all? | **Accepted** (2026-12-29): yes, as a separate scope with its own prompt, showing **the whole desktop** |
+| **Q2** | Where does the AI peer run first? | **B, on the gateway,** follows from the owner's goal of using Claude and ChatGPT |
+| **Q3** | May the gateway see the pictures? | Follows from Q2: needed for it. Stated to the owner; pictures stay in memory only |
 | **Q4** | Replace Tailscale for people? | Recommended: no. Keep it, and add WebRTC only for a computer without it |
 | **Q5** | Allow outside STUN or TURN servers? | Recommended: not built in; the owner names any server in the device's config |
+| **Q6** | May the AI control mouse and keyboard, in all applications? | **Accepted as the goal** (2026-12-29). Built after viewing, in W2 |
 
 ## Out of scope
 
