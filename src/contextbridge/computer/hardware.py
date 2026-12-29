@@ -122,9 +122,12 @@ class HardwareError(RuntimeError):
 # --------------------------------------------------------------------------------------- PowerShell
 
 
+# The trap prints an error's own text. Left to itself, Windows PowerShell wraps it at the console's
+# width, and the first line alone loses the rest, such as the ID a message is about.
 _PS_PRELUDE = (
     "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; "
     "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+    "trap { [Console]::Error.WriteLine($_.Exception.Message); exit 1 } "
 )
 
 
@@ -1352,8 +1355,8 @@ def list_volumes(policy: ComputerPolicy) -> dict[str, Any]:
 
 _WIN_SET_DEVICE = r"""
 $id = $env:CB_HW_INSTANCE_ID
-$d = Get-PnpDevice -InstanceId $id
-if (@($d).Count -ne 1) { throw "no single device has instance ID $id" }
+$d = Get-PnpDevice -InstanceId $id -ErrorAction SilentlyContinue
+if (@($d | Where-Object { $_ }).Count -ne 1) { throw "no single device has instance ID $id (see list_hardware)" }
 if ((($env:CB_HW_PROTECTED -split ',') -contains [string]$d.Class)) { throw "refusing to change a $($d.Class) device" }
 if ($env:CB_HW_ACTION -eq 'enable') { Enable-PnpDevice -InstanceId $id -Confirm:$false }
 else { Disable-PnpDevice -InstanceId $id -Confirm:$false }

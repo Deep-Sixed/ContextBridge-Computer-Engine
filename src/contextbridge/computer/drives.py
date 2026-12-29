@@ -14,7 +14,8 @@ What counts as a drive:
 
 Never included, because the config or the machine already decides about them: the Windows system drive, a
 drive holding a folder the config lists (it keeps exactly the access the config gives it), and a drive
-holding the agent's own code, config, key or state.
+holding the agent's own code, config, key or state. Nor is a drive marked as a backup repository at its top,
+or one that cannot be checked for that marker (markers.py).
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 
 import psutil
 
+from . import markers
 from .oscompat import IS_WINDOWS
 
 # How long one look at the connected drives is reused: a listing checks the policy once per entry.
@@ -66,7 +68,7 @@ def connected() -> tuple[Path, ...]:
             path = Path(part.mountpoint)
             # A subst letter or a link resolves to a folder on another drive; adding that folder would open
             # something nobody plugged in. An empty card reader or a locked drive is not a directory.
-            if os.path.realpath(path) == str(path) and path.is_dir():
+            if os.path.realpath(path) == str(path) and path.is_dir() and markers.state(path) == markers.CLEAR:
                 found.append(path)
         _cached = (time.monotonic(), tuple(sorted(set(found))))
         return _cached[1]

@@ -69,6 +69,9 @@ _AUDITED_ARGS = (
     "output_path",
     "repository",
     "backup_id",
+    "plan_id",
+    "job_id",
+    "scan_id",
 )
 _DIGESTED_ARGS = ("data", "content", "old_string", "new_string", "input", "old_text", "new_text", "rows", "text")
 _OUTCOME_FIELDS = ("pid", "session_id", "exit_code", "timed_out", "stdout_truncated", "stderr_truncated", "decision", "access_id")
@@ -252,6 +255,9 @@ class CallAudit:
 
     prompt_limit: int | None = None
     """On a device, how many consent prompts an hour the owner chose for it on the gateway's dashboard."""
+
+    listener: str | None = None
+    """On the gateway, the listener ``client`` signed in to; client IDs mean something only within one."""
 
     def emit(self, event: str, **fields: Any) -> None:
         self.log.record(

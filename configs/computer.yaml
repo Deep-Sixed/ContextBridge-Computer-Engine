@@ -162,8 +162,8 @@ wake:
 #     tool_scopes:
 #       desktop_snapshot: desktop:observe
 
-# Disk backups (backup_plan, backup_list, backup_get; scope backup:read). Read-only: nothing can make, restore or
-# delete a backup yet. Repositories are hidden from every file tool. See "Disk backups" in the README.
+# Disk backups (backup_plan, backup_list, backup_get; scope backup:read). Nothing can restore or delete a backup.
+# Repositories are hidden from every file tool. See "Disk backups" in the README.
 # backup:
 #   repositories: [/mnt/backup/images]
 #   sources: []                    # disk_id values from list_disks

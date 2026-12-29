@@ -39,6 +39,7 @@ class TwoDevices:
         self.engines: dict[str, Engine] = {}
         self.offline: set[str] = set()
         self.fail_after: dict[str, int] = {}  # device -> calls left before it drops offline
+        self.remote = False  # report a device's own errors as the hub does for an enrolled device
         self.calls: list[tuple[str, str, dict]] = []
         for name in ("a", "b"):
             root = tmp_path / name
@@ -78,7 +79,15 @@ class TwoDevices:
                 raise DeviceUnavailable(f"Device '{device}' disconnected.")
             self.fail_after[device] = left - 1
         self.calls.append((device, tool, {k: v for k, v in args.items() if k != "data"}))  # never keep chunks
-        return await asyncio.to_thread(self.engines[device].execute, tool, args)
+        try:
+            return await asyncio.to_thread(self.engines[device].execute, tool, args)
+        except Exception as exc:
+            from contextbridge.computer.policy import PolicyViolation
+            from contextbridge.remote.hub import RemoteFailed
+
+            if not self.remote or isinstance(exc, PolicyViolation):
+                raise
+            raise RemoteFailed(f"Device '{device}': {exc}", started=True, answered=True) from exc
 
 
 def everyone(device: str, scope: str) -> bool:
@@ -528,6 +537,92 @@ def test_a_file_the_destination_refuses_is_reported_and_the_rest_are_copied(setu
     assert resumed.state == "completed" and (dest / "docs" / "report.pdf").read_bytes() == files["docs/report.pdf"]
     begun = [args["path"] for d, t, args in devices.calls[before:] if t == "upload_begin"]
     assert len(begun) == 1 and begun[0].endswith("report.pdf")
+
+
+def test_an_error_an_enrolled_device_answers_with_fails_only_that_file(setup):
+    """Found on live devices: the hub reports a device's own error and a silent device alike, so one
+    unreadable file stopped the whole folder as if the device had gone."""
+    devices, jobs, _ = setup
+    devices.remote = True
+    files = make_tree(devices.roots["a"] / "work" / "tree")
+    original = devices.call
+
+    async def call(device, tool, args):
+        if tool == "file_checksum" and args["path"].endswith("a.txt"):
+            from contextbridge.remote.hub import RemoteFailed
+
+            raise RemoteFailed("Device 'a': Permission denied: a.txt", started=True, answered=True)
+        return await original(device, tool, args)
+
+    devices.call = call
+    job = run(copy_dir(jobs))
+    out = job.public()
+    assert job.state == "failed" and job.resumable and out["files"] == {"total": 4, "done": 3, "skipped": 0, "failed": 1}
+    assert out["problems"] == [{"path": "a.txt", "state": "failed", "error": "Device 'a': Permission denied: a.txt"}]
+    devices.call = original
+
+    async def again():
+        return await jobs.wait(jobs.resume(caller_of(), source_of(caller_of()), job.job_id), 60)
+
+    assert run(again()).state == "completed" and tree_of(devices.roots["b"] / "work" / "copy") == files
+
+
+def test_a_device_that_does_not_answer_still_stops_the_folder(setup):
+    devices, jobs, _ = setup
+    make_tree(devices.roots["a"] / "work" / "tree")
+    original = devices.call
+
+    async def call(device, tool, args):
+        if tool == "file_checksum":
+            from contextbridge.remote.hub import RemoteFailed
+
+            raise RemoteFailed("Device 'a' did not answer within 60s.", started=False)
+        return await original(device, tool, args)
+
+    devices.call = call
+    job = run(copy_dir(jobs))
+    assert job.state == "failed" and job.resumable and "did not answer" in job.error
+    assert job.public()["files"]["failed"] == 0
+
+
+@pytest.mark.parametrize("two_way", [False, True])
+def test_a_sync_creates_a_missing_destination_on_an_enrolled_device(setup, two_way):
+    devices, jobs, _ = setup
+    devices.remote = True
+    files = make_tree(devices.roots["a"] / "work" / "tree")
+
+    async def scenario():
+        job = jobs.start(caller_of(), source_of(caller_of()), source_device="a", source_path="work/tree",
+                         destination_device="b", destination_path="work/copy", mode="sync",
+                         direction="two_way" if two_way else "one_way")
+        return await jobs.wait(job, 60)
+
+    job = run(scenario())
+    assert job.state == "completed", job.error
+    assert tree_of(devices.roots["b"] / "work" / "copy") == files
+
+
+def test_only_a_copy_that_can_be_resumed_says_so(setup):
+    devices, jobs, _ = setup
+    devices.remote = True
+    (devices.roots["a"] / "work" / "f.bin").write_bytes(os.urandom(CHUNK * 4))
+    (devices.roots["b"] / "work" / "there.bin").write_bytes(b"x")
+
+    async def scenario():
+        params = {"source_path": "work/f.bin", "wait": 60}
+        exists = await copy(jobs, destination_path="work/there.bin", **params)
+        devices.fail_after["b"] = 2
+        stopped = await copy(jobs, destination_path="work/new.bin", **params)
+        was = stopped.public()["resumable"]
+        devices.offline.clear()
+        await jobs.cancel(caller_of(), stopped.job_id)
+        return exists, was, stopped
+
+    exists, was, cancelled = run(scenario())
+    assert exists.state == "failed" and "already exists" in exists.error and exists.resumable is False
+    assert was is True and cancelled.state == "cancelled" and cancelled.public()["resumable"] is False
+    with pytest.raises(CopyError, match="cancelled"):
+        jobs.resume(caller_of(), source_of(caller_of()), cancelled.job_id)
 
 
 def test_a_folder_copy_resumes_after_the_destination_goes_offline(setup):
