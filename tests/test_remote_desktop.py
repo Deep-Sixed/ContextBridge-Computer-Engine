@@ -52,10 +52,11 @@ def tailscale(**peer):
         "Self": {"DNSName": "thanatos.tail1234.ts.net.", "UserID": 7, "TailscaleIPs": ["100.64.0.1"]},
         "User": {"7": {"LoginName": LOGIN}, "8": {"LoginName": "eve@example.com"}},
         "Peer": {
-            "a": {"DNSName": "p70.tail1234.ts.net.", "UserID": 7, "TailscaleIPs": [VIEWER_IP], "Relay": "nyc",
+            "a": {"ID": "nP70", "DNSName": "p70.tail1234.ts.net.", "UserID": 7, "TailscaleIPs": [VIEWER_IP], "Relay": "nyc",
                   "CurAddr": "192.168.1.5:41641", **peer},
-            "b": {"DNSName": "eve.tail1234.ts.net.", "UserID": 8, "TailscaleIPs": ["100.64.0.8"], "CurAddr": "1.2.3.4:1"},
-            "c": {"DNSName": "ci.tail1234.ts.net.", "UserID": 7, "Tags": ["tag:ci"], "TailscaleIPs": ["100.64.0.7"]},
+            "b": {"ID": "nEve", "DNSName": "eve.tail1234.ts.net.", "UserID": 8, "TailscaleIPs": ["100.64.0.8"], "CurAddr": "1.2.3.4:1"},
+            "w": {"ID": "nWSL", "DNSName": "p70-wsl.tail1234.ts.net.", "UserID": 7, "TailscaleIPs": ["100.64.0.10"]},
+            "c": {"ID": "nCI", "DNSName": "ci.tail1234.ts.net.", "UserID": 7, "Tags": ["tag:ci"], "TailscaleIPs": ["100.64.0.7"]},
         },
     }
 
@@ -96,14 +97,14 @@ def pattern(fps=30):
 
 
 @asynccontextmanager
-async def setup(tmp_path, workspace, monkeypatch, *, command=None, on=True, mode="view"):
+async def setup(tmp_path, workspace, monkeypatch, *, command=None, on=True, mode="view", unattended=False):
     """A dashboard on a hub with one connected agent whose remote desktop is on."""
     port, ui, tail = free_port(), FakeUI(), SimpleNamespace(state=tailscale())
     monkeypatch.setattr(R, "supported", lambda: True)
     from contextbridge.computer import consent_windows
 
     monkeypatch.setattr(consent_windows, "WindowsConsentUI", lambda: ui)
-    config = {"remote_desktop": {"mode": mode, "port": port}} if on else {}
+    config = {"remote_desktop": {"mode": mode, "port": port, "unattended": unattended}} if on else {}
     async with gateway(tmp_path) as gw:
         store = OAuthStore(tmp_path / "state" / "oauth.json")
         store.set_owner(PASSPHRASE, totp.new_secret())
@@ -118,9 +119,10 @@ async def setup(tmp_path, workspace, monkeypatch, *, command=None, on=True, mode
                 service._served = lambda p: T.find_served(tail.state, serving(p), p)
                 service._tailnet = lambda: tail.state
                 service._command = tuple(command or pattern())
-            transport = httpx.ASGITransport(app=server.http_app())
+            app = server.http_app()
+            transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url=PUBLIC) as http:
-                yield SimpleNamespace(gw=gw, ui=ui, tail=tail, port=port, http=http, store=store, service=service,
+                yield SimpleNamespace(gw=gw, ui=ui, tail=tail, port=port, http=http, store=store, service=service, app=app,
                                       agent=running.agent, agent_audit=running.config.audit_path)
 
 
@@ -598,7 +600,7 @@ def test_policy_defaults_to_off_and_checks_its_settings(workspace):
     found = load_policy({**base, "remote_desktop": {"mode": "view", "max_fps": 60}})
     assert found.remote_desktop.max_fps == 60 and found.summary()["remote_desktop"] == "view"
     assert load_policy({**base, "remote_desktop": {"mode": "control"}}).summary()["remote_desktop"] == "control"
-    for bad in ({"mode": "on"}, {"port": 80}, {"max_minutes": 481}, {"max_fps": True}, {"unattended": True}):
+    for bad in ({"mode": "on"}, {"port": 80}, {"max_minutes": 481}, {"max_fps": True}, {"unattended": 1}, {"unattended": "yes"}):
         with pytest.raises(PolicyError, match="remote_desktop"):
             load_policy({**base, "remote_desktop": bad})
 
@@ -623,9 +625,9 @@ def test_serve_must_be_private_https_and_ours():
 
 
 def test_routes_and_viewers():
-    assert T.find_viewer(tailscale(), VIEWER_IP) == T.Viewer("p70", "direct")
+    assert T.find_viewer(tailscale(), VIEWER_IP) == T.Viewer("p70", "direct", machine="nP70")
     assert T.find_viewer(tailscale(CurAddr="", PeerRelay="100.64.0.3:1"), VIEWER_IP).route == "peer_relay"
-    assert T.find_viewer(tailscale(CurAddr=""), VIEWER_IP) == T.Viewer("p70", "derp", "nyc")
+    assert T.find_viewer(tailscale(CurAddr=""), VIEWER_IP) == T.Viewer("p70", "derp", "nyc", "nP70")
     for address in ("100.64.0.8", "100.64.0.7", "100.64.0.99", ""):  # another user, a tagged machine, nobody
         assert T.find_viewer(tailscale(), address) is None
 
