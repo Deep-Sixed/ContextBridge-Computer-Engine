@@ -333,7 +333,7 @@ def test_incomplete_authorization_metadata_is_refused_at_both_ends(tmp_path, wor
             missing = denial(await raw_call(gw, "read_file", {"path": "docs/notes.md"}))
             malformed = [
                 denial(await raw_call(gw, "read_file", {"path": "docs/notes.md"}, scopes=bad))
-                for bad in ("computer:read", [1], {"computer:read": True}, ["computer:read"] * 20)
+                for bad in ("computer:read", [1], {"computer:read": True}, ["computer:read"] * (len(ALL_SCOPES) + 1))
             ]
             empty = denial(await raw_call(gw, "read_file", {"path": "docs/notes.md"}, scopes=[]))
             return missing, malformed, empty

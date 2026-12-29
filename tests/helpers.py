@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
+import random
 import re
 import shlex
 import socket
@@ -86,9 +88,13 @@ def python_cmd(code: str) -> str:
 
 
 def free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+    """A port nothing is using, from below the range the system hands out by itself (from 32768 on Linux, 49152 on
+    Windows). One the system picked could go to any other connection before the test gets to use it."""
+    while True:
+        port = random.randrange(20000, 32768)
+        with socket.socket() as sock, contextlib.suppress(OSError):
+            sock.bind(("127.0.0.1", port))
+            return port
 
 
 def isolated_env(**extra: str) -> dict[str, str]:

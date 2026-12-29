@@ -143,7 +143,8 @@ makes the destination folder match the source, in one direction. It needs read o
 and write on the destination. It runs as a copy job, so `copy_status`, `copy_cancel` and `copy_resume`
 apply.
 
-1. **Plan.** Both folders are listed as for a folder copy. Each source file is then:
+1. **Plan.** Both folders are listed as for a folder copy. A destination folder that does not exist yet
+   counts as empty, and the run creates it. Each source file is then:
    - *new*, if it isn't at the destination;
    - *unchanged*, if the sizes match and the SHA-256 on both sides matches;
    - *changed* otherwise.

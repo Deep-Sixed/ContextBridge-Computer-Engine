@@ -83,6 +83,8 @@ SCOPE_LABELS = {
     "browser:observe": ("Browser view", "Observe pages and tabs in a managed browser"),
     "browser:act": ("Browser act", "Navigate and interact in a managed browser"),
     "backup:read": ("Backups", "Check for and list disk backups"),
+    "backup:create": ("Make backups", "Copy everything on approved disks, including files hidden from assistants"),
+    "computer:duplicate_scan": ("Duplicate scans", "With Read, scan disks for duplicate files, which can take hours"),
     "clipboard:observe": ("Clipboard type", "See what kind of content is on the clipboard"),
     "clipboard:read_image": ("Clipboard images", "See images on the clipboard"),
     "admin:write": ("Admin", "Stop approved services; with Execute, start and configure them"),

@@ -13,10 +13,10 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from test_oauth import PASSPHRASE, PUBLIC, next_code
 
 from contextbridge.computer.audit import ComputerAuditLog
-from contextbridge.computer.scopes import SCOPE_READ, SCOPE_WRITE
+from contextbridge.computer.scopes import ALL_SCOPES, SCOPE_READ, SCOPE_WRITE
 from contextbridge.computer.server import build_router
 from contextbridge.oauth import totp
-from contextbridge.oauth.dashboard import OwnerDashboard, ago
+from contextbridge.oauth.dashboard import SCOPE_LABELS, OwnerDashboard, ago
 from contextbridge.oauth.provider import RemoteSettings
 from contextbridge.oauth.remote import create_remote_server
 from contextbridge.oauth.store import OAuthStore, new_token
@@ -30,7 +30,8 @@ def public_key() -> str:
 
 
 @pytest.fixture
-def dash(policy, tmp_path):
+def dash(policy, tmp_path, request):
+    allow_scopes = getattr(request, "param", (SCOPE_READ, SCOPE_WRITE))
     store = OAuthStore(tmp_path / "state" / "oauth.json")
     store.set_owner(PASSPHRASE, totp.new_secret())
     registry = DeviceRegistry(tmp_path / "state" / "devices.json")
@@ -42,7 +43,7 @@ def dash(policy, tmp_path):
     hub = AgentHub(registry, audit)
     hub._last_seen_wall[hermes.device_id] = time.time() - 10 * 3600  # last heartbeat 10 hours ago
     settings = RemoteSettings(
-        public_url=PUBLIC, allow_scopes=(SCOPE_READ, SCOPE_WRITE), allow_devices=("*",),
+        public_url=PUBLIC, allow_scopes=allow_scopes, allow_devices=("*",),
         allowed_redirect_hosts=("chatgpt.com",), client_ip_header="CF-Connecting-IP",
     )
     server = create_remote_server(
@@ -235,6 +236,26 @@ def test_loopback_public_url_is_flagged_not_silently_advertised():
 
 
 # ------------------------------------------------- per-device assistant access
+
+
+@pytest.mark.parametrize("dash", [ALL_SCOPES], indirect=True, ids=["every-scope"])
+def test_the_connections_page_shows_every_permission_the_config_may_allow(dash):
+    dash.registry.register("atlas", public_key(), list(ALL_SCOPES))
+    gid = grant(dash.store, devices=("atlas", "raven"))
+    # Granted beyond the token's scopes too, so the page also names each one as needing re-authorization.
+    dash.store.set_device_scopes(gid, {"atlas": list(ALL_SCOPES), "raven": [SCOPE_READ]}, changes=["setup"])
+
+    async def scenario():
+        async with dash.client() as http:
+            await sign_in(http, dash.store)
+            return await http.get("/devices/endpoints")
+
+    page = asyncio.run(scenario())
+    assert page.status_code == 200
+    for scope in ALL_SCOPES:
+        assert f'value="atlas|{scope}" checked' in page.text, scope
+    assert set(SCOPE_LABELS) == set(ALL_SCOPES)
+    assert len({short for short, _ in SCOPE_LABELS.values()}) == len(SCOPE_LABELS)  # no two columns look alike
 
 
 def test_saving_the_grid_narrows_and_widens_per_device_and_records_who_and_what(dash):

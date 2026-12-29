@@ -244,6 +244,7 @@ class Devices:
     def __init__(self, make_policy) -> None:
         self.records = {"friday": set(LEGACY_SCOPES), "thanatos": set(LEGACY_SCOPES), "p70": set(LEGACY_SCOPES)}
         self.online = {"thanatos", "p70"}
+        self.asleep: set[str] = set()  # still listed as connected, but not answering
         self.engines = {
             "thanatos": Engine(relay_policy(make_policy)),
             "p70": Engine(relay_policy(make_policy)),
@@ -252,8 +253,11 @@ class Devices:
     def device_allows(self, device, scope):
         return scope in self.records.get(device, ())
 
-    def connected(self, device):
-        return device in self.online
+    async def answers(self, device):
+        return device in self.online and device not in self.asleep
+
+    def heard_since(self, device, moment):
+        return device in self.online and device not in self.asleep
 
     def check(self, device, tool, needs):
         from contextbridge.remote.hub import DeviceUnavailable
@@ -357,6 +361,28 @@ def test_an_online_target_is_not_sent_anything(gateway, sent):
     assert sent == []
 
 
+def test_a_target_that_is_listed_as_connected_but_does_not_answer_is_woken(gateway, sent):
+    """A computer that just fell asleep keeps its connection until its heartbeats are missed."""
+    devices, waker, _ = gateway
+    devices.online.add("friday")
+    devices.asleep.add("friday")
+    result = wake_now(waker, caller_for("friday"))
+    assert result["state"] == "sent" and result["online"] is False and result["note"] == NOT_YET_ONLINE
+    assert len(sent) == 6
+
+    async def scenario():
+        async def comes_up():
+            await asyncio.sleep(0.05)
+            devices.asleep.discard("friday")
+
+        task = asyncio.create_task(comes_up())
+        result = await waker.wake(caller_for("friday"), "friday", wait_seconds=5)
+        await task
+        return result
+
+    assert anyio.run(scenario)["state"] == "online"
+
+
 def test_relays_that_cannot_send_are_reported_and_the_rest_still_send(gateway, sent, make_policy):
     devices, waker, events = gateway
     devices.online.discard("thanatos")
@@ -437,6 +463,12 @@ class OfflineHub:
 
     def connection(self, name):
         return SimpleNamespace(tools=frozenset(), federated={}) if name in self.online else None
+
+    async def answers(self, name):
+        return name in self.online
+
+    def heard_since(self, name, moment):
+        return name in self.online
 
     def online_tools(self, devices=None, scopes=()):
         return frozenset()

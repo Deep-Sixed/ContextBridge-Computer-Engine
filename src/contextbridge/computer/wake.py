@@ -236,7 +236,7 @@ class Waker:
     """Wakes the configured targets through their relays (the gateway's ``wake_device`` tool).
 
     ``router`` is the gateway's :class:`~contextbridge.computer.server.DeviceRouter` (or anything with
-    its ``device_allows``, ``connected``, ``check`` and ``call``).
+    its ``device_allows``, ``answers``, ``heard_since``, ``check`` and ``call``).
     """
 
     def __init__(
@@ -288,8 +288,11 @@ class Waker:
             wait = min(max(float(wait_seconds), 0.0), MAX_WAIT_SECONDS)
         except (TypeError, ValueError):
             raise WakeError("wait_seconds must be a number") from None
-        if self.router.connected(device):
+        # Asked, not looked up: a computer that just fell asleep is still listed as connected.
+        if await self.router.answers(device):
             return {"device": device, "state": "already_online", "online": True, "relays": []}
+        # From here on only news from the computer counts as online, never a connection it left behind.
+        silent_at = time.monotonic()
         recent = self._recent(device)
         if len(recent) >= SEND_LIMIT:
             raise WakeError(
@@ -303,10 +306,10 @@ class Waker:
             reasons = "; ".join(f"{r['relay']}: {r['reason']}" for r in results)
             raise WakeError(f"No relay could send the wake packet for '{device}' ({reasons}).")
         started = self._clock()
-        online = self.router.connected(device)
+        online = self.router.heard_since(device, silent_at)
         while not online and self._clock() - started < wait:
             await asyncio.sleep(min(self._poll, max(wait - (self._clock() - started), 0.0)))
-            online = self.router.connected(device)
+            online = self.router.heard_since(device, silent_at)
         result: dict[str, Any] = {
             "device": device,
             "state": "online" if online else "sent",

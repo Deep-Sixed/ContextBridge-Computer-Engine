@@ -15,7 +15,7 @@ from fastmcp.exceptions import ToolError
 from helpers import PY, assert_no_injection_text
 
 from contextbridge.computer.audit import AuditError, ComputerAuditLog
-from contextbridge.computer.dispatch import BROWSER_TOOLS, SERVICE_TOOLS
+from contextbridge.computer.dispatch import BROWSER_TOOLS, DUPLICATE_TOOLS, SERVICE_TOOLS
 from contextbridge.computer.policy import PolicyError, load_policy
 from contextbridge.computer.server import (
     ALL_SCOPES,
@@ -93,7 +93,7 @@ def run(server, fn):
 def test_read_only_policy_exposes_only_read_tools(workspace, audit):
     policy = load_policy({"filesystem": {"roots": [str(workspace)]}, "processes": {"list": False}})
     server = create_computer_server(policy, audit=audit, authorize=allow_scopes(*ALL_SCOPES))
-    readable = READ_TOOLS | DOCUMENT_READ_TOOLS | HARDWARE_READ_TOOLS
+    readable = READ_TOOLS | DOCUMENT_READ_TOOLS | HARDWARE_READ_TOOLS | DUPLICATE_TOOLS
     assert computer_tool_names(policy) == readable
     assert advertised_tool_names(server) == SERVER_TOOLS  # registered once; filtered per caller and device
 
@@ -125,6 +125,7 @@ def test_full_policy_surface(make_policy, audit):
         | DOCUMENT_READ_TOOLS
         | DOCUMENT_WRITE_TOOLS
         | HARDWARE_READ_TOOLS
+        | DUPLICATE_TOOLS | {"save_duplicate_report"}
         | {"list_processes", "kill_process", "delete_file", "list_deleted", "restore_deleted"}
     )
     assert computer_tool_names(policy) == expected
@@ -141,7 +142,8 @@ def test_full_policy_surface(make_policy, audit):
         | {"list_scheduled_tasks", "create_scheduled_task", "delete_scheduled_task"}
         | {"get_reboot_history", "list_system_crashes", "get_crash_details", "get_system_reliability",
            "analyze_crash_dump"}
-        | BROWSER_TOOLS | {"backup_plan", "backup_list", "backup_get"}
+        | BROWSER_TOOLS | {
+            "backup_plan", "backup_list", "backup_get", "backup_create", "backup_status", "backup_cancel", "backup_verify"}
         | {"get_clipboard_info", "read_clipboard_image"}
         == SERVER_TOOLS
     )
@@ -236,6 +238,13 @@ def test_descriptions_name_only_real_parameters_tools_and_result_fields(make_pol
         gone = await call("delete_file", {"path": "work/gone.txt"})
         results["empty_trash"] = await call("empty_trash", {"trash_id": gone["trash_id"]})
         results["list_deleted"] = (await call("list_deleted", {}))["items"][0]
+        (workspace / "docs" / "again.md").write_bytes((workspace / "docs" / "notes.md").read_bytes())
+        scan_id = (await call("start_duplicate_scan", {"path": "docs"}))["scan_id"]
+        while (status := (await call("get_duplicate_scan_status", {"scan_id": scan_id}))["scans"][0])["state"] == "running":
+            await anyio.sleep(0.05)
+        results["get_duplicate_scan_status"] = results["start_duplicate_scan"] = status
+        report = await call("get_duplicate_report", {"scan_id": scan_id})  # its description names fields of a file
+        results["get_duplicate_report"] = {**report, **report["groups"][0]["files"][0]}
         await call("force_terminate", {"session_id": session["session_id"]})
         return tools, results
 
@@ -311,6 +320,20 @@ def test_scopes_are_enforced_per_call(policy, audit, audit_path, workspace):
         ["requested", "denied"],
         ["requested", "denied"],
     ]
+
+
+def test_reading_does_not_allow_starting_a_duplicate_scan(policy, audit):
+    server = create_computer_server(policy, audit=audit, authorize=allow_scopes(*LEGACY_SCOPES))
+
+    async def calls(client):
+        names = {t.name for t in await client.list_tools()}
+        assert {"get_duplicate_scan_status", "get_duplicate_report"} <= names
+        assert not {"start_duplicate_scan", "resume_duplicate_scan", "stop_duplicate_scan"} & names
+        with pytest.raises(ToolError, match="not authorized"):
+            await client.call_tool("start_duplicate_scan", {"path": "docs"})
+        assert (await client.call_tool("get_duplicate_scan_status", {})).structured_content["count"] == 0
+
+    run(server, calls)
 
 
 def test_tools_outside_policy_are_rejected(workspace, audit, audit_path):

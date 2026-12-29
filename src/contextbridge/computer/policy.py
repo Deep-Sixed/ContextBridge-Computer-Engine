@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
+from . import markers
 from .oscompat import (
     IS_WINDOWS,
     SHELL_PRESETS,
@@ -354,6 +355,7 @@ class BackupPolicy:
     sources: tuple[str, ...] = ()  # disk_id values from list_disks
     repositories: tuple[Path, ...] = ()  # real paths; hidden from every file tool, reads included
     min_free_bytes: int = 10 * 1024**3
+    create: bool = False  # backup_create, backup_status and backup_cancel (backup_jobs.py; Windows)
 
 
 @dataclass(frozen=True)
@@ -547,16 +549,20 @@ class ComputerPolicy:
         # Letter case is ignored on every OS: ".SSH" opens ".ssh" on a case-insensitive filesystem.
         for part in path.parts[1:]:
             name = part.casefold()
-            if name == TRASH_DIRNAME or (name.endswith(".cbpart") and not allow_transfer_staging):
+            if name in (TRASH_DIRNAME, markers.MARKER) or (name.endswith(".cbpart") and not allow_transfer_staging):
                 return True
             for pattern in self.deny:
                 if fnmatch.fnmatchcase(name, pattern.casefold()):
                     return True
-        return False
+        # Last, because it looks at the disk: a repository on a drive this config does not know by its path.
+        return markers.hidden(path)
 
     def is_untouchable(self, path: Path) -> bool:
-        """True for a path no file tool may read, write, or delete (denied, hidden, or protected)."""
-        return self._is_denied(path) or _listed(path, self.protected)
+        """True for a path no file tool may read, write, or delete (denied, hidden, or protected).
+
+        Also true for a folder that cannot be entered: moving or deleting it could take a marked repository along.
+        """
+        return self._is_denied(path) or _listed(path, self.protected) or markers.state(path) != markers.CLEAR
 
     def resolve(
         self, raw: str, *, write: bool = False, follow_symlinks: bool = True,
@@ -619,6 +625,8 @@ class ComputerPolicy:
         if any(Path(_fold(p)).is_relative_to(folded)
                for p in (*self.protected, *self.hidden, *self.private_roots, *self.backup.repositories)):
             raise PolicyViolation(f"{source} contains a protected path and cannot be moved.")
+        if _is_plain_entry(source) and markers.state(source) != markers.CLEAR:
+            raise PolicyViolation(f"{source} cannot be checked for a backup repository, so it cannot be moved.")
 
     def is_visible(self, path: Path) -> bool:
         """True when ``path`` (already absolute) may be shown in listings and searches."""
@@ -1159,15 +1167,18 @@ _DISK_ID = re.compile(r"disk_[0-9a-f]{24}")
 
 
 def _load_backup(cfg: dict[str, Any], roots: tuple[Path, ...], windows: bool) -> BackupPolicy:
-    """``backup``. ``create`` is reserved and may only be false: nothing here can make a backup yet."""
+    """``backup``. ``create`` lets assistants ask the privileged helper for a backup; Windows only."""
     section = cfg.get("backup") or {}
     if not isinstance(section, dict):
         raise PolicyError("backup must be a mapping")
     unknown = sorted(set(section) - {"create", "sources", "repositories", "min_free_bytes"})
     if unknown:
         raise PolicyError(f"backup: unknown setting(s) {', '.join(unknown)}")
-    if section.get("create", False) is not False:
-        raise PolicyError("backup.create is reserved and must be false: this version cannot make backups")
+    create = section.get("create", False)
+    if not isinstance(create, bool):
+        raise PolicyError("backup.create must be true or false")
+    if create and not windows:
+        raise PolicyError("backup.create works on Windows only: this version cannot back up a running Linux system")
     sources = _str_list(section, "sources")
     for source in sources:
         if not _DISK_ID.fullmatch(source):
@@ -1192,10 +1203,29 @@ def _load_backup(cfg: dict[str, Any], roots: tuple[Path, ...], windows: bool) ->
         repositories.append(real)
     if sources and not repositories:
         raise PolicyError("backup.sources needs backup.repositories")
+    if create and not sources:
+        raise PolicyError("backup.create needs backup.sources and backup.repositories")
     return BackupPolicy(
         sources=sources, repositories=tuple(dict.fromkeys(repositories)),
         min_free_bytes=_positive(section, "min_free_bytes", BackupPolicy.min_free_bytes),
+        create=create,
     )
+
+
+def backup_helper_path() -> Path:
+    """Where ``scripts/install-backup-helper.ps1`` puts the privileged backup helper."""
+    return Path(os.environ.get("ProgramW6432") or r"C:\Program Files") / "ContextBridge Backup Helper"
+
+
+def _backup_helper_folder() -> frozenset[Path]:
+    """The privileged backup helper's folder (docs/disk-backup-design.md, D8), hidden from every file tool.
+
+    Only administrators can change what is in it, but an agent may run as one, and then a file tool could
+    widen what the helper is allowed to back up.
+    """
+    if not IS_WINDOWS:
+        return frozenset()
+    return frozenset({_real(backup_helper_path())})
 
 
 def _deny_patterns(fs: dict[str, Any], windows: bool) -> tuple[str, ...]:
@@ -1368,5 +1398,6 @@ def load_policy(
         direct_networks=direct_networks,
         direct_tailscale=direct_tailscale,
         wake_relay=wake_cfg.get("relay", False) is True,
+        private_roots=_backup_helper_folder(),
     )
     return policy

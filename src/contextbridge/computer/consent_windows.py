@@ -12,6 +12,7 @@ Both windows' titles contain "ContextBridge", which is on the built-in sensitive
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from collections.abc import Callable
@@ -33,6 +34,7 @@ if TYPE_CHECKING:
     from .remote_desktop import OwnerPrompt
 
 GUARD_SECONDS = 1.0  # clicks and keys already on their way when the prompt appears are ignored
+ALLOW_DELAY_SECONDS = 3  # the Allow button is off this long, so a click meant for something else can't grant access
 IMO_HARDWARE = 1
 NEEDS_HARDWARE_TEXT = ("It was not allowed. \u201c{}\u201d only works with this computer's own mouse or "
                        "keyboard, not over remote control. The other buttons work either way.")
@@ -83,6 +85,15 @@ def accepts(answer: str, physical: bool) -> bool:
     return physical or answer in (DENY, DENY_TODAY)
 
 
+def allow_wait(shown_for: float) -> int:
+    """Whole seconds until the Allow button can be used, for a prompt shown that long; 0 when it can."""
+    return max(0, math.ceil(ALLOW_DELAY_SECONDS - shown_for))
+
+
+def with_countdown(label: str, wait: int) -> str:
+    return f"{label} ({wait})" if wait else label
+
+
 class _Api:  # pragma: no cover - Windows
     """The Win32 functions used here, with their types, on private DLL handles."""
 
@@ -129,6 +140,7 @@ class _Api:  # pragma: no cover - Windows
         sig(u.PostQuitMessage, None, INT)
         sig(u.SendMessageW, LRESULT, w.HWND, w.UINT, w.WPARAM, w.LPARAM)
         sig(u.SetWindowTextW, w.BOOL, w.HWND, w.LPCWSTR)
+        sig(u.EnableWindow, w.BOOL, w.HWND, w.BOOL)
         sig(u.SetTimer, PTR, w.HWND, PTR, w.UINT, PTR)
         sig(u.ShowWindow, w.BOOL, w.HWND, INT)
         sig(u.SetWindowPos, w.BOOL, w.HWND, w.HWND, INT, INT, INT, INT, w.UINT)
@@ -306,12 +318,22 @@ def _ask(api: _Api, prompt: Prompt | OwnerPrompt, timeout: float, cancelled: Cal
     outcome: list[str] = []
     allow_label = getattr(prompt, "allow_label", "Allow viewing")
     needs_hardware = NEEDS_HARDWARE_TEXT.format(allow_label)
-    opened = time.monotonic()
+    opened = time.monotonic()  # set again once the prompt is on the screen
+    waiting = ALLOW_DELAY_SECONDS  # the seconds the Allow button shows; it is enabled at 0
 
     def finish(result: str) -> None:
         if not outcome:
             outcome.append(result)
         u.DestroyWindow(window.hwnd)
+
+    def count_down() -> None:
+        nonlocal waiting
+        wait = allow_wait(time.monotonic() - opened)
+        if wait != waiting:
+            waiting = wait
+            u.SetWindowTextW(allow, with_countdown(allow_label, wait))
+            if not wait:
+                u.EnableWindow(allow, True)
 
     def on_message(message: int, wparam: int, _lparam: int) -> int | None:
         if message == WM_TIMER:
@@ -320,6 +342,7 @@ def _ask(api: _Api, prompt: Prompt | OwnerPrompt, timeout: float, cancelled: Cal
             elif time.monotonic() - opened >= timeout:
                 finish(TIMEOUT)
             else:
+                count_down()
                 window.keep_on_top()
             return 0
         if message == WM_WTSSESSION_CHANGE and wparam in SESSION_ENDS:
@@ -347,18 +370,21 @@ def _ask(api: _Api, prompt: Prompt | OwnerPrompt, timeout: float, cancelled: Cal
         buttons: list[tuple[Any, str]] = []
         x = margin
         for label, answer, w in (("Deny", DENY, 110), ("Don't ask again today", DENY_TODAY, 190),
-                                 (allow_label, ALLOW, 150)):
+                                 (with_countdown(allow_label, waiting), ALLOW, 150)):
             if answer == ALLOW:
                 x = margin + width - window.px(w)
             buttons.append((window.child("BUTTON", label, font, x, y, window.px(w), button_height, WS_TABSTOP), answer))
             x += window.px(w) + gap
         answers = dict(buttons)
         order = [hwnd for hwnd, _ in buttons]
+        allow = order[-1]
+        u.EnableWindow(allow, False)
         if not api.wtsapi32.WTSRegisterSessionNotification(window.hwnd, 0):
             raise DesktopUnavailable("cannot watch for the session being locked")
         if not u.SetTimer(window.hwnd, 1, 200, None):
             raise DesktopUnavailable("cannot time the prompt")
         window.place(width + 2 * margin, y + button_height + margin, top=False)
+        opened = time.monotonic()
         u.SetForegroundWindow(window.hwnd)
         u.SetFocus(order[0])  # Deny
         u.SendMessageW(window.hwnd, WM_CHANGEUISTATE, UIS_CLEAR | UISF_HIDEFOCUS << 16, 0)  # show where the focus is
@@ -375,6 +401,8 @@ def _ask(api: _Api, prompt: Prompt | OwnerPrompt, timeout: float, cancelled: Cal
                     finish(DISMISSED)
                     continue
                 target = message.hWnd if message.hWnd in answers else None
+                if target == allow and waiting:
+                    target = None  # a press that starts now doesn't count, even if it ends after the wait
                 pressed = presses.feed(kind, target, message.wParam, hardware=hardware,
                                        inside=target is not None and window.inside(target, message.lParam))
                 if pressed is not None:
@@ -388,8 +416,9 @@ def _ask(api: _Api, prompt: Prompt | OwnerPrompt, timeout: float, cancelled: Cal
                 if kind == WM_KEYDOWN and (message.wParam == VK_TAB or VK_LEFT <= message.wParam <= VK_DOWN):
                     focus = u.GetFocus()
                     back = message.wParam in (VK_LEFT, VK_UP) or (message.wParam == VK_TAB and u.GetKeyState(VK_SHIFT) < 0)
-                    index = order.index(focus) if focus in order else (0 if back else -1)
-                    u.SetFocus(order[(index + (-1 if back else 1)) % len(order)])
+                    usable = order[:-1] if waiting else order
+                    index = usable.index(focus) if focus in usable else (0 if back else -1)
+                    u.SetFocus(usable[(index + (-1 if back else 1)) % len(usable)])
                     continue
                 if message.wParam == VK_RETURN and kind in (WM_KEYDOWN, WM_KEYUP):
                     continue  # Enter alone does nothing
