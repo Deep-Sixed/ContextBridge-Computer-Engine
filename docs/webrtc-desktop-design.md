@@ -49,7 +49,7 @@ Measured on 2026-12-29 from Thanatos (Windows 11, `h264_nvenc`) to the P70 (Wind
 | Home network, no Tailscale | 12 Mbit/s | 23 / 31 / 39 ms | 45 ms | |
 
 - **No frame was lost, and no keyframe had to be asked for.** The first picture came within 50 ms of connecting. The peer used 33 to 37% of one core, the device's sending 11 to 12%.
-- **WebRTC connected where TCP could not.** The P70's firewall blocks incoming connections to Python, so the TCP comparison never connected. WebRTC did, because both sides send first. The rule was already there and wasn't changed. A TCP comparison between these computers is therefore missing.
+- **WebRTC connected; the TCP comparison did not.** The likely reason is the P70's firewall, which already blocked incoming connections to Python and wasn't changed. WebRTC gets past such a rule because both sides send first. ContextBridge was being updated on both computers around then, so the reason isn't certain, and a TCP comparison between them is still missing.
 - **Not measured yet: the route that decides the goal,** from a device to the gateway on its server over the internet, against pictures on the existing agent connection. Loss, NAT and a long route only occur there.
 
 **An AI doesn't watch video.** It is given pictures, a few per second at most:

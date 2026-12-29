@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import errno
 import hashlib
@@ -521,6 +522,25 @@ def test_save_writes_a_new_file_only(scans, tree):
     assert (tree / "b.jpg").read_bytes() == b"data"
     with pytest.raises(PolicyViolation):
         scans.save(scan_id, str(tree.parent / "report.csv"))
+
+
+def test_a_scan_seen_as_finished_no_longer_blocks_the_next(scans, tree, monkeypatch):
+    exclusive = duplicates._exclusive
+
+    @contextlib.contextmanager
+    def slow_to_let_go(path: Path):
+        with exclusive(path):
+            yield
+            time.sleep(0.2)
+
+    monkeypatch.setattr(duplicates, "_exclusive", slow_to_let_go)
+    put(tree, {"a": b"1", "b": b"1"})
+    first = scan(scans, tree)
+    with pytest.raises(DuplicateScanError, match="complete"):
+        scans.resume(first["scan_id"])
+    scan(scans, tree)
+    scans._current = None  # and the lock file is free too
+    scan(scans, tree)
 
 
 def test_only_the_last_scans_are_kept(scans, tree, tmp_path, monkeypatch):
