@@ -490,7 +490,7 @@ def test_capture_result_content():
     image, text = result.content
     assert image.type == "image" and image.data == "aGk=" and image.mimeType == "image/png"
     assert json.loads(text.text) == {"capture_id": "cap_x", "width": 1, "height": 1}
-    assert result.structured_content == {"capture_id": "cap_x", "width": 1, "height": 1}
+    assert result.structured_content is None  # a client could show the model this and drop the image
     with pytest.raises(ToolError):
         capture_result({"image": {"mime_type": "text/html", "data": "x"}})
 
@@ -554,7 +554,7 @@ def test_gateway_returns_the_image_and_audits_no_pixels(tmp_path, monkeypatch):
     names, result = run(granted, call)
     assert "capture_screen" in names
     assert result.content[0].type == "image" and result.content[0].data == pixels
-    assert result.structured_content["capture_id"] == "cap_1"
+    assert json.loads(result.content[1].text)["capture_id"] == "cap_1"
     assert calls[0][1:] == (50_000, 1, None)
     assert EXCEL.lower() in calls[0][0].applications
     assert pixels not in Path(audit_path).read_text(encoding="utf-8")
