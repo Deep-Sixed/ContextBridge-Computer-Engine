@@ -21,6 +21,7 @@ from . import (
     backup_jobs,
     browser,
     capture,
+    clipboard,
     commands,
     consent,
     crash,
@@ -126,11 +127,16 @@ DUPLICATE_READ_TOOLS = frozenset({"get_duplicate_scan_status", "get_duplicate_re
 DUPLICATE_SCAN_TOOLS = frozenset({"start_duplicate_scan", "resume_duplicate_scan", "stop_duplicate_scan"})
 DUPLICATE_TOOLS = DUPLICATE_READ_TOOLS | DUPLICATE_SCAN_TOOLS
 DUPLICATE_SAVE_TOOL = "save_duplicate_report"
+# The clipboard (clipboard.py): offered only where the device's policy turns each on.
+CLIPBOARD_INFO_TOOL = "get_clipboard_info"
+CLIPBOARD_IMAGE_TOOL = "read_clipboard_image"
+CLIPBOARD_TOOLS = frozenset({CLIPBOARD_INFO_TOOL, CLIPBOARD_IMAGE_TOOL})
 ENGINE_TOOLS = (
     READ_TOOLS | WRITE_TOOLS | COMMAND_TOOLS | DESKTOP_TOOLS | ACCESS_TOOLS | MEDIA_TOOLS
     | HARDWARE_READ_TOOLS | HARDWARE_CONTROL_TOOLS | DOCUMENT_READ_TOOLS | DOCUMENT_WRITE_TOOLS
     | SERVICE_TOOLS | {LOG_TOOL} | REGISTRY_TOOLS | TASK_TOOLS | CRASH_TOOLS | BROWSER_TOOLS
     | BACKUP_READ_TOOLS | BACKUP_CREATE_TOOLS | BACKUP_STATUS_TOOLS | DUPLICATE_TOOLS | {DUPLICATE_SAVE_TOOL}
+    | CLIPBOARD_TOOLS
     | {PROCESS_LIST_TOOL, PROCESS_KILL_TOOL, DELETE_TOOL, TRASH_READ_TOOL, TRASH_RESTORE_TOOL, TRASH_EMPTY_TOOL}
     | INTERNAL_TOOLS
 )
@@ -248,6 +254,11 @@ def available_tools(policy: ComputerPolicy) -> frozenset[str]:
         names |= BACKUP_READ_TOOLS
         if policy.backup.create:
             names |= BACKUP_CREATE_TOOLS | BACKUP_STATUS_TOOLS
+    if policy.windows and clipboard.clipboard_supported():
+        if policy.clipboard.observe:
+            names.add(CLIPBOARD_INFO_TOOL)
+        if policy.clipboard.read_image:
+            names.add(CLIPBOARD_IMAGE_TOOL)
     return frozenset(names)
 
 
@@ -754,6 +765,20 @@ def _end_desktop_access(engine: Any) -> dict[str, Any]:
 @_handler(DESKTOP_LOCK_TOOL)
 def _lock_screen(engine: Any) -> dict[str, Any]:
     return desktop.lock_screen(authorized=engine.policy.desktop_observe)
+
+
+@_handler(CLIPBOARD_INFO_TOOL)
+def _get_clipboard_info(engine: Any) -> dict[str, Any]:
+    if not engine.policy.clipboard.observe:
+        raise PolicyViolation("clipboard inspection is disabled on this computer")
+    return clipboard.get_clipboard_info()
+
+
+@_handler(CLIPBOARD_IMAGE_TOOL)
+def _read_clipboard_image(engine: Any) -> dict[str, Any]:
+    if not engine.policy.clipboard.read_image:
+        raise PolicyViolation("reading images from the clipboard is disabled on this computer")
+    return clipboard.read_clipboard_image(max_pixels=engine.policy.clipboard.max_image_pixels)
 
 
 @_handler("list_hardware")

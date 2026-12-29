@@ -35,6 +35,8 @@ from .dispatch import (
     DIRECT_WRITE_TOOLS,
     DELETE_TOOL,
     CAPTURE_TOOL,
+    CLIPBOARD_IMAGE_TOOL,
+    CLIPBOARD_INFO_TOOL,
     DESKTOP_LOCK_TOOL,
     DESKTOP_TOOLS,
     DOCUMENT_READ_TOOLS,
@@ -77,6 +79,8 @@ from .scopes import (
     SCOPE_BACKUP_READ,
     SCOPE_BROWSER_ACT,
     SCOPE_BROWSER_OBSERVE,
+    SCOPE_CLIPBOARD_OBSERVE,
+    SCOPE_CLIPBOARD_READ_IMAGE,
     SCOPE_DESKTOP_APP_CAPTURE,
     SCOPE_DESKTOP_CONSENT_REQUEST,
     SCOPE_DESKTOP_LOCK,
@@ -154,6 +158,9 @@ _BASE_SCOPE: dict[str, str] = {
     **{name: SCOPE_BACKUP_CREATE for name in BACKUP_CREATE_TOOLS},
     # A duplicate report names files its reader could list and compare anyway.
     **{name: SCOPE_READ for name in DUPLICATE_READ_TOOLS},
+    # The clipboard (docs/clipboard-design.md): scopes no existing grant has.
+    CLIPBOARD_INFO_TOOL: SCOPE_CLIPBOARD_OBSERVE,
+    CLIPBOARD_IMAGE_TOOL: SCOPE_CLIPBOARD_READ_IMAGE,
     **{name: SCOPE_READ for name in DIRECT_READ_TOOLS},
     **{name: SCOPE_WRITE for name in DIRECT_WRITE_TOOLS},
 }

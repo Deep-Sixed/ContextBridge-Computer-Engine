@@ -114,7 +114,7 @@ desktop:
     max_minutes: 60             # the longest session a person can grant (they pick 15, 30 or 60, up to this)
     confirm_each_action: false  # true: during a control session, each input call also shows what it will do and waits for a click
     prompt_cooldown_minutes: 10 # after Deny, the same client may not prompt again for this long
-    max_prompts_per_hour: 4     # per client
+    max_prompts_per_hour: 6     # per client; if left out, the owner can change it on the dashboard
   sensitive_windows:            # never captured, read or acted on; matched on process name or title
     - process: KeePassXC
     - process: 1Password
@@ -469,7 +469,7 @@ Milestone 2.3 is split like 1.7. **2.3a** is `capture_screen` at application lev
 ## Out of scope for phase 2
 
 - Screen recording, streaming or video, and unattended background capture.
-- Reading or writing the clipboard. If wanted later, that is a separate scope; copied passwords are the reason.
+- Reading or writing the clipboard. It has its own scopes, because of copied passwords, and its own design: [`clipboard-design.md`](clipboard-design.md).
 - Camera, microphone and audio (`media:discover` stays inventory only).
 - Unlocking a session, entering credentials, and interacting with the secure desktop.
 - Remote desktop replacement (continuous control like RDP or VNC). A separate proposal, for a signed-in person and never for an AI client, is in [`remote-desktop-design.md`](remote-desktop-design.md).
