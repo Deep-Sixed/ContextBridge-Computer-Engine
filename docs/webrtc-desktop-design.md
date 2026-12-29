@@ -1,6 +1,6 @@
 # Live desktop over WebRTC, for AI and for people (design)
 
-Status: **proposal, revision 1.** Nothing here is implemented or approved. It needs the owner's answers to the [decisions](#decisions-for-the-owner) first, because it reverses rules the owner accepted earlier.
+Status: **proposal, revision 2.** The owner has allowed live viewing by an AI, with its own permission and prompt (Q1, 2026-12-29). The other [decisions](#decisions-for-the-owner) are open and nothing is implemented. Each milestone needs its own approval.
 
 ## Goal
 
@@ -166,13 +166,13 @@ W0 stops the project if a live connection isn't clearly better than the simple a
 
 ## Decisions for the owner
 
-| | Question | Recommendation |
+| | Question | Decision or recommendation |
 |---|---|---|
-| **Q1** | Allow continuous viewing by an AI at all? | Yes, as a separate scope with its own prompt, chosen applications only |
-| **Q2** | Where does the AI peer run first? | A, beside the owner's own agent |
-| **Q3** | Allow it on the gateway later, which then sees the pictures? | Decide after W0 |
-| **Q4** | Replace Tailscale for people? | No. Keep it, and add WebRTC only for a computer without it |
-| **Q5** | Allow outside STUN or TURN servers? | Not built in; the owner names any server in the device's config |
+| **Q1** | Allow continuous viewing by an AI at all? | **Accepted** (2026-12-29): yes, as a separate scope with its own prompt, chosen applications only. This covers viewing; control (W2) is approved separately |
+| **Q2** | Where does the AI peer run first? | Recommended: A, beside the owner's own agent |
+| **Q3** | Allow it on the gateway later, which then sees the pictures? | Recommended: decide after W0 |
+| **Q4** | Replace Tailscale for people? | Recommended: no. Keep it, and add WebRTC only for a computer without it |
+| **Q5** | Allow outside STUN or TURN servers? | Recommended: not built in; the owner names any server in the device's config |
 
 ## Out of scope
 
