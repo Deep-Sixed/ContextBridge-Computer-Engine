@@ -156,7 +156,9 @@ class PromptLimits:
                             self._clients[str(key)] = {"prompts": [float(t) for t in entry["prompts"]],
                                                        "until": float(entry["until"])}
 
-    def check(self, client: str) -> None:
+    def check(self, client: str, chosen: int | None = None) -> None:
+        """``chosen`` is the hourly limit from the gateway's dashboard. A limit in this device's own config wins."""
+        limit = self._policy.max_prompts_per_hour if chosen is None or self._policy.prompts_fixed else chosen
         now = self._now()
         with self._lock:
             entry = dict(self._clients.get(client) or {"prompts": [], "until": 0.0})
@@ -164,7 +166,7 @@ class PromptLimits:
             raise PromptLimited(f"prompt_limited: the person at the computer refused; this client may ask again in "
                                 f"{_minutes(entry['until'] - now)}")
         recent = [t for t in entry["prompts"] if now - HOUR < t]
-        if len(recent) >= self._policy.max_prompts_per_hour:
+        if len(recent) >= limit:
             raise PromptLimited(f"prompt_limited: this client has already asked {len(recent)} times in the last hour; "
                                 f"try again in {_minutes(min(recent) + HOUR - now)}")
 
@@ -314,7 +316,7 @@ class DesktopAccess:
                 return {**self._granted(live), "already_active": True}
             if self._pending is not None:
                 raise PromptLimited("prompt_limited: a prompt is already open on this device")
-            self.limits.check(client)
+            self.limits.check(client, call.prompt_limit if call is not None else None)
             pending = self._pending = _Pending(owner)
         try:
             return self._ask(call, pending, desktop, client, name, mode, level, minutes, reason)

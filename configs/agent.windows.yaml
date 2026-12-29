@@ -68,7 +68,7 @@ desktop:
   #   prompt_timeout_seconds: 60    # an unanswered prompt is a refusal
   #   max_minutes: 60               # the longest access a client may ask for: 15, 30 or 60
   #   prompt_cooldown_minutes: 10   # after Deny or Stop, that client can't ask again for this long
-  #   max_prompts_per_hour: 4       # per client
+  #   max_prompts_per_hour: 6       # per client; setting it here means the dashboard can't change it
 
 # The owner's own live view of this screen from the dashboard, over Tailscale and never through the gateway. No AI
 # client can use it. Needs: pip install contextbridge[remote-desktop], and once, on this computer:

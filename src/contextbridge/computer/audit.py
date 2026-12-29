@@ -253,6 +253,9 @@ class CallAudit:
     caller_key: str | None = None
     """Opaque key of the client itself, the same for all its grants; consent prompt limits count by it."""
 
+    prompt_limit: int | None = None
+    """On a device, how many consent prompts an hour the owner chose for it on the gateway's dashboard."""
+
     listener: str | None = None
     """On the gateway, the listener ``client`` signed in to; client IDs mean something only within one."""
 
