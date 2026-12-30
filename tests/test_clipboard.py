@@ -219,11 +219,35 @@ def test_content_marked_private_is_never_read(name, value, sensitive, started):
         assert info["sensitive"] is False and info["content_types"] == ["image", "text"]
         assert clipboard.read_image(board.clipboard, max_pixels=10**6)["image"]
         return
+    marks = info.pop("private_marks")
+    assert [m.lower() for m in marks] == [name.lower()]
     assert info == {"empty": False, "sensitive": True, "content_types": []}  # no type, no length
-    assert started == [{"content_types": [], "sensitive": True}]
-    with pytest.raises(ClipboardError, match="clipboard_sensitive"):
+    assert started == [{"content_types": [], "sensitive": True, "private_marks": marks}]
+    with pytest.raises(ClipboardError, match=f"clipboard_sensitive: .*{marks[0]}"):
         clipboard.read_image(board.clipboard, max_pixels=10**6)
     assert set(board.read) <= {MARK}
+
+
+@pytest.mark.parametrize(("history", "upload", "marks"), [
+    (bytes(4), b"\1\0\0\0", []),  # Snipping Tool, Windows 11: not in the history, but may go to other devices
+    (bytes(4), bytes(4), ["CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"]),  # Remote Desktop
+    (b"\1\0\0\0", bytes(4), ["CanUploadToCloudClipboard"]),
+    (bytes(4), None, ["CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"]),
+    (None, b"\1\0\0\0", ["CanIncludeInClipboardHistory"]),  # can't be read: assume the worst
+    (b"\1\0\0\0", b"\1\0\0\0", []),
+])
+def test_history_and_upload_marks_together(history, upload, marks):
+    raw = png(Image.new("RGB", (4, 4), RED))
+    entries = [(PNG, "PNG", raw), (MARK, "CanIncludeInClipboardHistory", history),
+               (MARK + 1, "CanUploadToCloudClipboard", upload)]
+    info = clipboard.describe(Board(*entries).clipboard)
+    assert info.get("private_marks", []) == marks and info["sensitive"] is bool(marks)
+    if not marks:
+        assert shown(clipboard.read_image(Board(*entries).clipboard, max_pixels=10**6)).getpixel((0, 0)) == RED
+    # Permission to go to other devices never outweighs an explicit "keep out" mark.
+    excluded = Board(*entries, (MARK + 2, "ExcludeClipboardContentFromMonitorProcessing", b""))
+    with pytest.raises(ClipboardError, match="ExcludeClipboardContentFromMonitorProcessing"):
+        clipboard.read_image(excluded.clipboard, max_pixels=10**6)
 
 
 def test_nothing_is_opened_while_the_session_is_locked():
@@ -418,9 +442,13 @@ def test_the_real_windows_clipboard(monkeypatch):
         with pytest.raises(ClipboardError, match="no_image"):
             clipboard.read_clipboard_image(max_pixels=10**6)
         put((CF_DIB, dib(image)), ("CanIncludeInClipboardHistory", bytes(4)))
-        assert clipboard.get_clipboard_info() == {"empty": False, "sensitive": True, "content_types": []}
+        assert clipboard.get_clipboard_info() == {
+            "empty": False, "sensitive": True, "content_types": [], "private_marks": ["CanIncludeInClipboardHistory"]}
         with pytest.raises(ClipboardError, match="clipboard_sensitive"):
             clipboard.read_clipboard_image(max_pixels=10**6)
+        put((CF_DIB, dib(image)), ("CanIncludeInClipboardHistory", bytes(4)),
+            ("CanUploadToCloudClipboard", b"\1\0\0\0"))  # as Snipping Tool does
+        assert clipboard.read_clipboard_image(max_pixels=10**6)["original_width"] == 64
         put()
         assert clipboard.get_clipboard_info()["empty"] is True
     finally:

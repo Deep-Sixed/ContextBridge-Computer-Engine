@@ -21,7 +21,7 @@ A scope is added to the code with the first tool that needs it.
 1. **Reading images and reading text are separate scopes**, not one `clipboard:read`. People copy passwords, API keys and sign-in codes as text all the time. An assistant trusted with screenshots gets none of that, and approving it shows one plain line for each.
 2. **Off twice by default.** The device's `clipboard` settings turn each tool on, and the scopes are in no existing grant, token or device ceiling.
 3. **One look per call.** No watching, no history (Windows+V), and no counter or time that would tell a client when something new was copied. A client could still call repeatedly; every call is in the audit log.
-4. **Content marked private is never read.** Password managers mark what they copy with `ExcludeClipboardContentFromMonitorProcessing`, `Clipboard Viewer Ignore`, or a zero in `CanIncludeInClipboardHistory` or `CanUploadToCloudClipboard`. For marked content `get_clipboard_info` reports only `sensitive: true`: not the type, and not the size, which would give away a password's length. There is no setting to turn this off.
+4. **Content marked private is never read.** Password managers mark what they copy with `ExcludeClipboardContentFromMonitorProcessing`, `Clipboard Viewer Ignore`, or a zero in `CanIncludeInClipboardHistory` or `CanUploadToCloudClipboard`. One exception: a zero in `CanIncludeInClipboardHistory` alone does not count when the same program sets `CanUploadToCloudClipboard` to 1, that is, says the content may go to other devices. Windows 11's Snipping Tool marks its screenshots like that (seen 2026-12-30). For marked content `get_clipboard_info` reports only `sensitive: true` and the names of the marks: not the type, and not the size, which would give away a password's length. There is no setting to turn this off.
 5. **Only the pixels leave the device.** The image is decoded and encoded again on the device, so metadata and the colors under transparent areas are dropped.
 6. **Copied files are not opened.** Their contents are for the file tools and their folder rules.
 7. **Nothing while the session is locked.**
@@ -40,5 +40,6 @@ A scope is added to the code with the first tool that needs it.
 ## For C2 to decide
 
 - How a person approves a text read (once, or for some minutes), and whether anything skips it.
+- What to do about ordinary text marked private: Remote Desktop (`mstsc.exe`) puts a zero in both markers on text copied in its window, so C2 as designed would refuse it.
 - Whether text that looks like a key or a sign-in code is refused, or needs approval each time.
 - Writing: text put on the clipboard is one paste away from a terminal, so the person should be able to see that it was replaced, and by which client.
