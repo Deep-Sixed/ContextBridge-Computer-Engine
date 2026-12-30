@@ -322,7 +322,7 @@ clipboard:
 
 - **`get_clipboard_info`** (scope `clipboard:observe`) says what kind of content is there (`image`, `text`, `files`, `other`) and its size, never the content.
 - **`read_clipboard_image`** (scope `clipboard:read_image`) returns the image so the assistant can see it. It never returns text, and it doesn't open copied files.
-- **Private content.** What a password manager marks as private is never read; `get_clipboard_info` then says only `sensitive: true`. Not every program marks what it copies.
+- **Private content.** What a password manager marks as private is never read; `get_clipboard_info` then says only `sensitive: true` and which marks it carries (`private_marks`). Not every program marks what it copies, and some mark ordinary content: text copied inside a Remote Desktop window, for example.
 - **No watching and no history.** Each call looks once at what is there now, and is refused while the session is locked. The audit log records the types and the image's size, never the content.
 - **There is no prompt.** An assistant with `clipboard:read_image` can look whenever it chooses, so grant it only to ones you trust with whatever you may copy.
 - **Setting it up.** The agent must run in the signed-in user's session (`install-agent.ps1 -AtLogOn`). The scopes must be in the agent's `scopes`, in the device's approved scopes on the gateway (for a device already enrolled, `contextbridge-admin add-scopes <device> clipboard:observe,clipboard:read_image`), in `remote.allow_scopes` on the gateway, and in the assistant's own grant.
