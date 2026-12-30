@@ -535,7 +535,10 @@ async def _invoke(router: DeviceRouter, device: str, tool: str, args: dict[str, 
 
 
 def capture_result(result: dict[str, Any]) -> ToolResult:
-    """capture_screen / browser_take_screenshot / read_clipboard_image result as MCP content: image, then details."""
+    """capture_screen / browser_take_screenshot / read_clipboard_image result as MCP content: image, then details.
+
+    The details are only text, not structured content as well: ChatGPT showed its model the details but not the
+    image, and clients are reported to prefer structured content over the rest of a result when both are there."""
     details = {k: v for k, v in result.items() if k != "image"}
     image = result.get("image") or {}
     data, mime = image.get("data"), image.get("mime_type")
@@ -544,7 +547,6 @@ def capture_result(result: dict[str, Any]) -> ToolResult:
     return ToolResult(
         content=[ImageContent(type="image", data=data, mimeType=mime),
                  TextContent(type="text", text=json.dumps(details))],
-        structured_content=details,
     )
 
 

@@ -645,7 +645,7 @@ def test_through_a_gateway(tmp_path, workspace, remote_ui):
                 assert asked.structured_content["decision"] == "granted"
                 assert remote_ui.prompts[0].client_name == "test-client" and remote_ui.prompts[0].reason == "Check"
                 shot = await client.call_tool("capture_screen", {"device": DEVICE})
-                assert shot.structured_content["capture_id"] == "cap"
+                assert json.loads(shot.content[1].text)["capture_id"] == "cap"
 
                 # What the gateway sends on revocation: this caller has no OAuth grant, so its client key.
                 gw.hub.revoke_owner(browser_owner_key("local", "someone-else", "g"))
