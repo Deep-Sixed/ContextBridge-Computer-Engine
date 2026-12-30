@@ -262,5 +262,3 @@ def _place(value: dict[str, Any]) -> dict[str, Any]:
     origin = value.get("origin") if isinstance(value.get("origin"), dict) else {}
     return {**{k: whole(value.get(k)) for k in ("monitors", "screen_width", "screen_height")},
             "origin": {"x": whole(origin.get("x")), "y": whole(origin.get("y"))}}
-
-
