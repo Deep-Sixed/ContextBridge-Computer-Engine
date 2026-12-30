@@ -90,7 +90,7 @@ def private_marks(reader: Reader, formats: list[tuple[int, str]]) -> list[str]:
         if marker.lower() in names:
             data = reader.data(names[marker.lower()])
             values[marker] = int.from_bytes(data[:4], "little") if data and len(data) >= 4 else None
-    if values.get(HISTORY_MARKER) == 0 and values.get(UPLOAD_MARKER) and content_types(formats) == ["image"]:
+    if values.get(HISTORY_MARKER) == 0 and values.get(UPLOAD_MARKER) == 1 and content_types(formats) == ["image"]:
         del values[HISTORY_MARKER]
     return marks + [marker if value == 0 else f"{marker} (unreadable)" for marker, value in values.items() if not value]
 

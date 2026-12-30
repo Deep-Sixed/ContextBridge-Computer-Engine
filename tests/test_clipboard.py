@@ -236,6 +236,10 @@ def test_content_marked_private_is_never_read(name, value, sensitive, started):
     (bytes(4), None, ["CanIncludeInClipboardHistory", "CanUploadToCloudClipboard (unreadable)"]),
     (None, b"\1\0\0\0", ["CanIncludeInClipboardHistory (unreadable)"]),  # can't be read: assume the worst
     (b"\1\0\0\0", b"\1\0\0\0", []),
+    # Only a 1 says "allowed"; any other number is not taken as permission.
+    (bytes(4), b"\2\0\0\0", ["CanIncludeInClipboardHistory"]),
+    (bytes(4), b"\0\1\0\0", ["CanIncludeInClipboardHistory"]),
+    (bytes(4), b"\xff\xff\xff\xff", ["CanIncludeInClipboardHistory"]),
 ])
 def test_history_and_upload_marks_together(history, upload, marks):
     raw = png(Image.new("RGB", (4, 4), RED))
