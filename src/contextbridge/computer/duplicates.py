@@ -243,6 +243,7 @@ class _Scan:
         self._saved = 0.0
         self._phase_started: tuple[float, int] | None = None
         self._read_before = 0  # bytes_compared that this run took from the checkpoint
+        self._ended: dict[str, Any] | None = None  # the final record, until publish() shows it
         self._lock = threading.Lock()
         self.thread: threading.Thread  # set by DuplicateScans, which starts it
 
@@ -278,8 +279,9 @@ class _Scan:
 
     def save(self) -> None:
         with self._lock:
-            self.record["updated_at"] = _now()
-            data = json.dumps(self.record).encode("utf-8")
+            record = self._ended or self.record
+            record["updated_at"] = _now()
+            data = json.dumps(record).encode("utf-8")
         _atomic_write(self.folder / "scan.json", data)
         self._saved = time.monotonic()
 
@@ -336,9 +338,16 @@ class _Scan:
                 if checkpoint is not None:
                     checkpoint.close()
         with self._lock:
-            self.record.update(state=state, error=error, finished_at=_now() if state == "completed" else None)
-            self.record["bytes_read"] += self.control.bytes_read
+            self._ended = {**self.record, "state": state, "error": error,
+                           "finished_at": _now() if state == "completed" else None,
+                           "bytes_read": self.record["bytes_read"] + self.control.bytes_read}
         self._save(now=True)  # an ending that could not be saved reads as interrupted, which can be resumed
+
+    def publish(self) -> None:
+        """Show the ending. Called once the lock file is free, so whoever sees it can start the next scan."""
+        with self._lock:
+            if self._ended is not None:
+                self.record = self._ended
 
     def _scan(self, checkpoint: _Checkpoint) -> None:
         self._phase("listing")
@@ -743,8 +752,9 @@ class DuplicateScans:
     def _none_running(self) -> None:
         if self._closed:
             raise DuplicateScanError("this computer's agent is shutting down")
-        if self._current is not None and self._current.thread.is_alive():
-            raise DuplicateScanError(f"{self._current.record['scan_id']} is still running; one scan runs at a time")
+        current = self._current
+        if current is not None and current.thread.is_alive() and current.snapshot()["state"] == "running":
+            raise DuplicateScanError(f"{current.record['scan_id']} is still running; one scan runs at a time")
 
     def _make_folder(self) -> None:
         self.folder.mkdir(parents=True, exist_ok=True)
@@ -769,6 +779,7 @@ class DuplicateScans:
             except (DuplicateScanError, OSError) as exc:
                 ready.append(exc)
             finally:
+                scan.publish()
                 begun.set()
 
         scan.thread = threading.Thread(target=run, name="duplicate-scan", daemon=True)
