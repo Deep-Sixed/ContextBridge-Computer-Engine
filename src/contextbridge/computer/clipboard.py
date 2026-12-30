@@ -80,8 +80,9 @@ class Clipboard:
 def private_marks(reader: Reader, formats: list[tuple[int, str]]) -> list[str]:
     """The marks by which the program that copied this made it private; none means it may be read.
 
-    A number that can't be read counts as 0. Keeping something out of the history alone does not make it private
-    when the same program says it may go to other devices: Snipping Tool marks its screenshots that way."""
+    A number that can't be read counts as 0, and is named as unreadable. Keeping a picture out of the history alone
+    does not make it private when the same program says it may go to other devices: Snipping Tool marks its
+    screenshots that way. With text (or anything else) on the clipboard it does, because that may be a password."""
     names = {name.lower(): number for number, name in formats}
     marks = [shown for name, shown in SENSITIVE_MARKERS.items() if name in names]
     values: dict[str, int | None] = {}
@@ -89,10 +90,9 @@ def private_marks(reader: Reader, formats: list[tuple[int, str]]) -> list[str]:
         if marker.lower() in names:
             data = reader.data(names[marker.lower()])
             values[marker] = int.from_bytes(data[:4], "little") if data and len(data) >= 4 else None
-    zero = [marker for marker, value in values.items() if not value]
-    if zero == [HISTORY_MARKER] and values[HISTORY_MARKER] == 0 and values.get(UPLOAD_MARKER):
-        zero = []
-    return marks + zero
+    if values.get(HISTORY_MARKER) == 0 and values.get(UPLOAD_MARKER) and content_types(formats) == ["image"]:
+        del values[HISTORY_MARKER]
+    return marks + [marker if value == 0 else f"{marker} (unreadable)" for marker, value in values.items() if not value]
 
 
 def content_types(formats: list[tuple[int, str]]) -> list[str]:
