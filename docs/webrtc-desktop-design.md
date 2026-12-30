@@ -1,6 +1,6 @@
 # Live desktop over WebRTC, for AI and for people (design)
 
-Status: **proposal, revision 3.** On 2026-12-29 the owner allowed live viewing by an AI with its own permission and prompt, then set the goal: an AI such as Claude or ChatGPT sees **the whole desktop** live and can **take control**, like a live technician (Q1, Q2, Q6). W0 is half done: [two computers at home](#w0-first-part-two-real-computers) are measured, the route to the gateway is not. The other [decisions](#decisions-for-the-owner) are open and nothing is implemented. Each milestone needs its own approval.
+Status: **proposal, revision 3.** On 2026-12-29 the owner allowed live viewing by an AI with its own permission and prompt, then set the goal: an AI such as Claude or ChatGPT sees **the whole desktop** live and can **take control**, like a live technician (Q1, Q2, Q6). W0 is done, and it [recommends the existing agent connection instead of WebRTC](#conclusion-of-w0) for Claude and ChatGPT; that is for the owner to decide (Q7). The other [decisions](#decisions-for-the-owner) are open and nothing is implemented. Each milestone needs its own approval.
 
 ## Goal
 
@@ -34,7 +34,7 @@ Today an AI works in turns: it asks for a screenshot, waits, acts, and asks agai
 | One TCP connection, 1% dropped | 11 / 12 ms | 68 ms | not measured |
 
 - Sending cost 4% of a core besides encoding; receiving and decoding cost 14%. The first picture came 0.2 s after the offer arrived.
-- **The loss rows had no added network delay,** which favours TCP: it repairs a loss almost at once. Over a long route the result may turn around. The test machine could not simulate delay, so W0 has to measure it on a real long route.
+- **The loss rows had no added network delay,** which favours TCP: it repairs a loss almost at once. Over a long route the result may turn around. The test machine could not simulate delay, so W0 measured a real long route [below](#w0-second-part-from-home-to-the-gateways-server).
 - Not tested there: Windows (see below), a browser as the viewer, NAT, TURN, changing bitrate.
 
 ### W0, first part: two real computers
@@ -50,7 +50,32 @@ Measured on 2026-12-29 from Thanatos (Windows 11, `h264_nvenc`) to the P70 (Wind
 
 - **No frame was lost, and no keyframe had to be asked for.** The first picture came within 50 ms of connecting. The peer used 33 to 37% of one core, the device's sending 11 to 12%.
 - **WebRTC connected; the TCP comparison did not.** The likely reason is the P70's firewall, which already blocked incoming connections to Python and wasn't changed. WebRTC gets past such a rule because both sides send first. ContextBridge was being updated on both computers around then, so the reason isn't certain, and a TCP comparison between them is still missing.
-- **Not measured yet: the route that decides the goal,** from a device to the gateway on its server over the internet, against pictures on the existing agent connection. Loss, NAT and a long route only occur there.
+
+### W0, second part: from home to the gateway's server
+
+Measured on 2026-12-30 from Thanatos to the server the gateway runs on, over the internet. Same generated picture, 30 fps, 10 seconds per row; the server decoded in software. One run.
+
+| WebRTC, direct | Delay, median / 95th / worst | Longest gap | Frames lost |
+|---|---|---|---|
+| 2 Mbit/s | 51 / 58 / 75 ms | 53 ms | none |
+| 4 Mbit/s | 51 / 58 / 63 ms | 46 ms | none |
+| 8 Mbit/s | 66 / 79 / 104 ms | 59 ms | none |
+
+| Compared with the existing agent connection | WebRTC, direct | Through Cloudflare |
+|---|---|---|
+| Small message there and back, median / 95th | 40 / 53 ms | 65 / 103 ms (HTTPS requests to the agents' address) |
+| Carries at least | 8 Mbit/s, the most tried | 12.5 Mbit/s (a 10 MB file, one checked chunk at a time) |
+
+- **It connected without STUN, TURN or a firewall change,** although the server refuses incoming traffic. Both sides sent first. That needed Thanatos's outside address, which its Tailscale already knew, and a router that keeps port numbers. Other networks may need STUN.
+- **WebRTC saves about 25 ms per round trip.** A model takes seconds to look at a picture and decide, so an AI would not notice.
+- **It would not keep pictures from Cloudflare.** Claude and ChatGPT reach the gateway through Cloudflare, so every picture they are given passes it anyway, as `capture_screen` pictures do today.
+- **Not measured:** pictures actually streamed over the agent connection. Its two figures show there is room, not how a live view behaves.
+
+### Conclusion of W0
+
+**Recommended: build the live view for Claude and ChatGPT on the existing agent connection, without WebRTC.** W0 was to stop WebRTC unless it is clearly better than the simple alternative. It is a little faster and otherwise adds work and risk: a new dependency, signalling that must be protected from someone in the middle, and routes that depend on each network. The permission, prompt, blanking, `live_view` and `live_act` in this design stay the same.
+
+WebRTC stays worth having for two later cases: an AI program that isn't on the gateway (A), and a person's browser without Tailscale (W4).
 
 **An AI doesn't watch video.** It is given pictures, a few per second at most:
 
@@ -168,7 +193,7 @@ aiortc would be an optional extra (BSD-3-Clause). Two gaps found in its code: wh
 | **W3** | STUN and an owner-run TURN relay | W1 |
 | **W4** | Peer2Peer: a browser without Tailscale | W3 and its own security review |
 
-W0 stops the project if a live connection isn't clearly better than the simple alternative.
+W0 stops WebRTC if it isn't clearly better than the simple alternative. If Q7 is decided as recommended, W1 and W2 are built on the agent connection: signed signalling and W3 fall away, and W1's criteria 3 and 7, which concern signalling and routes, don't apply.
 
 ## Acceptance criteria for W1
 
@@ -191,6 +216,7 @@ W0 stops the project if a live connection isn't clearly better than the simple a
 | **Q4** | Replace Tailscale for people? | Recommended: no. Keep it, and add WebRTC only for a computer without it |
 | **Q5** | Allow outside STUN or TURN servers? | Recommended: not built in; the owner names any server in the device's config |
 | **Q6** | May the AI control mouse and keyboard, in all applications? | **Accepted as the goal** (2026-12-29). Built after viewing, in W2 |
+| **Q7** | Carry the AI's live view on the existing agent connection, or WebRTC? | Recommended after W0: the existing connection |
 
 ## Out of scope
 
