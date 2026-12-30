@@ -1,6 +1,6 @@
 # Live desktop over WebRTC, for AI and for people (design)
 
-Status: **proposal, revision 3.** On 2026-12-29 the owner allowed live viewing by an AI with its own permission and prompt, then set the goal: an AI such as Claude or ChatGPT sees **the whole desktop** live and can **take control**, like a live technician (Q1, Q2, Q6). W0 is done, and it [recommends the existing agent connection instead of WebRTC](#conclusion-of-w0) for Claude and ChatGPT; that is for the owner to decide (Q7). The other [decisions](#decisions-for-the-owner) are open and nothing is implemented. Each milestone needs its own approval.
+Status: **revision 4; W1 (viewing) approved to build.** On 2026-12-29 the owner allowed live viewing by an AI with its own permission and prompt, then set the goal: an AI such as Claude or ChatGPT sees **the whole desktop** live and can **take control**, like a live technician (Q1, Q2, Q6). W0 is done. **On 2026-12-30 the owner chose WebRTC (Q7):** an established, tested protocol rather than one of our own. The other [decisions](#decisions-for-the-owner) are open and nothing is implemented. Each milestone needs its own approval.
 
 ## Goal
 
@@ -73,9 +73,9 @@ Measured on 2026-12-30 from Thanatos to the server the gateway runs on, over the
 
 ### Conclusion of W0
 
-**Recommended: build the live view for Claude and ChatGPT on the existing agent connection, without WebRTC.** W0 was to stop WebRTC unless it is clearly better than the simple alternative. It is a little faster and otherwise adds work and risk: a new dependency, signalling that must be protected from someone in the middle, and routes that depend on each network. The permission, prompt, blanking, `live_view` and `live_act` in this design stay the same.
+WebRTC works on every route measured, and is a little faster than the existing agent connection. The saving is too small for a model to notice, so speed doesn't decide it. The first recommendation was to send pictures over the existing connection. **The owner decided for WebRTC:** it is a finished, widely tested standard, and a live view of our own would be a new protocol to design, prove and maintain. It also serves the later cases, an AI program that isn't on the gateway (A) and a browser without Tailscale (W4).
 
-WebRTC stays worth having for two later cases: an AI program that isn't on the gateway (A), and a person's browser without Tailscale (W4).
+### What an AI takes in
 
 **An AI doesn't watch video.** It is given pictures, a few per second at most:
 
@@ -193,7 +193,7 @@ aiortc would be an optional extra (BSD-3-Clause). Two gaps found in its code: wh
 | **W3** | STUN and an owner-run TURN relay | W1 |
 | **W4** | Peer2Peer: a browser without Tailscale | W3 and its own security review |
 
-W0 stops WebRTC if it isn't clearly better than the simple alternative. If Q7 is decided as recommended, W1 and W2 are built on the agent connection: signed signalling and W3 fall away, and W1's criteria 3 and 7, which concern signalling and routes, don't apply.
+W0 stops WebRTC if it isn't clearly better than the simple alternative.
 
 ## Acceptance criteria for W1
 
@@ -216,7 +216,7 @@ W0 stops WebRTC if it isn't clearly better than the simple alternative. If Q7 is
 | **Q4** | Replace Tailscale for people? | Recommended: no. Keep it, and add WebRTC only for a computer without it |
 | **Q5** | Allow outside STUN or TURN servers? | Recommended: not built in; the owner names any server in the device's config |
 | **Q6** | May the AI control mouse and keyboard, in all applications? | **Accepted as the goal** (2026-12-29). Built after viewing, in W2 |
-| **Q7** | Carry the AI's live view on the existing agent connection, or WebRTC? | Recommended after W0: the existing connection |
+| **Q7** | Carry the AI's live view on the existing agent connection, or WebRTC? | **WebRTC** (2026-12-30) |
 
 ## Out of scope
 
