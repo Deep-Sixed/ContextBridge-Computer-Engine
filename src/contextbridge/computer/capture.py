@@ -180,6 +180,23 @@ def count_hidden(windows_top_down: Sequence[Window], chooser: Chooser, area: Rec
     return sum(1 for w in drawn(windows_top_down) if chooser.sensitive(w) and not w.outer.intersect(area).empty)
 
 
+def visible_whole(windows_top_down: Sequence[Window], chooser: Chooser, area: Rect) -> list[Rect]:
+    """All of ``area`` except sensitive windows, for whole-desktop viewing: disjoint rectangles.
+
+    Painted bottom to top like :func:`visible_chosen`. A window lying over a sensitive one shows normally. A window
+    whose program can't be told is hidden too, since it can't be checked against the list."""
+    shown = [area]
+    for window in reversed(drawn(windows_top_down)):
+        hide = window.executable is None or chooser.sensitive(window)
+        cover = (window.outer if hide else window.frame.intersect(window.outer)).intersect(area)
+        if cover.empty:
+            continue
+        shown = [part for rect in shown for part in subtract(rect, cover)]
+        if not hide:
+            shown.append(cover)
+    return shown
+
+
 # --------------------------------------------------------------------------------------------- composition
 
 def compose(pixels: bytes, area: Rect, shown: Sequence[Rect]) -> Any:
@@ -367,6 +384,44 @@ def capture(screen: Screen, chooser: Chooser, *, max_pixels: int, monitor: int |
         "sensitive_hidden": hidden,
         "expires_in_seconds": int(captures.ttl),
     }
+
+
+class WholeScreen:
+    """Successive pictures of one monitor, with sensitive windows hidden, for a live view."""
+
+    LINGER_SECONDS = 0.5  # Windows can still be drawing a window where it was, or as it was, after it reports the change
+
+    def __init__(self, screen: Screen, chooser: Chooser, area: Rect, clock: Callable[[], float] = time.monotonic) -> None:
+        self.screen, self.chooser, self.area, self.clock = screen, chooser, area, clock
+        self._recent: list[tuple[float, int, Rect]] = []  # when, which and where a sensitive window was last seen
+
+    def _hidden(self, windows: Sequence[Window]) -> list[Window]:
+        return [w for w in drawn(windows) if w.executable is None or self.chooser.sensitive(w)]
+
+    def picture(self) -> Any:
+        """The next picture, or None when the screen can't be shown now (locked, a UAC prompt, windows moving)."""
+        if not self.screen.session().get("usable"):
+            return None
+        for _ in range(SNAPSHOT_TRIES):
+            before = self.screen.windows()
+            pixels = self.screen.pixels(self.area)
+            after = self.screen.windows()
+            now = self.clock()
+            hidden = {(w.handle, w.outer) for w in self._hidden(before)} | {(w.handle, w.outer) for w in self._hidden(after)}
+            self._recent = [r for r in self._recent if now - r[0] <= self.LINGER_SECONDS and r[1:] not in hidden]
+            self._recent += [(now, *entry) for entry in hidden]
+            if _snapshot_key(before, self.chooser) == _snapshot_key(after, self.chooser):
+                break
+        else:
+            return None
+        if len(after) >= MAX_WINDOWS:  # the list was cut off, so a sensitive window may be missing from it
+            return None
+        still = {(w.handle, w.outer) for w in self._hidden(after)}
+        shown = visible_whole(after, self.chooser, self.area)
+        for _, handle, outer in self._recent:
+            if (handle, outer) not in still:  # it moved, closed or changed its title a moment ago
+                shown = [part for rect in shown for part in subtract(rect, outer)]
+        return compose(pixels, self.area, shown)
 
 
 # ------------------------------------------------------------------------------------------------- Windows

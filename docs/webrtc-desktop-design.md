@@ -1,6 +1,6 @@
 # Live desktop over WebRTC, for AI and for people (design)
 
-Status: **revision 4; W1 (viewing) approved to build.** On 2026-12-29 the owner allowed live viewing by an AI with its own permission and prompt, then set the goal: an AI such as Claude or ChatGPT sees **the whole desktop** live and can **take control**, like a live technician (Q1, Q2, Q6). W0 is done. **On 2026-12-30 the owner chose WebRTC (Q7):** an established, tested protocol rather than one of our own. The other [decisions](#decisions-for-the-owner) are open and nothing is implemented. Each milestone needs its own approval.
+Status: **revision 4; W1 (viewing) is implemented**, not yet tried between a real device and gateway. On 2026-12-29 the owner allowed live viewing by an AI with its own permission and prompt, then set the goal: an AI such as Claude or ChatGPT sees **the whole desktop** live and can **take control**, like a live technician (Q1, Q2, Q6). W0 is done. **On 2026-12-30 the owner chose WebRTC (Q7):** an established, tested protocol rather than one of our own. The other [decisions](#decisions-for-the-owner) are open and nothing is implemented. Each milestone needs its own approval.
 
 ## Goal
 
@@ -195,15 +195,26 @@ aiortc would be an optional extra (BSD-3-Clause). Two gaps found in its code: wh
 
 W0 stops WebRTC if it isn't clearly better than the simple alternative.
 
+## W1 implementation notes
+
+- **Code.** `computer/live_worker.py` (both ends of the connection, each in its own process), `computer/live.py` (their supervisors on the device and the gateway), `WholeScreen` in `computer/capture.py`.
+- **Signalling is one tool call.** The gateway's `live_view` sends its offer in a device call of the same name and gets the answer back, so scopes, consent, revocation and audit apply as to any tool.
+- **Not signed.** The AI's end is the gateway, which the agent already trusts: whoever could change the signalling on that connection could also send the agent commands. Signed fingerprints matter once the AI's end is another program (A).
+- **Finding a route without STUN.** The gateway adds the address the agent connects from to the device's answer, with the same port number. That works with routers that keep ports. `desktop.live.stun_servers` is for the others.
+- **Only a picture less than a second old is given out,** and the device sends all the time while it may, so the view ends within about a second of the access.
+- **Hiding for every frame.** The window list is read before and after each copy, and a frame is dropped if they differ. A sensitive window that moved, closed or changed its title stays blanked where it was for half a second, because Windows may still be drawing it.
+- **Video only.** The connection has no channel for input; W2 adds one.
+- **Not done:** lowering the bitrate on a slow route.
+
 ## Acceptance criteria for W1
 
 1. No existing grant, and no grant without `desktop:live`, can open a session.
 2. The device refuses when its own config doesn't allow it, whatever the gateway says.
-3. A changed fingerprint, a wrong signature, and a used or expired ticket are each refused and audited.
+3. A client that wasn't allowed, or was allowed only the chosen applications, is refused, and the refusal is audited.
 4. While a sensitive window is dragged across the screen for a minute, no decoded frame shows any of it.
 5. Stop, locking the screen and removing the grant end the picture within 1 second; a lost gateway within 10.
 6. After lost packets the picture recovers within 1 second.
-7. With STUN and TURN off, no packet leaves the listed networks.
+7. With no `stun_servers`, no packet goes to anyone but the gateway.
 8. The peer never holds more than the newest picture, and writes none to disk.
 
 ## Decisions for the owner

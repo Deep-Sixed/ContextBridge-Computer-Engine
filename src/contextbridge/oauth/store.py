@@ -27,7 +27,12 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from ..computer.scopes import SCOPE_DESKTOP_APP_CAPTURE, SCOPE_DESKTOP_CONSENT_REQUEST
+from ..computer.scopes import (
+    SCOPE_DESKTOP_APP_CAPTURE,
+    SCOPE_DESKTOP_CAPTURE,
+    SCOPE_DESKTOP_CONSENT_REQUEST,
+    SCOPE_DESKTOP_LIVE,
+)
 from . import totp
 
 try:
@@ -129,7 +134,8 @@ def check_passphrase(passphrase: str, stored: str) -> bool:
     return hmac.compare_digest(actual, base64.b64decode(digest))
 
 
-_ACCESS_SCOPES = frozenset({SCOPE_DESKTOP_APP_CAPTURE, SCOPE_DESKTOP_CONSENT_REQUEST})
+_ACCESS_SCOPES = frozenset({SCOPE_DESKTOP_APP_CAPTURE, SCOPE_DESKTOP_CONSENT_REQUEST, SCOPE_DESKTOP_CAPTURE,
+                            SCOPE_DESKTOP_LIVE})
 
 
 class GrantWatcher:

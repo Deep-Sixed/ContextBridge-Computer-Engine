@@ -278,7 +278,7 @@ def test_a_desktop_that_changes_under_the_prompt_is_a_refusal(env, change):
 
 
 def test_what_is_not_available_yet_is_refused_without_a_prompt(env):
-    for kwargs, message in (({"mode": "control"}, "2.4"), ({"mode": " Control "}, "2.4"), ({"level": "desktop"}, "2.6")):
+    for kwargs, message in (({"mode": "control"}, "2.4"), ({"mode": " Control "}, "2.4"), ({"level": "desktop"}, "desktop.live")):
         with pytest.raises(PolicyViolation, match=message):
             env.call(env.access.request, **kwargs)
     for kwargs in ({"mode": "x"}, {"level": "x"}, {"minutes": 20}, {"reason": "a" * 201}):
@@ -562,7 +562,7 @@ def test_consent_settings_that_do_not_load(tmp_path, consent, message):
 
 
 def test_tools_come_together_and_only_with_capture(tmp_path):
-    assert ACCESS_TOOLS <= available_tools(policy_with(tmp_path))
+    assert ACCESS_TOOLS & available_tools(policy_with(tmp_path)) == ACCESS_TOOLS - {"live_view"}
     assert not ACCESS_TOOLS & available_tools(policy_with(tmp_path, capture="off"))
     assert not call_succeeded("request_desktop_access", {"decision": "denied"})
     assert call_succeeded("request_desktop_access", {"decision": "granted"})
@@ -638,7 +638,7 @@ def test_through_a_gateway(tmp_path, workspace, remote_ui):
     async def run():
         async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw, **DESKTOP) as env:
             async with mcp(gw) as client:
-                assert ACCESS_TOOLS <= {t.name for t in await client.list_tools()}
+                assert ACCESS_TOOLS - {"live_view"} <= {t.name for t in await client.list_tools()}
                 with pytest.raises(Exception, match="consent_required"):
                     await client.call_tool("capture_screen", {"device": DEVICE})
                 asked = await client.call_tool("request_desktop_access", {"device": DEVICE, "reason": "Check"})
