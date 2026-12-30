@@ -179,6 +179,13 @@ class InputThread:
         """The viewer is still there, whatever it said."""
         self._heard = self._clock()
 
+    def pressed_here(self) -> bool:
+        """Whether a press just now came from this computer's own mouse or keyboard, not from the viewer."""
+        try:
+            return bool(self.backend.someone_else())
+        except Exception:  # noqa: BLE001 -- not knowing counts as someone being there
+            return True
+
     def put(self, message: dict[str, Any], bounds: Bounds | None) -> None:
         with contextlib.suppress(queue.Full):  # far behind: drop rather than play it late
             self._queue.put_nowait((message, bounds))

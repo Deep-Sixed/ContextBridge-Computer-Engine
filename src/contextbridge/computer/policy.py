@@ -402,6 +402,7 @@ class RemoteDesktopPolicy:
     max_minutes: int = 240
     max_fps: int = 30
     max_bitrate_mbit: int = 12
+    unattended: bool = False  # the owner may connect without anyone here choosing Allow
 
 
 @dataclass(frozen=True)
@@ -756,6 +757,7 @@ class ComputerPolicy:
             "desktop_prompts_per_hour": self.desktop.consent.max_prompts_per_hour,
             "desktop_prompts_fixed": self.desktop.consent.prompts_fixed,
             "remote_desktop": self.remote_desktop.mode,
+            "remote_desktop_unattended": self.remote_desktop.unattended,
             "clipboard_observe": self.clipboard.observe,
             "clipboard_read_image": self.clipboard.read_image,
             "browser_enabled": self.browser.enabled,
@@ -1073,7 +1075,7 @@ def _load_remote_desktop(section: Any) -> RemoteDesktopPolicy:
         return RemoteDesktopPolicy()
     if not isinstance(section, dict):
         raise PolicyError("remote_desktop must be a mapping")
-    unknown = sorted(str(k) for k in set(section) - {"mode", "port", "max_minutes", "max_fps", "max_bitrate_mbit"})
+    unknown = sorted(str(k) for k in set(section) - {"mode", "port", "max_minutes", "max_fps", "max_bitrate_mbit", "unattended"})
     if unknown:
         raise PolicyError(f"remote_desktop: unknown setting(s) {', '.join(unknown)}")
     mode = section.get("mode", "off")
@@ -1081,6 +1083,9 @@ def _load_remote_desktop(section: Any) -> RemoteDesktopPolicy:
         mode = "off"
     if mode not in ("off", "view", "control"):
         raise PolicyError("remote_desktop.mode must be off, view or control")
+    unattended = section.get("unattended", False)
+    if not isinstance(unattended, bool):
+        raise PolicyError("remote_desktop.unattended must be true or false")
 
     def whole(name: str, default: int, low: int, high: int) -> int:
         value = section.get(name, default)
@@ -1089,7 +1094,7 @@ def _load_remote_desktop(section: Any) -> RemoteDesktopPolicy:
         return value
 
     return RemoteDesktopPolicy(mode, whole("port", 8796, 1024, 65535), whole("max_minutes", 240, 1, 480),
-                               whole("max_fps", 30, 5, 60), whole("max_bitrate_mbit", 12, 2, 50))
+                               whole("max_fps", 30, 5, 60), whole("max_bitrate_mbit", 12, 2, 50), unattended)
 
 
 def _load_services(admin: dict[str, Any], windows: bool) -> ServicePolicy:

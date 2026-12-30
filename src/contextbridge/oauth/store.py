@@ -50,6 +50,9 @@ ENDED_HISTORY = 10  # history entries kept in each ended-grant record
 MAX_EVICTED = 20  # records kept of approved clients evicted to make room
 # What an eviction record keeps of a client's registration: descriptive metadata, never client_secret.
 EVICTED_METADATA = ("redirect_uris", "software_id", "software_version", "client_uri")
+TRUST_UNUSED_SECONDS = 30 * 86400  # a trusted computer not used for this long has to sign in again
+MAX_TRUSTED = 20
+MAX_TRUSTED_MACHINES = 10  # Tailscale names of one computer: Windows and WSL, say
 _SCRYPT = {"n": 2**14, "r": 8, "p": 1}
 
 
@@ -297,6 +300,9 @@ class OAuthStore:
         }
         if lockouts or "lockouts" in state:
             state["lockouts"] = lockouts
+        if "trusted_computers" in state:
+            state["trusted_computers"] = {
+                k: t for k, t in state["trusted_computers"].items() if t["used_at"] > now - TRUST_UNUSED_SECONDS}
         authorized = {g["client_id"] for g in state["grants"].values()}
         state["clients"] = {
             cid: c
@@ -355,6 +361,7 @@ class OAuthStore:
             if not owner:
                 raise OAuthStateError("no owner credentials exist")
             owner["passphrase"] = hashed
+            state.pop("trusted_computers", None)
 
     def set_owner(self, passphrase: str, totp_secret: str) -> None:
         hashed = hash_passphrase(passphrase)
@@ -362,6 +369,7 @@ class OAuthStore:
             state["owner"] = {"passphrase": hashed, "totp_secret": totp_secret, "totp_last_counter": 0}
             state["lockout"] = {"failures": [], "locked_until": 0}
             state.pop("lockouts", None)
+            state.pop("trusted_computers", None)
             if state["version"] == STATE_VERSION and not any(
                 a["kind"] == "admin" for a in state["accounts"].values()
             ):
@@ -442,6 +450,47 @@ class OAuthStore:
                 lockout["failures"] = []
                 return "locked"
             return "bad_code"
+
+    # ---------------------------------------------------- trusted computers
+    # A browser the owner may open their remote desktops from without a fresh code (docs/remote-desktop-design.md, R2).
+    # It opens nothing else. Only the token's hash is kept; ``machines`` are the Tailscale machines it was used from.
+
+    def trusted_computers(self) -> dict[str, dict[str, Any]]:
+        now = time.time()
+        return {k: t for k, t in self.state.get("trusted_computers", {}).items()
+                if t["used_at"] > now - TRUST_UNUSED_SECONDS}
+
+    def trust_computer(self) -> tuple[str, str]:
+        """Trust the browser that is given the token. Returns (id, token)."""
+        trust, token = secrets.token_hex(8), new_token()
+        with self.update() as state:
+            kept = state.setdefault("trusted_computers", {})
+            while len(kept) >= MAX_TRUSTED:
+                del kept[min(kept, key=lambda k: kept[k]["used_at"])]
+            now = time.time()
+            kept[trust] = {"hash": token_hash(token), "created_at": now, "used_at": now, "machines": {}}
+        return trust, token
+
+    def find_trusted(self, token: str) -> tuple[str, dict[str, Any]] | None:
+        if not token:
+            return None
+        wanted = token_hash(token)
+        return next(((k, t) for k, t in self.trusted_computers().items() if hmac.compare_digest(t["hash"], wanted)), None)
+
+    def use_trusted(self, trust: str) -> None:
+        with self.update() as state:
+            if trust in state.get("trusted_computers", {}):
+                state["trusted_computers"][trust]["used_at"] = time.time()
+
+    def trust_machine(self, trust: str, machine: str, name: str) -> None:
+        with self.update() as state:
+            found = state.get("trusted_computers", {}).get(trust)
+            if found is not None and (machine in found["machines"] or len(found["machines"]) < MAX_TRUSTED_MACHINES):
+                found["machines"][machine] = name
+
+    def distrust(self, trust: str) -> bool:
+        with self.update() as state:
+            return state.get("trusted_computers", {}).pop(trust, None) is not None
 
     # -------------------------------------------------------------- clients
 

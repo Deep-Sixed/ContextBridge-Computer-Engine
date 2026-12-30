@@ -35,6 +35,8 @@ A scope is added to the code with the first tool that needs it.
 - **`computer:execute` reaches the clipboard anyway:** a command can read it. These scopes limit clients that don't have it.
 - **The agent must run in the signed-in user's session** (`install-agent.ps1 -AtLogOn`): each session has its own clipboard.
 
+- **Seeing the image depends on the client.** Claude sees it. In a test on 2026-12-29 ChatGPT got the image's details but not the picture, though it was sent the same result. Image results now carry their details as text only, in case ChatGPT preferred the structured copy; whether that helps has to be tested in ChatGPT itself, with a picture whose contents it can't have learned elsewhere.
+
 ## For C2 to decide
 
 - How a person approves a text read (once, or for some minutes), and whether anything skips it.
