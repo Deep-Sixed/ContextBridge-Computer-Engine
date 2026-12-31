@@ -412,14 +412,11 @@ SESSION_FAILS = {
 }
 
 
-@pytest.mark.parametrize("period", [False, True])
-@pytest.mark.parametrize("nth", [1, 2, 3, 4])
+@pytest.mark.parametrize(("period", "nth"), [(False, 1), (False, 2), (False, 3), (False, 4), (True, 1), (True, 2), (True, 3)])
 @pytest.mark.parametrize("fails", SESSION_FAILS)
 def test_a2_a_session_that_fails_at_any_check_ends_the_read_there(env, fails, nth, period):
     """The session is fine until the n-th time it is looked at, and fails from then on. Looks 1 and 2 come before the
     clipboard is opened; 3 and 4 after the answer, or 3 before the text is handed over in the 15 minutes."""
-    if period and nth == 4:
-        pytest.skip("a read in the 15 minutes looks three times")
     if period:
         env.ui.answer = ALLOW_PERIOD
         env.read()
