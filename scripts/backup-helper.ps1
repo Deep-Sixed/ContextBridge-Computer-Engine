@@ -121,10 +121,19 @@ function Write-Record($Record, [int]$Tries = 1) {
 }
 
 function Read-Record([string]$Path) {
-    $file = [System.IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite')
-    try { $text = (New-Object System.IO.StreamReader($file)).ReadToEnd() } finally { $file.Dispose() }
+    # Write-State empties the file before it writes: what is empty or cut short is read again, for up to a second.
+    $found = $null
+    for ($try = 1; $null -eq $found; $try++) {
+        $file = [System.IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite')
+        try { $text = (New-Object System.IO.StreamReader($file)).ReadToEnd() } finally { $file.Dispose() }
+        try { $found = $text | ConvertFrom-Json } catch { if ($try -ge 10) { throw } }
+        if ($null -eq $found) {
+            if ($try -ge 10) { throw "$Path is empty" }
+            Start-Sleep -Milliseconds 100
+        }
+    }
     $record = [ordered]@{}
-    foreach ($property in ($text | ConvertFrom-Json).PSObject.Properties) {
+    foreach ($property in $found.PSObject.Properties) {
         $value = $property.Value
         # PowerShell 7 turns these into dates.
         if ($value -is [DateTime]) { $value = $value.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }

@@ -340,6 +340,44 @@ $p.ExitCode
     assert not [p for p in (helper.path / "state").iterdir() if p.name.startswith("cancel")]
 
 
+@pytest.mark.parametrize("half", ["", '{"state":"run'])
+def test_cancelling_while_the_record_is_being_written(helper, half):
+    """The helper empties the record before it writes it; a cancel read it at that instant in CI and failed."""
+    helper(START)
+    path = helper.path / "state" / f"{JOB}.json"
+    whole = json.dumps({**helper.record(), "state": "running"})
+    path.write_text(half, encoding="utf-8")
+    script = STANDINS + f"""
+$write = [PowerShell]::Create()
+[void]$write.AddScript({{ param($p, $text) Start-Sleep -Milliseconds 400; [IO.File]::WriteAllText($p, $text) }})
+[void]$write.AddArgument('{path}').AddArgument('{whole}')
+$lock = [IO.File]::Open((Join-Path $T 'state/lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+$wait = $write.BeginInvoke()
+Invoke-Helper 'cancel.{JOB}' $T
+[void]$write.EndInvoke($wait); $lock.Dispose()
+"""
+    assert ps(script, helper.path).split() == ["0"]
+    assert (helper.path / "state" / f"cancel-{JOB}").exists()
+
+
+@pytest.mark.parametrize("never", ["", '{"state":"run'])
+def test_a_record_that_never_becomes_readable_is_given_up_on(helper, never):
+    """Reading again is bounded: about a second, then an error, and no cancellation is claimed."""
+    helper(START)
+    (helper.path / "state" / f"{JOB}.json").write_text(never, encoding="utf-8")
+    script = STANDINS + f"""
+$lock = [IO.File]::Open((Join-Path $T 'state/lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+$watch = [Diagnostics.Stopwatch]::StartNew()
+try {{ $said = Invoke-Helper 'cancel.{JOB}' $T }} catch {{ $said = 'error' }}
+$lock.Dispose()
+$said
+$watch.ElapsedMilliseconds
+"""
+    said, took = ps(script, helper.path).split()
+    assert said == "error" and 800 <= int(took) < 15_000  # it did try again, and it did stop
+    assert not (helper.path / "state" / f"cancel-{JOB}").exists()
+
+
 @pytest.mark.parametrize("request_", [f"cancel.{OTHER}", START])
 def test_a_job_that_was_cut_off_is_not_left_running(helper, request_):
     state = helper.path / "state"

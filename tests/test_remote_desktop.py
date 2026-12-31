@@ -723,6 +723,29 @@ def test_capture_goes_on_while_a_frame_is_encoded_and_only_the_newest_is_kept(mo
     assert not capture._thread.is_alive()
 
 
+def test_the_encoded_bitrate_follows_a_change_both_ways_without_a_keyframe(monkeypatch):
+    pytest.importorskip("av")
+    from contextbridge.computer import stream_worker as W
+
+    monkeypatch.setattr(W, "ENCODERS", tuple(e for e in W.ENCODERS if e[0] == "libx264"))
+    monkeypatch.setattr(W, "time", SimpleNamespace(monotonic=time.monotonic, sleep=lambda seconds: None))  # unpaced
+    source = W.frames("pattern", 30)
+    pictures = [next(source) for _ in range(60)]
+    source.close()
+    encoder = W.Encoder(pictures[0].width, pictures[0].height, 30, 4000)
+    keys = 0
+    for kbit in (4000, 12_000, 2000, 8000, 1500):
+        sizes = []
+        for picture in pictures:
+            for is_key, data in encoder.encode(picture, key=False, kbit=kbit):
+                sizes.append(len(data))
+                keys += is_key
+        assert len(sizes) == 60  # zero latency: every picture comes straight out
+        measured = sum(sizes[30:]) * 8 / 1000  # the second second, once the change has settled
+        assert measured == pytest.approx(kbit, rel=0.25), f"asked for {kbit} kbit/s, got {measured:.0f}"
+    assert keys == 1  # only the first frame: Flow.adjust changes the bitrate every second, and keyframes are large
+
+
 def test_each_agent_on_a_computer_remembers_its_own_refusals(tmp_path, workspace, monkeypatch):
     from contextbridge.remote import agent as A
 
@@ -733,3 +756,39 @@ def test_each_agent_on_a_computer_remembers_its_own_refusals(tmp_path, workspace
         A.Agent._attach_remote_desktop(fake)
         folder = fake.remote_desktop._refusal.parent
         assert (folder == state) is (state is not None)
+
+
+@pytest.mark.parametrize("fps", [30, 10, 2])  # pictures really delivered; the encoder is always opened for 30
+def test_small_bitrate_changes_wait_where_each_costs_a_keyframe(monkeypatch, fps):
+    pytest.importorskip("av")
+    from contextbridge.computer import stream_worker as W
+
+    now = [100.0]
+    monkeypatch.setattr(W, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    class Picture(SimpleNamespace):
+        def reformat(self, **_):
+            return self
+
+    def in_force(name, *asked):
+        """The bitrate in force at the end of each second, for a (kbit, keyframe asked for) or kbit per second."""
+        encoder = W.Encoder(1920, 1080, 30, 8000)
+        encoder.name = name
+        encoder._context = SimpleNamespace(width=1920, height=1080, time_base=None, bit_rate=8_000_000,
+                                           encode=lambda picture: [])
+        rates = []
+        for second in asked:
+            kbit, key = second if isinstance(second, tuple) else (second, False)
+            for _ in range(fps):
+                encoder.encode(Picture(), key=key, kbit=kbit)
+                now[0] += 1 / fps
+            rates.append(encoder._context.bit_rate // 1000)
+        return rates
+
+    climb = 8640, 9331, 10_078, 10_884  # as Flow.adjust asks
+    assert in_force("h264_nvenc", *climb) == [8000, 8000, 10_078, 10_078]  # one change, not four
+    assert in_force("libx264", *climb) == list(climb)  # free there, so at once
+    assert in_force("h264_nvenc", 5600) == [5600]  # a slow route is answered at once
+    assert in_force("h264_nvenc", 8640, 8640, 8640, 8640) == [8000, 8000, 8640, 8640]  # 2 seconds, however few pictures
+    assert in_force("h264_nvenc", *(9600, 8000) * 5) == [8000] * 10  # going to and fro never settles
+    assert in_force("h264_nvenc", 8640, (8640, True)) == [8000, 8640]  # nothing extra with a keyframe
