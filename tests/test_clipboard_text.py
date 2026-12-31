@@ -15,7 +15,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
-from test_clipboard import CF_HDROP, CF_UNICODETEXT, MARK, PNG, SECRET, Board, clip_policy, png, text
+from test_clipboard import CF_HDROP, CF_UNICODETEXT, MARK, PNG, SECRET, Board, clip_policy, text
 from test_desktop_consent import USABLE, Clock, FakeBanner
 from test_remote import DEVICE, connected_agent, events, gateway, mcp, wait_for
 
