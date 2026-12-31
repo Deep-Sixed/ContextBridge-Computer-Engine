@@ -195,6 +195,7 @@ class AgentConnection:
     _send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     features: frozenset[str] = frozenset()  # what the agent declared in its capabilities
+    address: str | None = None  # where it connects from, as the handshake limiter sees it
 
     @property
     def enforces_scopes(self) -> bool:
@@ -598,6 +599,7 @@ class AgentHub:
             policy=caps.get("policy") if isinstance(caps.get("policy"), dict) else {},
             federated=tools_from_wire(caps.get("federated"), reserved=RESERVED_TOOL_NAMES, unknown_scope=unknown_scope),
             features=features_from_wire(caps.get("features")),
+            address=peer,
         )
         # One admission per device at a time, so two newcomers cannot both get past a live connection.
         async with self._admitting.setdefault(device.device_id, asyncio.Lock()):

@@ -1,0 +1,403 @@
+"""An AI's mouse and keyboard in a live view (docs/webrtc-desktop-design.md, milestone W2)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+import time
+
+import pytest
+from test_desktop_consent import FakeUI
+from test_live_view import LIVE_SCOPES, like_windows, policy, remote, win  # noqa: F401
+from test_remote import DEVICE, connected_agent, events, gateway, mcp
+
+from contextbridge.computer import live, live_input
+from contextbridge.computer.authz import HostScopeDenied, host_authorize, required_scopes
+from contextbridge.computer.capture import Chooser
+from contextbridge.computer.consent import ConsentRequired
+from contextbridge.computer.dispatch import Engine, available_tools
+from contextbridge.computer.live_input import LiveInput, describe, key_codes, plan
+from contextbridge.computer.policy import PolicyError, PolicyViolation
+from contextbridge.computer.remote_input import KEYS
+from contextbridge.computer.scopes import ALL_SCOPES, LEGACY_SCOPES
+
+SCREEN = (0, 0, 1000, 500)
+CLICK = {"action": "click", "x": 0.5, "y": 0.5}
+CONTROL_SCOPES = {*LIVE_SCOPES, "desktop:app_act", "desktop:act", "computer:execute"}
+
+
+class FakeBackend:
+    def __init__(self):
+        self.played, self.person, self.front, self.admin, self.closed, self.on_play = [], False, 1, False, 0, None
+
+    def play(self, found):
+        self.played += found
+        if self.on_play and found:
+            self.on_play()
+
+    def someone_else(self, within=0.25):
+        return self.person
+
+    def window_at(self, x, y):
+        return 2 if x > 900 else 1
+
+    def window_in_front(self):
+        return self.front
+
+    def elevated(self, window):
+        return self.admin
+
+    def close(self):
+        self.closed += 1
+
+    @property
+    def held(self):
+        """Keys and buttons still down after everything played."""
+        down = set()
+        for event in self.played:
+            if event[0] in ("key", "button"):
+                (down.add if event[-1] else down.discard)(event[:-1])
+        return down
+
+
+class Desk:
+    def __init__(self):
+        self.backend, self.log, self.who, self.gone = FakeBackend(), [], None, False
+        self.input = LiveInput(
+            SCREEN, Chooser(frozenset(), frozenset({"keepassxc"}), ("contextbridge",)), lambda: self.backend,
+            lambda: [win(1, (0, 0, 900, 500)), win(2, (900, 0, 1000, 500), r"C:\apps\KeePassXC.exe")],
+            allowed=self.allowed, occupied=lambda: self.who, record=self.record, pause=lambda s: None)
+
+    def allowed(self):
+        if self.gone:
+            raise ConsentRequired("consent_required: the desktop access ended")
+
+    def record(self, event, **fields):
+        self.log.append((event, fields))
+
+    def run(self, **action):
+        return self.input.run(action)
+
+
+@pytest.fixture
+def desk():
+    return Desk()
+
+
+# ------------------------------------------------------------------------------------------------------- what is played
+
+def test_a_click_a_drag_and_a_key_combination(desk):
+    assert desk.run(**CLICK, button="right", keys="ctrl") == {"outcome": "completed"}
+    ctrl = KEYS["ControlLeft"]
+    assert desk.backend.played == [("move", 500, 250), ("key", *ctrl, True), ("move", 500, 250), ("button", "right", True),
+                                   ("button", "right", False), ("key", *ctrl, False)]
+    desk.backend.played.clear()
+    desk.run(action="drag", x=0.1, y=0.1, to_x=0.8, to_y=0.9)
+    played = desk.backend.played
+    assert played[0] == ("move", 100, 50) and played[-2:] == [("move", 800, 450), ("button", "left", False)]
+    assert len([e for e in played if e[0] == "move"]) > 5
+    desk.backend.played.clear()
+    desk.run(action="press", keys="Ctrl+Shift+Esc")
+    assert [e[-1] for e in desk.backend.played] == [True] * 3 + [False] * 3 and not desk.backend.held
+    desk.backend.played.clear()
+    desk.run(action="click", x=0, y=0, double=True)
+    assert desk.backend.played.count(("button", "left", True)) == 2
+    desk.backend.played.clear()
+    desk.run(action="scroll", x=0.5, y=0.5, scroll_y=3)
+    assert desk.backend.played[-1] == ("wheel", "y", -360)  # down
+
+
+def test_text_arrives_whole_in_any_script(desk):
+    text = "Grüße, 世界! 🙂 " * 20
+    assert desk.run(action="type", text=text)["outcome"] == "completed"
+    assert "".join(e[1] for e in desk.backend.played if e[0] == "text") == text
+
+
+@pytest.mark.parametrize("action", [
+    {}, {"action": "run"}, {"action": "click", "x": 0.5}, {"action": "click", "x": 1.5, "y": 0}, {**CLICK, "button": "x"},
+    {**CLICK, "keys": "a"}, {**CLICK, "x": True}, {**CLICK, "x": float("nan")}, {"action": "type"}, {"action": "type", "text": ""},
+    {"action": "type", "text": "x" * 2001}, {"action": "press"}, {"action": "press", "keys": "a+b"},
+    {"action": "press", "keys": "ctrl+hyper"}, {"action": "press", "keys": "a+ctrl"}, {"action": "scroll", "x": 0, "y": 0},
+    {"action": "scroll", "x": 0, "y": 0, "scroll_y": 21}, {"action": "drag", "x": 0, "y": 0},
+])
+def test_malformed_actions_are_refused_and_play_nothing(desk, action):
+    assert desk.input.run(action)["outcome"] == "refused" and desk.backend.played == []
+
+
+def test_key_names():
+    assert key_codes("win+r") == ["MetaLeft", "KeyR"] and key_codes("F5") == ["F5"] and key_codes("alt") == ["AltLeft"]
+
+
+# ----------------------------------------------------------------------------------------------------- what is refused
+
+@pytest.mark.parametrize("change, why", [
+    (lambda d: setattr(d.backend, "person", True), "person at the computer"),
+    (lambda d: setattr(d, "who", "owner"), "remote desktop"),
+    (lambda d: setattr(d, "who", "a permission prompt is open"), "permission prompt"),
+    (lambda d: setattr(d, "gone", True), "consent_required"),
+    (lambda d: setattr(d.backend, "admin", True), "administrator"),
+    (lambda d: d.input.stop(), "consent_required"),
+])
+def test_nothing_moves_when_it_must_not(desk, change, why):
+    change(desk)
+    for action in (CLICK, {"action": "type", "text": "x"}):
+        result = desk.input.run(action)
+        assert result["outcome"] == "refused" and why in result["reason"]
+    assert desk.backend.played == []
+
+
+def test_a_hidden_window_gets_no_click_and_no_keys(desk):
+    for action in ({"action": "click", "x": 0.95, "y": 0.5}, {"action": "drag", "x": 0.1, "y": 0.1, "to_x": 0.95, "to_y": 0.5},
+                   {"action": "scroll", "x": 0.95, "y": 0.5, "scroll_y": 1}):
+        assert "hidden from you" in desk.input.run(action)["reason"]
+    for front in (2, 77):  # the password manager, and a window that isn't in the list
+        desk.backend.front = front
+        assert "hidden from you" in desk.run(action="press", keys="enter")["reason"]
+    assert desk.backend.played == []
+
+
+def test_an_action_that_cannot_be_recorded_does_not_run(desk):
+    def full(event, **fields):
+        raise OSError("disk full")
+
+    desk.input._record = full
+    assert desk.input.run(CLICK)["outcome"] == "refused" and desk.backend.played == []
+
+
+# --------------------------------------------------------------------------------------------------- part of the way
+
+@pytest.mark.parametrize("interrupt", [
+    lambda d: setattr(d.backend, "person", True), lambda d: setattr(d, "gone", True), lambda d: d.input.stop(),
+    lambda d: setattr(d, "who", "owner"),
+])
+def test_an_interrupted_drag_lets_go(desk, interrupt):
+    def when_pressed():
+        if ("button", "left") in desk.backend.held:
+            interrupt(desk)
+
+    desk.backend.on_play = when_pressed
+    result = desk.run(action="drag", x=0.1, y=0.1, to_x=0.5, to_y=0.5)
+    assert result["outcome"] == "indeterminate" and not desk.backend.held and desk.backend.closed == 1
+
+
+def test_typing_stops_when_another_window_comes_to_the_front(desk):
+    desk.backend.on_play = lambda: setattr(desk.backend, "front", 2)
+    result = desk.run(action="type", text="x" * 100)
+    assert result["outcome"] == "indeterminate" and result["characters_sent"] == live_input.TYPED_AT_ONCE
+    assert "came to the front" in result["reason"]
+
+
+def test_stop_reaches_an_action_that_is_running(desk):
+    desk.input._pause = lambda s: time.sleep(0.02)
+    done = []
+    thread = threading.Thread(target=lambda: done.append(desk.run(action="type", text="x" * 2000)))
+    thread.start()
+    time.sleep(0.1)
+    began = time.monotonic()
+    desk.input.stop()
+    thread.join(5)
+    assert time.monotonic() - began < 0.25 and done[0]["outcome"] == "indeterminate"
+
+
+# ------------------------------------------------------------------------------------------------------------ the log
+
+def test_the_log_says_what_happened_but_not_what_was_typed(desk):
+    desk.run(action="type", text="hunter2")
+    desk.run(action="press", keys="h")
+    desk.run(action="press", keys="shift+2")
+    desk.run(action="press", keys="ctrl+s")
+    assert [e for e, _ in desk.log] == ["live_input_started", "live_input_ended"] * 4
+    said = json.dumps(desk.log)
+    assert "hunter2" not in said and '"KeyH"' not in said and "Digit2" not in said
+    assert desk.log[0][1]["characters"] == 7 and "notepad.exe" in desk.log[0][1]["program"]
+    assert desk.log[6][1]["keys"] == "ControlLeft+KeyS" and desk.log[2][1]["keys"] == "one character"
+    assert describe({"action": "press", "keys": "enter"})["keys"] == "Enter"
+
+
+# ------------------------------------------------------------------------------------------------- policy and scopes
+
+def test_control_is_off_unless_the_device_turns_it_on(tmp_path):
+    assert "live_act" not in available_tools(policy(tmp_path))
+    assert "live_act" in available_tools(policy(tmp_path, control=True))
+    with pytest.raises(PolicyError, match="can't see"):
+        policy(tmp_path, enabled=False, control=True)
+
+
+def test_control_needs_every_scope():
+    assert set(required_scopes("live_act")) == CONTROL_SCOPES
+    assert not {"desktop:act", "desktop:app_act"} & set(LEGACY_SCOPES)
+    asking = {"level": "desktop", "mode": " Control "}
+    assert set(required_scopes("request_desktop_access", asking)) == {"desktop:consent_request", *CONTROL_SCOPES}
+    assert "desktop:act" not in required_scopes("request_desktop_access", {"level": "desktop"})
+    assert required_scopes("request_desktop_access", {"mode": "everything"}) == ()
+    for missing in ("desktop:act", "desktop:app_act", "computer:execute"):
+        for tool, args in (("live_act", {}), ("request_desktop_access", asking)):
+            with pytest.raises(HostScopeDenied, match=missing):
+                host_authorize(tool, args, ceiling=set(ALL_SCOPES) - {missing}, authorized=ALL_SCOPES)
+
+
+@pytest.mark.parametrize("lost, ends", [("desktop:act", True), ("desktop:app_act", True), ("computer:execute", True),
+                                        ("computer:read", False)])
+def test_taking_a_permission_away_ends_control(tmp_path, lost, ends):
+    from contextbridge.oauth.store import OAuthStore
+
+    store = OAuthStore(tmp_path / "oauth.json")
+    store.save_client({"client_id": "c", "client_name": "A", "redirect_uris": []})
+    store.save_code("code", {"client_id": "c", "expires_at": time.time() + 60})
+    scopes = ["computer:read", "desktop:consent_request", *CONTROL_SCOPES]
+    grant, _, _ = store.create_grant(client_id="c", scopes=scopes, devices=["d"], resource=None, code="code",
+                                     access_seconds=60, refresh_seconds=60)
+    told = []
+    store.add_revoke_listener(told.extend)
+    store.set_device_scopes(grant, {"d": [s for s in scopes if s != lost]}, changes=["x"])
+    assert bool(told) is ends
+
+
+def test_the_person_is_told_that_it_is_about_control(tmp_path):
+    ui = FakeUI()
+    engine = Engine(policy(tmp_path, control=True), transfer_dir=tmp_path / "state", consent_ui=ui)
+    with pytest.raises(PolicyViolation, match="level: desktop"):
+        engine.access.levels["application"] = True
+        engine.execute("request_desktop_access", {"reason": "x", "mode": "control"})
+    granted = engine.execute("request_desktop_access", {"reason": "x", "mode": "control", "level": "desktop"})
+    prompt = ui.prompts[0]
+    assert granted["mode"] == "control" and prompt.allow_label == "Allow control" and "control" in prompt.title
+    assert "USE YOUR MOUSE AND KEYBOARD" in prompt.text and "USE YOUR MOUSE AND KEYBOARD" in ui.text()
+    with pytest.raises(PolicyViolation, match="mode: control"):  # neither widens nor narrows without a new prompt
+        engine.execute("request_desktop_access", {"reason": "x", "level": "desktop"})
+    with pytest.raises(PolicyViolation, match="own connection"):  # not as an ordinary call to the device
+        engine.execute("live_act", {})
+    engine.shutdown()
+    view_only = Engine(policy(tmp_path), transfer_dir=tmp_path / "state2", consent_ui=FakeUI())
+    with pytest.raises(PolicyViolation, match="live.control"):
+        view_only.execute("request_desktop_access", {"reason": "x", "mode": "control", "level": "desktop"})
+    view_only.shutdown()
+
+
+# ------------------------------------------------------------------------------------------- the whole way, over WebRTC
+
+@pytest.fixture
+def desktop(remote, monkeypatch):  # noqa: F811
+    """The remote computer's mouse, keyboard and windows; its screen stays the same."""
+    remote.backend = FakeBackend()
+    monkeypatch.setattr(live.LiveSender, "source", "pattern")
+    monkeypatch.setattr(live.LiveSender, "backend", staticmethod(lambda: remote.backend))
+    monkeypatch.setattr(live.LiveSender, "windows", staticmethod(lambda: [win(1, (0, 0, 640, 360))]))
+    monkeypatch.setattr(live.LiveSender, "usable", staticmethod(lambda: True))
+    return remote
+
+
+def test_through_a_gateway_and_an_agent(tmp_path, workspace, desktop):
+    async def run():
+        async with (gateway(tmp_path) as gw,
+                    connected_agent(tmp_path, workspace, gw, host_scopes=ALL_SCOPES,
+                                    desktop={"live": {"enabled": True, "control": True, "max_fps": 10}}) as env,
+                    mcp(gw) as client):
+            async def call(tool, **args):
+                return json.loads((await client.call_tool(tool, {"device": DEVICE, **args})).content[-1].text)
+
+            async def refused(match, **args):
+                with pytest.raises(Exception, match=match):
+                    await call("live_act", **args)
+
+            click = {"action": "click", "x": 320, "y": 180}
+            await refused("live_view first", frame=1, **click)
+            await call("request_desktop_access", reason="Look", level="desktop")
+            seen = await call("live_view")
+            assert seen["mode"] == "view"
+            await refused("consent_required: .*viewing only", frame=seen["frame"], **click)
+            await call("end_desktop_access")
+
+            await call("request_desktop_access", reason="Fix it", level="desktop", mode="control")
+            seen = await call("live_view")
+            assert seen["mode"] == "control"
+            after = await call("live_act", frame=seen["frame"], **click)
+            assert after["frame"] and desktop.backend.played[0] == ("move", 320, 180)
+            assert ("button", "left", True) in desktop.backend.played and not desktop.backend.held
+            await call("live_act", frame=after["frame"], action="type", type_text="hunter2")
+            assert desktop.backend.played[-1] == ("text", "hunter2")
+
+            await refused("given recently", frame=999, **click)
+            await refused("outside the picture", frame=after["frame"], action="click", x=640, y=0)
+            await refused("unknown key", frame=after["frame"], action="press", keys="hyper")
+            desktop.backend.person = True
+            await refused("refused: the person at the computer", frame=after["frame"], **click)
+            desktop.backend.person = False
+            env.agent.engine.live.owner_in_control = lambda: True
+            await refused("remote desktop", frame=after["frame"], **click)
+            env.agent.engine.live.owner_in_control = lambda: False
+
+            count = len(desktop.backend.played)
+            await asyncio.to_thread(desktop.stop, "stop_button")
+            began = time.monotonic()
+            await refused("live_unavailable|refused|indeterminate|consent", frame=after["frame"], **click)
+            assert len(desktop.backend.played) == count and time.monotonic() - began < 8
+
+        device = events(env.config.audit_path)
+        assert [e["action"] for e in device if e["event"] == "live_input_started"] == ["click", "type"]
+        assert "hunter2" not in gw.audit_path.read_text() + env.config.audit_path.read_text()
+
+    asyncio.run(run())
+
+
+def test_an_action_decided_on_an_old_picture_is_refused(tmp_path, workspace, desktop, monkeypatch):
+    monkeypatch.setattr(live.LiveSender, "source", "pattern:1.5")  # the whole screen changes colour
+
+    async def run():
+        async with (gateway(tmp_path) as gw,
+                    connected_agent(tmp_path, workspace, gw, host_scopes=ALL_SCOPES,
+                                    desktop={"live": {"enabled": True, "control": True, "max_fps": 10}}), mcp(gw) as client):
+            await client.call_tool("request_desktop_access", {"device": DEVICE, "reason": "x", "level": "desktop", "mode": "control"})
+            seen = json.loads((await client.call_tool("live_view", {"device": DEVICE})).content[-1].text)
+            await client.call_tool("live_view", {"device": DEVICE, "after_frame": seen["frame"], "wait_seconds": 5})
+            with pytest.raises(Exception, match="changed there since"):
+                await client.call_tool("live_act", {"device": DEVICE, "frame": seen["frame"], "action": "click", "x": 9, "y": 9})
+            assert desktop.backend.played == []
+
+    asyncio.run(run())
+
+
+def test_plan_covers_every_action():
+    for action in live_input.ACTIONS:
+        points, steps = plan({"action": action, "x": 0.1, "y": 0.1, "to_x": 0.2, "to_y": 0.2, "scroll_y": 1,
+                              "text": "x", **({"keys": "ctrl+a"} if action == "press" else {})})
+        assert steps and bool(points) is (action not in ("type", "press"))
+
+
+def test_an_ai_waits_while_the_owner_has_or_is_given_control():
+    from types import SimpleNamespace
+
+    from contextbridge.computer.remote_desktop import RemoteDesktop
+
+    def in_control(session, playing=None):
+        return RemoteDesktop.in_control.fget(SimpleNamespace(_input=playing, _session=session))
+
+    assert not in_control(None) and in_control(None, playing=object())
+    assert in_control(SimpleNamespace(control=True, reason="")) and not in_control(SimpleNamespace(control=False, reason=""))
+    assert not in_control(SimpleNamespace(control=True, reason="disconnected"))
+
+
+def test_a_change_of_colour_alone_counts_as_a_change():
+    """Blue to red, almost equally bright: missed on Thanatos while only brightness was compared."""
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    from contextbridge.computer.live_worker import Newest
+
+    def frame(button, noise=0):
+        picture = Image.new("RGB", (400, 400), (255 - noise,) * 3)
+        picture.paste(tuple(c - noise if c > noise else c for c in button), (120, 172, 280, 228))
+        return SimpleNamespace(width=400, height=400, reformat=lambda width, height, format: SimpleNamespace(
+            to_image=lambda: picture.resize((width, height))))
+
+    blue, red = (0x4A, 0xA3, 0xFF), (0xFF, 0x4A, 0x4A)
+    newest = Newest()
+    newest.take(frame(blue))
+    newest.give()
+    newest.take(frame(blue, noise=10))  # the encoder's own noise is no change
+    assert newest.number == 1 and newest.objection(1, CLICK) is None
+    newest.take(frame(red))
+    assert newest.number == 2 and "changed there" in newest.objection(1, CLICK)
+    assert newest.objection(1, {**CLICK, "x": 0.05, "y": 0.05}) is None  # elsewhere nothing changed

@@ -27,11 +27,13 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=8", "av>=14"]
+test = ["pytest>=8", "av>=14", "aiortc>=1.18,<2"]
 docs = ["reportlab>=4.0"]
 browser = ["playwright>=1.50,<2"]
 # Captures and encodes the screen for the owner's remote desktop (Windows)
 remote-desktop = ["av>=14"]
+# Carries an AI's live view of a screen over WebRTC, on the device (Windows) and on the gateway
+live-view = ["aiortc>=1.18,<2", "av>=14"]
 
 [project.scripts]
 contextbridge-computer = "contextbridge.computer.server:main"

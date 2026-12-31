@@ -1,6 +1,6 @@
 # Live desktop over WebRTC, for AI and for people (design)
 
-Status: **revision 4; W1 (viewing) approved to build.** On 2026-12-29 the owner allowed live viewing by an AI with its own permission and prompt, then set the goal: an AI such as Claude or ChatGPT sees **the whole desktop** live and can **take control**, like a live technician (Q1, Q2, Q6). W0 is done. **On 2026-12-30 the owner chose WebRTC (Q7):** an established, tested protocol rather than one of our own. The other [decisions](#decisions-for-the-owner) are open and nothing is implemented. Each milestone needs its own approval.
+Status: **revision 4; W1 (viewing) is implemented** and [tried on a real screen](#w1-trial-on-a-real-screen), not yet between a device and a gateway over the internet. On 2026-12-29 the owner allowed live viewing by an AI with its own permission and prompt, then set the goal: an AI such as Claude or ChatGPT sees **the whole desktop** live and can **take control**, like a live technician (Q1, Q2, Q6). W0 is done. **On 2026-12-30 the owner chose WebRTC (Q7):** an established, tested protocol rather than one of our own. The other [decisions](#decisions-for-the-owner) are open and nothing is implemented. Each milestone needs its own approval.
 
 ## Goal
 
@@ -167,7 +167,7 @@ The gateway still issues a single-use ticket and renews a lease; the stream stop
 | Locked screen, UAC, open consent prompt | No picture and no input. Programs running as administrator can be seen but not controlled. A technician's work often needs these; they wait for the separate service in `remote-desktop-design.md` (R3) |
 | Audit | Counts and outcomes of actions, route and duration. Never pictures or typed text |
 
-**Blanking is the hardest part.** `capture_screen` reads the window list before and after copying, and retries if anything moved. A live session must do that for every frame and drop any frame in between. The current worker captures the whole screen and never blanks, so it **can't be reused as it is for AI**. A low frame rate (up to 5 fps) makes the check affordable.
+**Blanking is the hardest part.** `capture_screen` reads the window list before and after copying, and retries if anything moved. A live session must check every frame too. The current worker captures the whole screen and never blanks, so it **can't be reused as it is for AI**. A low frame rate (up to 5 fps) makes the check affordable.
 
 **Text on the screen can instruct the model.** A live view gives a hostile page more chances. ContextBridge can't prevent that; and with the whole desktop under control there is no confinement to limit the damage: what remains is the person watching, Stop, the time limit and the audit log.
 
@@ -195,15 +195,76 @@ aiortc would be an optional extra (BSD-3-Clause). Two gaps found in its code: wh
 
 W0 stops WebRTC if it isn't clearly better than the simple alternative.
 
+## W1 implementation notes
+
+- **Code.** `computer/live_worker.py` (both ends of the connection, each in its own process), `computer/live.py` (their supervisors on the device and the gateway), `WholeScreen` in `computer/capture.py`.
+- **Signalling is one tool call.** The gateway's `live_view` sends its offer in a device call of the same name and gets the answer back, so scopes, consent, revocation and audit apply as to any tool.
+- **Not signed.** The AI's end is the gateway, which the agent already trusts: whoever could change the signalling on that connection could also send the agent commands. Signed fingerprints matter once the AI's end is another program (A).
+- **Finding a route without STUN.** The gateway adds the address the agent connects from to the device's answer, with the same port number. That works with routers that keep ports. `desktop.live.stun_servers` is for the others.
+- **Only a picture less than a second old is given out,** and the device sends all the time while it may, so the view ends within about a second of the access.
+- **Hiding for every frame.** The window list is read before and after each copy. When windows change, pictures go on but hide more for half a second, because Windows may still be drawing the old state: every sensitive window in full, also where another window covers it, and a moving one along its whole recent way. The first version dropped such frames instead, and a trial on Thanatos (2026-12-31) showed that a single moving window then froze the view.
+- **Video only.** W1's connection has no channel for input; W2 adds one.
+- **Not done:** lowering the bitrate on a slow route.
+
+### W2 implementation notes
+
+- **Code.** `computer/live_input.py` (what an action is, and every check on it), the `input` channel in `live_worker.py`, `LiveViews.act` in `live.py`. The input itself goes through the owner's remote desktop's `WindowsBackend`.
+- **Over the live connection.** The gateway checks the caller's scopes for each `live_act`, then sends the action on the WebRTC connection's `input` channel. The device's worker plays nothing: it hands the action to the agent, which checks it, writes the audit log and plays it. The device listens on that channel only in a session the person allowed for control, and that session needed every control scope, on the gateway and on the device.
+- **Losing a scope ends it.** That includes `computer:execute` for a client that holds `desktop:act`.
+- **Tied to a picture.** The gateway keeps the last 32 pictures it gave out, at quarter size, and compares 128 by 128 pixels around each target. A change in over a quarter of them refuses the action.
+- **The person goes first.** The listener for this computer's own mouse and keyboard is opened for each action, 0.2 s before it, because only one part of a program can listen at a time and the owner's remote desktop needs it too.
+- **Letting go.** An action checks between its steps, about every 20 ms, and always lets go of what it holds.
+- **Not done:** control confined to chosen applications (phase 2.4), per-action confirmation (2.5).
+
+### W2 trial on a real computer
+
+2026-12-31, Thanatos, with a temporary gateway and agent there. The owner clicked Allow control and Stop, twice. A script stood in for the AI and used the mouse and keyboard only in its own test window, which recorded what reached it.
+
+| | Result |
+|---|---|
+| Click, right click, double click, Ctrl+click | Each arrived once |
+| Text with German and Chinese letters and symbols; Shift+Home, then typing over it | Arrived exactly |
+| Drag | Began and ended on the exact pixel |
+| Scrolling three notches down | Arrived |
+| A click on, and a drag onto, a sensitive window | Refused; nothing reached it |
+| A click decided on a picture from before the button changed colour | Let through at first; refused after the fix below |
+| The owner moving the mouse while 1,999 characters were being typed | Typing stopped, and the next action was refused until the mouse was still |
+| Stop | The next action was refused; no key or button stayed down |
+| Audit logs | None of the typed text |
+| Time for one action, with the picture that follows | 0.9 to 1.0 s median, 1.9 s at most |
+
+- **Blue turning red went unnoticed,** because pictures were compared by brightness only. They are now compared in colour as well.
+- **A slow program shows text later than it is sent.** The test window took over 3 s to catch up with 1,999 characters; all arrived. Typing is now slower, about 250 characters a second, so that less is on its way when someone stops it.
+- **Not tried:** a program running as administrator, a second monitor, and the owner's remote desktop at the same time.
+
+### W1 trial on a real screen
+
+2026-12-31, Thanatos (Windows 11, 1920×1080), with a temporary gateway and agent both on Thanatos. The owner clicked Allow and Stop. For 40 seconds a client looked at the live screen while one test window changed colour every second and a magenta one, listed as sensitive, moved all the time. Only counts and times were kept, no pictures.
+
+| | Result |
+|---|---|
+| Before Allow | Refused with `consent_required` |
+| First look, connection included | 2.8 s |
+| "What is on the screen now?" | 23 ms median, 40 ms at most |
+| From a change on the screen to the client having the picture | 0.26 s median, 0.42 s at most (39 changes) |
+| Pictures looked at | 211, each about 150 KB |
+| The sensitive window | In none of the 211 pictures. It was on the real screen in all 15 checks |
+| Load, of one core | Device 44%, gateway 32% |
+| Stop | The next look was refused, and no sending process was left |
+| Audit logs | No picture in them |
+
+- **The first attempt gave no picture at all,** because the moving window froze the view. That is fixed (see "Hiding for every frame").
+- **The device's load is higher than expected.** Copying the screen takes about 45 ms a picture. Desktop Duplication, which the owner's remote desktop uses, could lower it.
+
 ## Acceptance criteria for W1
 
 1. No existing grant, and no grant without `desktop:live`, can open a session.
 2. The device refuses when its own config doesn't allow it, whatever the gateway says.
-3. A changed fingerprint, a wrong signature, and a used or expired ticket are each refused and audited.
+3. A client that wasn't allowed, or was allowed only the chosen applications, is refused, and the refusal is audited.
 4. While a sensitive window is dragged across the screen for a minute, no decoded frame shows any of it.
 5. Stop, locking the screen and removing the grant end the picture within 1 second; a lost gateway within 10.
 6. After lost packets the picture recovers within 1 second.
-7. With STUN and TURN off, no packet leaves the listed networks.
+7. With no `stun_servers`, no packet goes to anyone but the gateway.
 8. The peer never holds more than the newest picture, and writes none to disk.
 
 ## Decisions for the owner

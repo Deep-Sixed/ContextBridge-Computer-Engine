@@ -31,6 +31,7 @@ from . import (
     duplicates,
     files,
     hardware,
+    live,
     logs,
     media,
     registry,
@@ -44,7 +45,14 @@ from .audit import digest_args, mark_started
 from .commands import ExitCallback, SessionManager
 from .federation import MAX_ARGUMENT_BYTES, FederatedTool, Federation, McpServerConfig
 from .policy import ComputerPolicy, PolicyError, PolicyViolation
-from .scopes import SCOPE_DESKTOP_APP_CAPTURE, SCOPE_DESKTOP_CONSENT_REQUEST
+from .scopes import (
+    SCOPE_DESKTOP_ACT,
+    SCOPE_DESKTOP_APP_ACT,
+    SCOPE_DESKTOP_APP_CAPTURE,
+    SCOPE_DESKTOP_CAPTURE,
+    SCOPE_DESKTOP_CONSENT_REQUEST,
+    SCOPE_DESKTOP_LIVE,
+)
 from .system import system_info
 
 # Binary transfer (see transfer.py): downloads need read, uploads write. An agent that predates them does
@@ -64,13 +72,18 @@ BROWSER_OBSERVE_TOOLS = frozenset({"browser_snapshot", BROWSER_SCREENSHOT_TOOL})
 BROWSER_ACT_TOOLS = frozenset({"browser_navigate", "browser_click", "browser_type", "browser_press_key", "browser_close"})
 BROWSER_TOOLS = BROWSER_OBSERVE_TOOLS | BROWSER_ACT_TOOLS | {BROWSER_TABS_TOOL}
 CAPTURE_TOOL = "capture_screen"
+# Watching the whole screen live over WebRTC (live.py). On a device the call sets the connection up.
+LIVE_TOOL = "live_view"
+# The mouse and keyboard in a live view (live_input.py). Actions travel over that connection, never as a call to a device.
+LIVE_ACT_TOOL = "live_act"
 # Consent from the person at the computer (consent.py): asking for an access session, and giving it back.
 ACCESS_REQUEST_TOOL = "request_desktop_access"
 ACCESS_END_TOOL = "end_desktop_access"
 # Tools tied to one client's access session, offered together.
-ACCESS_TOOLS = frozenset({CAPTURE_TOOL, ACCESS_REQUEST_TOOL, ACCESS_END_TOOL})
+ACCESS_TOOLS = frozenset({CAPTURE_TOOL, LIVE_TOOL, LIVE_ACT_TOOL, ACCESS_REQUEST_TOOL, ACCESS_END_TOOL})
 # Scopes no federated tool may use where capture is on: their use depends on that session.
-CONSENT_SCOPES = frozenset({SCOPE_DESKTOP_APP_CAPTURE, SCOPE_DESKTOP_CONSENT_REQUEST})
+CONSENT_SCOPES = frozenset({SCOPE_DESKTOP_APP_CAPTURE, SCOPE_DESKTOP_CONSENT_REQUEST, SCOPE_DESKTOP_CAPTURE,
+                            SCOPE_DESKTOP_LIVE, SCOPE_DESKTOP_APP_ACT, SCOPE_DESKTOP_ACT})
 # Sends a Wake-on-LAN packet for the gateway's wake_device (wake.py): offered only where the device's policy
 # opts in (wake.relay), and called only by the gateway, with a configured target's values.
 WAKE_RELAY_TOOL = wake.RELAY_TOOL
@@ -154,14 +167,14 @@ def browser_available() -> bool:
 
 def check_federation(servers: tuple[McpServerConfig, ...], policy: ComputerPolicy) -> None:
     """Refuse a federated tool that would show the screen without the access session capture_screen needs."""
-    if policy.desktop.capture == "off":
+    if policy.desktop.capture == "off" and not policy.desktop.live.enabled:
         return
     for server in servers:
         guarded = sorted({server.scope, *server.tool_scopes.values()} & CONSENT_SCOPES)
         if guarded:
             raise PolicyError(f"mcp_servers.{server.name}: {', '.join(guarded)} needs the consent of the person at the "
                               "computer, which a federated tool can't ask for; use another scope or turn "
-                              "desktop.capture off")
+                              "desktop.capture and desktop.live off")
 
 
 def build_federation(servers: tuple[McpServerConfig, ...], policy: ComputerPolicy) -> Federation | None:
@@ -217,7 +230,9 @@ def available_tools(policy: ComputerPolicy) -> frozenset[str]:
         if policy.windows and desktop.lock_supported():
             names.add(DESKTOP_LOCK_TOOL)
     if policy.desktop.capture == "application" and policy.windows and capture.capture_supported():
-        names |= ACCESS_TOOLS
+        names |= ACCESS_TOOLS - {LIVE_TOOL, LIVE_ACT_TOOL}
+    if policy.desktop.live.enabled and policy.windows and live.live_supported():
+        names |= ACCESS_TOOLS - {CAPTURE_TOOL} - (frozenset() if policy.desktop.live.control else {LIVE_ACT_TOOL})
     if policy.browser.enabled and browser_available():
         names |= BROWSER_TOOLS - ({BROWSER_SCREENSHOT_TOOL} if not policy.browser.screenshots else set())
     if policy.hardware_discover:
@@ -310,13 +325,18 @@ class Engine:
             tools = tools | (BROWSER_TOOLS - ({BROWSER_SCREENSHOT_TOOL} if not self.policy.browser.screenshots else set()))
         self.tools = tools
         self.access: consent.DesktopAccess | None = None
-        if CAPTURE_TOOL in tools:
+        self.live: live.LiveSender | None = None
+        if ACCESS_REQUEST_TOOL in tools:
             if consent_ui is None:
                 from .consent_windows import WindowsConsentUI
 
                 consent_ui = WindowsConsentUI()
             self.access = consent.DesktopAccess(
-                self.policy.desktop.consent, self.policy.desktop.applications, consent_ui, state=state)
+                self.policy.desktop.consent, self.policy.desktop.applications, consent_ui, state=state,
+                application=CAPTURE_TOOL in tools, live=LIVE_TOOL in tools, control=LIVE_ACT_TOOL in tools)
+            if LIVE_TOOL in tools:
+                shown = chooser(self.policy)
+                self.live = live.LiveSender(self.policy.desktop, shown)
         self.sessions = SessionManager(policy, on_exit=on_exit) if policy.commands_enabled else None
         self.federation = federation
 
@@ -379,6 +399,8 @@ class Engine:
         self.duplicates.shutdown()
         if self.access is not None:
             self.access.shutdown()
+        if self.live is not None:
+            self.live.shutdown()
         if self.browser is not None:
             self.browser.shutdown()
         if self.direct is not None:
@@ -736,6 +758,8 @@ def chooser(policy: ComputerPolicy) -> capture.Chooser:
 
 @_handler(CAPTURE_TOOL)
 def _capture_screen(engine: Any, monitor: int | None = None, window: str | None = None) -> dict[str, Any]:
+    if engine.policy.desktop.capture != "application":
+        raise PolicyViolation("screen capture is disabled on this computer")
     access = _access(engine)
     session = access.require()
     result = capture.capture_screen(chooser(engine.policy), max_pixels=engine.policy.desktop.max_capture_pixels,
@@ -744,8 +768,21 @@ def _capture_screen(engine: Any, monitor: int | None = None, window: str | None 
     return result
 
 
+@_handler(LIVE_TOOL)
+def _live_view(engine: Any, offer: str, monitor: int = 0) -> dict[str, Any]:
+    if not engine.policy.desktop.live.enabled or engine.live is None:
+        raise PolicyViolation("the live view is disabled on this computer")
+    access = _access(engine)
+    return engine.live.open(access, access.require("desktop"), offer, monitor)
+
+
+@_handler(LIVE_ACT_TOOL)
+def _live_act(engine: Any, **_ignored: Any) -> dict[str, Any]:
+    raise PolicyViolation("live_act works only over a live view's own connection")
+
+
 def _access(engine: Any) -> consent.DesktopAccess:
-    if engine.policy.desktop.capture != "application" or engine.access is None:
+    if (engine.policy.desktop.capture != "application" and not engine.policy.desktop.live.enabled) or engine.access is None:
         raise PolicyViolation("screen capture is disabled on this computer")
     return engine.access
 

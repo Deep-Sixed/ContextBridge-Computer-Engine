@@ -712,6 +712,21 @@ class DesktopDoctor(Doctor):
                              f"add {', '.join(missing)} to scopes in the agent config" if missing else None))
         else:
             self.add(Finding("policy", INFO, "desktop.capture is off, so capture_screen is not offered"))
+        if config.policy.desktop.live.enabled:
+            from .computer.live import live_installed
+
+            needed = {"desktop:app_capture", "desktop:capture", "desktop:live", "desktop:consent_request"}
+            missing = sorted(needed - set(config.scopes))
+            if not live_installed():
+                self.add(Finding("policy", WARN, "desktop.live is on, but the packages it needs are missing, so live_view is "
+                                 "not offered", "pip install contextbridge[live-view]"))
+            else:
+                self.add(Finding("policy", WARN if missing else OK,
+                                 "desktop.live is on: an AI may watch the whole screen once the person here allows it" + (
+                                     f", but scopes does not include {', '.join(missing)}" if missing else ""),
+                                 f"add {', '.join(missing)} to scopes in the agent config" if missing else None))
+        else:
+            self.add(Finding("policy", INFO, "desktop.live is off, so live_view is not offered"))
         clipboard = config.policy.clipboard
         enabled = {"clipboard:observe": clipboard.observe, "clipboard:read_image": clipboard.read_image}
         if any(enabled.values()):

@@ -96,6 +96,10 @@ SCOPE_LABELS = {
     "diagnostics:crash": ("Crash dumps", "Analyze crash dumps"),
     "desktop:lock": ("Lock", "Lock the screen"),
     "desktop:app_capture": ("App view", "See the windows of chosen applications"),
+    "desktop:capture": ("Whole screen", "See everything on the screen, including messages and documents that are open"),
+    "desktop:live": ("Live view", "With Whole screen, watch the screen live after someone at the computer allows it"),
+    "desktop:app_act": ("App control", "With Execute, use the mouse and keyboard in chosen applications"),
+    "desktop:act": ("Full control", "With Execute and App control, use the mouse and keyboard anywhere on the desktop"),
     "desktop:consent_request": ("Ask", "Ask the person at the computer for desktop access"),
 }
 

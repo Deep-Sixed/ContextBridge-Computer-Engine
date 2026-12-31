@@ -120,6 +120,8 @@ The computer route serves files, search, commands, processes, and documents on t
 | `list_windows`, `get_desktop_session` | `desktop.observe: true` (see [Desktop and media inventory](#desktop-and-media-inventory)) |
 | `lock_screen` | `desktop.observe: true`, on Windows, and `desktop:lock` in the device's `scopes` |
 | `request_desktop_access`, `capture_screen`, `end_desktop_access` | `desktop.capture: application`, on Windows (see [Screen capture](#screen-capture)). `capture_screen` also needs the person at the computer to have allowed it |
+| `live_view` | `desktop.live.enabled: true`, on Windows, with `contextbridge[live-view]` installed (see [Live view](#live-view)). The person at the computer must have allowed it |
+| `live_act` | also `desktop.live.control: true` (see [Mouse and keyboard](#mouse-and-keyboard)). The person must have allowed control |
 | `get_clipboard_info` | `clipboard.observe: true`, on Windows (see [Clipboard](#clipboard)) |
 | `read_clipboard_image` | `clipboard.read_image: true`, on Windows (see [Clipboard](#clipboard)) |
 | `media_inventory` | `media.discover: true` |
@@ -155,7 +157,7 @@ There is no unauthenticated mode. Every MCP request is checked against the token
 
 These checks run on **every tool call**, at the moment it executes:
 
-1. **Token scope.** The bearer token must carry the tool's scope: `computer:read` (file reading, search, duplicate reports, system info, hardware and storage discovery, process listing, `list_devices`), `computer:write` (file changes), `computer:execute` (commands and sessions, and `enable_device`/`disable_device`), `computer:process` (`kill_process`), `computer:duplicate_scan` (with `computer:read`, starting, resuming and stopping scans; see [Duplicate files](#duplicate-files)), `desktop:observe` (`list_windows`, `get_desktop_session`), `desktop:lock` (`lock_screen`), `desktop:app_capture` (`capture_screen`), `desktop:consent_request` (with `desktop:app_capture`, `request_desktop_access`; `end_desktop_access` needs `desktop:observe`), `clipboard:observe` (`get_clipboard_info`), `clipboard:read_image` (`read_clipboard_image`; see [Clipboard](#clipboard)), `media:discover` (`media_inventory`), `admin:write` (`stop_service`; starting, restarting and reconfiguring services also need `computer:execute`; see [Services](#services)), `logs:read` (`read_logs`), `logs:security` (with `logs:read`, the security log; see [Logs](#logs)), `registry:read` (`read_registry`; `write_registry` needs `admin:write` and `computer:execute`; see [Registry](#registry)), `backup:read` (`backup_plan`, `backup_list`, `backup_get`, `backup_status`, `backup_verify`; see [Disk backups](#disk-backups)), `backup:create` (`backup_create`, `backup_cancel`), `browser:observe` (`browser_snapshot`, `browser_take_screenshot`, `browser_tabs` with `action: "list"`), or `browser:act` (`browser_navigate`, `browser_click`, `browser_type`, `browser_press_key`, `browser_close`, and `browser_tabs` with `new`/`select`/`close`; see [Managed browser](#managed-browser)). `auth.scopes` in the config sets what the token carries; without it the token carries the first six (the fixed `LEGACY_SCOPES` set: a scope added in a later release is never granted by default and must be listed), but the shipped `configs/computer.yaml` grants only the four `computer:*` scopes. When a tool needs more than one scope, the token must carry all of them. Tools outside those scopes are hidden from the tool list and refused if called anyway.
+1. **Token scope.** The bearer token must carry the tool's scope: `computer:read` (file reading, search, duplicate reports, system info, hardware and storage discovery, process listing, `list_devices`), `computer:write` (file changes), `computer:execute` (commands and sessions, and `enable_device`/`disable_device`), `computer:process` (`kill_process`), `computer:duplicate_scan` (with `computer:read`, starting, resuming and stopping scans; see [Duplicate files](#duplicate-files)), `desktop:observe` (`list_windows`, `get_desktop_session`), `desktop:lock` (`lock_screen`), `desktop:app_capture` (`capture_screen`), `desktop:live` (with `desktop:app_capture` and `desktop:capture`, `live_view`; see [Live view](#live-view)), `desktop:act` (with those, `desktop:app_act` and `computer:execute`, `live_act`), `desktop:consent_request` (with `desktop:app_capture`, `request_desktop_access`; `end_desktop_access` needs `desktop:observe`), `clipboard:observe` (`get_clipboard_info`), `clipboard:read_image` (`read_clipboard_image`; see [Clipboard](#clipboard)), `media:discover` (`media_inventory`), `admin:write` (`stop_service`; starting, restarting and reconfiguring services also need `computer:execute`; see [Services](#services)), `logs:read` (`read_logs`), `logs:security` (with `logs:read`, the security log; see [Logs](#logs)), `registry:read` (`read_registry`; `write_registry` needs `admin:write` and `computer:execute`; see [Registry](#registry)), `backup:read` (`backup_plan`, `backup_list`, `backup_get`, `backup_status`, `backup_verify`; see [Disk backups](#disk-backups)), `backup:create` (`backup_create`, `backup_cancel`), `browser:observe` (`browser_snapshot`, `browser_take_screenshot`, `browser_tabs` with `action: "list"`), or `browser:act` (`browser_navigate`, `browser_click`, `browser_type`, `browser_press_key`, `browser_close`, and `browser_tabs` with `new`/`select`/`close`; see [Managed browser](#managed-browser)). `auth.scopes` in the config sets what the token carries; without it the token carries the first six (the fixed `LEGACY_SCOPES` set: a scope added in a later release is never granted by default and must be listed), but the shipped `configs/computer.yaml` grants only the four `computer:*` scopes. When a tool needs more than one scope, the token must carry all of them. Tools outside those scopes are hidden from the tool list and refused if called anyway.
 2. **Device.** A remote (OAuth) client may only use the devices its grant names. The local token reaches every device. The device must exist and be online. Its policy must enable the tool. A remote device must also have been granted the tool's scope when it was paired.
 3. **Device's own scope check.** A remote device's agent checks every call's scopes again itself, independently of the gateway. It works out what the call needs from the tool and its arguments, and refuses it unless every scope is within the device's own `scopes` list in `agent.yaml` and was authorized by the gateway for that call. `scopes` is set only by the device's owner, never by the gateway; without it the device allows the six scopes above, and a scope added in a later release must be listed there. Tools needing a scope outside it are not offered. A gateway that skips a check, disagrees about what a call needs, or is compromised therefore cannot get more on a device than that device's owner allows. What the device does *not* do is authenticate the AI client or check its OAuth grant: it trusts the gateway's statement of which scopes it authorized, so a compromised gateway could claim any scope within the device's list. Keep each device's `scopes` as narrow as its use allows, and treat `computer:execute` as administrative access: commands can do much of what narrower tools do. Details: [trust boundary](docs/phase-1-system-admin-design.md#trust-boundary).
 4. **Policy checks.** The device's engine re-validates every path, command, working directory, and limit before acting. For a remote device, that's the agent on that machine, under its own policy.
@@ -307,6 +309,42 @@ desktop:
 **Upgrading.** Before this, a client with `desktop:app_capture` could capture without asking. Now both the gateway and the agent need this version, the device's `scopes` and the client's grant need `desktop:consent_request`, and the client has to ask first. A newer gateway refuses `capture_screen` on an older agent, and a newer agent refuses it from an older gateway.
 
 Reading on-screen text (`read_screen_text`) and accessibility trees (`get_ui_elements`) come next (milestone 2.3b), and input after that. `docs/phase-2-desktop-design.md` describes them.
+
+### Live view
+
+Lets an assistant such as Claude or ChatGPT watch a computer's **whole screen**, live, once the person there allows it, and use its mouse and keyboard if they allow that too. Windows only for now, and off by default.
+
+```yaml
+scopes: [desktop:app_capture, desktop:capture, desktop:live, desktop:consent_request, desktop:observe]   # with the others
+desktop:
+  live:
+    enabled: true
+    control: false            # true: may also ask for the mouse and keyboard
+    max_fps: 5                # 1 to 15
+    max_bitrate_mbit: 4       # 1 to 20
+    # stun_servers: [stun:stun.example.com:3478]   # only if no direct route is found
+```
+
+Install the extra packages on the device **and** on the gateway: `pip install contextbridge[live-view]`.
+
+- **Asking.** The assistant calls `request_desktop_access` with `level: desktop`. The prompt says it will watch everything on the screen, live, and for how long. All the rules of [Asking the person at the computer](#asking-the-person-at-the-computer) apply: Allow takes the computer's own mouse or keyboard, a banner stays up, and Stop or Ctrl+Alt+Shift+S ends it at once.
+- **Looking.** `live_view` returns the screen as it is now. With `after_frame` and `wait_seconds` it returns as soon as the screen visibly changes. The assistant gets single pictures, taken from the live connection when it asks.
+- **How it travels.** WebRTC, encrypted, directly from the device to the gateway. The gateway decodes it, keeps only the newest picture, in memory, and passes on the ones the assistant asks for, through the same connection as every other tool result. No outside server is used unless you name one in `stun_servers`: the gateway tries the device's own addresses and the public address it connects from. If no route is found, the tool says so.
+- **What is hidden.** Windows matching `sensitive_windows` and the built-in list, before the picture is encoded, and any window whose program Windows won't name. A window is matched by its program or title, so **a browser tab is hidden only once its title matches**: close what must stay private.
+- **What can't be seen.** The lock screen, and UAC prompts.
+- **When capturing stops.** With the access, when the assistant hasn't looked for a minute, and when the connection is lost.
+
+#### Mouse and keyboard
+
+With `control: true` and the scopes `desktop:app_act`, `desktop:act` and `computer:execute` as well, an assistant can ask for `mode: control`. The prompt then says it will use the mouse and keyboard in any program, and the button reads **Allow control**. **This is as powerful as letting it run commands.**
+
+- **One complete action a call.** `live_act` clicks, moves, drags, scrolls, types text or presses a key combination, and returns the picture that follows. Nothing stays held down between calls.
+- **Tied to what it saw.** Each action names the picture it was decided on, and is refused if the screen has changed at that spot since.
+- **You always go first.** The assistant's actions are refused while you use the computer's own mouse or keyboard, and for a second after; one that is running stops. The same goes for the owner's [remote desktop](#remote-desktop) with control.
+- **What it can't use.** Windows hidden from it, ContextBridge's own prompts and dashboard, programs running as administrator (Windows ignores the input), the lock screen and UAC prompts.
+- **Outcomes.** `completed` comes with a picture. `refused` means nothing happened. `indeterminate` means it stopped part of the way.
+- **Audit.** The device's log records each action, the program it went to and how it ended, before and after. Typed text is only counted, and a single character key isn't named.
+- **It can make mistakes, and text on the screen can mislead it.** Stay near, and use Stop.
 
 ### Clipboard
 
@@ -1124,8 +1162,13 @@ Also delivered outside the numbered phases: [browser activation](#activating-a-d
 - `docs/phase-2-desktop-plan.md` plans desktop interaction. Its first step, `list_windows`, is implemented, and so are milestone 2.2 of `docs/phase-2-desktop-design.md` (`get_desktop_session`, `lock_screen` and `contextbridge-doctor desktop`; see [Desktop and media inventory](#desktop-and-media-inventory)) and the capture and viewing-consent parts of 2.3 (`capture_screen`, `request_desktop_access`, `end_desktop_access`; see [Screen capture](#screen-capture)); the rest is not. Its phase numbers are its own and don't match the [Roadmap](#roadmap) above.
 - `docs/disk-backup-design.md` proposes governed disk backup and recovery (`backup_*` tools). Its first two milestones are implemented: the disk identification in [`list_disks`](#hardware-and-storage-discovery) and the read-only [`backup_plan`, `backup_list` and `backup_get`](#disk-backups).
 - `docs/remote-desktop-design.md` is the design of the owner's live remote desktop. Viewing and control on Windows are implemented (see [Remote desktop](#remote-desktop)).
+<<<<<<< HEAD
 - `docs/webrtc-desktop-design.md` proposes a live desktop connection over WebRTC, for AI and for people. Live viewing by an AI is accepted in principle; nothing is implemented.
 - `docs/clipboard-design.md` is the design of the clipboard tools. Its first milestone, content types and images on Windows, is implemented (see [Clipboard](#clipboard)). `docs/clipboard-c2-plan.md` plans the second, copied text, for review.
+=======
+- `docs/webrtc-desktop-design.md` proposes a live desktop connection over WebRTC, for AI and for people. Viewing and control by an AI (`live_view`, `live_act`) are implemented (see [Live view](#live-view)).
+- `docs/clipboard-design.md` is the design of the clipboard tools. Its first milestone, content types and images on Windows, is implemented (see [Clipboard](#clipboard)).
+>>>>>>> origin/main
 - `docs/capability-roadmap.pdf` lists the capabilities ContextBridge targets, with an implementation checklist. The checklist is a blank tracker, not a status report. It is generated by `scripts/build-roadmap-pdf.py`.
 - `docs/vps-gateway.md` runs the gateway on a Linux VPS behind Cloudflare Tunnel, with agents connecting from any network without Tailscale, and migrates an existing gateway's devices and client approvals to it.
 - `docs/local-health-check.md` is the on-host checklist for Friday and Thanatos: deployed revision, service and enrollment state, exposure, and crash, restart, reboot and half-open recovery tests. Its scripts are in `scripts/healthcheck/`. They were written for the Tailscale layout; the guide lists what to expect on a VPS gateway.

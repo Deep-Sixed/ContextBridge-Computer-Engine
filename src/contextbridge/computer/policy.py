@@ -381,6 +381,18 @@ class DesktopConsentPolicy:
 
 
 @dataclass(frozen=True)
+class LivePolicy:
+    """``desktop.live``: an AI may watch the whole screen live once the person at the computer allows it
+    (docs/webrtc-desktop-design.md). Off by default."""
+
+    enabled: bool = False
+    control: bool = False  # and use the mouse and keyboard, when the person allows that too
+    max_fps: int = 5
+    max_bitrate_mbit: int = 4
+    stun_servers: tuple[str, ...] = ()  # asked for this computer's public address; none unless the owner names one
+
+
+@dataclass(frozen=True)
 class DesktopPolicy:
     """``desktop`` beyond ``observe`` (docs/phase-2-desktop-design.md). Everything is off by default."""
 
@@ -390,6 +402,7 @@ class DesktopPolicy:
     sensitive_titles: tuple[str, ...] = ()  # added to the built-in list; lower case
     max_capture_pixels: int = 3_686_400
     consent: DesktopConsentPolicy = field(default_factory=DesktopConsentPolicy)
+    live: LivePolicy = field(default_factory=LivePolicy)
 
 
 @dataclass(frozen=True)
@@ -754,6 +767,8 @@ class ComputerPolicy:
             "desktop_observe": self.desktop_observe,
             "desktop_capture": self.desktop.capture,
             "desktop_applications": list(self.desktop.applications),
+            "desktop_live": self.desktop.live.enabled,
+            "desktop_live_control": self.desktop.live.control,
             "desktop_prompts_per_hour": self.desktop.consent.max_prompts_per_hour,
             "desktop_prompts_fixed": self.desktop.consent.prompts_fixed,
             "remote_desktop": self.remote_desktop.mode,
@@ -973,12 +988,45 @@ def _load_desktop_consent(section: Any) -> DesktopConsentPolicy:
     return DesktopConsentPolicy(**values, prompts_fixed="max_prompts_per_hour" in section)
 
 
+_STUN_SERVER = re.compile(r"stun:[A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?")
+
+
+def _load_live(section: Any) -> LivePolicy:
+    if section is None:
+        return LivePolicy()
+    if not isinstance(section, dict):
+        raise PolicyError("desktop.live must be a mapping")
+    unknown = sorted(set(section) - {"enabled", "control", "max_fps", "max_bitrate_mbit", "stun_servers"})
+    if unknown:
+        raise PolicyError(f"desktop.live: unknown setting(s) {', '.join(unknown)}")
+    values: dict[str, Any] = {}
+    for name in ("enabled", "control"):
+        if name in section:
+            if not isinstance(section[name], bool):
+                raise PolicyError(f"desktop.live.{name} must be true or false")
+            values[name] = section[name]
+    if values.get("control") and not values.get("enabled"):
+        raise PolicyError("desktop.live.control needs desktop.live.enabled: an AI may not act on what it can't see")
+    for name, high in (("max_fps", 15), ("max_bitrate_mbit", 20)):
+        if name in section:
+            value = section[name]
+            if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= high:
+                raise PolicyError(f"desktop.live.{name} must be a whole number from 1 to {high}")
+            values[name] = value
+    servers = section.get("stun_servers") or []
+    if (not isinstance(servers, list) or len(servers) > 4
+            or not all(isinstance(s, str) and _STUN_SERVER.fullmatch(s) for s in servers)):
+        raise PolicyError("desktop.live.stun_servers must be a list of at most 4 servers such as stun:stun.example.com:3478")
+    return LivePolicy(**values, stun_servers=tuple(servers))
+
+
 def _load_desktop(section: dict[str, Any], windows: bool) -> DesktopPolicy:
     """``desktop`` settings beyond ``observe``; a refused program or one in a folder the agent can write to is a
     configuration error."""
     from .capture import writable_location
 
-    known = {"observe", "capture", "applications", "sensitive_windows", "max_capture_pixels", "consent", *DESKTOP_LATER}
+    known = {"observe", "capture", "applications", "sensitive_windows", "max_capture_pixels", "consent", "live",
+             *DESKTOP_LATER}
     unknown = sorted(set(section) - known)
     if unknown:
         raise PolicyError(f"desktop: unknown setting(s) {', '.join(unknown)}")
@@ -996,8 +1044,8 @@ def _load_desktop(section: dict[str, Any], windows: bool) -> DesktopPolicy:
         raise PolicyError("desktop.capture must be off or application")
     capture = capture.strip().lower()
     if capture == "desktop":
-        raise PolicyError("desktop.capture: desktop (the whole screen) arrives with phase 2 milestone 2.6; "
-                          "use application")
+        raise PolicyError("desktop.capture: desktop (screenshots of the whole screen) arrives with phase 2 milestone "
+                          "2.6; use application, or desktop.live to let an AI watch the whole screen")
 
     raw_apps = section.get("applications") or []
     if not isinstance(raw_apps, list):
@@ -1047,7 +1095,7 @@ def _load_desktop(section: dict[str, Any], windows: bool) -> DesktopPolicy:
         raise PolicyError(f"desktop.max_capture_pixels must be a whole number from 10000 to {MAX_CAPTURE_PIXELS}")
     return DesktopPolicy(capture=capture, applications=tuple(applications), sensitive_processes=tuple(processes),
                          sensitive_titles=tuple(titles), max_capture_pixels=pixels,
-                         consent=_load_desktop_consent(section.get("consent")))
+                         consent=_load_desktop_consent(section.get("consent")), live=_load_live(section.get("live")))
 
 
 def _load_clipboard(section: Any) -> ClipboardPolicy:

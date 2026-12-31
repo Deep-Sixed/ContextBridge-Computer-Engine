@@ -35,6 +35,8 @@ from .dispatch import (
     DIRECT_WRITE_TOOLS,
     DELETE_TOOL,
     CAPTURE_TOOL,
+    LIVE_ACT_TOOL,
+    LIVE_TOOL,
     CLIPBOARD_IMAGE_TOOL,
     CLIPBOARD_INFO_TOOL,
     DESKTOP_LOCK_TOOL,
@@ -69,6 +71,7 @@ from .dispatch import (
     WRITE_TOOLS,
 )
 from .browser import normalize_tab_action
+from .consent import normalize_level, normalize_mode
 from .logs import normalize_log
 from .policy import PolicyError, PolicyViolation
 from .scopes import (
@@ -81,7 +84,11 @@ from .scopes import (
     SCOPE_BROWSER_OBSERVE,
     SCOPE_CLIPBOARD_OBSERVE,
     SCOPE_CLIPBOARD_READ_IMAGE,
+    SCOPE_DESKTOP_ACT,
+    SCOPE_DESKTOP_APP_ACT,
     SCOPE_DESKTOP_APP_CAPTURE,
+    SCOPE_DESKTOP_CAPTURE,
+    SCOPE_DESKTOP_LIVE,
     SCOPE_DESKTOP_CONSENT_REQUEST,
     SCOPE_DESKTOP_LOCK,
     SCOPE_DESKTOP_OBSERVE,
@@ -177,6 +184,11 @@ _MULTI_SCOPE: dict[str, tuple[str, ...]] = {
     **{name: (SCOPE_ADMIN_WRITE, SCOPE_EXECUTE) for name in TASK_WRITE_TOOLS},
     # Putting a prompt on someone's screen, plus what it asks for: viewing only, until milestone 2.4.
     ACCESS_REQUEST_TOOL: (SCOPE_DESKTOP_CONSENT_REQUEST, SCOPE_DESKTOP_APP_CAPTURE),
+    # The whole desktop adds to application access (docs/phase-2-desktop-design.md); watching it live adds to that.
+    LIVE_TOOL: (SCOPE_DESKTOP_APP_CAPTURE, SCOPE_DESKTOP_CAPTURE, SCOPE_DESKTOP_LIVE),
+    # Acting on the desktop is executing: keyboard input can start any program. And nobody acts on what they can't see.
+    LIVE_ACT_TOOL: (SCOPE_DESKTOP_APP_CAPTURE, SCOPE_DESKTOP_CAPTURE, SCOPE_DESKTOP_LIVE, SCOPE_DESKTOP_APP_ACT,
+                    SCOPE_DESKTOP_ACT, SCOPE_EXECUTE),
     # A scan reads for the caller, and can keep a disk busy for hours, so the owner chooses who may start one.
     **{name: (SCOPE_READ, SCOPE_DUPLICATE_SCAN) for name in DUPLICATE_SCAN_TOOLS},
     # The report names files the caller must be allowed to read, and is written as a new file.
@@ -223,7 +235,20 @@ def _tab_scopes(action: str) -> tuple[str, ...]:
     return (SCOPE_BROWSER_ACT,) if action != "list" else ()
 
 
-ARGUMENT_SCOPES: dict[str, ArgumentRule] = {
+def _level_scopes(level: str) -> tuple[str, ...]:
+    return (SCOPE_DESKTOP_CAPTURE, SCOPE_DESKTOP_LIVE) if level == "desktop" else ()
+
+
+def _mode_scopes(mode: str) -> tuple[str, ...]:
+    return (SCOPE_DESKTOP_APP_ACT, SCOPE_DESKTOP_ACT, SCOPE_EXECUTE) if mode == "control" else ()
+
+
+ARGUMENT_SCOPES: dict[str, ArgumentRule | tuple[ArgumentRule, ...]] = {
+    # Asking to watch the whole desktop needs the scopes for watching it, and asking for control those for control.
+    ACCESS_REQUEST_TOOL: (
+        ArgumentRule(field="level", normalize=normalize_level, scopes=_level_scopes, default="application"),
+        ArgumentRule(field="mode", normalize=normalize_mode, scopes=_mode_scopes, default="view"),
+    ),
     # Every spelling of "security" normalizes to it, so none reads the security log on logs:read alone.
     LOG_TOOL: ArgumentRule(field="log", normalize=normalize_log, scopes=_log_scopes, default="system"),
     # browser_tabs list needs browser:observe; new/select/close also require browser:act.
@@ -260,15 +285,18 @@ def resolve_call(
     rule = ARGUMENT_SCOPES.get(tool)
     if not base or rule is None:
         return base, {}
+    extra: tuple[str, ...] = ()
+    updates: dict[str, Any] = {}
     try:
-        raw = arguments.get(rule.field, rule.default) if arguments else rule.default
-        value = rule.normalize(raw)
-        extra = tuple(rule.scopes(value))
+        for each in rule if isinstance(rule, tuple) else (rule,):
+            raw = arguments.get(each.field, each.default) if arguments else each.default
+            updates[each.field] = each.normalize(raw)
+            extra += tuple(each.scopes(updates[each.field]))
     except Exception:  # noqa: BLE001 -- a rejected value or broken rule denies
         return (), {}
     if any(s not in ALL_SCOPES for s in extra):
         return (), {}
-    return tuple(dict.fromkeys((*base, *extra))), {rule.field: value}
+    return tuple(dict.fromkeys((*base, *extra))), updates
 
 
 def required_scopes(tool: str, arguments: Mapping[str, Any] | None = None) -> tuple[str, ...]:

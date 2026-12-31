@@ -1,0 +1,429 @@
+"""An AI's live view of the whole screen over WebRTC (docs/webrtc-desktop-design.md, milestone W1)."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import json
+import time
+
+import pytest
+
+from contextbridge.computer import capture, live, live_worker
+from contextbridge.computer.authz import HostScopeDenied, host_authorize, required_scopes
+from contextbridge.computer.capture import FILL, Chooser, Rect, Screen, WholeScreen, Window, visible_whole
+from contextbridge.computer.consent import ConsentRequired
+from contextbridge.computer.dispatch import Engine, available_tools
+from contextbridge.computer.policy import PolicyError, PolicyViolation, load_policy
+from contextbridge.computer.scopes import ALL_SCOPES, LEGACY_SCOPES
+from test_desktop_consent import FakeUI
+from test_remote import DEVICE, connected_agent, events, gateway, mcp, wait_for
+
+LIVE_SCOPES = ("desktop:app_capture", "desktop:capture", "desktop:live")
+AREA = Rect(0, 0, 100, 100)
+CHOOSER = Chooser(frozenset(), frozenset({"keepassxc"}), ("online banking",))
+
+
+@pytest.fixture(autouse=True)
+def like_windows(monkeypatch):
+    monkeypatch.setattr(capture, "capture_supported", lambda: True)
+    monkeypatch.setattr(live, "capture_supported", lambda: True)
+
+
+def win(handle, rect, exe=r"C:\apps\notepad.exe", title="", **kw):
+    r = Rect(*rect)
+    return Window(handle, r, r, exe, title, **kw)
+
+
+def policy(tmp_path, **settings):
+    return load_policy({"filesystem": {"roots": [str(tmp_path)]}, "desktop": {"live": {"enabled": True, **settings}}},
+                       windows=True)
+
+
+# -------------------------------------------------------------------------------------------------- hidden windows
+
+def covered(rects):
+    return {(x, y) for r in rects for x in range(r.left, r.right, 10) for y in range(r.top, r.bottom, 10)}
+
+
+def test_everything_shows_except_sensitive_windows():
+    secret = win(1, (20, 20, 60, 60), r"C:\apps\KeePassXC.exe")
+    shown = covered(visible_whole([win(2, (0, 0, 30, 30)), secret, win(3, (0, 0, 100, 100))], CHOOSER, AREA))
+    assert (20, 20) in shown and (30, 30) not in shown  # a window over the sensitive one shows normally
+    assert shown == covered([AREA]) - (covered([secret.outer]) - {(20, 20)})
+    for hidden in (win(1, (20, 20, 60, 60), title="My Online Banking"), win(1, (20, 20, 60, 60), exe=None)):
+        assert (30, 30) not in covered(visible_whole([hidden], CHOOSER, AREA))
+
+
+class Fake:
+    """A white 1000 by 1000 screen whose window list a test changes."""
+
+    AREA = Rect(0, 0, 1000, 1000)
+
+    def __init__(self, *windows):
+        self.now, self.usable, self.windows, self.next = 10.0, True, list(windows), None
+        self.whole = WholeScreen(Screen(lambda: [self.AREA], self.listed, self.pixels, lambda: {"usable": self.usable}),
+                                 CHOOSER, self.AREA, lambda: self.now)
+
+    def listed(self):
+        return list(self.windows)
+
+    def pixels(self, area):
+        if self.next is not None:  # what changes while the pixels are being copied
+            self.windows, self.next = self.next, None
+        return b"\xff" * (area.width * area.height * 4)
+
+    def shows(self, *points, after=0.2):
+        self.now += after
+        picture = self.whole.picture()
+        return [picture.getpixel(point) != FILL for point in points]
+
+
+def bank(*rect):
+    return win(1, rect, title="Online Banking")
+
+
+def test_a_window_in_motion_does_not_stop_the_picture():
+    screen = Fake(win(2, (0, 0, 300, 300)), bank(600, 600, 800, 800))
+    for step in range(1, 20):
+        screen.next = [win(2, (step * 10, 0, 300 + step * 10, 300)), bank(600, 600, 800, 800)]
+        assert screen.shows((50, 50), (950, 50), (700, 700)) == [True, True, False]
+
+
+def test_a_moving_sensitive_window_is_hidden_all_along_its_way():
+    screen = Fake(bank(0, 0, 200, 200))
+    assert screen.shows((100, 100), (500, 100)) == [False, True]
+    screen.next = [bank(600, 0, 800, 200)]
+    # Where it was, where it is, and everywhere between, since Windows may have drawn it anywhere there.
+    assert screen.shows((100, 100), (400, 100), (700, 100), (850, 100), (700, 900)) == [False] * 4 + [True]
+    assert screen.shows((100, 100), (700, 100), after=2) == [True, False]
+
+
+def test_a_sensitive_window_that_closes_or_changes_its_title_stays_hidden_for_a_moment():
+    for then in ([], [win(1, (0, 0, 200, 200), title="News")]):
+        screen = Fake(bank(0, 0, 200, 200))
+        screen.shows(after=2)
+        screen.windows = then
+        assert screen.shows((100, 100)) == [False] and screen.shows((100, 100), after=2) == [True]
+
+
+def test_a_covered_sensitive_window_is_hidden_in_full_while_anything_changes():
+    cover, secret = win(2, (0, 0, 300, 300)), bank(0, 0, 200, 200)
+    screen = Fake(cover, secret)
+    screen.shows()
+    assert screen.shows((100, 100), after=2) == [True]  # settled: the window over it shows
+    screen.next = [cover, secret, win(3, (900, 900, 950, 950))]
+    assert screen.shows((100, 100)) == [False]
+    screen = Fake(secret, cover)  # and when the cover has only just arrived, Windows may not have drawn it yet
+    screen.shows(after=2)
+    screen.windows = [cover, secret]
+    assert screen.shows((100, 100)) == [False] and screen.shows((100, 100), after=2) == [True]
+
+
+def test_no_picture_while_locked_or_when_the_window_list_is_cut_off():
+    screen = Fake(win(1, (0, 0, 40, 40)))
+    screen.usable = False
+    assert screen.whole.picture() is None
+    screen.usable = True
+    screen.windows = [win(n, (0, 0, 10, 10)) for n in range(capture.MAX_WINDOWS)]
+    assert screen.whole.picture() is None
+
+
+# ------------------------------------------------------------------------------------------------ policy and scopes
+
+def test_it_is_off_unless_the_device_turns_it_on(tmp_path):
+    off = load_policy({"filesystem": {"roots": [str(tmp_path)]}}, windows=True)
+    assert "live_view" not in available_tools(off)
+    tools = available_tools(policy(tmp_path))
+    assert {"live_view", "request_desktop_access", "end_desktop_access"} <= tools and "capture_screen" not in tools
+
+
+def test_it_needs_the_optional_packages(tmp_path, monkeypatch):
+    monkeypatch.setattr(live, "live_installed", lambda: False)
+    assert "live_view" not in available_tools(policy(tmp_path))
+
+
+@pytest.mark.parametrize("settings", [
+    {"enabled": "yes"}, {"max_fps": 0}, {"max_fps": 16}, {"max_bitrate_mbit": 21}, {"other": 1},
+    {"stun_servers": ["turn:x"]}, {"stun_servers": "stun:x"}, {"stun_servers": ["stun:a b"]},
+])
+def test_bad_settings_are_refused(tmp_path, settings):
+    with pytest.raises(PolicyError, match="desktop.live"):
+        policy(tmp_path, **settings)
+
+
+def test_no_existing_grant_can_watch():
+    assert set(required_scopes("live_view")) == set(LIVE_SCOPES) and not set(LIVE_SCOPES) & set(LEGACY_SCOPES)
+    asking = required_scopes("request_desktop_access", {"level": " Desktop "})
+    assert set(asking) == {"desktop:consent_request", *LIVE_SCOPES}
+    assert "desktop:live" not in required_scopes("request_desktop_access", {})
+    assert required_scopes("request_desktop_access", {"level": "everything"}) == ()
+    for missing in LIVE_SCOPES:
+        with pytest.raises(HostScopeDenied, match=missing):
+            host_authorize("live_view", {}, ceiling=set(ALL_SCOPES) - {missing}, authorized=ALL_SCOPES)
+
+
+@pytest.mark.parametrize("lost", LIVE_SCOPES)
+def test_taking_a_permission_away_ends_a_running_view(tmp_path, lost):
+    from contextbridge.oauth.store import OAuthStore
+
+    store = OAuthStore(tmp_path / "oauth.json")
+    store.save_client({"client_id": "c", "client_name": "A", "redirect_uris": []})
+    store.save_code("code", {"client_id": "c", "expires_at": time.time() + 60})
+    scopes = ["desktop:consent_request", *LIVE_SCOPES]
+    grant, _, _ = store.create_grant(client_id="c", scopes=scopes, devices=["d"], resource=None, code="code",
+                                     access_seconds=60, refresh_seconds=60)
+    told = []
+    store.add_revoke_listener(told.extend)
+    store.set_device_scopes(grant, {"d": [s for s in scopes if s != lost]}, changes=["x"])
+    assert told == [("c", grant, 0)]
+
+
+# ------------------------------------------------------------------------------------------------- the person's say
+
+class FakeWorker:
+    def __init__(self, role):
+        self.stopped = 0
+
+    def ask(self, message, timeout):
+        self.message = message
+        return {"answer": "sdp"}
+
+    def stop(self):
+        self.stopped += 1
+
+
+@pytest.fixture
+def engine(tmp_path):
+    ui = FakeUI()
+    made = Engine(policy(tmp_path), transfer_dir=tmp_path / "state", consent_ui=ui)
+    workers = []
+    made.live._start = lambda role: workers.append(FakeWorker(role)) or workers[-1]
+    made.ui, made.workers = ui, workers
+    yield made
+    made.shutdown()
+
+
+def test_watching_needs_permission_for_the_whole_screen(engine):
+    with pytest.raises(ConsentRequired):
+        engine.execute("live_view", {"offer": "x"})
+    with pytest.raises(PolicyViolation, match="level: desktop"):
+        engine.execute("request_desktop_access", {"reason": "x"})  # no chosen applications on this device
+    assert engine.workers == [] and engine.ui.prompts == []
+    granted = engine.execute("request_desktop_access", {"reason": "x", "level": "desktop"})
+    assert granted["level"] == "desktop" and granted["applications"] == []
+    assert "EVERYTHING on your screen, live" in engine.ui.prompts[0].text and "EVERYTHING" in engine.ui.text()
+    assert engine.execute("live_view", {"offer": "x"})["answer"] == "sdp"
+    assert "contextbridge" in engine.workers[0].message["sensitive_titles"]
+
+
+def test_permission_for_chosen_applications_is_not_enough(tmp_path, monkeypatch):
+    monkeypatch.setattr(capture, "writable_location", lambda path: None)
+    both = load_policy({"filesystem": {"roots": [str(tmp_path)]}, "desktop": {
+        "capture": "application", "applications": [{"path": r"C:\apps\excel.exe"}], "live": {"enabled": True}}}, windows=True)
+    engine = Engine(both, transfer_dir=tmp_path / "state", consent_ui=FakeUI())
+    engine.execute("request_desktop_access", {"reason": "x"})
+    with pytest.raises(ConsentRequired, match="only the chosen applications"):
+        engine.execute("live_view", {"offer": "x"})
+    with pytest.raises(PolicyViolation, match="end_desktop_access"):
+        engine.execute("request_desktop_access", {"reason": "x", "level": "desktop"})
+    engine.shutdown()
+
+
+def test_whatever_ends_the_permission_stops_the_picture(engine):
+    for end in (lambda: engine.ui.stop("banner_closed"), lambda: engine.execute("end_desktop_access", {}),
+                engine.on_gateway_disconnected):
+        engine.execute("request_desktop_access", {"reason": "x", "level": "desktop"})
+        engine.execute("live_view", {"offer": "x"})
+        end()
+        assert engine.workers[-1].stopped
+        with pytest.raises(ConsentRequired):
+            engine.execute("live_view", {"offer": "x"})
+
+
+def test_stop_while_connecting_leaves_nothing_running(engine):
+    engine.execute("request_desktop_access", {"reason": "x", "level": "desktop"})
+
+    class Stopped(FakeWorker):
+        def ask(self, message, timeout):
+            engine.ui.stop("stop_button")
+            return {"answer": "sdp"}
+
+    engine.live._start = lambda role: engine.workers.append(Stopped(role)) or engine.workers[-1]
+    with pytest.raises(ConsentRequired):
+        engine.execute("live_view", {"offer": "x"})
+    assert engine.workers[-1].stopped
+
+
+# --------------------------------------------------------------------------------------------------- the connection
+
+HOST = "a=candidate:1 1 udp 2130706431 192.168.1.5 50000 typ host"
+
+
+def test_the_public_address_is_added_with_the_same_port():
+    sdp = "\r\n".join(["v=0", HOST, "a=candidate:2 1 udp 2130706431 10.0.0.2 50000 typ host",
+                       "a=candidate:3 1 udp 2130706431 fd00::1 50001 typ host", "a=end-of-candidates"])
+    added = [line for line in live_worker.with_public_address(sdp, "8.8.4.4").split("\r\n") if "8.8.4.4" in line]
+    assert len(added) == 1 and " 8.8.4.4 50000 typ srflx " in added[0]
+    for address in (None, "", "junk", "127.0.0.1", "192.168.1.9", "100.64.0.1", "2606:4700::1"):
+        assert live_worker.with_public_address(sdp, address) == sdp
+
+
+def test_no_outside_server_is_used_unless_the_owner_names_one():
+    pytest.importorskip("aiortc")
+
+    async def servers(stun):
+        pc = live_worker._connection(stun)
+        found = pc._RTCPeerConnection__configuration.iceServers
+        await pc.close()
+        return found
+
+    assert asyncio.run(servers([])) == []
+    assert asyncio.run(servers(["stun:stun.example.com"]))[0].urls == ["stun:stun.example.com"]
+
+
+def test_sizes_are_even_and_within_the_limit():
+    assert live_worker.fitted(1921, 1081, 10_000_000) == (1920, 1080)
+    width, height = live_worker.fitted(3840, 2160, 1_000_000)
+    assert width * height <= 1_000_000 and not width % 2 and not height % 2
+
+
+def colour(result):
+    from PIL import Image
+
+    image = Image.open(io.BytesIO(base64.b64decode(result.content[0].data)))
+    assert image.size == (640, 360)
+    red, green, blue = image.getpixel((320, 180))
+    return max((red, "red"), (green, "green"), (blue, "blue"))[1]
+
+
+@pytest.fixture
+def remote(monkeypatch):
+    """The person at the remote computer, whose screen is a picture that changes colour every 1.5 seconds."""
+    pytest.importorskip("aiortc")
+    ui = FakeUI()
+    monkeypatch.setattr("contextbridge.computer.consent_windows.WindowsConsentUI", lambda: ui)
+    monkeypatch.setattr(live.LiveSender, "source", "pattern:1.5")
+    load = load_policy
+    monkeypatch.setattr("contextbridge.remote.agent.load_policy", lambda cfg, **kw: load(cfg, **{**kw, "windows": True}))
+    return ui
+
+
+def test_through_a_gateway_and_an_agent(tmp_path, workspace, remote):
+    async def run():
+        async with (gateway(tmp_path) as gw,
+                    connected_agent(tmp_path, workspace, gw, scopes=ALL_SCOPES, host_scopes=ALL_SCOPES,
+                                    desktop={"live": {"enabled": True, "max_fps": 10}}) as env, mcp(gw) as client):
+            async def look(**args):
+                return await client.call_tool("live_view", {"device": DEVICE, **args})
+
+            with pytest.raises(Exception, match="consent_required"):
+                await look()
+            await client.call_tool("request_desktop_access", {"device": DEVICE, "reason": "Check", "level": "desktop"})
+            first = await look()
+            details = json.loads(first.content[1].text)
+            assert details["changed"] and details["age_ms"] < 1000 and details["scale"] == 1 and "image" not in details
+
+            seen, frame = [colour(first)], details["frame"]
+            for _ in range(2):  # each wait ends at the next change, over the same connection
+                result = await look(after_frame=frame, wait_seconds=10)
+                details = json.loads(result.content[1].text)
+                assert details["changed"] and details["frame"] != frame
+                frame = details["frame"]
+                seen.append(colour(result))
+            assert len(set(seen)) == 3
+            opened = [e for e in events(env.config.audit_path) if e["event"] == "started" and e.get("tool") == "live_view"]
+            assert len(opened) == 1 and opened[0]["level"] == "desktop"
+
+            # Stop, on the computer: within about a second nothing more is given out.
+            await asyncio.to_thread(remote.stop, "stop_button")
+            await asyncio.sleep(live_worker.FRESH_SECONDS + 0.5)
+            began = time.monotonic()
+            with pytest.raises(Exception, match="consent_required"):
+                await look(after_frame=frame, wait_seconds=0)
+            assert time.monotonic() - began < 10
+            assert not env.agent.engine.live._worker.running
+
+        log = gw.audit_path.read_text() + env.config.audit_path.read_text()
+        assert "candidate" not in log and '"image"' not in log and base64.b64encode(b"\xff\xd8\xff").decode() not in log
+
+    asyncio.run(run())
+
+
+def test_a_client_without_the_scope_does_not_see_the_tool(tmp_path, workspace, remote):
+    async def run():
+        async with (gateway(tmp_path) as gw,
+                    connected_agent(tmp_path, workspace, gw, desktop={"live": {"enabled": True}}, host_scopes=ALL_SCOPES),
+                    mcp(gw, scopes=[s for s in ALL_SCOPES if s != "desktop:live"]) as client):
+            assert "live_view" not in {t.name for t in await client.list_tools()}
+            for tool, args in (("live_view", {}), ("request_desktop_access", {"reason": "x", "level": "desktop"})):
+                with pytest.raises(Exception, match="not authorized"):
+                    await client.call_tool(tool, {"device": DEVICE, **args})
+            assert remote.prompts == []
+
+    asyncio.run(run())
+
+
+def test_only_new_pictures_are_given_out():
+    pytest.importorskip("aiortc")
+    receiver, sender = live.Worker("receive"), live.Worker("send")
+    try:
+        offer = receiver.ask({"op": "offer"}, 30)["offer"]
+        answer = sender.ask({"offer": offer, "monitor": 0, "fps": 15, "kbit": 2000, "max_pixels": 1_000_000,
+                             "source": "pattern"}, 30)
+        assert receiver.ask({"op": "answer", "sdp": answer["answer"]}, 30)["connected"]
+        first = receiver.ask({"op": "view", "grace": 10}, 20)
+        assert first["changed"]
+        same = receiver.ask({"op": "view", "after": first["frame"], "wait": 1}, 20)
+        assert same["frame"] == first["frame"] and not same["changed"] and "image" in same  # nothing moved
+        sender.stop()
+        time.sleep(live_worker.FRESH_SECONDS + 0.5)  # and what was already on its way
+        assert "image" not in receiver.ask({"op": "view"}, 20)
+    finally:
+        sender.stop()
+        receiver.stop()
+
+
+def test_a_broken_worker_is_an_error_not_a_hang():
+    pytest.importorskip("aiortc")
+    worker = live.Worker("send")
+    with pytest.raises(live.LiveViewError, match="live_unavailable"):
+        worker.ask({"offer": "not an offer", "monitor": 0, "fps": 5, "kbit": 1000, "max_pixels": 1_000_000,
+                    "source": "pattern"}, 30)
+    assert not worker.running
+
+
+def test_the_device_answers_a_request_for_a_keyframe(monkeypatch):
+    """After a lost packet the gateway asks for one; aiortc leaves it to us when frames are encoded already."""
+    pytest.importorskip("aiortc")
+    from aiortc import RTCSessionDescription
+
+    from contextbridge.computer.stream_worker import Encoder
+
+    keys = []
+    encode = Encoder.encode
+    monkeypatch.setattr(Encoder, "encode", lambda self, frame, *, key, kbit: (keys.append(key),
+                                                                             encode(self, frame, key=key, kbit=kbit))[1])
+
+    async def run():
+        pc, answered, closed = live_worker._connection([]), asyncio.Queue(), asyncio.Event()
+        tracks = []
+        pc.on("track", tracks.append)
+        pc.addTransceiver("video", direction="recvonly").setCodecPreferences(live_worker._h264())
+        await pc.setLocalDescription(await pc.createOffer())
+        sending = asyncio.create_task(live_worker.send(
+            {"offer": pc.localDescription.sdp, "monitor": 0, "fps": 15, "kbit": 1000, "max_pixels": 1_000_000,
+             "source": "pattern"}, answered.put_nowait, closed))
+        await pc.setRemoteDescription(RTCSessionDescription((await answered.get())["answer"], "answer"))
+        await asyncio.wait_for(tracks[0].recv(), 20)
+        assert keys.count(True) == 1
+        [receiver] = pc.getReceivers()
+        [ssrc] = {s.source for s in receiver.getSynchronizationSources()}
+        await receiver._send_rtcp_pli(ssrc)
+        await wait_for(lambda: keys.count(True) == 2)
+        closed.set()
+        await sending
+        await pc.close()
+
+    asyncio.run(run())
