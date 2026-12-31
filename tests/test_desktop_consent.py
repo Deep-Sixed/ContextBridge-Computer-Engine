@@ -528,10 +528,32 @@ def policy_with(tmp_path, **desktop):
     return load_policy(cfg, windows=True)
 
 
+@pytest.mark.parametrize("given, logged", [
+    ("task_complete", "task_complete"), (" Sensitive_Information ", "sensitive_information"),
+    ("user_request", "user_request"), (None, "unspecified"), ("because\nI say so", "unspecified"), (7, "unspecified"),
+])
+def test_an_ai_can_always_leave_and_the_log_says_who_and_why(env, given, logged):
+    env.call(env.access.request)
+    assert env.call(env.access.end_own, given)["ended"] is True
+    [ended] = [e for e in env.log() if e["event"] == "desktop_access_ended"]
+    assert (ended["reason"], ended["why"], ended["client_name"]) == ("client", logged, "Claude") and ended["ts"]
+    assert env.ui.banner.closed
+
+
+def test_leaving_costs_nothing_but_coming_back_needs_the_person(env):
+    env.call(env.access.request)
+    env.call(env.access.end_own, "no_longer_needed")
+    with pytest.raises(ConsentRequired):
+        env.call(env.access.require)
+    env.ui.answer = DENY
+    assert env.call(env.access.request)["decision"] == "denied" and len(env.ui.prompts) == 2
+
+
 def test_scopes():
     assert SCOPE_DESKTOP_CONSENT_REQUEST in ALL_SCOPES and SCOPE_DESKTOP_CONSENT_REQUEST not in LEGACY_SCOPES
     assert required_scopes("request_desktop_access") == (SCOPE_DESKTOP_CONSENT_REQUEST, SCOPE_DESKTOP_APP_CAPTURE)
-    assert required_scopes("end_desktop_access") == (SCOPE_DESKTOP_OBSERVE,)
+    # Whoever can ask can leave: nothing else is needed to give access back.
+    assert set(required_scopes("end_desktop_access")) <= set(required_scopes("request_desktop_access"))
     for tool in ACCESS_TOOLS:
         assert needs_explicit_authorization(tool)
     for held in ([SCOPE_DESKTOP_APP_CAPTURE], [SCOPE_DESKTOP_CONSENT_REQUEST], LEGACY_SCOPES):

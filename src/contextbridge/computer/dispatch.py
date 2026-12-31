@@ -795,8 +795,8 @@ def _request_desktop_access(
 
 
 @_handler(ACCESS_END_TOOL)
-def _end_desktop_access(engine: Any) -> dict[str, Any]:
-    return _access(engine).end_own()
+def _end_desktop_access(engine: Any, reason: str | None = None) -> dict[str, Any]:
+    return _access(engine).end_own(reason)
 
 
 @_handler(DESKTOP_LOCK_TOOL)

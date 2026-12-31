@@ -1404,11 +1404,14 @@ def create_computer_server(
         return answer
 
     @server.tool(annotations=_ADDITIVE)
-    async def end_desktop_access(device: str = LOCAL_DEVICE) -> dict[str, Any]:
-        """End the desktop access the person at the computer granted you, as soon as you no longer need it. Needs
-        desktop:observe."""
+    async def end_desktop_access(reason: str | None = None, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """End your own access to a computer's desktop, viewing and control alike, at once. Nobody has to approve it,
+        and it never affects anyone else's session. Do it as soon as one of these is true, and say which as reason:
+        task_complete, no_longer_needed, sensitive_information (you came across something you should not see),
+        cannot_continue_safely, or user_request. Seeing the screen again needs a new request_desktop_access and the
+        person's permission. ended is false when you had no access. Needs desktop:consent_request, as asking does."""
         await router.live.forget(device or LOCAL_DEVICE)
-        return await run(device, "end_desktop_access", {})
+        return await run(device, "end_desktop_access", {"reason": reason})
 
     @server.tool(annotations=_ADDITIVE)
     async def lock_screen(device: str = LOCAL_DEVICE) -> dict[str, Any]:
