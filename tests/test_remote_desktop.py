@@ -49,7 +49,7 @@ USABLE = {"usable": True, "interactive": True, "state": "active", "locked": Fals
 def tailscale(**peer):
     return {
         "BackendState": "Running",
-        "Self": {"DNSName": "thanatos.tail1234.ts.net.", "UserID": 7, "TailscaleIPs": ["100.64.0.1"]},
+        "Self": {"ID": "nThanatos", "DNSName": "thanatos.tail1234.ts.net.", "UserID": 7, "TailscaleIPs": ["100.64.0.1"]},
         "User": {"7": {"LoginName": LOGIN}, "8": {"LoginName": "eve@example.com"}},
         "Peer": {
             "a": {"ID": "nP70", "DNSName": "p70.tail1234.ts.net.", "UserID": 7, "TailscaleIPs": [VIEWER_IP], "Relay": "nyc",

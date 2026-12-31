@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 import time
+from types import SimpleNamespace
 
 import pytest
 from test_dashboard import csrf
@@ -18,7 +19,10 @@ from contextbridge.computer import remote_desktop as R
 from contextbridge.oauth import store as store_module
 from contextbridge.oauth import totp
 from contextbridge.oauth.store import OAuthStore
-from contextbridge.remote.protocol import FEATURE_DESKTOP_TRUST
+from contextbridge.remote import agent as agent_module
+from contextbridge.remote import hub as hub_module
+from contextbridge.remote.desktop_sessions import DesktopSessions
+from contextbridge.remote.protocol import FEATURE_DESKTOP_MACHINE, FEATURE_DESKTOP_TRUST
 
 WSL = "100.64.0.10"
 
@@ -88,6 +92,122 @@ def test_after_one_sign_in_connect_needs_no_code_and_no_click(tmp_path, workspac
             token = s.http.cookies["cb_trust"]
             for path in (s.gw.audit_path, s.agent_audit, s.store.path):
                 assert token not in path.read_text()
+
+    run(scenario())
+
+
+def rows(page: str) -> dict[str, str]:
+    """Each computer's row on a page, by name."""
+    return {re.search(r'class="name">([^<]+)<', row)[1]: row for row in page.split('<div class="item">')[1:]}
+
+
+async def be_at(s, *machines: str) -> None:
+    """The trusted browser was used from these machines."""
+    with s.store.update() as state:
+        next(iter(state["trusted_computers"].values()))["machines"] = {m: m for m in machines}
+
+
+def test_the_page_knows_which_computer_it_is_on(tmp_path, workspace, monkeypatch):
+    monkeypatch.setattr(agent_module, "MACHINE_RETRY_SECONDS", 0.05)
+
+    async def scenario():
+        async with setup(tmp_path, workspace, monkeypatch, unattended=True) as s:
+            conn = s.gw.hub.connection(DEVICE)
+            await wait_for(lambda: conn.machine == "nThanatos")
+            await trusted(s)  # from the P70
+            row = rows((await s.http.get("/devices/computers")).text)[DEVICE]
+            assert "Connect" in row and "This computer" not in row and "Your computer" not in row
+            await be_at(s, "nWSL", "nThanatos")  # one computer can have two names
+            row = rows((await s.http.get("/devices/computers")).text)[DEVICE]
+            assert "This computer" in row and "Connect" not in row
+            await login(s, trust=False)
+            row = rows((await s.http.get("/devices")).text)[DEVICE]
+            assert "This computer" in row and "Connect</" not in row and "Remove" in row
+            s.http.cookies.delete("cb_trust")  # another browser
+            row = rows((await s.http.get("/devices")).text)[DEVICE]
+            assert "This computer" not in row and "Connect</" in row
+
+    run(scenario())
+
+
+def test_the_other_computers_are_named_as_such(tmp_path, workspace, monkeypatch):
+    monkeypatch.setattr(agent_module, "MACHINE_RETRY_SECONDS", 0.05)
+
+    async def scenario():
+        async with setup(tmp_path, workspace, monkeypatch, unattended=True) as s:
+            await trusted(s)
+            await be_at(s, "nOther")
+            hub, desktops = s.gw.hub, s.gw.hub.on_remote_desktop.__self__
+            first, find = hub.connection(DEVICE), hub.connection
+            await wait_for(lambda: first.machine)
+            other = SimpleNamespace(device=SimpleNamespace(device_id="x"), features=first.features, policy={}, machine="nOther")
+            monkeypatch.setattr(hub, "connection", lambda name: other if name == "other" else find(name))
+            dashboard = next(r.endpoint.__self__ for r in s.app.routes if getattr(r, "path", "") == "/devices/computers")
+            listed = dashboard._devices
+            monkeypatch.setattr(dashboard, "_devices", lambda: [*listed(), {"device": "other", "online": True}])
+            assert desktops.available("other")
+            found = rows((await s.http.get("/devices/computers")).text)
+            assert "Your computer" in found[DEVICE] and "Connect</" in found[DEVICE]
+            assert "This computer" in found["other"] and "Connect</" not in found["other"]
+
+    run(scenario())
+
+
+def test_an_open_session_can_be_ended_at_the_computer_itself(tmp_path, workspace, monkeypatch):
+    monkeypatch.setattr(agent_module, "MACHINE_RETRY_SECONDS", 0.05)
+
+    async def scenario():
+        async with setup(tmp_path, workspace, monkeypatch, unattended=True) as s:
+            await trusted(s)
+            await wait_for(lambda: s.gw.hub.connection(DEVICE).machine)
+            ws, _ = await connect(s)
+            await frames(ws, 1)
+            await be_at(s, "nThanatos")
+            assert "Disconnect screen" in rows((await s.http.get("/devices/computers")).text)[DEVICE]
+
+    run(scenario())
+
+
+def test_a_computer_connecting_to_itself_is_told_so(tmp_path, workspace, monkeypatch):
+    async def scenario():
+        async with setup(tmp_path, workspace, monkeypatch, unattended=True) as s:
+            await trusted(s)
+            ws, page = await connect(s, address="100.64.0.1")
+            assert await close_reason(ws) == (4000, "same_computer")
+            await wait_for(lambda: all(x.state == "ended" for x in sessions(s)))
+            assert "the computer you are using now" in (await s.http.get(page)).text
+            assert len(s.ui.banners) == 1  # nothing was shown
+
+    run(scenario())
+
+
+def test_an_older_gateway_is_not_sent_the_machine(tmp_path, workspace, monkeypatch):
+    monkeypatch.setattr(agent_module, "MACHINE_RETRY_SECONDS", 0.05)
+    monkeypatch.setattr(hub_module, "GATEWAY_FEATURES",
+                        tuple(f for f in hub_module.GATEWAY_FEATURES if f != FEATURE_DESKTOP_MACHINE))
+    heard, take = [], DesktopSessions._heard
+    monkeypatch.setattr(DesktopSessions, "_heard", lambda self, conn, m: (heard.append(m), take(self, conn, m)))
+
+    async def scenario():
+        async with setup(tmp_path, workspace, monkeypatch, unattended=True) as s:
+            await trusted(s)
+            await asyncio.sleep(0.3)
+            assert heard and all("machine" not in m for m in heard)
+            assert "Connect</" in rows((await s.http.get("/devices/computers")).text)[DEVICE]
+
+    run(scenario())
+
+
+def test_a_machine_that_makes_no_sense_is_not_kept(tmp_path, workspace, monkeypatch):
+    async def scenario():
+        async with setup(tmp_path, workspace, monkeypatch) as s:
+            conn, hear = s.gw.hub.connection(DEVICE), s.gw.hub.on_remote_desktop
+            hear(conn, {"type": "remote_desktop", "machine": "nGood"})
+            assert conn.machine == "nGood"
+            for bad in ("<b>", "", 7, None, ["nP70"], "x" * 65):
+                hear(conn, {"type": "remote_desktop", "machine": bad})
+                assert conn.machine == ""
+            assert not hear.__self__.is_machine(DEVICE, {"": ""})
 
     run(scenario())
 
