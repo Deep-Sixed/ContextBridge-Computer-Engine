@@ -31,14 +31,23 @@ from typing import Any, BinaryIO
 HEADER = struct.Struct(">IBQ")
 DELTA, KEY, STATUS = 0, 1, 2
 RETRY_SECONDS = 0.5
+# x264 takes a new bitrate while it runs only if it was opened at a constant one (its peak no higher than its bitrate),
+# and then never above that peak. So it is opened at the most the policy allows (max_bitrate_mbit) and lowered at once.
+# The buffer, in kbit, bounds a burst such as a keyframe.
+X264_PEAK_KBIT, X264_BUFFER_KBIT = 50_000, 4_000
 # In order of preference: encoder, pixel format it takes, options. A GPU encoder is a quarter of the work.
 ENCODERS: tuple[tuple[str, str, dict[str, str]], ...] = (
     ("h264_nvenc", "bgra", {"preset": "p3", "tune": "ull", "rc": "cbr", "delay": "0", "zerolatency": "1",
                             "forced-idr": "1"}),
     ("h264_qsv", "nv12", {"preset": "veryfast", "async_depth": "1", "low_power": "0", "forced_idr": "1"}),
     ("h264_amf", "nv12", {"usage": "ultralowlatency", "quality": "speed", "forced_idr": "1"}),
-    ("libx264", "yuv420p", {"preset": "ultrafast", "tune": "zerolatency", "forced-idr": "1"}),
+    ("libx264", "yuv420p", {"preset": "ultrafast", "tune": "zerolatency", "forced-idr": "1",
+                            "maxrate": f"{X264_PEAK_KBIT}k", "bufsize": f"{X264_BUFFER_KBIT}k"}),
 )
+# FFmpeg makes these start again with a keyframe, some 300 KB at 1080p, whenever the bitrate changes, and Flow.adjust
+# changes it every second. So a change waits until it is a large one, or the rate has settled, or a keyframe is due.
+KEYFRAME_AT_A_CHANGE = frozenset({"h264_nvenc"})
+LARGE_CHANGE, SETTLED_SECONDS = 0.25, 2
 
 
 class Commands:
@@ -235,7 +244,14 @@ class Encoder:
         self._context: Any = None
         self.name = ""
         self._format = ""
-        self._kbit = kbit
+        self._kbit = kbit  # in force
+        self._wanted, self._since = kbit, time.monotonic()  # last asked for, and since when
+
+    def _due(self, kbit: int, key: bool) -> bool:
+        """Whether to change to this bitrate now."""
+        return kbit != self._kbit and (
+            key or self.name not in KEYFRAME_AT_A_CHANGE or abs(kbit - self._kbit) >= LARGE_CHANGE * self._kbit
+            or time.monotonic() - self._since >= SETTLED_SECONDS)
 
     def _open(self) -> None:
         import av
@@ -248,17 +264,23 @@ class Encoder:
         context.pix_fmt, context.bit_rate = pixels, self._kbit * 1000
         context.gop_size, context.max_b_frames = 1_000_000, 0  # keyframes only when asked for
         context.options = options
+        if name == "libx264":
+            context.bit_rate = X264_PEAK_KBIT * 1000
+            context.open()
+            context.bit_rate = self._kbit * 1000  # taken up with the first frame, as every later change is
         self._context, self.name, self._format = context, name, pixels
 
     def encode(self, frame: Any, *, key: bool, kbit: int) -> list[tuple[bool, bytes]]:
         from av.video.frame import PictureType
 
+        if kbit != self._wanted:
+            self._wanted, self._since = kbit, time.monotonic()
         while True:
             try:
                 if self._context is None:
                     self._open()
                     key = True
-                if kbit != self._kbit:
+                if self._due(kbit, key):
                     self._kbit = kbit
                     self._context.bit_rate = kbit * 1000
                 picture = frame.reformat(width=self._context.width, height=self._context.height, format=self._format)
