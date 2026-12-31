@@ -530,3 +530,41 @@ def test_the_device_sends_its_pictures_spread_out(monkeypatch):
         await pc.close()
 
     asyncio.run(run())
+
+
+def picture_of(packets: int) -> list:
+    from aiortc.rtp import RtpPacket
+
+    made = []
+    for number in range(packets):
+        packet = RtpPacket(payload_type=96, sequence_number=(65_000 + number) % 65_536, timestamp=1234)
+        packet.marker, packet._data = int(number == packets - 1), number.to_bytes(2, "big")
+        made.append(packet)
+    return made
+
+
+@pytest.mark.parametrize("packets", [100, 512, 870, 2000])
+def test_the_gateway_puts_a_large_picture_together(packets):
+    """aiortc's own limit is 512 packets: it threw every larger picture away, and asked for another as large."""
+    pytest.importorskip("aiortc")
+
+    async def run():
+        said, commands, closed = asyncio.Queue(), asyncio.Queue(), asyncio.Event()
+        made, connection = [], live_worker._connection
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(live_worker, "_connection", lambda stun: made.append(connection(stun)) or made[-1])
+            receiving = asyncio.create_task(live_worker.receive(commands, said.put_nowait, closed))
+            commands.put_nowait({"op": "offer"})
+            assert "offer" in await asyncio.wait_for(said.get(), 20)
+            [receiver] = made[0].getReceivers()
+            buffer, whole, asked = receiver._RTCRtpReceiver__jitter_buffer, [], False
+            for packet in picture_of(packets):
+                again, frames = buffer.add(packet)
+                whole += frames
+                asked = asked or again
+            commands.put_nowait(None)
+            await receiving
+        assert not asked
+        assert [f.data for f in whole] == [b"".join(n.to_bytes(2, "big") for n in range(packets))]
+
+    asyncio.run(run())

@@ -47,6 +47,9 @@ RTP_CLOCK = 90_000
 # Linux keeps to about 180 of them (net.core.rmem_max), and the picture stops until they have been sent again. So no more
 # than PACE_BURST bytes leave at once, and the rest at PACE_KBIT, or at three times the picture's bitrate if that is more.
 PACE_KBIT, PACE_BURST = 25_000, 64 * 1024
+# The packets the gateway can hold while it puts a picture together, a power of 2. aiortc's 512 are too few for a page
+# from a graphics card's encoder (up to 870 seen at 1080p and 4 Mbit/s): such a picture was thrown away every time.
+PICTURE_PACKETS = 4096
 _CANDIDATE = re.compile(r"a=candidate:(\S+) 1 udp \d+ (\S+) (\d+) typ host\b.*", re.IGNORECASE)
 
 
@@ -108,6 +111,13 @@ def pace(transport: Any, kbit: int) -> None:
         await send(data)
 
     transport._send_rtp = send_paced
+
+
+def make_room(receiver: Any) -> None:
+    """Let aiortc's ``receiver`` put pictures of up to ``PICTURE_PACKETS`` together."""
+    from aiortc.jitterbuffer import JitterBuffer
+
+    receiver._RTCRtpReceiver__jitter_buffer = JitterBuffer(capacity=PICTURE_PACKETS, is_video=True)
 
 
 def _h264() -> list[Any]:
@@ -383,7 +393,9 @@ async def receive(commands: asyncio.Queue[dict[str, Any] | None], say: Callable[
     replies: dict[int, asyncio.Future[dict[str, Any]]] = {}
     pc.on("track", lambda track: pulling.append(asyncio.ensure_future(pull(track))))
     try:
-        pc.addTransceiver("video", direction="recvonly").setCodecPreferences(_h264())
+        video = pc.addTransceiver("video", direction="recvonly")
+        video.setCodecPreferences(_h264())
+        make_room(video.receiver)
         channel = pc.createDataChannel("input")
 
         @channel.on("message")
