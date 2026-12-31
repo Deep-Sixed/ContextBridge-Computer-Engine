@@ -17,7 +17,9 @@
     capture_stopped: 'The device could not go on capturing its screen.', banner_closed: 'The notice on the device was closed.',
   };
   let socket = null, decoder = null, codec = '', bytes = 0, drawn = 0, over = false, retryUntil = 0, left = 0, live = false;
-  let control = false, aim = null, aimed = false, hover = false;
+  let control = false, aim = null, by = null, aimed = false, hover = false;
+  // Locking the mouse: asked for; whether the program on the device shows a pointer; whether it has hidden it since.
+  let locking = false, asking = false, shown = true, hidden = false;
 
   const note = text => { $('note').textContent = text || ''; $('note').hidden = !text; };
   const say = message => { if (socket && socket.readyState === 1) socket.send(JSON.stringify(message)); };
@@ -76,7 +78,8 @@
   const take = on => {
     control = on;
     mode('ok');
-    $('win').hidden = $('type').hidden = !on;
+    if (!on) unlock();
+    $('win').hidden = $('type').hidden = $('lock').hidden = !on;
     canvas.classList.toggle('control', on);
     canvas.tabIndex = on ? 0 : -1;
     if (on) canvas.focus({preventScroll: true}); else { canvas.style.cursor = ''; $('ghost').hidden = true; $('typing').hidden = true; }
@@ -94,13 +97,34 @@
   const clamp = value => Math.min(1, Math.max(0, value));
   const inside = at => at.x >= 0 && at.x <= 1 && at.y >= 0 && at.y <= 1;
   const dragging = event => canvas.hasPointerCapture(event.pointerId);
-  const flush = () => { if (aim) say({type: 'move', ...aim}); aim = null; };
+  const locked = () => document.pointerLockElement === canvas;
+  const flush = () => {
+    if (aim) say({type: 'move', ...aim});
+    if (by && (by.x || by.y)) say({type: 'by', ...by});
+    aim = by = null;
+  };
+  const soon = () => { if (!aimed) { aimed = true; requestAnimationFrame(() => { aimed = false; flush(); }); } };
+  // The mouse's own steps where the browser offers them, else as this computer speeds them up.
+  const lock = async () => {
+    if (asking || locked()) return;
+    asking = true;
+    try { await canvas.requestPointerLock({unadjustedMovement: true}); }
+    catch { await Promise.resolve(canvas.requestPointerLock()).catch(() => {}); }  // refused: the next click or key asks again
+    asking = false;
+    if (!locking && locked()) document.exitPointerLock();  // given up while it was being granted
+  };
+  const unlock = () => { locking = false; if (locked()) document.exitPointerLock(); };
   const point = message => {
     if (!control) return;
     canvas.style.cursor = message.shape;
+    const before = shown;
+    shown = message.shape !== 'none';
+    // While locked, follow the program: when it takes its pointer back for a menu, so do you, until it hides it again.
+    if (locking && !shown) { hidden = true; lock(); }
+    else if (locking && !before && hidden && locked()) document.exitPointerLock();
     // Your own pointer already shows where you are; mark the device's only when someone there moves it.
     const p = picture(), stage = $('stage').getBoundingClientRect(), ghost = $('ghost');
-    ghost.hidden = hover || !inside(message);
+    ghost.hidden = !shown || (hover && !locked()) || !inside(message);
     ghost.style.left = `${p.left - stage.left + message.x * p.width}px`;
     ghost.style.top = `${p.top - stage.top + message.y * p.height}px`;
   };
@@ -113,24 +137,33 @@
 
   canvas.addEventListener('pointermove', event => {
     if (!control) return;
+    if (locked()) {
+      by = {x: (by ? by.x : 0) + event.movementX, y: (by ? by.y : 0) + event.movementY};
+      return soon();
+    }
     const at = place(event);
     hover = inside(at);
     if (hover) $('ghost').hidden = true;
     if (!hover && !dragging(event)) return;
     aim = {x: clamp(at.x), y: clamp(at.y)};
-    if (!aimed) { aimed = true; requestAnimationFrame(() => { aimed = false; flush(); }); }
+    soon();
   });
   canvas.addEventListener('pointerleave', () => { hover = false; });
   canvas.addEventListener('pointerdown', event => {
-    if (!control || !inside(place(event))) return;
+    if (locking && !shown) lock();
+    if (!control || locked() || !inside(place(event))) return;
     canvas.focus({preventScroll: true});
     canvas.setPointerCapture(event.pointerId);  // no preventDefault here: it would stop the mouse events below
   });
   // Mouse events rather than pointer events for buttons: a second button pressed during a drag gets its own.
   canvas.addEventListener('mousedown', event => {
     const at = place(event);
-    if (!control || !inside(at)) return;
+    if (!control || !(locked() || inside(at))) return;
     event.preventDefault();
+    if (locked()) {
+      flush();
+      return say({type: 'button', button: event.button, down: true, here: true});
+    }
     aim = null;
     say({type: 'button', button: event.button, down: true, ...at});
   });
@@ -152,6 +185,7 @@
   canvas.addEventListener('keydown', event => {
     if (!control || event.isComposing) return;
     event.preventDefault();
+    if (locking && !shown) lock();
     if (event.code) say({type: 'key', code: event.code, down: true});
     else if (event.key.length === 1) say({type: 'text', text: event.key});
   });
@@ -160,7 +194,7 @@
     event.preventDefault();
     say({type: 'key', code: event.code, down: false});
   });
-  const letGo = () => { if (control) { aim = null; say({type: 'release'}); } };
+  const letGo = () => { if (control) { aim = by = null; say({type: 'release'}); } };
   canvas.addEventListener('blur', letGo);
   window.addEventListener('blur', letGo);
   document.addEventListener('visibilitychange', () => { if (document.hidden) letGo(); });
@@ -233,13 +267,26 @@
 
   $('bye').onclick = () => { say({type: 'bye'}); finish(ENDED.disconnected); };
   // In full screen, Edge and Chrome also pass on Alt+Tab, Ctrl+W and the Windows key. Hold Esc to leave.
-  $('full').onclick = async () => {
-    if (document.fullscreenElement) return document.exitFullscreen();
-    await $('stage').requestFullscreen();
+  const fill = async () => {
+    if (!document.fullscreenElement) await $('stage').requestFullscreen();
     if (!control) return;
     canvas.focus({preventScroll: true});
     if (navigator.keyboard && navigator.keyboard.lock) await navigator.keyboard.lock().catch(() => {});
   };
+  $('full').onclick = () => document.fullscreenElement ? document.exitFullscreen() : fill();
+  $('lock').onclick = async () => {
+    locking = true; hidden = !shown;
+    await lock();  // first: going full screen uses up the click, and without one the browser refuses
+    if (locking) await fill().catch(() => {});  // it stays locked in the window too
+  };
+  document.addEventListener('fullscreenchange', () => { if (!document.fullscreenElement) unlock(); });
+  document.addEventListener('pointerlockchange', () => {
+    by = null;
+    if (locked()) return void ($('ghost').hidden = true);
+    letGo();
+    // Lost while the program still hides its pointer: you left (Esc, another window), so it stays off.
+    if (!shown || !hidden) locking = false;
+  });
 
   if (!('VideoDecoder' in window)) finish('This browser can’t show the stream. Use a current Edge, Chrome or Safari.');
   else if (!secret) finish('Open this page from the ContextBridge dashboard: choose Connect on the device.');

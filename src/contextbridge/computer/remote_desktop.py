@@ -59,7 +59,7 @@ PAGES = {"/": ("viewer.html", "text/html; charset=utf-8"), "/viewer.js": ("viewe
 STREAM_PATH = "/stream"
 BANNER_TITLE = "ContextBridge: your screen is being viewed"
 CONTROL_BANNER_TITLE = "ContextBridge: your computer is being controlled"
-INPUT_MESSAGES = frozenset({"move", "button", "wheel", "key", "text", "release"})
+INPUT_MESSAGES = frozenset({"move", "by", "button", "wheel", "key", "text", "release"})
 POINTER_SECONDS = 0.05
 
 

@@ -403,6 +403,8 @@ The picture goes straight from the device to the owner's browser over Tailscale 
 
 **Keys the browser keeps for itself,** such as `Alt+Tab` and `Ctrl+W`, reach the device in full screen in Edge and Chrome (hold `Esc` to leave). The toolbar has a **Windows key** button, **Type text** for characters your keyboard lacks, and a monitor picker when the device has more than one.
 
+**Lock mouse** is for 3D and design programs that turn the view with the mouse: it sends how far the mouse moved instead of where it is, so the view keeps turning past the edge of the screen. It goes full screen; hold `Esc` to leave. When the program shows its own pointer again, for a menu say, the ordinary mouse comes back until it hides it. Windows marks this movement as made by a program, and nothing here hides that. Don't use it for games with anti-cheat.
+
 A viewer sees **everything** on the screen: `desktop.sensitive_windows` hides windows from AI clients, not from the owner.
 
 ### Hardware and storage discovery
