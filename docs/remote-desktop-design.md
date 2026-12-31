@@ -452,6 +452,19 @@ Load on Thanatos: capture and encoding 28% of one core, the agent 4%.
 
 **Also seen:** during Ctrl+Alt+Del the viewer explained that the screen can't be shown, and the picture came back by itself. UAC could not be tested, because both computers approve administrator requests without asking. PyAV 19.1 could not use the P70's NVIDIA encoder with driver 537.70, and used the Intel one.
 
+## Encoder qualification
+
+An encoder is qualified on real hardware with `scripts/qualify_encoder.py <encoder>`: the bitrate that comes out, keyframes, latency and decoding across 4 → 12 → 2 → 8 → 1.5 Mbit/s, and with the rate moving every second as `Flow.adjust` moves it. An encoder that can only change its rate with a keyframe may do so when the rate has moved by a quarter. An encoder with no hardware to test it on stays unqualified.
+
+2026-12-31, PyAV 19.1.0 (FFmpeg 9.1), 1080p at 30 fps, a generated picture; no screen was captured and no network used:
+
+| Encoder | Hardware | Result |
+|---|---|---|
+| `h264_nvenc` | Thanatos, RTX 4070 Ti, driver 621.47 | **Failed** as it was: the bitrate follows, but every change forces a keyframe, 8% ones included. **Passed** once small changes wait |
+| `h264_nvenc` | Friday, RTX 3060 Ti, driver 610.43.02 | The same, before and after |
+| `h264_qsv` | P70, HD Graphics 530, driver 31.0.101.2111 | **Passed** unchanged, twice |
+| `h264_amf` | None | **Unqualified.** By FFmpeg's source it reads the bitrate only when opened, so a change would have no effect |
+
 ## Out of scope
 
 Recording; sound, microphone and camera; controllers and USB; file drag-and-drop (the Files page does this); sharing a session with someone else; blanking the local screen; creating a virtual display for a computer with no monitor; macOS; phone apps.
