@@ -84,6 +84,9 @@ MARKS = {
     "upload only": {"CanUploadToCloudClipboard": ZERO},
     "unreadable history": {"CanIncludeInClipboardHistory": None},
     "unreadable upload": {"CanUploadToCloudClipboard": b"\1"},
+    "invalid history": {"CanIncludeInClipboardHistory": b"\2\0\0\0"},
+    "invalid upload": {"CanUploadToCloudClipboard": b"\xff\xff\xff\xff"},
+    "one valid, one not": {"CanIncludeInClipboardHistory": ONE, "CanUploadToCloudClipboard": b"\0\1\0\0"},
     "as Snipping Tool marks a picture": {"CanIncludeInClipboardHistory": ZERO, "CanUploadToCloudClipboard": ONE},
 }
 
@@ -217,6 +220,11 @@ def test_a3_marked_text_is_never_fetched_nor_asked_about(env, program, period):
     assert SECRET not in env.path.read_text(encoding="utf-8") if env.path.exists() else True
 
 
+def test_a3_valid_marks_that_allow_it_do_not_get_in_the_way(env):
+    env.board.copy(PHRASE, CanIncludeInClipboardHistory=ONE, CanUploadToCloudClipboard=ONE)
+    assert env.read()["text"] == PHRASE
+
+
 def test_a3_asking_about_suspected_secrets_does_not_open_marked_text(env):
     access = env.make(suspected_secrets="ask")
     env.board.entries = [(CF_UNICODETEXT, "", text(KEY)), (MARK, "CanUploadToCloudClipboard", ZERO)]
@@ -234,35 +242,80 @@ def test_a1_a_clipboard_that_changes_during_the_prompt_gives_neither_text(env):
         assert result["decision"] == "clipboard_changed" and "text" not in result
 
 
-def test_a1_a_change_at_any_moment_never_mixes_old_and_new(env):
-    """The clipboard changes at every point where it is looked at: always the approved text or nothing."""
-    seen = set()
-    for step in range(1, 12):
-        env.board.copy(PHRASE)
-        calls = {"n": 0}
+OLD, LATER, NEITHER = ("released", PHRASE), ("released", "later text"), ("clipboard_changed", None)
+# When the clipboard changes, and what must come of it: once and in the 15 minutes. A name with a number is the
+# n-th time that is looked at. While the clipboard is open Windows keeps others out, so a copy then lands at its closing.
+MOMENTS = [
+    ("session 1", LATER, LATER), ("session 2", NEITHER, LATER), ("open 1", LATER, LATER), ("formats 1", NEITHER, NEITHER),
+    ("size 1", NEITHER, NEITHER), ("data 1", NEITHER, NEITHER), ("sequence 1", NEITHER, NEITHER),
+    ("closed 1", NEITHER, NEITHER), ("ask 1", NEITHER, OLD), ("session 3", NEITHER, NEITHER), ("sequence 2", NEITHER, NEITHER),
+    ("never 1", OLD, OLD),
+]
 
-        def sequence(calls=calls, step=step):
-            calls["n"] += 1
-            if calls["n"] == step:
-                env.board.copy("later text")
-            return env.board.number
 
-        def session(calls=calls, step=step):
-            calls["n"] += 1
-            if calls["n"] == step:
-                env.board.copy("later text")
-            return dict(USABLE)
+class Moments(TextBoard):
+    """A clipboard that someone copies to at one chosen moment."""
 
-        env.ui.session = session
-        access = ClipboardAccess(clip_policy(read_text=True).clipboard,
-                                 lambda sequence=sequence: replace(env.board.clipboard, sequence=sequence), env.ui,
-                                 monotonic=env.clock, now=env.clock, watch=False)
-        opened = env.board.opened
-        result = env.read(access)
-        assert env.board.opened - opened == 1
-        seen.add((result["decision"], result.get("text")))
-    assert seen <= {("released", PHRASE), ("released", "later text"), ("clipboard_changed", None)}
-    assert ("clipboard_changed", None) in seen
+    def __init__(self, chosen):
+        super().__init__((CF_UNICODETEXT, "", text(PHRASE)))
+        self.chosen, self.seen, self.busy, self.waiting = chosen, [], False, False
+
+    def at(self, name):
+        self.seen.append(name)
+        if f"{name} {self.seen.count(name)}" == self.chosen:
+            if self.busy:
+                self.waiting = True
+            else:
+                self.copy("later text")
+
+    def formats(self, strict=False):
+        self.at("formats")
+        return super().formats(strict)
+
+    def size(self, fmt):
+        self.at("size")
+        return super().size(fmt)
+
+    def data(self, fmt, limit=None):
+        self.at("data")
+        return super().data(fmt, limit)
+
+    @property
+    def clipboard(self):
+        @contextlib.contextmanager
+        def opened():
+            self.at("open")
+            self.busy = True
+            try:
+                yield self
+            finally:
+                self.busy = False
+            if self.waiting:
+                self.copy("later text")
+            self.at("closed")
+
+        def sequence():
+            self.at("sequence")
+            return self.number
+
+        return Clipboard(open=opened, session=lambda: USABLE, sequence=sequence)
+
+
+@pytest.mark.parametrize("period", [False, True])
+@pytest.mark.parametrize(("moment", "once", "in_period"), MOMENTS)
+def test_a1_a_change_at_each_moment_has_one_right_outcome(env, moment, once, in_period, period):
+    if period:
+        env.ui.answer = ALLOW_PERIOD
+        env.read()
+    board = Moments(moment)
+    env.access._clipboard = lambda: board.clipboard
+    env.ui.session = lambda: board.at("session") or dict(USABLE)
+    env.ui.during = lambda: board.at("ask")
+    result = env.read()
+    assert (result["decision"], result.get("text")) == (in_period if period else once)
+    assert board.seen.count("open") == 1
+    happened = {f"{name} {n}" for name in board.seen for n in range(1, board.seen.count(name) + 1)}
+    assert moment in happened or moment == "never 1" or (period and moment == "ask 1")  # each case was really tried
 
 
 # --------------------------------------------------------------------------------- A2: every check that fails
@@ -310,6 +363,83 @@ def test_a2_whatever_fails_is_a_refusal_without_the_text(env, broken, period, mo
     assert PHRASE not in "".join(traceback.format_exception(caught.value))
 
 
+UNKNOWN = {"lock state": {"locked": None}, "connection state": {"state": None}, "user": {"user": None}, "no user": {"user": ""},
+           "session number": {"session_id": None}, "nothing said of the lock": {"locked": ...}}
+
+
+def _unknown(which):
+    return {k: v for k, v in {**USABLE, **UNKNOWN[which]}.items() if v is not ...}
+
+
+@pytest.mark.parametrize("which", UNKNOWN)
+def test_a2_an_unknown_session_state_is_a_refusal_before_the_prompt(env, which):
+    env.ui.desktop = _unknown(which)
+    assert env.ui.desktop["usable"]  # which is all that other tools ask for
+    with pytest.raises(ClipboardError, match="clipboard_unavailable"):
+        env.read()
+    assert env.ui.prompts == [] and env.board.opened == 0
+
+
+@pytest.mark.parametrize("answer", [ALLOW, ALLOW_PERIOD])
+@pytest.mark.parametrize("which", UNKNOWN)
+def test_a2_an_unknown_session_state_after_the_approval_is_a_refusal(env, which, answer):
+    env.ui.answer = answer
+    env.ui.during = lambda: env.ui.desktop.clear() or env.ui.desktop.update(_unknown(which))
+    result = env.read()
+    assert result["decision"] == "no_one_answered" and "text" not in result
+    assert env.ui.banner is None and env.access._period is None
+
+
+@pytest.mark.parametrize("which", UNKNOWN)
+def test_a2_an_unknown_session_state_ends_the_period(period, which):
+    period.ui.desktop = _unknown(which)
+    opened = period.board.opened
+    with pytest.raises(ClipboardError):
+        period.read()
+    assert period.ui.banner.closed == 1 and period.board.opened == opened
+    period.ui.desktop = dict(USABLE)
+    assert period.read()["decision"] == "denied"  # it asks again: the period does not come back
+    assert [e["reason"] for e in period.log() if e["event"] == "clipboard_read_ended"] == ["session_unknown"]
+
+
+def _formats(*steps):
+    """Windows' "next format, and error" for this list of (number, error), then the end."""
+    found = [*steps, (0, 0)]
+    return lambda number, seen=[]: seen.append(number) or found[len(seen) - 1]  # noqa: B006
+
+
+@pytest.mark.parametrize(("steps", "names"), [
+    ([(CF_UNICODETEXT, 0), (0, 5)], {}),  # an error in the middle of the list
+    ([(0, 1418)], {}),  # the clipboard was not open after all
+    ([(CF_UNICODETEXT, 0), (0xC123, 0)], {}),  # a registered format whose name can't be found
+    ([(CF_UNICODETEXT, 0), *((0xC000 + i, 0) for i in range(clipboard.MAX_FORMATS))],
+     {0xC000 + i: f"format {i}" for i in range(clipboard.MAX_FORMATS)}),  # more formats than are looked at
+])
+@pytest.mark.parametrize("period", [False, True])
+def test_a3_an_incomplete_list_of_formats_is_a_refusal(env, period, steps, names):
+    if period:
+        env.ui.answer = ALLOW_PERIOD
+        env.read()
+    prompts = len(env.ui.prompts)
+
+    def formats(strict=False):
+        return clipboard.list_formats(_formats(*steps), lambda number: names.get(number, ""), strict)
+
+    formats()  # the image tools read on, as before
+    env.board.formats = formats
+    env.board.read.clear()
+    with pytest.raises(ClipboardError, match="not everything on the clipboard could be identified"):
+        env.read()
+    assert CF_UNICODETEXT not in env.board.read and len(env.ui.prompts) == prompts
+
+
+def test_a3_a_complete_list_is_accepted_up_to_the_limit():
+    count = clipboard.MAX_FORMATS
+    found = clipboard.list_formats(_formats(*((0xC000 + i, 0) for i in range(count))), lambda n: f"format {n}", True)
+    assert len(found) == count
+    assert clipboard.list_formats(_formats((1, 0), (0x0201, 0)), lambda n: "", True) == [(1, ""), (0x0201, "")]
+
+
 def test_a2_an_approval_that_cannot_be_recorded_is_not_used(env, monkeypatch):
     real = CallAudit.emit
 
@@ -341,7 +471,7 @@ def test_a_period_covers_ordinary_text_copied_in_that_time(period):
     assert period.read()["text"] == "second phrase" and len(period.ui.prompts) == 1
     assert period.ui.options == {"title": X.BANNER_TITLE, "bottom": True} and "contextbridge" in X.BANNER_TITLE.lower()
     shown = period.ui.text()
-    assert "Claude" in shown and "15 minutes left" in shown and "Last read:" in shown and "phrase" not in shown
+    assert "Claude" in shown and "15 minutes left" in shown and "Read 2 times, last at" in shown and "phrase" not in shown
     period.clock.t += 14.5 * 60
     assert period.read()["decision"] == "released" and "1 minute left" in period.ui.text()
 
@@ -363,13 +493,18 @@ def test_a5_every_ending_ends_it(period, cause):
         period.ui.desktop.update(user=r"PC\bob")
     elif cause == "session_unknown":
         good, calls = period.ui.session, []
-        period.ui.session = lambda: calls.append(1) or (_boom() if len(calls) == 2 else good())
+        period.ui.session = lambda: calls.append(1) or (_boom() if len(calls) == 1 else good())
     elif cause == "client revoked":
         assert access.fence("one-g")
     elif cause == "gateway_disconnected":
         assert access.end_all(cause)
     else:
         access.shutdown()
+    if cause in ("locked", "disconnected", "session_unknown"):
+        with pytest.raises(ClipboardError):
+            period.read()
+        assert banner.closed == 1
+        period.ui.desktop = dict(USABLE)
     refused = {"stop_button": PromptLimited, "client revoked": PolicyViolation, "agent_stopped": PolicyViolation}.get(cause)
     if refused:
         with pytest.raises(refused):
@@ -478,7 +613,8 @@ def test_a4_simultaneous_calls_get_one_prompt_and_only_their_own_text(env):
     assert "already open" in results["two"] and len(env.ui.prompts) == 1
 
 
-def test_a4_screen_and_text_approvals_do_not_stand_in_for_each_other(tmp_path, monkeypatch):
+def _both(tmp_path, monkeypatch):
+    """An engine that offers both the screen and copied text."""
     monkeypatch.setattr(clipboard, "clipboard_supported", lambda: True)
     monkeypatch.setattr(capture, "capture_supported", lambda: True)
     monkeypatch.setattr(capture, "writable_location", lambda path: None)
@@ -491,6 +627,11 @@ def test_a4_screen_and_text_approvals_do_not_stand_in_for_each_other(tmp_path, m
         "capture": "application", "applications": [{"path": r"C:\Program Files\Office\EXCEL.EXE"}]}}, windows=True)
     ui = UI(ALLOW_PERIOD)
     engine = Engine(policy, transfer_dir=tmp_path / "state", consent_ui=ui)
+    return engine, ui, board
+
+
+def test_a4_screen_and_text_approvals_do_not_stand_in_for_each_other(tmp_path, monkeypatch):
+    engine, ui, _ = _both(tmp_path, monkeypatch)
     assert engine.execute(TOOL, {"reason": "x"})["decision"] == "released"
     with pytest.raises(PolicyViolation, match="consent_required"):
         engine.execute("capture_screen", {})
@@ -556,6 +697,33 @@ def test_a10_a_period_does_not_open_suspected_secrets(period):
     assert period.read()["decision"] == "clipboard_suspected_secret" and len(period.ui.prompts) == 1
 
 
+@pytest.mark.parametrize("suspected", ["refuse", "ask"])
+@pytest.mark.parametrize("period", [False, True])
+def test_a10_text_too_long_to_check_whole_is_refused(env, period, suspected):
+    limit = clipboard.TEXT_BYTES // 2
+    access = env.make(suspected_secrets=suspected)
+    if period:
+        env.ui.answer = ALLOW_PERIOD
+        env.read(access)
+    prompts = len(env.ui.prompts)
+    env.board.copy(("word " * limit)[:limit] + " " + KEY)  # the secret is past all that is looked at
+    result = env.read(access)
+    assert result["decision"] == "text_too_long" and "text" not in result and "ghp_" not in json.dumps(result)
+    env.board.copy(" " * limit + KEY)
+    assert env.read(access)["decision"] == "text_too_long"
+    assert len(env.ui.prompts) == prompts
+
+
+def test_a10_all_of_the_longest_text_is_checked(env):
+    limit = clipboard.TEXT_BYTES // 2
+    env.board.copy(("word " * limit)[: limit - len(KEY) - 2] + " " + KEY)  # with its end mark, exactly the limit
+    assert env.read()["decision"] == "clipboard_suspected_secret"
+    env.board.copy(("word " * limit)[: limit - 1])
+    assert env.read()["truncated"] is True
+    env.board.entries = [(CF_UNICODETEXT, "", text("short") + b"x" * clipboard.TEXT_BYTES)]  # a large, mostly unused block
+    assert env.read()["text"] == "short"
+
+
 def test_a10_a_secret_past_the_part_handed_over_is_seen_too(env):
     env.board.copy("word " * 20_000 + KEY)
     assert env.read()["decision"] == "clipboard_suspected_secret"
@@ -604,7 +772,10 @@ def test_a6_no_outcome_leaves_a_trace_of_the_text(env, capsys, caplog, tmp_path)
 
     def attempt(access=None, **kw):
         try:
-            said.append(json.dumps({k: v for k, v in env.read(access, **kw).items() if k != "text"}))
+            result = env.read(access, **kw)
+            if result["decision"] == "released":  # the one place it belongs
+                assert result.pop("text") == canary
+            said.append(json.dumps(result))
         except Exception as exc:  # noqa: BLE001
             said.append("".join(traceback.format_exception(exc)))
 
@@ -658,6 +829,27 @@ def test_a11_prompts_have_a_limit_of_their_own_for_each_client(env):
     assert env.read(client="two")["decision"] == "no_one_answered"
     env.clock.t += 3601
     assert env.read()["decision"] == "no_one_answered"
+
+
+@pytest.mark.parametrize("used_up", ["text", "screen"])
+def test_a11_screen_and_text_prompts_are_counted_apart(tmp_path, monkeypatch, used_up):
+    engine, ui, _ = _both(tmp_path, monkeypatch)
+    ui.answer = TIMEOUT
+    ask = {"text": lambda: engine.execute(TOOL, {"reason": "x"}),
+           "screen": lambda: engine.execute("request_desktop_access", {"reason": "x"})}
+    for _ in range({"text": 30, "screen": 6}[used_up]):
+        ask[used_up]()
+    with pytest.raises(PromptLimited, match="times"):
+        ask[used_up]()
+    other = ask["screen" if used_up == "text" else "text"]
+    prompts = len(ui.prompts)
+    other()
+    assert len(ui.prompts) == prompts + 1
+    # Nor does saying no to one hold back the other.
+    ui.answer = DENY
+    other()
+    with pytest.raises(PromptLimited, match="may ask again"):
+        other()
 
 
 def test_a11_refusals_that_never_ask_do_not_count(env):
@@ -743,6 +935,149 @@ def test_a9_the_real_prompt_ignores_injected_clicks_on_both_allow_buttons():
     result = ui.ask(prompt, 5, lambda: False)
     thread.join()
     assert result == TIMEOUT and clicked == {(label, done) for label, *_ in prompt.allow_buttons for done in (False, True)}
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows prompt and banner")
+@pytest.mark.parametrize("chosen", [0, 1])
+@pytest.mark.parametrize("way", ["mouse", "keyboard", "live_act mouse", "live_act keyboard", "ui automation"])
+def test_a9_nothing_a_program_can_send_presses_either_allow_button(way, chosen):
+    """Real input from SendInput, the live_act path and UI Automation, on the real prompt. What shows that it reached
+    the prompt: the prompt says why it wasn't allowed, and the same mouse input does press Deny."""
+    import ctypes
+    import subprocess
+
+    from contextbridge.computer import capture
+    from contextbridge.computer.consent_windows import NEEDS_HARDWARE_TEXT, WindowsConsentUI
+    from contextbridge.computer.desktop import per_monitor_dpi
+    from contextbridge.computer.live_input import LiveInput
+    from contextbridge.computer.remote_input import KEYS, WindowsBackend
+
+    ui = WindowsConsentUI()
+    if not ui.session().get("usable"):
+        pytest.skip("no usable desktop")
+    user32 = _user32(ctypes)
+    from ctypes import wintypes
+
+    user32.IsWindowEnabled.argtypes = [ctypes.c_void_p]
+    user32.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.RECT)]
+    user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    user32.SetFocus.argtypes = user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+    prompt = TextPrompt("Test client", "Automated test: this closes by itself")
+    answers = []
+    asking = threading.Thread(target=lambda: answers.append(ui.ask(prompt, 40, lambda: False)))
+    asking.start()
+    backend = WindowsBackend()
+    label = prompt.allow_buttons[chosen][0]
+
+    def child(kind, name):
+        return user32.FindWindowExW(user32.FindWindowW(None, prompt.title), None, kind, name)
+
+    def until(found, seconds=15):
+        deadline = time.monotonic() + seconds
+        while not (value := found()):
+            assert time.monotonic() < deadline and not answers, f"gave up waiting; answers: {answers}"
+            time.sleep(0.05)
+        return value
+
+    def middle(button):
+        rect = wintypes.RECT()
+        assert user32.GetWindowRect(button, ctypes.byref(rect))
+        return (rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2
+
+    def click(button):
+        with per_monitor_dpi():
+            backend.play([("move", *middle(button)), ("button", "left", True), ("button", "left", False)])
+
+    def focus(button):
+        there, here = user32.GetWindowThreadProcessId(button, None), ctypes.windll.kernel32.GetCurrentThreadId()
+        assert user32.AttachThreadInput(here, there, True)
+        try:
+            user32.SetForegroundWindow(user32.FindWindowW(None, prompt.title))
+            user32.SetFocus(button)
+        finally:
+            user32.AttachThreadInput(here, there, False)
+
+    try:
+        button = until(lambda: child("Button", label))
+        until(lambda: user32.IsWindowEnabled(button))
+        with per_monitor_dpi():
+            width, height = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+            window = capture.Window(1, (0, 0, width, height), (0, 0, width, height), r"C:\x\test.exe", "x")
+
+        def live(action):
+            """live_act's own path to the mouse and keyboard, with every check before it answered in its favour."""
+            class Any_(WindowsBackend):
+                window_at = window_in_front = lambda self, *a: 1
+                elevated = lambda self, w: False
+
+            with per_monitor_dpi():
+                return LiveInput((0, 0, width, height), SimpleNamespace(sensitive=lambda w: False), Any_, lambda: [window],
+                                 allowed=lambda: None, occupied=lambda: None, record=lambda *a, **k: None).run(action)
+
+        if way == "mouse":
+            click(button)
+        elif way == "keyboard":
+            focus(button)
+            for name in ("Enter", "Space"):
+                backend.play([("key", *KEYS[name], True), ("key", *KEYS[name], False)])
+        elif way == "live_act mouse":
+            with per_monitor_dpi():
+                x, y = middle(button)
+            result = live({"action": "click", "x": (x + 0.5) / width, "y": (y + 0.5) / height})
+            assert result["outcome"] == "completed", result
+        elif way == "live_act keyboard":
+            focus(button)
+            for keys in ("enter", "space"):
+                result = live({"action": "press", "keys": keys})
+                assert result["outcome"] == "completed", result
+        else:
+            script = (
+                "Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes; $a=[System.Windows.Automation.AutomationElement];"
+                "$c=[System.Windows.Automation.PropertyCondition];"
+                f"$w=$a::RootElement.FindFirst('Children',(New-Object $c($a::NameProperty,'{prompt.title}')));"
+                f"$b=$w.FindFirst('Descendants',(New-Object $c($a::NameProperty,'{label}')));"
+                "$b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); Write-Output invoked")
+            done = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],  # noqa: S603, S607
+                                  capture_output=True, text=True, timeout=30, check=False)
+            assert "invoked" in done.stdout, done.stderr
+        if way != "ui automation":  # which calls the button's own code, and never looks like a press to the prompt
+            until(lambda: child("Static", NEEDS_HARDWARE_TEXT.format(prompt.allow_label)))
+        time.sleep(0.5)
+        assert answers == []
+        click(child("Button", "Deny"))
+        asking.join(10)
+        assert answers == [DENY]
+    finally:
+        backend.close()
+        if asking.is_alive():
+            user32.PostMessageW(user32.FindWindowW(None, prompt.title), 0x0010, 0, 0)  # WM_CLOSE
+            asking.join(10)
+
+
+def test_a9_live_act_is_refused_while_the_clipboard_prompt_is_open(tmp_path, monkeypatch):
+    from contextbridge.computer.capture import Chooser
+    from contextbridge.computer.live_input import LiveInput
+
+    engine, ui, _ = _both(tmp_path, monkeypatch)
+    sent, results = [], []
+    backend = SimpleNamespace(play=sent.extend, someone_else=lambda within=0: False, window_at=lambda x, y: 1,
+                              window_in_front=lambda: 1, elevated=lambda w: False, close=lambda: None)
+    window = capture.Window(1, (0, 0, 100, 100), (0, 0, 100, 100), r"C:\x\a.exe", X.TextPrompt.title)
+
+    def live(occupied):
+        return LiveInput((0, 0, 100, 100), Chooser(frozenset(), frozenset(), ("contextbridge",)), lambda: backend,
+                         lambda: [window], allowed=lambda: None, occupied=occupied, record=lambda *a, **k: None,
+                         pause=lambda s: None)
+
+    # As live.py asks: it goes by DesktopAccess.prompt_open, which covers the clipboard's prompt.
+    ui.during = lambda: results.append(live(lambda: "a prompt is open" if engine.access.prompt_open else None).run(
+        {"action": "click", "x": 0.5, "y": 0.5}))
+    engine.execute(TOOL, {"reason": "x"})
+    assert results == [{"outcome": "refused", "reason": "a prompt is open"}]
+    # And without that check, the prompt's title keeps its window out of reach.
+    for action in ({"action": "click", "x": 0.5, "y": 0.5}, {"action": "press", "keys": "space"}):
+        assert live(lambda: None).run(action)["outcome"] == "refused"
+    assert sent == []
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows prompt and banner")
@@ -914,6 +1249,313 @@ def test_through_a_gateway(tmp_path, workspace, remote):
                 assert not [t for t in _telling(value) if t in logs]
 
     asyncio.run(run())
+
+
+def _edit_scopes(registry, change):
+    """The owner changes the scopes on the device's record, from another process."""
+    with registry._locked() as state:
+        for raw in state["devices"].values():
+            raw["scopes"] = change(raw["scopes"])
+    registry._stamp = None  # so this process reads it as another's change
+
+
+def _without(scopes):
+    return [s for s in scopes if s != SCOPE_CLIPBOARD_READ_TEXT]
+
+
+def _with(scopes):
+    return [*_without(scopes), SCOPE_CLIPBOARD_READ_TEXT]
+
+
+@contextlib.asynccontextmanager
+async def signed_in(tmp_path, gw, monkeypatch):
+    """A client of the remote gateway with a stored grant. Its token is read once for each call, as for a request."""
+    from fastmcp import Client
+
+    from contextbridge.computer.server import build_router
+    from contextbridge.oauth.provider import RemoteSettings
+    from contextbridge.oauth.remote import create_remote_server
+    from contextbridge.oauth.store import OAuthStore
+
+    scopes = [SCOPE_CLIPBOARD_OBSERVE, SCOPE_CLIPBOARD_READ_TEXT]
+    store = OAuthStore(tmp_path / "oauth" / "state.json")
+    store.save_client({"client_id": "c1", "client_name": "Claude", "redirect_uris": ["https://claude.ai/cb"]})
+    store.save_code("code", {"client_id": "c1", "expires_at": time.time() + 60})
+    grant, access, _ = store.create_grant(client_id="c1", scopes=scopes, devices=[DEVICE], resource=None, code="code",
+                                          access_seconds=600, refresh_seconds=600)
+    settings = RemoteSettings(public_url="https://gw.example", allow_scopes=tuple(scopes), allow_devices=("*",),
+                              allowed_redirect_hosts=("claude.ai",))
+    audit = ComputerAuditLog(gw.audit_path, echo=False)
+    server = create_remote_server(build_router(None, audit=audit, hub=gw.hub), audit=audit, settings=settings, store=store)
+    current = {}
+    monkeypatch.setattr("fastmcp.server.dependencies.get_access_token", lambda: current.get("token"))
+    async with Client(server) as client:
+        async def read(reason="x"):
+            current["token"] = await server.auth.load_access_token(access)
+            return (await client.call_tool(TOOL, {"device": DEVICE, "reason": reason})).structured_content
+
+        yield SimpleNamespace(read=read, store=store, grant=grant, scopes=scopes, server=server)
+
+
+async def _refused(call, *, match="authoriz|revoked|ended during|lost permission|can't be read"):
+    with pytest.raises(Exception, match=match) as caught:
+        await call
+    assert PHRASE not in str(caught.value)
+
+
+CHANGES = {
+    "grant revoked": lambda c, gw: c.store.revoke_grant(c.grant),
+    "grant narrowed": lambda c, gw: c.store.set_device_scopes(c.grant, {DEVICE: c.scopes[:1]}, changes=["x"]),
+    "grant narrowed and restored": lambda c, gw: [
+        c.store.set_device_scopes(c.grant, {DEVICE: scopes}, changes=["x"]) for scopes in (c.scopes[:1], c.scopes)],
+    "device scope removed": lambda c, gw: _edit_scopes(gw.registry, _without),
+    "device revoked": lambda c, gw: gw.registry.revoke(DEVICE),
+    "registry unreadable": lambda c, gw: gw.registry.path.write_text("not json", encoding="utf-8"),
+}
+
+
+@pytest.mark.parametrize("period", [False, True])
+@pytest.mark.parametrize("change", CHANGES)
+def test_a5_a_change_during_the_call_withholds_the_text_before_the_device_hears_of_it(
+    tmp_path, workspace, remote, monkeypatch, change, period
+):
+    """While the prompt is open, or while a read the 15 minutes allow is under way. The device is never told in time."""
+    async def run():
+        async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw, **CONFIG):
+            monkeypatch.setattr(gw.hub, "revoke_owner", lambda owner: None)  # this message is late
+            monkeypatch.setattr(gw.hub, "_send_clipboard_end", lambda conn: asyncio.sleep(0))  # and so is this
+            monkeypatch.setattr(gw.hub, "_check_connections", lambda: None)  # nor has the gateway noticed by itself
+            async with signed_in(tmp_path, gw, monkeypatch) as c:
+                if period:
+                    remote.ui.answer = ALLOW_PERIOD
+                    assert (await c.read())["text"] == PHRASE
+                loop = asyncio.get_running_loop()
+                done = []
+
+                def happen():
+                    async def apply():
+                        CHANGES[change](c, gw)
+                    asyncio.run_coroutine_threadsafe(apply(), loop).result(5)
+                    done.append(1)
+
+                if period:
+                    real = remote.board.data
+                    monkeypatch.setattr(remote.board, "data", lambda fmt, limit=None: happen() or real(fmt, limit))
+                else:
+                    remote.ui.during = happen
+                await _refused(c.read())
+                assert done == [1]
+            # The device did hand it over, so it was the gateway that held it back.
+            agent = [e for e in events(tmp_path / "agent-audit.jsonl") if e["event"] == "completed"]
+            assert agent[-1]["decision"] == "released"
+            last = [e for e in events(gw.audit_path) if e.get("tool") == TOOL][-1]
+            assert last["event"] == "completed" and last["success"] is False and "decision" not in last
+            assert PHRASE not in gw.audit_path.read_text(encoding="utf-8")
+
+    asyncio.run(run())
+
+
+def test_a5_an_unreadable_grant_withholds_the_text(tmp_path, workspace, remote, monkeypatch):
+    async def run():
+        async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw, **CONFIG):
+            async with signed_in(tmp_path, gw, monkeypatch) as c:
+                remote.ui.during = lambda: c.store.path.write_text("not json", encoding="utf-8")
+                await _refused(c.read())
+
+    asyncio.run(run())
+
+
+def test_a5_a_scope_that_comes_back_does_not_bring_the_period_back(tmp_path, workspace, remote, monkeypatch):
+    async def run():
+        async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw, **CONFIG) as env:
+            async with signed_in(tmp_path, gw, monkeypatch) as c:
+                remote.ui.answer = ALLOW_PERIOD
+                await c.read()
+                assert (await c.read())["text"] == PHRASE and len(remote.ui.prompts) == 1
+                banner = remote.ui.banner
+                _edit_scopes(gw.registry, _without)
+                await wait_for(lambda: banner.closed)  # the gateway's own watch, without any call
+                ended = [e["reason"] for e in events(env.config.audit_path) if e["event"] == "clipboard_read_ended"]
+                assert ended == ["scope_removed"]
+                await _refused(c.read())
+                _edit_scopes(gw.registry, _with)
+                remote.ui.answer = DENY
+                assert (await c.read())["decision"] == "denied" and len(remote.ui.prompts) == 2
+
+    asyncio.run(run())
+
+
+def test_a5_a_late_message_cannot_leave_the_old_period_usable(tmp_path, workspace, remote, monkeypatch):
+    """The scope goes and comes back while the message that ends the period is still on its way."""
+    async def run():
+        async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw, **CONFIG):
+            async with signed_in(tmp_path, gw, monkeypatch) as c:
+                remote.ui.answer = ALLOW_PERIOD
+                await c.read()
+                send, let_go = gw.hub._send_clipboard_end, asyncio.Event()
+
+                async def late(conn):
+                    await let_go.wait()
+                    await send(conn)
+
+                monkeypatch.setattr(gw.hub, "_send_clipboard_end", late)
+                _edit_scopes(gw.registry, _without)
+                gw.hub._check_connections()
+                _edit_scopes(gw.registry, _with)
+                gw.hub._check_connections()
+                remote.ui.answer = DENY
+                call = asyncio.create_task(c.read())
+                await asyncio.sleep(0.3)
+                assert not call.done() and len(remote.ui.prompts) == 1  # it waits for the message to go first
+                let_go.set()
+                assert (await call)["decision"] == "denied"
+
+    asyncio.run(run())
+
+
+def test_a5_a_loss_and_return_during_the_call_withholds_the_text(tmp_path, workspace, remote, monkeypatch):
+    async def run():
+        async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw, **CONFIG):
+            async with signed_in(tmp_path, gw, monkeypatch) as c:
+                loop = asyncio.get_running_loop()
+                monkeypatch.setattr(gw.hub, "_send_clipboard_end", lambda conn: asyncio.sleep(0))
+
+                async def apply():
+                    for change in (_without, _with):
+                        _edit_scopes(gw.registry, change)
+                        gw.hub._check_connections()
+
+                remote.ui.during = lambda: asyncio.run_coroutine_threadsafe(apply(), loop).result(5)
+                await _refused(c.read())
+
+    asyncio.run(run())
+
+
+def test_an_agent_that_cannot_end_it_is_not_offered_the_tool(tmp_path, workspace, remote, monkeypatch):
+    from contextbridge.remote import protocol
+
+    monkeypatch.setattr(agent_module, "AGENT_FEATURES",
+                        tuple(f for f in protocol.AGENT_FEATURES if f != protocol.FEATURE_CLIPBOARD_END))
+
+    async def run():
+        async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw, **CONFIG):
+            tools = gw.hub.connection(DEVICE).tools
+            assert "get_clipboard_info" in tools and TOOL not in tools
+
+    asyncio.run(run())
+
+
+def test_a4_an_approval_on_one_device_is_none_on_another(tmp_path, workspace, monkeypatch, remote):
+    """The same assistant, with the same grant, on two devices."""
+    import test_remote
+
+    first, second = remote, SimpleNamespace(ui=UI(DENY), board=TextBoard((CF_UNICODETEXT, "", text("the other one"))))
+    first.ui.answer = ALLOW_PERIOD
+
+    async def run():
+        async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw, **CONFIG):
+            (tmp_path / "two").mkdir()
+            monkeypatch.setattr(test_remote, "DEVICE", "p70")
+            monkeypatch.setattr("contextbridge.computer.consent_windows.WindowsConsentUI", lambda: second.ui)
+            monkeypatch.setattr(clipboard, "platform_clipboard", lambda: second.board.clipboard)
+            async with connected_agent(tmp_path / "two", workspace, gw, **CONFIG), mcp(gw) as client:
+                async def read(device):
+                    return (await client.call_tool(TOOL, {"device": device, "reason": "x"})).structured_content
+
+                assert (await read(DEVICE))["text"] == PHRASE
+                assert (await read("p70"))["decision"] == "denied"  # it asked there, and got no there
+                assert len(first.ui.prompts) == len(second.ui.prompts) == 1 and second.ui.banner is None
+                # The no on the second device leaves the first alone, and the other way round.
+                assert (await read(DEVICE))["text"] == PHRASE and len(first.ui.prompts) == 1
+                with pytest.raises(Exception, match="may ask again"):
+                    await read("p70")
+                first.ui.stop("stop_button")
+                assert not second.ui.banner
+
+    asyncio.run(run())
+
+
+def _numbers(value):
+    if isinstance(value, dict):
+        for key, inner in value.items():
+            if key not in ("elapsed_ms", "pid", "ts", "time", "timestamp"):
+                yield from _numbers(inner)
+    elif isinstance(value, list):
+        for inner in value:
+            yield from _numbers(inner)
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        yield value
+
+
+def test_a6_nothing_of_the_text_is_left_behind_on_the_way_through_the_gateway(
+    tmp_path, workspace, remote, monkeypatch, capfd, caplog
+):
+    """Refused arguments, exceptions, both timeouts and a late answer, through a real gateway and agent."""
+    canary = ("canary lanterns drifting east " * 3000)[:87_643]
+    lengths = {len(canary) + extra for extra in (0, 1)} | {2 * (len(canary) + extra) for extra in (0, 1)}
+    said, texts = [], []
+
+    async def run():
+        async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw, **CONFIG):
+            async with mcp(gw) as client:
+                async def attempt(**arguments):
+                    remote.board.copy(canary)
+                    try:
+                        result = await client.call_tool(TOOL, {"device": DEVICE, "reason": "x", **arguments})
+                    except Exception as exc:  # noqa: BLE001
+                        said.append("".join(traceback.format_exception(exc)))
+                        return None
+                    found = dict(result.structured_content)
+                    # Only a released result has the text, in its one field.
+                    assert ("text" in found) == (found["decision"] == "released")
+                    if "text" in found:
+                        texts.append(found.pop("text"))
+                    else:
+                        said.append(" ".join(getattr(c, "text", "") for c in result.content))
+                    said.append(json.dumps(found))
+                    return found["decision"]
+
+                assert await attempt() == "released"
+                for wrong in ({"reason": 7}, {"reason": None}, {"unknown": "x"}, {"reason": "x" * 500}, {"device": "nope"}):
+                    assert await attempt(**wrong) is None
+                for name in ("formats", "size", "data"):
+                    with monkeypatch.context() as patch:
+                        patch.setattr(remote.board, name, lambda *a, **k: (_ for _ in ()).throw(RuntimeError(canary)))
+                        assert await attempt() is None
+                remote.ui.during = lambda: (_ for _ in ()).throw(ValueError(canary))
+                assert await attempt() is None
+                remote.ui.during, remote.ui.answer = None, TIMEOUT
+                assert await attempt() == "no_one_answered"
+                # The gateway stops waiting, and the person allows it afterwards.
+                gone, allowed = threading.Event(), threading.Event()
+                remote.ui.answer, remote.ui.during = ALLOW, lambda: gone.wait(10) and allowed.set()
+                monkeypatch.setattr(gw.hub, "call_timeout_seconds", 0.3)
+                assert await attempt() is None and "did not answer within" in said[-1]
+                gone.set()
+                before = len([e for e in events(tmp_path / "agent-audit.jsonl") if e["event"] == "completed"])
+                await asyncio.to_thread(allowed.wait, 10)
+                await wait_for(lambda: len([e for e in events(tmp_path / "agent-audit.jsonl")
+                                            if e["event"] == "completed"]) >= max(1, before))
+                await asyncio.sleep(0.3)
+                remote.ui.during = None
+                monkeypatch.setattr(gw.hub, "call_timeout_seconds", 30)
+                assert await attempt() == "released"  # and the connection still works
+
+    asyncio.run(run())
+    assert texts == [canary, canary]
+    out = capfd.readouterr()
+    kept = {p: p.read_text(encoding="utf-8", errors="replace") for p in tmp_path.rglob("*") if p.is_file()}
+    logs = [p for p in kept if p.name in ("gateway-audit.jsonl", "agent-audit.jsonl")]
+    assert len(logs) == 2
+    everything = "\n".join([*said, *kept.values(), out.out, out.err, caplog.text])
+    assert "canary" not in everything and "lanterns" not in everything
+    for trace in _telling(canary):
+        assert trace not in everything
+    import re
+
+    assert not lengths & {int(n) for n in re.findall(r"(?<![\w.])\d{5,6}(?![\w.])", "\n".join([*said, out.out, out.err, caplog.text]))}
+    for path in logs:
+        assert not lengths & set(_numbers(events(path)))
 
 
 def test_losing_the_gateway_ends_the_period(tmp_path, workspace, remote):

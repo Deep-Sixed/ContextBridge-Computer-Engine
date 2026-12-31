@@ -88,6 +88,8 @@ FEATURE_REMOTE_DESKTOP = "remote_desktop_v1"
 # The agent refuses viewers other than the ``machines`` an open message names, so a trusted computer may connect without
 # a fresh code. The gateway never skips the code for an agent without it.
 FEATURE_DESKTOP_TRUST = "remote_desktop_trust_v1"
+# Ends what was allowed for reading copied text (``end_clipboard_access``), sent when the device loses that scope.
+FEATURE_CLIPBOARD_END = "clipboard_end_v1"
 GATEWAY_FEATURES = (
     FEATURE_TOOL_UPDATES, FEATURE_CALL_SCOPES, FEATURE_TRANSFER_OWNER, FEATURE_BROWSER_REVOKE, FEATURE_POLICY_UPDATES,
     FEATURE_DESKTOP_CONSENT,
@@ -95,7 +97,8 @@ GATEWAY_FEATURES = (
 
 # Optional behaviour an agent declares in "auth" capabilities.
 FEATURE_HOST_SCOPES = "host_scopes"  # the agent checks every call's scopes itself (milestone 1.1b)
-AGENT_FEATURES = (FEATURE_HOST_SCOPES, FEATURE_TRANSFER_OWNER, FEATURE_BROWSER_REVOKE, FEATURE_DESKTOP_CONSENT)
+AGENT_FEATURES = (FEATURE_HOST_SCOPES, FEATURE_TRANSFER_OWNER, FEATURE_BROWSER_REVOKE, FEATURE_DESKTOP_CONSENT,
+                  FEATURE_CLIPBOARD_END)
 _MAX_FEATURES = 32
 
 

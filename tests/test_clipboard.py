@@ -78,7 +78,7 @@ class Board:
         self.opened = self.closed = 0
         self.usable = usable
 
-    def formats(self):
+    def formats(self, strict=False):
         return [(number, name) for number, name, _ in self.entries]
 
     def size(self, fmt):

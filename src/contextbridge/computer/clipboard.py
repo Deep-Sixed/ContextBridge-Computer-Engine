@@ -46,7 +46,9 @@ HISTORY_MARKER, UPLOAD_MARKER = "CanIncludeInClipboardHistory", "CanUploadToClou
 MAX_SOURCE_BYTES = 300 * 1024 * 1024
 MAX_SOURCE_PIXELS = 2 * 7680 * 4320
 MAX_TEXT = 100_000  # characters a client gets
-TEXT_BYTES = 8 * MAX_TEXT  # read from the clipboard at most: room for surrogates and Windows line ends
+TEXT_BYTES = 8 * MAX_TEXT  # the most text that is checked for secrets; longer text is refused, not checked in part
+MAX_FORMATS = 1024
+FIRST_REGISTERED = 0xC000  # formats from here on have a name
 OPEN_TRIES = 20
 OPEN_WAIT_SECONDS = 0.05
 
@@ -63,8 +65,9 @@ def clipboard_supported() -> bool:
 class Reader(Protocol):
     """The clipboard while it is open."""
 
-    def formats(self) -> list[tuple[int, str]]:
-        """Every format on it, in order: its number and, for a registered format, its name."""
+    def formats(self, strict: bool = False) -> list[tuple[int, str]]:
+        """Every format on it, in order: its number and, for a registered format, its name. ``strict`` refuses a
+        list that may be incomplete, on which a private mark could be missing."""
 
     def size(self, fmt: int) -> int | None: ...
 
@@ -84,12 +87,13 @@ class Clipboard:
 
 # --------------------------------------------------------------------------------------------------- rules
 
-def private_marks(reader: Reader, formats: list[tuple[int, str]]) -> list[str]:
+def private_marks(reader: Reader, formats: list[tuple[int, str]], strict: bool = False) -> list[str]:
     """The marks by which the program that copied this made it private; none means it may be read.
 
     A number that can't be read counts as 0, and is named as unreadable. Keeping a picture out of the history alone
     does not make it private when the same program says it may go to other devices: Snipping Tool marks its
-    screenshots that way. With text (or anything else) on the clipboard it does, because that may be a password."""
+    screenshots that way. With text (or anything else) on the clipboard it does, because that may be a password.
+    ``strict``, for text, also takes a number other than 0 and 1 for a mark: Windows defines no others."""
     names = {name.lower(): number for number, name in formats}
     marks = [shown for name, shown in SENSITIVE_MARKERS.items() if name in names]
     values: dict[str, int | None] = {}
@@ -99,7 +103,8 @@ def private_marks(reader: Reader, formats: list[tuple[int, str]]) -> list[str]:
             values[marker] = int.from_bytes(data[:4], "little") if data and len(data) >= 4 else None
     if values.get(HISTORY_MARKER) == 0 and values.get(UPLOAD_MARKER) == 1 and content_types(formats) == ["image"]:
         del values[HISTORY_MARKER]
-    return marks + [marker if value == 0 else f"{marker} (unreadable)" for marker, value in values.items() if not value]
+    marks += [marker if value == 0 else f"{marker} (unreadable)" for marker, value in values.items() if not value]
+    return marks + [f"{marker} (invalid)" for marker, value in values.items() if strict and value and value != 1]
 
 
 def content_types(formats: list[tuple[int, str]]) -> list[str]:
@@ -180,6 +185,9 @@ def _check_session(clipboard: Clipboard) -> None:
         raise ClipboardError(f"clipboard_unavailable: {session.get('reason') or 'the desktop session cannot be used'}")
 
 
+INCOMPLETE = "clipboard_unavailable: not everything on the clipboard could be identified, so its text is not read"
+
+
 def length_word(count: int) -> str:
     """A text's length as it may be told or recorded. The exact one could be a password's."""
     return "short" if count <= 100 else "medium" if count <= 5_000 else "long"
@@ -201,8 +209,8 @@ def look_at_text(clipboard: Clipboard) -> TextLook:
     """Marks, text and change number from a single opening, so they belong together. The text of marked content is
     not fetched."""
     with clipboard.open() as reader:
-        formats = reader.formats()
-        if marks := private_marks(reader, formats):
+        formats = reader.formats(strict=True)
+        if marks := private_marks(reader, formats, strict=True):
             return TextLook("clipboard_sensitive", tuple(marks))
         if CF_UNICODETEXT not in {number for number, _ in formats}:
             return TextLook("no_text")
@@ -213,9 +221,11 @@ def look_at_text(clipboard: Clipboard) -> TextLook:
         raise ClipboardError("clipboard_unavailable: the clipboard could not be read reliably; try again")
     whole, end, _ = raw[: len(raw) // 2 * 2].decode("utf-16-le", "replace").partition("\0")
     whole = whole.replace("\r\n", "\n")
+    if not end and size > len(raw):
+        return TextLook("text_too_long")  # its rest wasn't checked for secrets
     if not whole.strip():
         return TextLook("no_text")
-    return TextLook(text=whole[:MAX_TEXT], truncated=len(whole) > MAX_TEXT or (size > len(raw) and not end),
+    return TextLook(text=whole[:MAX_TEXT], truncated=len(whole) > MAX_TEXT,
                     shape=secret_shape(whole), sequence=sequence)
 
 
@@ -281,6 +291,28 @@ def read_image(clipboard: Clipboard, *, max_pixels: int) -> dict[str, Any]:
 _OPEN = threading.Lock()  # OpenClipboard without a window does not keep this process's threads apart
 
 
+def list_formats(following: Callable[[int], tuple[int, int]], name_of: Callable[[int], str],
+                 strict: bool) -> list[tuple[int, str]]:
+    """Every format, from Windows' "next format, and error" call. ``strict`` refuses a list that ends in an error, goes
+    past MAX_FORMATS, or holds a registered format whose name can't be found: any of them could hide a private mark."""
+    found: list[tuple[int, str]] = []
+    number = 0
+    while True:
+        number, error = following(number)
+        if not number:
+            if strict and error:
+                raise ClipboardError(INCOMPLETE)
+            return found
+        if len(found) >= MAX_FORMATS:
+            if strict:
+                raise ClipboardError(INCOMPLETE)
+            return found
+        name = name_of(number) if number >= FIRST_REGISTERED else ""  # predefined formats have none
+        if strict and number >= FIRST_REGISTERED and not name:
+            raise ClipboardError(INCOMPLETE)
+        found.append((number, name))
+
+
 def _windows_clipboard() -> Clipboard:  # pragma: no cover - exercised on Windows
     import ctypes
     from ctypes import wintypes
@@ -301,18 +333,16 @@ def _windows_clipboard() -> Clipboard:  # pragma: no cover - exercised on Window
     kernel32.GlobalUnlock.argtypes = [wintypes.HANDLE]
 
     class WindowsReader:
-        def formats(self) -> list[tuple[int, str]]:
-            found = []
-            number = 0
-            while len(found) < 1024:
-                number = user32.EnumClipboardFormats(number)
-                if not number:
-                    break
+        def formats(self, strict: bool = False) -> list[tuple[int, str]]:
+            def following(number: int) -> tuple[int, int]:
+                ctypes.set_last_error(0)
+                return user32.EnumClipboardFormats(number), ctypes.get_last_error()
+
+            def name_of(number: int) -> str:
                 buffer = ctypes.create_unicode_buffer(256)
-                # Predefined formats have no name; registered ones start at 0xC000.
-                named = number >= 0xC000 and user32.GetClipboardFormatNameW(number, buffer, len(buffer))
-                found.append((number, buffer.value if named else ""))
-            return found
+                return buffer.value if user32.GetClipboardFormatNameW(number, buffer, len(buffer)) else ""
+
+            return list_formats(following, name_of, strict)
 
         def size(self, fmt: int) -> int | None:
             handle = user32.GetClipboardData(fmt)
