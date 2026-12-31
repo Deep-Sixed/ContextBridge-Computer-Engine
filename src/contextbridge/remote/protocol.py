@@ -22,6 +22,8 @@ Session::
     gateway → {"type": "remote_desktop", "op": "open"|"renew"|"close", "session", ...}   (only to an agent whose
               "features" lists "remote_desktop_v1")
     agent   → {"type": "remote_desktop", "session", "state": "asking"|"ready"|"live"|"ended", ...}
+    agent   → {"type": "remote_desktop", "machine"}   (its own Tailscale ID; only if "features" lists
+              "remote_desktop_machine_v1")
     gateway → {"type": "error", "code", "message"}   (then closes)
 
 ``federated`` lists tools from MCP servers the agent's own config runs
@@ -90,9 +92,11 @@ FEATURE_REMOTE_DESKTOP = "remote_desktop_v1"
 FEATURE_DESKTOP_TRUST = "remote_desktop_trust_v1"
 # Ends what was allowed for reading copied text (``end_clipboard_access``), sent when the device registry changes.
 FEATURE_CLIPBOARD_END = "clipboard_end_v1"
+# The gateway takes the Tailscale machine ID of an agent with remote desktop, to show the owner which one they are at.
+FEATURE_DESKTOP_MACHINE = "remote_desktop_machine_v1"
 GATEWAY_FEATURES = (
     FEATURE_TOOL_UPDATES, FEATURE_CALL_SCOPES, FEATURE_TRANSFER_OWNER, FEATURE_BROWSER_REVOKE, FEATURE_POLICY_UPDATES,
-    FEATURE_DESKTOP_CONSENT,
+    FEATURE_DESKTOP_CONSENT, FEATURE_DESKTOP_MACHINE,
 )
 
 # Optional behaviour an agent declares in "auth" capabilities.

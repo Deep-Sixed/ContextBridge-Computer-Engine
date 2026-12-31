@@ -109,6 +109,7 @@ SCOPE_LABELS = {
 DESKTOP_ENDINGS = {
     "other_machine": "This computer isn't trusted under the Tailscale name it is using now. Sign in again, then connect: "
                      "it will be trusted under that name too.",
+    "same_computer": "That is the computer you are using now. Connect to it from another one.",
     "untrusted": "This computer is no longer trusted.",
     "denied": "Someone at the device chose Deny. You can ask again in a few minutes.",
     "stop_button": "Someone at the device stopped it.",
@@ -477,12 +478,14 @@ connected to that one. Check which process listens on the agent port and serves 
             return "Not seen since the gateway started"
         return f"Last seen {ago(_parse(device.get('last_seen')), now)}"
 
-    def _device_rows(self, session: dict[str, Any], devices: list[dict[str, Any]], trusted: bool) -> str:
+    def _device_rows(self, session: dict[str, Any], devices: list[dict[str, Any]],
+                     trust: tuple[str, dict[str, Any]] | None) -> str:
         now = datetime.now(timezone.utc)
         rows = []
         for device in devices:
             name = device.get("device", "")
             online = bool(device.get("online"))
+            here = self._is_here(trust, name)
             info = device.get("info") or {}
             details = " · ".join(filter(None, [
                 info.get("platform"), info.get("agent_version") and f"agent {info['agent_version']}",
@@ -494,10 +497,10 @@ connected to that one. Check which process listens on the agent port and serves 
 <div class="item">
  <span class="dot{' on' if online else ''}" aria-hidden="true"></span>
  <div class="grow stack" style="gap:2px"><span class="name">{esc(name)}</span>
- <span class="seen small muted">{esc(self._seen(device, now))}</span>
+ <span class="seen small muted">{"This computer · " if here else ""}{esc(self._seen(device, now))}</span>
  {f'<span class="small fainter">{esc(details)}</span>' if details else ""}{self._prompt_choice(session, device)}</div>
  <span class="tag {'tag-accent' if online else 'tag-neutral'}">{'Online' if online else 'Offline'}</span>
- {reconnect}{self._desktop_button(session["csrf"], name, trusted)}
+ {reconnect}{self._desktop_button(session["csrf"], name, trust is not None, here)}
  <form method="post" action="/devices/remove">{self._csrf(session)}{hidden("device", name)}
  <button class="btn btn-quiet">Remove</button></form>
 </div>""")
@@ -543,10 +546,16 @@ connected to that one. Check which process listens on the agent port and serves 
 
     # ------------------------------------------------------------ remote desktop
 
-    def _desktop_button(self, csrf: str, name: str, trusted: bool) -> str:
+    def _is_here(self, trust: tuple[str, dict[str, Any]] | None, name: str) -> bool:
+        """Whether the browser asking runs on device ``name``, as far as its trust tells: it was used from there."""
+        return trust is not None and self.desktops is not None and self.desktops.is_machine(name, trust[1]["machines"])
+
+    def _desktop_button(self, csrf: str, name: str, trusted: bool, here: bool = False) -> str:
         if self.desktops is None or not self.desktops.available(name):
             return ""
         opened = self.desktops.current(name)
+        if opened is None and here:
+            return ""  # a computer can't show itself
         if opened is None and trusted and self.desktops.knows_trust(name):
             return (f'<form method="post" action="/devices/desktop/open">{hidden("csrf", csrf)}{hidden("device", name)}'
                     '<button class="btn btn-primary btn-sm">Connect</button></form>')
@@ -704,10 +713,14 @@ disconnect first.</p><form method="post" action="/devices/desktop/close" class="
         assert self.desktops is not None
         csrf, trust = self._desktop_csrf(request, None), self._trust(request)
         names = [d.get("device", "") for d in self._devices()]
+        shown = [(name, self._is_here(trust, name)) for name in names if self.desktops.available(name)]
+        known = any(here for _, here in shown)  # else say nothing: any of them might be this one
         rows = "".join(
-            f'<div class="item"><span class="dot on" aria-hidden="true"></span><span class="name grow">{esc(name)}</span>'
-            f"{self._desktop_button(csrf, name, True)}</div>"
-            for name in names if self.desktops.available(name)
+            f'<div class="item"><span class="dot on" aria-hidden="true"></span><div class="grow stack" style="gap:2px">'
+            f'<span class="name">{esc(name)}</span>'
+            f"""{f'<span class="small muted">{"This computer" if here else "Your computer"}</span>' if known else ""}</div>"""
+            f"{self._desktop_button(csrf, name, True, here)}</div>"
+            for name, here in shown
         ) or '<div class="item muted sm">None of your computers can be opened now. They may be off or offline.</div>'
         flash = (f'<div class="note note-ok" role="status">{esc(notice)}</div>' if notice else "") + (
             f'<div class="note note-warn" role="alert">{esc(error)}</div>' if error else "")
@@ -768,7 +781,7 @@ removed. Changing your passphrase removes all of them.</div>{rows}</section>"""
 {self._loopback_warning()}{self._elsewhere_warning(devices)}
 <section class="panel">
  <div class="list-head"><span class="panel-title">Your devices <span class="faint" style="font-weight:400">· {len(devices)}</span></span></div>
- {self._device_rows(session, devices, self._trust(request) is not None)}
+ {self._device_rows(session, devices, self._trust(request))}
  <div class="foot">Your AI clients reach these devices through an endpoint. <a href="/devices/endpoints">Manage endpoints</a></div>
 </section>"""
         return self._screen(request, session, "devices", content, notice=notice, error=error, status=status)

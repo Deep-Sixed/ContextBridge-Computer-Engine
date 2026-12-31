@@ -80,6 +80,7 @@ from .protocol import (
     FEATURE_CALL_SCOPES,
     FEATURE_POLICY_UPDATES,
     FEATURE_DESKTOP_TRUST,
+    FEATURE_DESKTOP_MACHINE,
     FEATURE_REMOTE_DESKTOP,
     FEATURE_TOOL_UPDATES,
     FEATURE_TRANSFER_OWNER,
@@ -98,6 +99,7 @@ from .tls import PinMismatch, client_context, normalize_fingerprint, verify_pin
 
 SEEN_REQUEST_IDS = 10_000
 MAX_BACKOFF_SECONDS = 60.0
+MACHINE_RETRY_SECONDS = 30.0  # how often an agent with remote desktop asks a Tailscale that isn't up yet
 DRIVE_POLL_SECONDS = 5.0  # how often an agent with filesystem.drives looks for drives that came or went
 STARTED_NOTIFY_TIMEOUT_SECONDS = 10.0
 _MAX_ERROR_TEXT = 2000
@@ -602,6 +604,7 @@ class Agent:
             )
             beat = asyncio.create_task(self._heartbeats(ws, heartbeat))
             drives = asyncio.create_task(self._report_drives(ws, policy))
+            machine = asyncio.create_task(self._report_machine(ws))
             await self._report_tools()  # in case they changed during the handshake
             try:
                 async for raw in ws:
@@ -626,6 +629,7 @@ class Agent:
             finally:
                 beat.cancel()
                 drives.cancel()
+                machine.cancel()
                 self._ws = None
                 self.connected.clear()
                 stopped = await asyncio.to_thread(self.engine.on_gateway_disconnected)
@@ -694,6 +698,16 @@ class Agent:
                 await self._send({"type": "policy", "policy": current}, session=ws)
                 reported = current
                 self._log("drives_changed", drives=current["connected_drives"])
+
+    async def _report_machine(self, ws: ClientConnection) -> None:
+        """Tell the gateway which Tailscale machine this is, once Tailscale is up, so that its page can tell the owner
+        which computer they are at. For display only."""
+        if self.remote_desktop is None or FEATURE_DESKTOP_MACHINE not in self._gateway_features:
+            return
+        with contextlib.suppress(ConnectionClosed, OSError):
+            while not (machine := await self.remote_desktop.machine()):
+                await asyncio.sleep(MACHINE_RETRY_SECONDS)
+            await self._send({"type": "remote_desktop", "machine": machine}, session=ws)
 
     async def _heartbeats(self, ws: ClientConnection, interval: float) -> None:
         with contextlib.suppress(ConnectionClosed, asyncio.CancelledError):

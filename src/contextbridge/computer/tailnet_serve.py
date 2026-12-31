@@ -119,6 +119,16 @@ def served(port: int) -> Served:
     return find_served(status(), serve_config(), port)
 
 
+def own_machine(state: dict[str, Any]) -> str:
+    """This device's own Tailscale machine ID, as other devices see it in :func:`find_viewer`; empty if unknown."""
+    return str(_mapping(state.get("Self")).get("ID") or "")[:64]
+
+
+def is_this_device(state: dict[str, Any], address: str) -> bool:
+    own = _mapping(state.get("Self")).get("TailscaleIPs")
+    return isinstance(own, list) and address in own
+
+
 def find_viewer(state: dict[str, Any], address: str) -> Viewer | None:
     """The one online machine of this device's own user with tailnet ``address``, and how traffic reaches it."""
     me = _mapping(state.get("Self"))

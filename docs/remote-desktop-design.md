@@ -228,6 +228,7 @@ This is where a person's remote session and phase 2 meet, and it needs explicit 
 
 - **One computer can have several Tailscale names.** The owner's P70 connected once as `lenovop70` and once as `p70-wsl`. A trusted computer therefore keeps a list of machines, by Tailscale's own machine ID. A machine joins the list only when it connects within the 15 minutes of a full sign-in on that browser; otherwise the device refuses it and the owner is asked to sign in once more.
 - **An older device keeps asking for the code.** Skipping it relies on the device refusing other machines, so the gateway does that only for devices that say they do (`remote_desktop_trust_v1`).
+- **The page knows which computer it is on.** Each device with remote desktop tells the gateway its own Tailscale machine ID (`remote_desktop_machine_v1`), and the trust record has the machines that browser connected from. Where they match, the page says **This computer** and leaves out **Connect**. This is for display only: a device that names another machine hides its own button and gains nothing, and what a trusted computer may open doesn't change. A device asked to show itself anyway refuses and says why.
 - **Stop pressed through the viewer is a disconnect.** It used to count as a refusal by the person there and locked the owner out for 5 minutes. Pressed at the device it still does.
 
 ### What protects it, without a click

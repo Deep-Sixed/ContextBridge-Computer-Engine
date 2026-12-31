@@ -407,6 +407,7 @@ The picture goes straight from the device to the owner's browser over Tailscale 
 
 **Signing in once.** Tick **Trust this computer for remote desktop** when you sign in (or when you enter a code to connect). That browser then opens **My computers** directly and connects without a code. With `unattended: true` in a device's own config, nobody has to click Allow on that device either. Together that means: open the page, click **Connect**.
 
+- The page marks the computer you are at as **This computer** and offers no **Connect** for it, since a computer can't show itself. It knows this from the first time you connected from that browser; before that, every computer looks the same.
 - A trusted computer can open remote desktops and nothing else. Files, permissions, assistants and settings still need a sign-in.
 - It works only from the Tailscale machines it was used from while you were signed in, and the device checks that itself. So a copied cookie is useless elsewhere. A computer with two Tailscale names (Windows and WSL, say) asks you to sign in once more the first time it uses the second.
 - See and remove trusted computers under **Settings**; removing one ends its session. One not used for 30 days, and all of them when you change your passphrase, have to sign in again.

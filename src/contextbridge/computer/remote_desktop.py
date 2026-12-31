@@ -385,6 +385,13 @@ class RemoteDesktop:
                 why = "disconnected"
         self._end_from_thread(session, why)
 
+    async def machine(self) -> str:
+        """This device's own Tailscale machine ID, or empty while Tailscale doesn't say."""
+        try:
+            return tailnet_serve.own_machine(await asyncio.to_thread(self._tailnet))
+        except tailnet_serve.TailscaleUnavailable:
+            return ""
+
     async def shutdown(self) -> None:
         self.end("agent_stopped")
         if self._tasks:
@@ -583,8 +590,8 @@ class RemoteDesktop:
         session = self._session
         address = self._checked(connection.request.headers)
         if session is None or address is None or session.reason or not await self._admit(session, connection, address):
-            other = session is not None and session.reason == "other_machine"
-            await connection.close(*((4000, "other_machine") if other else (4001, "refused")))
+            told = session.reason if session is not None and session.reason in ("other_machine", "same_computer") else ""
+            await connection.close(*((4000, told) if told else (4001, "refused")))
             return
         previous, session.connection, session.left_at = session.connection, connection, None
         if previous is not None:
@@ -640,9 +647,14 @@ class RemoteDesktop:
         else:
             session.resume = b""
         try:
-            viewer = tailnet_serve.find_viewer(await asyncio.to_thread(self._tailnet), address)
+            tailnet = await asyncio.to_thread(self._tailnet)
         except tailnet_serve.TailscaleUnavailable:
-            viewer = None
+            tailnet = {}
+        viewer = tailnet_serve.find_viewer(tailnet, address)
+        if viewer is None and not session.reason and tailnet_serve.is_this_device(tailnet, address):
+            self._log("remote_desktop_viewer_refused", session=session.session_id, reason="same computer")
+            self.end("same_computer")
+            return False
         if viewer is None or session.reason:
             self._log("remote_desktop_viewer_refused", session=session.session_id, reason="unknown machine")
             if kind == "ticket":
