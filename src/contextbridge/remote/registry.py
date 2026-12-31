@@ -14,6 +14,7 @@ import base64
 import contextlib
 import hashlib
 import hmac
+import itertools
 import json
 import os
 import re
@@ -99,6 +100,43 @@ class DeviceRecord:
         return True
 
 
+_never_twice = itertools.count(1)
+
+
+def _changed_at(path: Path, st: os.stat_result) -> int:
+    """When the file last changed in any way. Unlike the time of its last write, a program can't simply put it back.
+    Where it can't be told, a number that is never the same: each look then counts as another version."""
+    if os.name != "nt":
+        return st.st_ctime_ns
+    changed = _windows_change_time(path)  # st_ctime is when the file was made there
+    return changed if changed else -next(_never_twice)
+
+
+def _windows_change_time(path: Path) -> int | None:  # pragma: no cover - Windows
+    import ctypes
+    from ctypes import wintypes as w
+
+    class BASIC(ctypes.Structure):  # FILE_BASIC_INFO
+        _fields_ = [("created", ctypes.c_longlong), ("accessed", ctypes.c_longlong), ("written", ctypes.c_longlong),
+                    ("changed", ctypes.c_longlong), ("attributes", w.DWORD)]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE]
+    kernel32.CreateFileW.restype = w.HANDLE
+    kernel32.GetFileInformationByHandleEx.argtypes = [w.HANDLE, ctypes.c_int, w.LPVOID, w.DWORD]
+    kernel32.CloseHandle.argtypes = [w.HANDLE]
+    # Its attributes only, sharing everything, so that it is never in the way of a write or a replacement.
+    handle = kernel32.CreateFileW(str(path), 0x80, 0x7, None, 3, 0, None)
+    if handle in (None, w.HANDLE(-1).value):
+        return None
+    try:
+        info = BASIC()
+        found = kernel32.GetFileInformationByHandleEx(handle, 0, ctypes.byref(info), ctypes.sizeof(info))
+        return info.changed if found else None
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def _revision(state: dict[str, Any]) -> int:
     value = state.get("revision")
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
@@ -154,7 +192,7 @@ class DeviceRegistry:
             st = self.path.stat()
         except FileNotFoundError:
             return None
-        return (st.st_ino, st.st_mtime_ns, st.st_size, st.st_ctime_ns)
+        return (st.st_ino, st.st_mtime_ns, st.st_size, _changed_at(self.path, st))
 
     @contextlib.contextmanager
     def _locked(self) -> Iterator[dict[str, Any]]:

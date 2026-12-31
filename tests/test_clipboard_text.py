@@ -1614,6 +1614,86 @@ def test_a5_an_unseen_loss_whose_message_is_late(tmp_path, workspace, remote, mo
     asyncio.run(run())
 
 
+LOOKS = ("none", "after removal", "after restore", "each")
+IDENTITIES = ("one for every later version", "write time put back", "replaced by a copy, time put back")
+
+
+@pytest.mark.parametrize("identity", IDENTITIES)
+@pytest.mark.parametrize("during_a_read", [False, True])
+@pytest.mark.parametrize("looks", LOOKS)
+def test_a5_an_active_period_ends_whatever_the_edited_file_looks_like(
+    tmp_path, workspace, remote, monkeypatch, looks, during_a_read, identity
+):
+    """The 15 minutes are running when the scope is taken away and given back by hand. The file shows as little of it
+    as it can: every later version has one and the same identity, as if made in one step of the clock (the worst case),
+    or the editor puts the time of the last write back. ``looks`` says when the gateway's monitor looks."""
+    async def run():
+        async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw, **CONFIG):
+            async with signed_in(tmp_path, gw, monkeypatch) as c:
+                remote.ui.answer = ALLOW_PERIOD
+                await c.read()
+                assert (await c.read())["text"] == PHRASE and len(remote.ui.prompts) == 1
+                banner, look, path = remote.ui.banner, gw.hub._check_connections, gw.registry.path
+                monkeypatch.setattr(gw.hub, "_check_connections", lambda: None)
+                original, times = path.read_bytes(), path.stat()
+                if identity == IDENTITIES[0]:
+                    real = DeviceRegistry._file_stamp
+                    old = real(gw.registry)
+                    monkeypatch.setattr(DeviceRegistry, "_file_stamp",
+                                        lambda self: old if (now := real(self)) == old else (0,) * len(now))
+                await asyncio.sleep(0.05)  # an approval takes longer than a step of the file's clock
+
+                def save(content):
+                    if identity == IDENTITIES[2]:
+                        copy = path.with_name("copy")
+                        copy.write_bytes(content)
+                        os.utime(copy, ns=(times.st_atime_ns, times.st_mtime_ns))
+                        os.replace(copy, path)
+                        return
+                    path.write_bytes(content)
+                    if identity == IDENTITIES[1]:
+                        os.utime(path, ns=(times.st_atime_ns, times.st_mtime_ns))
+
+                def edit():
+                    state = json.loads(original)
+                    for raw in state["devices"].values():
+                        raw["scopes"] = _without(raw["scopes"])
+                    save(json.dumps(state).encode())
+                    if looks in ("after removal", "each"):
+                        look()
+                    save(original)  # to the byte
+                    if looks in ("after restore", "each"):
+                        look()
+
+                if during_a_read:
+                    loop, done, real_data = asyncio.get_running_loop(), [], remote.board.data
+
+                    async def apply():
+                        edit()
+
+                    def data(fmt, limit=None):
+                        if not done:
+                            done.append(1)
+                            asyncio.run_coroutine_threadsafe(apply(), loop).result(5)
+                        return real_data(fmt, limit)
+
+                    monkeypatch.setattr(remote.board, "data", data)
+                    await _refused(c.read())
+                    assert done == [1]
+                else:
+                    edit()
+                remote.ui.answer = DENY
+                if identity == IDENTITIES[0] and looks in ("after removal", "each"):
+                    # The restored file looks like the one without the scope, which is what still counts: a refusal.
+                    await _refused(c.read())
+                    assert len(remote.ui.prompts) == 1
+                else:
+                    assert (await c.read())["decision"] == "denied" and len(remote.ui.prompts) == 2
+                await wait_for(lambda: banner.closed)
+
+    asyncio.run(run())
+
+
 def test_every_version_of_the_registry_is_a_new_one(tmp_path):
     path = tmp_path / "devices.json"
     registry = DeviceRegistry(path)
@@ -1639,12 +1719,37 @@ def test_every_version_of_the_registry_is_a_new_one(tmp_path):
     path.write_bytes(before + b" ")
     path.write_bytes(before)
     another()
-    if os.name != "nt":  # even when an editor also puts the time back
-        stat = path.stat()
-        time.sleep(0.05)
-        path.write_bytes(before)
-        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-        another()
+    stat = path.stat()  # even when an editor also puts the time back
+    time.sleep(0.05)
+    path.write_bytes(before)
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    assert path.stat().st_mtime_ns == stat.st_mtime_ns
+    another()
+
+
+def test_looking_at_the_registry_does_not_make_another_version(tmp_path):
+    registry = DeviceRegistry(tmp_path / "devices.json")
+    registry.create_enrollment("a", [SCOPE_CLIPBOARD_READ_TEXT])
+    first = registry.generation
+    for _ in range(3):
+        time.sleep(0.02)
+        registry.refresh()
+        DeviceRegistry(registry.path).refresh()
+    assert registry.generation == first
+
+
+def test_a_version_that_cannot_be_told_is_another_one(tmp_path, monkeypatch):
+    from contextbridge.remote import registry as module
+
+    registry = DeviceRegistry(tmp_path / "devices.json")
+    registry.create_enrollment("a", [SCOPE_CLIPBOARD_READ_TEXT])
+    monkeypatch.setattr(module, "os", SimpleNamespace(**{**vars(os), "name": "nt"}))
+    monkeypatch.setattr(module, "_windows_change_time", lambda path: None)
+    seen = set()
+    for _ in range(4):
+        registry.refresh()
+        seen.add(registry.generation)
+    assert len(seen) == 4
 
 
 def test_a11_prompts_used_up_on_one_device_are_still_there_on_another(tmp_path, workspace, monkeypatch, remote):
