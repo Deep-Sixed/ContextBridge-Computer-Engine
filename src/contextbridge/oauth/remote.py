@@ -185,7 +185,8 @@ def create_remote_server(
     store.add_revoke_listener(_on_grants_revoked)
     if router.hub is not None:
         router.hub.watch_oauth_store(store, _on_grants_revoked)
-    elif router.local is not None and (router.local.browser is not None or router.local.access is not None):
+    elif router.local is not None and (router.local.browser is not None or router.local.access is not None
+                                       or router.local.clipboard is not None):
         # Without a hub monitor, the local browser's own housekeeping thread, and the thread that watches a
         # desktop access session, look for grants revoked by the command line. Each reads through its own store,
         # since this one belongs to the server's thread.
@@ -193,6 +194,8 @@ def create_remote_server(
             router.local.browser.on_reap.append(GrantWatcher(OAuthStore(store.path), _on_grants_revoked).poll)
         if router.local.access is not None:
             router.local.access.on_watch.append(GrantWatcher(OAuthStore(store.path), _on_grants_revoked).poll)
+        if router.local.clipboard is not None:
+            router.local.clipboard.on_watch.append(GrantWatcher(OAuthStore(store.path), _on_grants_revoked).poll)
 
     provider = ContextBridgeOAuthProvider(
         settings,

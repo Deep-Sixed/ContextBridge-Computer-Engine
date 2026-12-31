@@ -728,7 +728,8 @@ class DesktopDoctor(Doctor):
         else:
             self.add(Finding("policy", INFO, "desktop.live is off, so live_view is not offered"))
         clipboard = config.policy.clipboard
-        enabled = {"clipboard:observe": clipboard.observe, "clipboard:read_image": clipboard.read_image}
+        enabled = {"clipboard:observe": clipboard.observe, "clipboard:read_image": clipboard.read_image,
+                   "clipboard:read_text": clipboard.read_text}
         if any(enabled.values()):
             missing = sorted(s for s, on in enabled.items() if on and s not in config.scopes)
             self.add(Finding("policy", WARN if missing else OK,

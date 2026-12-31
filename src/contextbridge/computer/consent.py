@@ -165,9 +165,10 @@ class ConsentUI(Protocol):
     def hotkey_available(self) -> bool: ...
 
     def ask(self, prompt: Prompt, timeout: float, cancelled: Callable[[], bool]) -> str:
-        """Show the prompt and wait; returns one of the endings above."""
+        """Show the prompt and wait; returns one of the endings above, or another of the prompt's own answers."""
 
-    def show_banner(self, text: Callable[[], str], on_stop: Callable[[str], None], *, title: str = ...) -> Banner:
+    def show_banner(self, text: Callable[[], str], on_stop: Callable[[str], None], *, title: str = ...,
+                    bottom: bool = ...) -> Banner:
         """Put the banner up (raising if it can't be shown). ``on_stop(reason)`` is called when the person
         stops the session, the session locks or changes, or the banner disappears for any other reason."""
 
@@ -303,8 +304,10 @@ class DesktopAccess:
         application: bool = True,
         live: bool = False,
         control: bool = False,
+        gate: threading.Lock | None = None,
     ) -> None:
         self.policy = policy
+        self._gate = gate or threading.Lock()  # one prompt on the screen, whichever tool asks
         self.levels = {"application": application, "desktop": live}  # which this device offers
         self.control = control
         self.applications = applications
@@ -366,12 +369,15 @@ class DesktopAccess:
             if self._pending is not None:
                 raise PromptLimited("prompt_limited: a prompt is already open on this device")
             self.limits.check(client, call.prompt_limit if call is not None else None)
+            if not self._gate.acquire(blocking=False):
+                raise PromptLimited("prompt_limited: a prompt is already open on this device")
             pending = self._pending = _Pending(owner)
         try:
             return self._ask(call, pending, desktop, client, name, mode, level, minutes, reason)
         finally:
             with self._lock:
                 self._pending = None
+            self._gate.release()
 
     def _ask(self, call: CallAudit | None, pending: _Pending, desktop: dict[str, Any], client: str, name: str,
              mode: str, level: str, minutes: int, reason: str) -> dict[str, Any]:
@@ -578,9 +584,10 @@ class DesktopAccess:
 
     @property
     def prompt_open(self) -> bool:
-        """Whether an AI's request is on the screen now; the owner's remote input is held back meanwhile."""
+        """Whether an AI's request, for the screen or for copied text, is on the screen now; the owner's remote input
+        and an AI's live control are held back meanwhile."""
         with self._lock:
-            return self._pending is not None
+            return self._pending is not None or self._gate.locked()
 
     def shutdown(self) -> None:
         with self._lock:

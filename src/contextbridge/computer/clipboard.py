@@ -1,4 +1,6 @@
-"""The clipboard: what kind of content it holds, and images on it (docs/clipboard-design.md, milestone C1).
+"""The clipboard: what kind of content it holds, images on it, and one look at its text (docs/clipboard-design.md).
+
+Who may have the text is decided in :mod:`.clipboard_access`; nothing here returns it to a client.
 
 Each call looks at the clipboard once, when it is asked. Nothing here watches the clipboard, reads its history
 (Windows+V), or reports when it changed.
@@ -19,13 +21,14 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from . import desktop
 from .audit import mark_started
 from .capture import encode
 from .desktop import DesktopUnavailable
+from .secret_shapes import secret_shape
 
 CF_TEXT, CF_BITMAP, CF_DIB, CF_UNICODETEXT, CF_HDROP, CF_DIBV5 = 1, 2, 8, 13, 15, 17
 IMAGE_FORMATS = frozenset({CF_BITMAP, CF_DIB, CF_DIBV5})
@@ -42,6 +45,8 @@ HISTORY_MARKER, UPLOAD_MARKER = "CanIncludeInClipboardHistory", "CanUploadToClou
 
 MAX_SOURCE_BYTES = 300 * 1024 * 1024
 MAX_SOURCE_PIXELS = 2 * 7680 * 4320
+MAX_TEXT = 100_000  # characters a client gets
+TEXT_BYTES = 8 * MAX_TEXT  # read from the clipboard at most: room for surrogates and Windows line ends
 OPEN_TRIES = 20
 OPEN_WAIT_SECONDS = 0.05
 
@@ -63,8 +68,9 @@ class Reader(Protocol):
 
     def size(self, fmt: int) -> int | None: ...
 
-    def data(self, fmt: int) -> bytes | None:
-        """The content in that format, or None when it is missing or larger than MAX_SOURCE_BYTES."""
+    def data(self, fmt: int, limit: int | None = None) -> bytes | None:
+        """The content in that format (its first ``limit`` bytes), or None when it is missing or, without a limit,
+        larger than MAX_SOURCE_BYTES."""
 
 
 @dataclass(frozen=True)
@@ -73,6 +79,7 @@ class Clipboard:
 
     open: Callable[[], AbstractContextManager[Reader]]
     session: Callable[[], dict[str, Any]]
+    sequence: Callable[[], int] = lambda: 0  # Windows' change number; 0 when it can't be told
 
 
 # --------------------------------------------------------------------------------------------------- rules
@@ -173,6 +180,45 @@ def _check_session(clipboard: Clipboard) -> None:
         raise ClipboardError(f"clipboard_unavailable: {session.get('reason') or 'the desktop session cannot be used'}")
 
 
+def length_word(count: int) -> str:
+    """A text's length as it may be told or recorded. The exact one could be a password's."""
+    return "short" if count <= 100 else "medium" if count <= 5_000 else "long"
+
+
+@dataclass(frozen=True)
+class TextLook:
+    """What one opening of the clipboard found. ``text`` is None when ``refused`` says why it was not fetched."""
+
+    refused: str | None = None
+    marks: tuple[str, ...] = ()
+    text: str | None = field(default=None, repr=False)  # never in a log or a traceback
+    truncated: bool = False
+    shape: str | None = None  # the kind of secret it looks like
+    sequence: int = 0
+
+
+def look_at_text(clipboard: Clipboard) -> TextLook:
+    """Marks, text and change number from a single opening, so they belong together. The text of marked content is
+    not fetched."""
+    with clipboard.open() as reader:
+        formats = reader.formats()
+        if marks := private_marks(reader, formats):
+            return TextLook("clipboard_sensitive", tuple(marks))
+        if CF_UNICODETEXT not in {number for number, _ in formats}:
+            return TextLook("no_text")
+        size, raw = reader.size(CF_UNICODETEXT), reader.data(CF_UNICODETEXT, TEXT_BYTES)
+        # After the fetch, which can itself make the program that copied this deliver it.
+        sequence = clipboard.sequence()
+    if raw is None or size is None or not sequence:
+        raise ClipboardError("clipboard_unavailable: the clipboard could not be read reliably; try again")
+    whole, end, _ = raw[: len(raw) // 2 * 2].decode("utf-16-le", "replace").partition("\0")
+    whole = whole.replace("\r\n", "\n")
+    if not whole.strip():
+        return TextLook("no_text")
+    return TextLook(text=whole[:MAX_TEXT], truncated=len(whole) > MAX_TEXT or (size > len(raw) and not end),
+                    shape=secret_shape(whole), sequence=sequence)
+
+
 def describe(clipboard: Clipboard) -> dict[str, Any]:
     _check_session(clipboard)
     with clipboard.open() as reader:
@@ -197,7 +243,7 @@ def describe(clipboard: Clipboard) -> dict[str, Any]:
         except ClipboardError as exc:
             result["image"] = {"problem": str(exc)}
     if text_bytes is not None:
-        result["text"] = {"size_bytes": text_bytes}
+        result["text"] = {"length": length_word(text_bytes // (2 if CF_UNICODETEXT in numbers else 1))}
     return result
 
 
@@ -247,6 +293,7 @@ def _windows_clipboard() -> Clipboard:  # pragma: no cover - exercised on Window
     user32.GetClipboardFormatNameW.argtypes = [wintypes.UINT, wintypes.LPWSTR, ctypes.c_int]
     user32.GetClipboardData.argtypes = [wintypes.UINT]
     user32.GetClipboardData.restype = wintypes.HANDLE
+    user32.GetClipboardSequenceNumber.restype = wintypes.DWORD
     kernel32.GlobalSize.argtypes = [wintypes.HANDLE]
     kernel32.GlobalSize.restype = ctypes.c_size_t
     kernel32.GlobalLock.argtypes = [wintypes.HANDLE]
@@ -271,11 +318,13 @@ def _windows_clipboard() -> Clipboard:  # pragma: no cover - exercised on Window
             handle = user32.GetClipboardData(fmt)
             return int(kernel32.GlobalSize(handle)) if handle else None
 
-        def data(self, fmt: int) -> bytes | None:
+        def data(self, fmt: int, limit: int | None = None) -> bytes | None:
             handle = user32.GetClipboardData(fmt)
             if not handle:
                 return None
             size = kernel32.GlobalSize(handle)
+            if limit is not None:
+                size = min(size, limit)
             if not size or size > MAX_SOURCE_BYTES:
                 return None
             pointer = kernel32.GlobalLock(handle)
@@ -300,18 +349,19 @@ def _windows_clipboard() -> Clipboard:  # pragma: no cover - exercised on Window
             finally:
                 user32.CloseClipboard()
 
-    return Clipboard(open=opened, session=desktop._windows_session)
+    return Clipboard(open=opened, session=desktop._windows_session,
+                     sequence=lambda: int(user32.GetClipboardSequenceNumber()))
 
 
-def _platform() -> Clipboard:
+def platform_clipboard() -> Clipboard:
     if not clipboard_supported():
         raise ClipboardError("the clipboard tools are supported on Windows only")
     return _windows_clipboard()
 
 
 def get_clipboard_info() -> dict[str, Any]:
-    return describe(_platform())
+    return describe(platform_clipboard())
 
 
 def read_clipboard_image(*, max_pixels: int) -> dict[str, Any]:
-    return read_image(_platform(), max_pixels=max_pixels)
+    return read_image(platform_clipboard(), max_pixels=max_pixels)

@@ -28,6 +28,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from ..computer.scopes import (
+    SCOPE_CLIPBOARD_READ_TEXT,
     SCOPE_DESKTOP_ACT,
     SCOPE_DESKTOP_APP_ACT,
     SCOPE_DESKTOP_APP_CAPTURE,
@@ -137,7 +138,7 @@ def check_passphrase(passphrase: str, stored: str) -> bool:
     return hmac.compare_digest(actual, base64.b64decode(digest))
 
 
-_ACCESS_SCOPES = frozenset({SCOPE_DESKTOP_APP_CAPTURE, SCOPE_DESKTOP_CONSENT_REQUEST, SCOPE_DESKTOP_CAPTURE,
+_ACCESS_SCOPES = frozenset({SCOPE_CLIPBOARD_READ_TEXT, SCOPE_DESKTOP_APP_CAPTURE, SCOPE_DESKTOP_CONSENT_REQUEST, SCOPE_DESKTOP_CAPTURE,
                             SCOPE_DESKTOP_LIVE, SCOPE_DESKTOP_APP_ACT, SCOPE_DESKTOP_ACT})
 
 

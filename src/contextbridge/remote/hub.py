@@ -36,7 +36,7 @@ from ..computer.authz import (
     needs_explicit_authorization,
     required_scopes,
 )
-from ..computer.dispatch import ACCESS_TOOLS, BROWSER_TOOLS, ENGINE_TOOLS, OWNED_TOOLS, RESERVED_TOOL_NAMES
+from ..computer.dispatch import PROMPTING_TOOLS, BROWSER_TOOLS, ENGINE_TOOLS, OWNED_TOOLS, RESERVED_TOOL_NAMES
 from ..computer.federation import FederatedTool, tools_from_wire
 from ..computer.policy import PolicyViolation
 from ..oauth.store import GrantWatcher
@@ -396,7 +396,7 @@ class AgentHub:
             raise RemoteDenied(
                 f"Device '{name}' runs an agent that does not support browser grant-revocation teardown; upgrade it."
             )
-        if tool in ACCESS_TOOLS and FEATURE_DESKTOP_CONSENT not in conn.features:
+        if tool in PROMPTING_TOOLS and FEATURE_DESKTOP_CONSENT not in conn.features:
             # An older agent would capture without asking the person at the computer.
             raise RemoteDenied(
                 f"Device '{name}' runs an agent that does not ask the person at the computer first; upgrade it to "
@@ -412,7 +412,7 @@ class AgentHub:
                  **({"transfer_owner": call.transfer_owner} if tool in OWNED_TOOLS else {}),
                  **({"caller": {"key": call.caller_key, "name": call.caller_name,
                                 "prompts_per_hour": self.registry.prompt_limit(conn.device.device_id)}}
-                    if tool in ACCESS_TOOLS else {})}
+                    if tool in PROMPTING_TOOLS else {})}
             )
             reply = await asyncio.wait_for(future, self.call_timeout_seconds)
         except TimeoutError:
@@ -593,7 +593,7 @@ class AgentHub:
             # Only tools this gateway knows: anything else fails closed (not listed, every call denied).
             tools=frozenset(t for t in reported if t in ENGINE_TOOLS and
                             (t not in OWNED_TOOLS or FEATURE_TRANSFER_OWNER in features_from_wire(caps.get("features")))
-                            and (t not in ACCESS_TOOLS
+                            and (t not in PROMPTING_TOOLS
                                  or FEATURE_DESKTOP_CONSENT in features_from_wire(caps.get("features")))),
             info=_clean_info(caps.get("info")),
             policy=caps.get("policy") if isinstance(caps.get("policy"), dict) else {},

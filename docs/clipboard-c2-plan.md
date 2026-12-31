@@ -1,6 +1,6 @@
 # Clipboard C2: copied text, both ways
 
-**Status: revision 3, accepted by the independent review once its four edits (M1 to M4) are in, which they are. Nothing here is built. Development and merging are on hold until the owner approves this plan.** C1 (content types and images) is qualified and stays in use; see [`clipboard-design.md`](clipboard-design.md).
+**Status: revision 3, approved by the owner on 2026-12-31. C2a (reading) is implemented and awaits independent review and qualification. C2b (writing) is not started.** C1 (content types and images) is qualified and stays in use; see [`clipboard-design.md`](clipboard-design.md).
 
 **Goal:** say "fix the code I just copied and put it back on my clipboard", under rules the computer enforces and the person controls.
 
@@ -112,7 +112,7 @@ What ContextBridge can't control: the assistant's own provider keeps the convers
 
 ## A change to C1
 
-`get_clipboard_info` gives the exact size of unmarked text today, which for an unmarked password is its length. In C2a it becomes `short`, `medium` or `long`. C1 stays exactly as it is until then, and is qualified again with C2a (Q8).
+`get_clipboard_info` gave the exact size of unmarked text, which for an unmarked password is its length. In C2a it becomes `short`, `medium` or `long`. C1 stays exactly as it is until then, and is qualified again with C2a (Q8).
 
 ## Decisions for the owner
 
@@ -125,6 +125,15 @@ What ContextBridge can't control: the assistant's own provider keeps the convers
 | **D5** | Does writing need approval? | **Yes, each write on its own.** No period | accepted, as changed in revision 3 (M1) |
 | **D6** | Who, and where first? | Claude and ChatGPT, on `thanatos-desktop`, then `p70` | accepted |
 | **D7** | `computer:execute` for these assistants? | Keep it, **accepting the remaining risk** described at the top | accepted |
+
+## As built (C2a)
+
+- **Refusals come back as a `decision`** (`clipboard_sensitive`, `clipboard_changed`, `denied` and so on) instead of an error, because OmniLink replaces error texts with a fixed one and the assistant would not know why. The text is in the answer only when `decision` is `released`.
+- **One prompt at a time** for screen access and copied text together, and one 15-minute period for each device: while one assistant has it, another is offered **Allow once** only.
+- **The clipboard banner sits at the bottom of the screen**, so it never covers the one for screen access. It has **Stop**, but not the stop key combination, which belongs to screen access.
+- **The prompt waits 45 seconds**, less than the 60 after which OmniLink and many clients stop waiting.
+- **Reading long text:** the first 100,000 characters are handed over; the part after them is checked for secrets too.
+- **The two logging fixes** under "Nothing is kept" concern text sent *to* a tool. Reading has none, so they come with C2b.
 
 ## Sequence
 

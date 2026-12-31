@@ -424,6 +424,11 @@ class ClipboardPolicy:
 
     observe: bool = False  # get_clipboard_info
     read_image: bool = False  # read_clipboard_image
+    read_text: bool = False  # read_clipboard_text, which also needs the person at the computer to allow it
+    suspected_secrets: str = "refuse"  # refuse | ask: text that looks like a password or key
+    prompt_timeout_seconds: int = 45  # under the 60 seconds after which many clients stop waiting
+    prompt_cooldown_minutes: int = 10
+    max_prompts_per_hour: int = 30  # per client, counted apart from screen access
     max_image_pixels: int = 3_686_400
 
 
@@ -775,6 +780,8 @@ class ComputerPolicy:
             "remote_desktop_unattended": self.remote_desktop.unattended,
             "clipboard_observe": self.clipboard.observe,
             "clipboard_read_image": self.clipboard.read_image,
+            "clipboard_read_text": self.clipboard.read_text,
+            "clipboard_suspected_secrets": self.clipboard.suspected_secrets,
             "browser_enabled": self.browser.enabled,
             "browser_screenshots": self.browser.screenshots,
             "browser_allowed_sites": list(self.browser.allowed_sites),
@@ -1103,19 +1110,31 @@ def _load_clipboard(section: Any) -> ClipboardPolicy:
         return ClipboardPolicy()
     if not isinstance(section, dict):
         raise PolicyError("clipboard must be a mapping")
-    for name in ("read_text", "write_text", "write_image"):
+    for name in ("write_text", "write_image"):
         if name in section:
             raise PolicyError(f"clipboard.{name} is not available yet (docs/clipboard-design.md); leave it out")
-    unknown = sorted(str(k) for k in set(section) - {"observe", "read_image", "max_image_pixels"})
+    unknown = sorted(str(k) for k in set(section) - {"observe", "read_image", "read_text", "suspected_secrets", "max_image_pixels",
+                                                     *_CONSENT_RANGES})
     if unknown:
         raise PolicyError(f"clipboard: unknown setting(s) {', '.join(unknown)}")
-    for name in ("observe", "read_image"):
+    for name in ("observe", "read_image", "read_text"):
         if not isinstance(section.get(name, False), bool):
             raise PolicyError(f"clipboard.{name} must be true or false")
     pixels = section.get("max_image_pixels", ClipboardPolicy.max_image_pixels)
     if isinstance(pixels, bool) or not isinstance(pixels, int) or not 10_000 <= pixels <= MAX_CAPTURE_PIXELS:
         raise PolicyError(f"clipboard.max_image_pixels must be a whole number from 10000 to {MAX_CAPTURE_PIXELS}")
-    return ClipboardPolicy(section.get("observe", False), section.get("read_image", False), pixels)
+    suspected = section.get("suspected_secrets", ClipboardPolicy.suspected_secrets)
+    if suspected not in ("refuse", "ask"):
+        raise PolicyError("clipboard.suspected_secrets must be refuse or ask")
+    numbers = {}
+    for name, (low, high) in _CONSENT_RANGES.items():
+        value = section.get(name, getattr(ClipboardPolicy, name))
+        if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+            raise PolicyError(f"clipboard.{name} must be a whole number from {low} to {high}")
+        numbers[name] = value
+    return ClipboardPolicy(
+        observe=section.get("observe", False), read_image=section.get("read_image", False),
+        read_text=section.get("read_text", False), suspected_secrets=suspected, max_image_pixels=pixels, **numbers)
 
 
 def _load_remote_desktop(section: Any) -> RemoteDesktopPolicy:

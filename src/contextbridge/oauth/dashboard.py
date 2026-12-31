@@ -89,6 +89,7 @@ SCOPE_LABELS = {
     "computer:duplicate_scan": ("Duplicate scans", "With Read, scan disks for duplicate files, which can take hours"),
     "clipboard:observe": ("Clipboard type", "See what kind of content is on the clipboard"),
     "clipboard:read_image": ("Clipboard images", "See images on the clipboard"),
+    "clipboard:read_text": ("Clipboard text", "Ask to read copied text; someone at the computer must allow it"),
     "admin:write": ("Admin", "Stop approved services; with Execute, start and configure them"),
     "logs:read": ("Logs", "Read system and application logs"),
     "logs:security": ("Security logs", "Read security and sign-in logs"),

@@ -57,6 +57,7 @@ from ..computer.server import (
     SCOPE_BACKUP_READ,
     SCOPE_CLIPBOARD_OBSERVE,
     SCOPE_CLIPBOARD_READ_IMAGE,
+    SCOPE_CLIPBOARD_READ_TEXT,
     SCOPE_BROWSER_ACT,
     SCOPE_BROWSER_OBSERVE,
     LEGACY_SCOPES,
@@ -137,6 +138,10 @@ SCOPE_DESCRIPTIONS = {
     SCOPE_CLIPBOARD_OBSERVE: "See what kind of content is on the clipboard and its size, never the content",
     SCOPE_CLIPBOARD_READ_IMAGE: (
         "See images on the clipboard, such as screenshots you copy, whenever it asks (never copied text)"
+    ),
+    SCOPE_CLIPBOARD_READ_TEXT: (
+        "Ask to read text you copied. It gets the text only if someone at the computer allows it, and never what a "
+        "program marked as private, such as a password manager"
     ),
 }
 

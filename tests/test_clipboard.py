@@ -84,9 +84,10 @@ class Board:
     def size(self, fmt):
         return next((len(d) for n, _, d in self.entries if n == fmt and d is not None), None)
 
-    def data(self, fmt):
+    def data(self, fmt, limit=None):
         self.read.append(fmt)
-        return next((d for n, _, d in self.entries if n == fmt), None)
+        found = next((d for n, _, d in self.entries if n == fmt), None)
+        return found if found is None else found[:limit]
 
     @property
     def clipboard(self) -> Clipboard:
@@ -303,7 +304,7 @@ def test_info_describes_without_content(started):
     info = clipboard.describe(board.clipboard)
     assert info == {
         "empty": False, "sensitive": False, "content_types": ["image", "text", "files"],
-        "image": {"width": 40, "height": 30, "size_bytes": len(raw)}, "text": {"size_bytes": len(text(SECRET))},
+        "image": {"width": 40, "height": 30, "size_bytes": len(raw)}, "text": {"length": "short"},
     }
     assert CF_UNICODETEXT not in board.read and CF_HDROP not in board.read
     assert started == [{"content_types": ["image", "text", "files"], "sensitive": False}]
@@ -322,7 +323,7 @@ def test_policy_is_off_by_default_and_strict():
     off = load_policy({"filesystem": {"roots": ["/"]}}).clipboard
     assert (off.observe, off.read_image) == (False, False)
     assert clip_policy(read_image=True).clipboard.observe is False
-    for section, said in (({"observe": "yes"}, "true or false"), ({"read_text": True}, "not available yet"),
+    for section, said in (({"observe": "yes"}, "true or false"), ({"read_text": "yes"}, "true or false"),
                           ({"write_text": False}, "not available yet"), ({"history": True}, "unknown setting"),
                           ({"max_image_pixels": 1}, "whole number"), ({"max_image_pixels": True}, "whole number")):
         with pytest.raises(PolicyError, match=said):
@@ -343,7 +344,7 @@ def test_each_tool_has_its_own_switch(monkeypatch):
 
 
 def test_handlers_check_the_policy_themselves(tmp_path, monkeypatch):
-    monkeypatch.setattr(clipboard, "_platform", lambda: pytest.fail("touched the clipboard"))
+    monkeypatch.setattr(clipboard, "platform_clipboard", lambda: pytest.fail("touched the clipboard"))
     engine = Engine(clip_policy(), transfer_dir=tmp_path / "state")
     for tool in CLIPBOARD_TOOLS:
         with pytest.raises(PolicyViolation, match="not enabled"):
@@ -378,7 +379,7 @@ def test_every_scope_has_words_on_the_consent_page_and_the_dashboard():
 def test_gateway_returns_an_image_and_audits_none_of_it(tmp_path, monkeypatch):
     monkeypatch.setattr(clipboard, "clipboard_supported", lambda: True)
     board = screenshot()
-    monkeypatch.setattr(clipboard, "_platform", lambda: board.clipboard)
+    monkeypatch.setattr(clipboard, "platform_clipboard", lambda: board.clipboard)
     path = tmp_path / "audit.jsonl"
     policy = clip_policy(observe=True, read_image=True)
 
@@ -418,13 +419,12 @@ def test_windows_only(monkeypatch):
 
 # ------------------------------------------------------------------------------------------- the real clipboard
 
-@pytest.mark.skipif(os.name != "nt", reason="the Windows clipboard")
-def test_the_real_windows_clipboard(monkeypatch):
+@contextmanager
+def real_clipboard():
+    """A function that replaces what is on the Windows clipboard, as a program that copies does."""
     import ctypes
     from ctypes import wintypes
 
-    if not os.environ.get("CI"):
-        pytest.skip("replaces what is on the clipboard, so it runs in CI only")
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.GlobalAlloc.argtypes, kernel32.GlobalAlloc.restype = [wintypes.UINT, ctypes.c_size_t], wintypes.HGLOBAL
@@ -460,11 +460,21 @@ def test_the_real_windows_clipboard(monkeypatch):
         finally:
             user32.CloseClipboard()
 
+    try:
+        yield put
+    finally:
+        user32.DestroyWindow(owner)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the Windows clipboard")
+def test_the_real_windows_clipboard(monkeypatch):
+    if not os.environ.get("CI"):
+        pytest.skip("replaces what is on the clipboard, so it runs in CI only")
     # A CI runner's session may not count as usable; the clipboard itself is what is tested here.
     real = clipboard._windows_clipboard()
-    monkeypatch.setattr(clipboard, "_platform", lambda: replace(real, session=lambda: {"usable": True}))
+    monkeypatch.setattr(clipboard, "platform_clipboard", lambda: replace(real, session=lambda: {"usable": True}))
     image = Image.new("RGB", (64, 48), RED)
-    try:
+    with real_clipboard() as put:
         put((CF_DIB, dib(image)))
         info = clipboard.get_clipboard_info()
         assert info["content_types"] == ["image"] and info["image"]["width"] == 64
@@ -473,7 +483,7 @@ def test_the_real_windows_clipboard(monkeypatch):
         assert shown(clipboard.read_clipboard_image(max_pixels=10**6)).size == (64, 48)
         put((CF_UNICODETEXT, text(SECRET)))
         info = clipboard.get_clipboard_info()
-        assert info["content_types"] == ["text"] and info["text"]["size_bytes"] >= len(text(SECRET))
+        assert info["content_types"] == ["text"] and info["text"] == {"length": "short"}
         with pytest.raises(ClipboardError, match="no_image"):
             clipboard.read_clipboard_image(max_pixels=10**6)
         put((CF_DIB, dib(image)), ("CanIncludeInClipboardHistory", bytes(4)))
@@ -486,8 +496,6 @@ def test_the_real_windows_clipboard(monkeypatch):
         assert clipboard.read_clipboard_image(max_pixels=10**6)["original_width"] == 64
         put()
         assert clipboard.get_clipboard_info()["empty"] is True
-    finally:
-        user32.DestroyWindow(owner)
 
 
 def test_doctor_names_the_missing_scope(tmp_path):

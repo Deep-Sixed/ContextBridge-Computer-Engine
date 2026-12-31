@@ -60,7 +60,7 @@ from ..computer.authz import (
 )
 from ..computer.dispatch import (
     BROWSER_TOOLS,
-    ACCESS_TOOLS,
+    PROMPTING_TOOLS,
     OWNED_TOOLS,
     Engine,
     build_federation,
@@ -438,7 +438,7 @@ def _activation_reply(response: Any) -> dict[str, Any]:
 def _caller(tool: str, caller: Any) -> dict[str, Any]:
     """The client a desktop access call names; anything malformed is left out (the prompt says "Unnamed client",
     and limits count by the owner key instead), and so is a prompt limit out of range (the device's own applies)."""
-    if tool not in ACCESS_TOOLS or not isinstance(caller, dict):
+    if tool not in PROMPTING_TOOLS or not isinstance(caller, dict):
         return {}
     found: dict[str, Any] = {}
     key, name = caller.get("key"), caller.get("name")
@@ -511,7 +511,7 @@ class Agent:
             state=self.config.state_dir or default_state_dir(), input_refused=self._ai_is_asking)
 
     def _ai_is_asking(self) -> bool:
-        return self.engine.access is not None and self.engine.access.prompt_open
+        return self.engine.prompt_open
 
     def stop(self) -> None:
         self._stopping.set()
@@ -802,7 +802,7 @@ class Agent:
                     self.audit.record("denied", request_id=request_id, tool=tool, client=client, reason=reason)
                 await self._reply(request_id, session, ok=False, kind="denied", message=reason, started=False)
                 return
-            if tool in ACCESS_TOOLS and FEATURE_DESKTOP_CONSENT not in self._gateway_features:
+            if tool in PROMPTING_TOOLS and FEATURE_DESKTOP_CONSENT not in self._gateway_features:
                 reason = "This gateway does not support asking the person at the computer; upgrade the gateway."
                 with contextlib.suppress(AuditError):
                     self.audit.record("denied", request_id=request_id, tool=tool, client=client, reason=reason)

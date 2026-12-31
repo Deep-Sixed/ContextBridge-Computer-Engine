@@ -2,7 +2,7 @@
 
 Lets an assistant look at what you just copied. You press Windows+Shift+S on Thanatos and say "look at my clipboard on Thanatos, what's causing this error?": no saving, uploading or pasting. It works without the screen capture and remote desktop systems.
 
-Status: **C1 is implemented and qualified** with Claude and ChatGPT on two Windows 11 computers (2026-12-31). The later milestones are a plan.
+Status: **C1 is implemented and qualified** with Claude and ChatGPT on two Windows 11 computers (2026-12-31). The reading half of C2 is implemented; the rest is a plan.
 
 ## Milestones
 
@@ -25,7 +25,7 @@ A scope is added to the code with the first tool that needs it.
 5. **Only the pixels leave the device.** The image is decoded and encoded again on the device, so metadata and the colors under transparent areas are dropped.
 6. **Copied files are not opened.** Their contents are for the file tools and their folder rules.
 7. **Nothing while the session is locked.**
-8. **The audit log never holds content:** only the content types and an image's size.
+8. **The audit log never holds content:** only the content types, an image's size, and a text's length as `short`, `medium` or `long`.
 
 ## Known limits
 
@@ -38,4 +38,4 @@ A scope is added to the code with the first tool that needs it.
 
 ## C2
 
-Copied text, both ways, is planned in [`clipboard-c2-plan.md`](clipboard-c2-plan.md), which lists the decisions it needs from the owner.
+Copied text, both ways, follows [`clipboard-c2-plan.md`](clipboard-c2-plan.md), which the owner approved on 2026-12-31. Reading (C2a) is implemented and not yet qualified; writing (C2b) starts only after that.
