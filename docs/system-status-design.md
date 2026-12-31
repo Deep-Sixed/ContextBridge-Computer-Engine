@@ -178,7 +178,7 @@ diagnostics:
 - Without new configuration, every client, token, grant and device keeps exactly the tools and results it has.
 - **Upgrade before configuring.** An agent that predates a scope refuses to start when its `scopes` name it, and one that predates a `diagnostics` section refuses that too. So the order is: gateway, agent, then agent config. To go back, remove the settings first.
 - A new gateway with an old agent does not offer the tool on that device. An old gateway does not know a new agent's tool and does not offer it. A device also refuses these tools to a gateway that sends no authorized scopes, since the scopes are not legacy ones.
-- The three names become reserved. A federated MCP server that already offers a tool with one of them would conflict, so the release notes must say so.
+- The three names become reserved. A tool of that name from a federated MCP server is then skipped, with only a log line, so the release notes must say so.
 
 ## Failure handling
 
