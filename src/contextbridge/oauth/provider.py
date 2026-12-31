@@ -67,6 +67,8 @@ from ..computer.server import (
     SCOPE_READ,
     SCOPE_REGISTRY_READ,
     SCOPE_DIAGNOSTICS_CRASH,
+    SCOPE_DESKTOP_ACT,
+    SCOPE_DESKTOP_APP_ACT,
     SCOPE_DESKTOP_APP_CAPTURE,
     SCOPE_DESKTOP_CAPTURE,
     SCOPE_DESKTOP_CONSENT_REQUEST,
@@ -103,6 +105,14 @@ SCOPE_DESCRIPTIONS = {
     SCOPE_DESKTOP_LIVE: (
         "Watch the whole screen live, for as long as the person at the computer allows. Needs the permission to see "
         "everything on the screen too"
+    ),
+    SCOPE_DESKTOP_APP_ACT: (
+        "Use the mouse and keyboard in the applications this device's owner has chosen. Some applications can run "
+        "programs, so this needs the permission to run commands too"
+    ),
+    SCOPE_DESKTOP_ACT: (
+        "Control the mouse and keyboard anywhere on the desktop, in every application. As powerful as running commands. "
+        "Needs the permissions to run commands and to use the chosen applications too"
     ),
     SCOPE_DESKTOP_CONSENT_REQUEST: (
         "Ask the person at the computer for desktop access (shows a prompt on their screen)"

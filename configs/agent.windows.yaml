@@ -86,6 +86,8 @@ desktop:
 # desktop:. Needs pip install contextbridge[live-view] here and on the gateway, and the scopes desktop:app_capture,
 # desktop:capture, desktop:live and desktop:consent_request. See "Live view" in the README.
 #   live: {enabled: true, max_fps: 5, max_bitrate_mbit: 4}
+# With control: true an AI may also ask to use the mouse and keyboard, which is as powerful as running commands. That
+# needs desktop:app_act, desktop:act and computer:execute too.
 
 # The clipboard (Windows). Off unless turned on, and each needs its scope: clipboard:observe for the kind and size of
 # what is there (get_clipboard_info), clipboard:read_image for images such as a Windows+Shift+S screenshot

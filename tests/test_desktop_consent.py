@@ -112,7 +112,7 @@ class FakeUI:
             self.during()
         return CANCELLED if cancelled() else self.answer
 
-    def show_banner(self, text, on_stop):
+    def show_banner(self, text, on_stop, title=None):
         self.text, self.stop, self.banner = text, on_stop, FakeBanner()
         return self.banner
 
@@ -562,7 +562,7 @@ def test_consent_settings_that_do_not_load(tmp_path, consent, message):
 
 
 def test_tools_come_together_and_only_with_capture(tmp_path):
-    assert ACCESS_TOOLS & available_tools(policy_with(tmp_path)) == ACCESS_TOOLS - {"live_view"}
+    assert ACCESS_TOOLS & available_tools(policy_with(tmp_path)) == ACCESS_TOOLS - {"live_view", "live_act"}
     assert not ACCESS_TOOLS & available_tools(policy_with(tmp_path, capture="off"))
     assert not call_succeeded("request_desktop_access", {"decision": "denied"})
     assert call_succeeded("request_desktop_access", {"decision": "granted"})
@@ -638,7 +638,7 @@ def test_through_a_gateway(tmp_path, workspace, remote_ui):
     async def run():
         async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw, **DESKTOP) as env:
             async with mcp(gw) as client:
-                assert ACCESS_TOOLS - {"live_view"} <= {t.name for t in await client.list_tools()}
+                assert ACCESS_TOOLS - {"live_view", "live_act"} <= {t.name for t in await client.list_tools()}
                 with pytest.raises(Exception, match="consent_required"):
                     await client.call_tool("capture_screen", {"device": DEVICE})
                 asked = await client.call_tool("request_desktop_access", {"device": DEVICE, "reason": "Check"})

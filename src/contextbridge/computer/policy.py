@@ -386,6 +386,7 @@ class LivePolicy:
     (docs/webrtc-desktop-design.md). Off by default."""
 
     enabled: bool = False
+    control: bool = False  # and use the mouse and keyboard, when the person allows that too
     max_fps: int = 5
     max_bitrate_mbit: int = 4
     stun_servers: tuple[str, ...] = ()  # asked for this computer's public address; none unless the owner names one
@@ -767,6 +768,7 @@ class ComputerPolicy:
             "desktop_capture": self.desktop.capture,
             "desktop_applications": list(self.desktop.applications),
             "desktop_live": self.desktop.live.enabled,
+            "desktop_live_control": self.desktop.live.control,
             "desktop_prompts_per_hour": self.desktop.consent.max_prompts_per_hour,
             "desktop_prompts_fixed": self.desktop.consent.prompts_fixed,
             "remote_desktop": self.remote_desktop.mode,
@@ -994,14 +996,17 @@ def _load_live(section: Any) -> LivePolicy:
         return LivePolicy()
     if not isinstance(section, dict):
         raise PolicyError("desktop.live must be a mapping")
-    unknown = sorted(set(section) - {"enabled", "max_fps", "max_bitrate_mbit", "stun_servers"})
+    unknown = sorted(set(section) - {"enabled", "control", "max_fps", "max_bitrate_mbit", "stun_servers"})
     if unknown:
         raise PolicyError(f"desktop.live: unknown setting(s) {', '.join(unknown)}")
     values: dict[str, Any] = {}
-    if "enabled" in section:
-        if not isinstance(section["enabled"], bool):
-            raise PolicyError("desktop.live.enabled must be true or false")
-        values["enabled"] = section["enabled"]
+    for name in ("enabled", "control"):
+        if name in section:
+            if not isinstance(section[name], bool):
+                raise PolicyError(f"desktop.live.{name} must be true or false")
+            values[name] = section[name]
+    if values.get("control") and not values.get("enabled"):
+        raise PolicyError("desktop.live.control needs desktop.live.enabled: an AI may not act on what it can't see")
     for name, high in (("max_fps", 15), ("max_bitrate_mbit", 20)):
         if name in section:
             value = section[name]

@@ -203,8 +203,39 @@ W0 stops WebRTC if it isn't clearly better than the simple alternative.
 - **Finding a route without STUN.** The gateway adds the address the agent connects from to the device's answer, with the same port number. That works with routers that keep ports. `desktop.live.stun_servers` is for the others.
 - **Only a picture less than a second old is given out,** and the device sends all the time while it may, so the view ends within about a second of the access.
 - **Hiding for every frame.** The window list is read before and after each copy. When windows change, pictures go on but hide more for half a second, because Windows may still be drawing the old state: every sensitive window in full, also where another window covers it, and a moving one along its whole recent way. The first version dropped such frames instead, and a trial on Thanatos (2026-12-31) showed that a single moving window then froze the view.
-- **Video only.** The connection has no channel for input; W2 adds one.
+- **Video only.** W1's connection has no channel for input; W2 adds one.
 - **Not done:** lowering the bitrate on a slow route.
+
+### W2 implementation notes
+
+- **Code.** `computer/live_input.py` (what an action is, and every check on it), the `input` channel in `live_worker.py`, `LiveViews.act` in `live.py`. The input itself goes through the owner's remote desktop's `WindowsBackend`.
+- **Over the live connection.** The gateway checks the caller's scopes for each `live_act`, then sends the action on the WebRTC connection's `input` channel. The device's worker plays nothing: it hands the action to the agent, which checks it, writes the audit log and plays it. The device listens on that channel only in a session the person allowed for control, and that session needed every control scope, on the gateway and on the device.
+- **Losing a scope ends it.** That includes `computer:execute` for a client that holds `desktop:act`.
+- **Tied to a picture.** The gateway keeps the last 32 pictures it gave out, at quarter size, and compares 128 by 128 pixels around each target. A change in over a quarter of them refuses the action.
+- **The person goes first.** The listener for this computer's own mouse and keyboard is opened for each action, 0.2 s before it, because only one part of a program can listen at a time and the owner's remote desktop needs it too.
+- **Letting go.** An action checks between its steps, about every 20 ms, and always lets go of what it holds.
+- **Not done:** control confined to chosen applications (phase 2.4), per-action confirmation (2.5).
+
+### W2 trial on a real computer
+
+2026-12-31, Thanatos, with a temporary gateway and agent there. The owner clicked Allow control and Stop, twice. A script stood in for the AI and used the mouse and keyboard only in its own test window, which recorded what reached it.
+
+| | Result |
+|---|---|
+| Click, right click, double click, Ctrl+click | Each arrived once |
+| Text with German and Chinese letters and symbols; Shift+Home, then typing over it | Arrived exactly |
+| Drag | Began and ended on the exact pixel |
+| Scrolling three notches down | Arrived |
+| A click on, and a drag onto, a sensitive window | Refused; nothing reached it |
+| A click decided on a picture from before the button changed colour | Let through at first; refused after the fix below |
+| The owner moving the mouse while 1,999 characters were being typed | Typing stopped, and the next action was refused until the mouse was still |
+| Stop | The next action was refused; no key or button stayed down |
+| Audit logs | None of the typed text |
+| Time for one action, with the picture that follows | 0.9 to 1.0 s median, 1.9 s at most |
+
+- **Blue turning red went unnoticed,** because pictures were compared by brightness only. They are now compared in colour as well.
+- **A slow program shows text later than it is sent.** The test window took over 3 s to catch up with 1,999 characters; all arrived. Typing is now slower, about 250 characters a second, so that less is on its way when someone stops it.
+- **Not tried:** a program running as administrator, a second monitor, and the owner's remote desktop at the same time.
 
 ### W1 trial on a real screen
 

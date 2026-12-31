@@ -646,6 +646,12 @@ class RemoteDesktop:
 
     # ------------------------------------------------------------------------------------------------- streaming
 
+    @property
+    def in_control(self) -> bool:
+        """Whether the owner has, or is being given, this computer's mouse and keyboard. An AI waits meanwhile."""
+        session = self._session
+        return self._input is not None or (session is not None and session.control and not session.reason)
+
     def _start_input(self) -> InputThread:
         if self._input_backend is not None:
             backend = self._input_backend()

@@ -288,6 +288,8 @@ class WindowsBackend:  # pragma: no cover - Windows
         sig(u.GetCursorInfo, w.BOOL, ctypes.POINTER(CURSORINFO))
         sig(u.LoadCursorW, w.HANDLE, w.HINSTANCE, ctypes.c_void_p)
         sig(u.GetForegroundWindow, w.HWND)
+        sig(u.GetAncestor, w.HWND, w.HWND, w.UINT)
+        sig(u.WindowFromPoint, w.HWND, w.POINT)
         sig(u.GetWindowThreadProcessId, w.DWORD, w.HWND, ctypes.POINTER(w.DWORD))
         sig(k.GetCurrentThreadId, w.DWORD)
         sig(k.OpenProcess, w.HANDLE, w.DWORD, w.BOOL, w.DWORD)
@@ -358,8 +360,28 @@ class WindowsBackend:  # pragma: no cover - Windows
 
     # ------------------------------------------------------------------------------------------------- looking
 
-    def someone_else(self) -> bool:
-        return time.monotonic() - self._person < 0.25
+    def someone_else(self, within: float = 0.25) -> bool:
+        return time.monotonic() - self._person < within
+
+    def _top(self, window: Any) -> int:
+        return int(self._u.GetAncestor(window, 2) or window or 0)  # GA_ROOT
+
+    def window_at(self, x: int, y: int) -> int:
+        """The top-level window a click there would reach."""
+        from .desktop import per_monitor_dpi
+
+        with per_monitor_dpi():
+            return self._top(self._u.WindowFromPoint(self._w.POINT(x, y)))
+
+    def window_in_front(self) -> int:
+        return self._top(self._u.GetForegroundWindow())
+
+    def elevated(self, window: int) -> bool:
+        """Whether that window's program ignores input from this one."""
+        if self._own:
+            return False
+        pid = self._w.DWORD()
+        return not self._u.GetWindowThreadProcessId(window, self._c.byref(pid)) or self._elevated(pid.value)
 
     def _listen(self, ready: threading.Event) -> None:
         """Hear this computer's own mice and keyboards. Raw input names the device each event came from, and none for

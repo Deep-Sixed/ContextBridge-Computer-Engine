@@ -19,6 +19,9 @@ SCOPE_DESKTOP_APP_CAPTURE = "desktop:app_capture"
 # Whole-desktop level (milestone 2.6), and seeing it live rather than one picture per call (docs/webrtc-desktop-design.md).
 SCOPE_DESKTOP_CAPTURE = "desktop:capture"
 SCOPE_DESKTOP_LIVE = "desktop:live"
+# Using the mouse and keyboard: in the chosen applications, and anywhere. Both always with computer:execute.
+SCOPE_DESKTOP_APP_ACT = "desktop:app_act"
+SCOPE_DESKTOP_ACT = "desktop:act"
 # Locking the screen changes the person's session, so it has a scope of its own rather than riding on
 # desktop:observe.
 SCOPE_DESKTOP_LOCK = "desktop:lock"
@@ -43,6 +46,7 @@ ALL_SCOPES = (
     SCOPE_DESKTOP_LOCK, SCOPE_DESKTOP_APP_CAPTURE, SCOPE_DESKTOP_CONSENT_REQUEST, SCOPE_BROWSER_OBSERVE,
     SCOPE_BROWSER_ACT, SCOPE_BACKUP_READ, SCOPE_BACKUP_CREATE, SCOPE_DUPLICATE_SCAN,
     SCOPE_CLIPBOARD_OBSERVE, SCOPE_CLIPBOARD_READ_IMAGE, SCOPE_DESKTOP_CAPTURE, SCOPE_DESKTOP_LIVE,
+    SCOPE_DESKTOP_APP_ACT, SCOPE_DESKTOP_ACT,
 )
 
 # The scopes that existed before phase 1 (docs/phase-1-system-admin-design.md). Every default that once
