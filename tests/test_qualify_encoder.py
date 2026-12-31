@@ -24,7 +24,7 @@ def qualify(monkeypatch):
 def good():
     run = {"frames": 9, "decoded": 9, "decoder_errors": [], "wrong_pictures": [], "psnr_min": 27.0, "held_back": 0, "unasked_keyframes": [],
            "settling_keyframes": [], "missed_keyframes": [], "ms": {"p95": 5.0}}
-    settling = {**run, "settling_keyframes": [[121, 200, 2.02]], "before_and_after": [8.0, 9.6]}
+    settling = {**run, "settling_keyframes": [[121, 200, 2.02]], "held_and_changed": [8.0, 9.6]}
     return {"rates": [{"asked": 4.0, "got": 3.9}, {"asked": 12.0, "got": 10.0}], "steps": dict(run),
             "adjusting": dict(run), "settling": dict(settling), "settling_slow": dict(settling), "oscillating": dict(run)}
 
@@ -35,7 +35,7 @@ def test_each_kind_of_fault_is_named(qualify):
                                ("keyframes", "adjusting", {"missed_keyframes": [255]}),
                                ("keyframes", "oscillating", {"unasked_keyframes": [[30, 200, 0.0]]}),
                                ("keyframes", "settling_slow", {"settling_keyframes": [[80, 200, 6.0]]}),
-                               ("bitrate", "settling_slow", {"before_and_after": [8.0, 8.1]}),
+                               ("bitrate", "settling_slow", {"held_and_changed": [8.2, 8.2]}),
                                ("latency", "steps", {"held_back": 2}),
                                ("latency", "steps", {"ms": {"p95": 40.0}}),
                                ("continuity", "steps", {"decoded": 8}),

@@ -216,8 +216,11 @@ def measure(seconds: int, paced: bool) -> dict[str, Any]:
                 stream.send(kbit)
         stream.finish()
         result[name] = stream.report()
-        if plan is SETTLING:  # the second before the change, and the last two
-            result[name]["before_and_after"] = [mbit(stream.frames[fps:2 * fps]), mbit(stream.frames[-2 * fps:])]
+        if plan is SETTLING:  # the last two seconds, and the same pictures had the rate never changed
+            held = Stream(source, plan[0][0], False)
+            for _ in stream.frames:
+                held.send(plan[0][0])
+            result[name]["held_and_changed"] = [mbit(run.frames[-2 * fps:]) for run in (held, stream)]
     return result
 
 
@@ -232,8 +235,9 @@ def judge(found: dict[str, Any]) -> dict[str, list[str]]:
         for index, _, steady in run["settling_keyframes"]:
             if steady > SETTLED_SECONDS + LATE:
                 wrong["keyframes"].append(f"{name}: the rate settled only after {steady} seconds, at frame {index}")
-        if "before_and_after" in run and run["before_and_after"][1] < 1.08 * run["before_and_after"][0]:
-            wrong["bitrate"].append(f"{name}: a lasting change of a fifth was not taken up: {run['before_and_after']}")
+        if "held_and_changed" in run and run["held_and_changed"][1] < 1.1 * run["held_and_changed"][0]:
+            wrong["bitrate"].append(f"{name}: a lasting change of a fifth was not taken up; without and with it, "
+                                    f"{run['held_and_changed']} Mbit/s")
         if run["unasked_keyframes"]:
             wrong["keyframes"].append(f"{name}: {len(run['unasked_keyframes'])} not asked for, "
                                       f"at frames {[i for i, *_ in run['unasked_keyframes'][:10]]}")
