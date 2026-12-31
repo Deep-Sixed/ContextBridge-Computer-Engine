@@ -19,10 +19,11 @@ from .remote_input import KEYS, MAX_TEXT, YIELD_SECONDS, Bounds, Event, InputSta
 
 ACTIONS = ("click", "move", "drag", "scroll", "type", "press")
 MAX_TYPED = 2000
-TYPED_AT_ONCE = 20  # characters between two checks
+TYPED_AT_ONCE = 10  # characters between two checks
 MAX_NOTCHES = 20
 DRAG_STEPS = 12
 PAUSE = 0.02
+TYPING_PAUSE = 0.04  # about 250 characters a second: what a slow program hasn't shown yet can't be taken back
 LISTEN = 0.2  # before each action: is the person moving the mouse or typing?
 _MOUSE_BUTTONS = {"left": 0, "middle": 1, "right": 2}
 _NAMES = {
@@ -202,7 +203,7 @@ class LiveInput:
                     events = state.events(step, self._bounds)
                     backend.play(events)
                     sent += len(step["text"]) if step["type"] == "text" else len(events)
-                    self._pause(PAUSE)
+                    self._pause(TYPING_PAUSE if step["type"] == "text" else PAUSE)
                 result: dict[str, Any] = {"outcome": "completed"}
             except Exception as exc:  # noqa: BLE001 -- refused above, the permission is gone, the log can't be written, ...
                 result = {"outcome": "indeterminate" if sent else "refused", "reason": str(exc) or type(exc).__name__}

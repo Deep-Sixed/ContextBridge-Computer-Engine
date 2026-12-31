@@ -216,6 +216,27 @@ W0 stops WebRTC if it isn't clearly better than the simple alternative.
 - **Letting go.** An action checks between its steps, about every 20 ms, and always lets go of what it holds.
 - **Not done:** control confined to chosen applications (phase 2.4), per-action confirmation (2.5).
 
+### W2 trial on a real computer
+
+2026-12-31, Thanatos, with a temporary gateway and agent there. The owner clicked Allow control and Stop, twice. A script stood in for the AI and used the mouse and keyboard only in its own test window, which recorded what reached it.
+
+| | Result |
+|---|---|
+| Click, right click, double click, Ctrl+click | Each arrived once |
+| Text with German and Chinese letters and symbols; Shift+Home, then typing over it | Arrived exactly |
+| Drag | Began and ended on the exact pixel |
+| Scrolling three notches down | Arrived |
+| A click on, and a drag onto, a sensitive window | Refused; nothing reached it |
+| A click decided on a picture from before the button changed colour | Let through at first; refused after the fix below |
+| The owner moving the mouse while 1,999 characters were being typed | Typing stopped, and the next action was refused until the mouse was still |
+| Stop | The next action was refused; no key or button stayed down |
+| Audit logs | None of the typed text |
+| Time for one action, with the picture that follows | 0.9 to 1.0 s median, 1.9 s at most |
+
+- **Blue turning red went unnoticed,** because pictures were compared by brightness only. They are now compared in colour as well.
+- **A slow program shows text later than it is sent.** The test window took over 3 s to catch up with 1,999 characters; all arrived. Typing is now slower, about 250 characters a second, so that less is on its way when someone stops it.
+- **Not tried:** a program running as administrator, a second monitor, and the owner's remote desktop at the same time.
+
 ### W1 trial on a real screen
 
 2026-12-31, Thanatos (Windows 11, 1920×1080), with a temporary gateway and agent both on Thanatos. The owner clicked Allow and Stop. For 40 seconds a client looked at the live screen while one test window changed colour every second and a magenta one, listed as sensitive, moved all the time. Only counts and times were kept, no pictures.
