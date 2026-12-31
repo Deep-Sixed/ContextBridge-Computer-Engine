@@ -1,6 +1,6 @@
 # Remote desktop for people (design)
 
-Status: **revision 5.** R1 (view only) and [R2a](#r2-mouse-keyboard-and-signing-in-once) (mouse and keyboard) are merged, in use on Thanatos and confirmed by the owner on 2026-12-25. R2b (signing in once) is implemented and not deployed. Merging, agent upgrades and deployment each need separate approval.
+Status: **revision 6.** R1 (view only) and [R2](#r2-mouse-keyboard-and-signing-in-once) (mouse and keyboard, signing in once) are merged and in use on Thanatos; the owner confirmed them on 2026-12-25 and 2026-12-31. [R3](remote-desktop-lock-screen-design.md) (lock screen and administrator windows) is a proposal. Merging, agent upgrades and deployment each need separate approval.
 
 ## Goal
 
@@ -291,6 +291,8 @@ Helping a client is a different case, where the person at the computer is not th
 11. The audit log holds counts of clicks and keys, never which keys.
 
 ## Locked screens and UAC (R3)
+
+**The plan is now in [`remote-desktop-lock-screen-design.md`](remote-desktop-lock-screen-design.md),** which found that a restart needs no service on a computer that signs in by itself. What follows is the original outline.
 
 Without this, a session sees the desktop only while it is unlocked and no UAC prompt is up. For a computer nobody is at, that is a serious limit: after a restart there is no signed-in user, so there is no agent to connect to at all.
 
