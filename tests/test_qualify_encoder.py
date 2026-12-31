@@ -26,7 +26,8 @@ def good():
            "settling_keyframes": [], "missed_keyframes": [], "ms": {"p95": 5.0}}
     settling = {**run, "settling_keyframes": [[121, 200, 2.02]], "held_and_changed": [8.0, 9.6]}
     return {"rates": [{"asked": 4.0, "got": 3.9}, {"asked": 12.0, "got": 10.0}], "steps": dict(run),
-            "adjusting": dict(run), "settling": dict(settling), "settling_slow": dict(settling), "oscillating": dict(run)}
+            "adjusting": dict(run), "settling": dict(settling), "settling_slow": dict(settling), "oscillating": dict(run),
+            "oscillating_slow": dict(run)}
 
 
 def test_each_kind_of_fault_is_named(qualify):
@@ -34,6 +35,7 @@ def test_each_kind_of_fault_is_named(qualify):
     for check, run, change in (("keyframes", "adjusting", {"unasked_keyframes": [[30, 200, 0.0]]}),
                                ("keyframes", "adjusting", {"missed_keyframes": [255]}),
                                ("keyframes", "oscillating", {"unasked_keyframes": [[30, 200, 0.0]]}),
+                               ("keyframes", "oscillating_slow", {"unasked_keyframes": [[10, 200, 0.0]]}),
                                ("keyframes", "settling_slow", {"settling_keyframes": [[80, 200, 6.0]]}),
                                ("bitrate", "settling_slow", {"held_and_changed": [8.2, 8.2]}),
                                ("latency", "steps", {"held_back": 2}),
@@ -90,6 +92,27 @@ def test_what_excuses_a_keyframe_nobody_asked_for(qualify):
     assert unasked(first, (1, 9600, False, False), (2, 8000, False, False), (3, 9600, True, False)) == {"rest": [3]}
     assert unasked(first, (5, 8000, True, False)) == {"rest": [1]}
     assert unasked(first, (1, 8640, True, True)) == {}
+
+
+def test_every_scenario_is_run_and_judged(qualify, monkeypatch):
+    made = []
+
+    class Dry(qualify.Stream):
+        def __init__(self, source, kbit, paced, fps=qualify.FPS):
+            super().__init__(source, kbit, False, fps)
+            made.append((self, paced, fps))
+
+        def send(self, kbit, key=False):
+            first = not self.frames
+            self.frames.append({"ms": 1.0, "packets": 1, "bytes": 1, "key": key or first, "asked": key or first,
+                                "kbit": kbit, "at": 0.0})
+
+    monkeypatch.setattr(qualify, "Stream", Dry)
+    found = qualify.measure(2, False)
+    assert set(found) == {"rates", *qualify.RUNS}
+    paced = [(fps, tuple(dict.fromkeys(f["kbit"] for f in run.frames)), len(run.frames)) for run, by_time, fps in made if by_time]
+    assert paced == [(30, (8000, 9600), 210), (10, (8000, 9600), 70), (30, (8000, 9600, 8640), 210),
+                     (10, (8000, 9600, 8640), 70)]
 
 
 def test_the_codec_is_read_from_any_sequence_header(qualify):

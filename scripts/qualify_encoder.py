@@ -8,8 +8,8 @@ It captures no screen and opens no network connection. Needs PyAV. It reports, a
 * bitrate: encoded bytes after each of 4 -> 12 -> 2 -> 8 -> 1.5 Mbit/s, leaving out the first second of each;
 * keyframes: none but the first and those asked for, also when the rate moves every second as ``Flow.adjust`` does. An
   encoder that can only change its rate with one may do so when the rate has moved by a quarter since the last, or has
-  moved less and then been steady for two seconds by the clock. Tried with a small change that lasts, at 30 pictures
-  a second and at 10, and with small changes to and fro, which excuse none;
+  moved less and then been steady for two seconds by the clock. Tried with a small change that lasts, and with
+  small changes to and fro, which excuse none, each at 30 pictures a second and at 10;
 * latency: the time in ``encode``, and that every picture comes straight out;
 * continuity: one decoder reads the whole stream, and each picture is whole and is the one due: every picture carries
   its number as six black or white squares.
@@ -44,7 +44,7 @@ LATE = 0.5  # seconds a settling keyframe may come after that
 SETTLING = ((8000, 2), (9600, 5))
 OSCILLATING = ((8000, 1), (9600, 1), (8000, 1), (8640, 1), (8000, 1), (9600, 1), (8000, 1))
 SLOW_FPS = 10
-RUNS = ("steps", "adjusting", "settling", "settling_slow", "oscillating")
+RUNS = ("steps", "adjusting", "settling", "settling_slow", "oscillating", "oscillating_slow")
 MIN_PSNR = 20.0  # dB; a broken picture is far below it, a merely coarse one is not
 SMALL = (96, 54)  # pictures are compared at this size
 BITS = 6
@@ -209,7 +209,7 @@ def measure(seconds: int, paced: bool) -> dict[str, Any]:
     result = {"rates": found, "steps": steps.report(), "adjusting": adjusting.report()}
     # These are about time, so they are always paced.
     for name, plan, fps in (("settling", SETTLING, FPS), ("settling_slow", SETTLING, SLOW_FPS),
-                            ("oscillating", OSCILLATING, FPS)):
+                            ("oscillating", OSCILLATING, FPS), ("oscillating_slow", OSCILLATING, SLOW_FPS)):
         stream = Stream(source, plan[0][0], True, fps)
         for kbit, lasting in plan:
             for _ in range(lasting * fps):
