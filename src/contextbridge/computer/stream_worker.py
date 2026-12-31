@@ -240,13 +240,13 @@ class Encoder:
         self.name = ""
         self._format = ""
         self._kbit = kbit  # in force
-        self._wanted, self._steady = kbit, 0  # last asked for, and for how many pictures since
+        self._wanted, self._since = kbit, time.monotonic()  # last asked for, and since when
 
     def _due(self, kbit: int, key: bool) -> bool:
         """Whether to change to this bitrate now."""
         return kbit != self._kbit and (
             key or self.name not in KEYFRAME_AT_A_CHANGE or abs(kbit - self._kbit) >= LARGE_CHANGE * self._kbit
-            or self._steady >= SETTLED_SECONDS * self._fps)
+            or time.monotonic() - self._since >= SETTLED_SECONDS)
 
     def _open(self) -> None:
         import av
@@ -264,8 +264,8 @@ class Encoder:
     def encode(self, frame: Any, *, key: bool, kbit: int) -> list[tuple[bool, bytes]]:
         from av.video.frame import PictureType
 
-        self._steady = self._steady + 1 if kbit == self._wanted else 0
-        self._wanted = kbit
+        if kbit != self._wanted:
+            self._wanted, self._since = kbit, time.monotonic()
         while True:
             try:
                 if self._context is None:
