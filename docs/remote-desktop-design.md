@@ -26,7 +26,7 @@ For games or video editing, keep using Parsec, or Sunshine with Moonlight. Match
 
 Phase 1's principles hold: nothing gained by default, no elevation by the agent, fail closed. In addition:
 
-1. **For people, never for AI clients.** There is no MCP tool, no scope and no grant for it. No OAuth or static token can open a stream, so no existing or future AI grant includes it.
+1. **For people, never for AI clients.** There is no MCP tool, no scope and no grant for it. No OAuth or static token can open a stream, so no existing or future AI grant includes it. A live view for AI clients is a separate proposal with its own scope and prompt ([`webrtc-desktop-design.md`](webrtc-desktop-design.md)); it does not open these sessions to them.
 2. **It is as powerful as sitting at the computer.** In R1, opening a session asks for the authenticator code again. The owner found that too much for reaching their own computers; [R2](#r2-mouse-keyboard-and-signing-in-once) replaces it with a trusted computer.
 3. **The device decides.** It is off in the device's own config by default. A gateway cannot turn it on.
 4. **Visible and stoppable at the device.** A banner shows for the whole session, and the person there can end it.
