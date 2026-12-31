@@ -340,6 +340,42 @@ $p.ExitCode
     assert not [p for p in (helper.path / "state").iterdir() if p.name.startswith("cancel")]
 
 
+# Stands in for the helper's pause between two readings, so that these tests depend on no clock and no second thread:
+# the record is finished during the third pause, or never.
+def _reading_again(path: Path, whole: str | None) -> str:
+    finish = f"if ($global:Pauses -eq 3) {{ [IO.File]::WriteAllText('{path}', '{whole}') }}" if whole else ""
+    return f"""
+$global:Pauses = 0
+function Start-Sleep([int]$Milliseconds) {{ if ($Milliseconds -ne 100) {{ throw 'another pause' }}; $global:Pauses++; {finish} }}
+$lock = [IO.File]::Open((Join-Path $T 'state/lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+try {{ $said = Invoke-Helper 'cancel.{JOB}' $T }} catch {{ $said = 'error' }}
+$lock.Dispose()
+$said
+$global:Pauses
+"""
+
+
+@pytest.mark.parametrize("half", ["", '{"state":"run'])
+def test_cancelling_while_the_record_is_being_written(helper, half):
+    """The helper empties the record before it writes it; a cancel read it at that instant in CI and failed."""
+    helper(START)
+    path = helper.path / "state" / f"{JOB}.json"
+    whole = json.dumps({**helper.record(), "state": "running"})
+    path.write_text(half, encoding="utf-8")
+    assert ps(STANDINS + _reading_again(path, whole), helper.path).split() == ["0", "3"]
+    assert (helper.path / "state" / f"cancel-{JOB}").exists()
+
+
+@pytest.mark.parametrize("never", ["", '{"state":"run'])
+def test_a_record_that_never_becomes_readable_is_given_up_on(helper, never):
+    """Reading again is bounded: ten readings with nine pauses of 0.1 s, then an error, and no cancellation is claimed."""
+    helper(START)
+    path = helper.path / "state" / f"{JOB}.json"
+    path.write_text(never, encoding="utf-8")
+    assert ps(STANDINS + _reading_again(path, None), helper.path).split() == ["error", "9"]
+    assert not (helper.path / "state" / f"cancel-{JOB}").exists()
+
+
 @pytest.mark.parametrize("request_", [f"cancel.{OTHER}", START])
 def test_a_job_that_was_cut_off_is_not_left_running(helper, request_):
     state = helper.path / "state"

@@ -131,6 +131,13 @@ desktop:
   #   prompt_cooldown_minutes: 10   # after Deny or Stop, that client can't ask again for this long
   #   max_prompts_per_hour: 6       # per client; setting it here means the dashboard can't change it
 
+# An AI's live view of the whole screen (Windows), once the person at the computer allows it on a prompt. Goes under
+# desktop:. Needs pip install contextbridge[live-view] here and on the gateway, and the scopes desktop:app_capture,
+# desktop:capture, desktop:live and desktop:consent_request. See "Live view" in the README.
+#   live: {enabled: true, max_fps: 5, max_bitrate_mbit: 4}
+# With control: true an AI may also ask to use the mouse and keyboard, which is as powerful as running commands. That
+# needs desktop:app_act, desktop:act and computer:execute too.
+
 # The clipboard (Windows). Off unless turned on, and each needs its scope: clipboard:observe for the kind and size of
 # what is there (get_clipboard_info), clipboard:read_image for images such as a Windows+Shift+S screenshot
 # (read_clipboard_image). Nobody is asked before a read. See "Clipboard" in the README.

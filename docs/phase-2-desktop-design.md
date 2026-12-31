@@ -39,7 +39,7 @@ Phase 1's principles hold unchanged: AND-combined scopes, nothing gained by defa
    - Input is refused while the screen is locked or the secure desktop is showing (UAC, sign-in).
 5. **Owner-configured sensitive windows are never seen or touched.** Windows matching the owner's patterns (a password manager, a banking site) are blanked in captures, left out of trees and text, and refuse input.
 6. **One desktop operation at a time, for a bounded time.** A per-device desktop lock serializes calls; no call holds it longer than its deadline.
-7. **No unattended capture.** Nothing is captured except to answer a call: no recording, streaming or background sampling.
+7. **No unattended capture.** Nothing is captured except to answer a call: no recording, streaming or background sampling. The owner has since accepted one exception: a live view of the whole desktop, and control of it, each with its own scope and prompt ([`webrtc-desktop-design.md`](webrtc-desktop-design.md), Q1).
 8. **Two levels, separate permissions.** Application-level access is confined to the owner's chosen applications by the device itself, not by the client's good behaviour. Whole-desktop access needs its own scopes in addition to the application-level ones, so a client's grant alone shows which level it has.
 9. **Human authorization is mandatory, and the human is told it is an AI.** Permissions say what a client *may* be allowed. A human must also authorize the access itself, in one of two ways:
    - **Per request**, the default. The person at the computer sees a prompt saying an AI assistant is asking to view or control the computer, and clicks to agree. This mirrors remote-support tools (Quick Assist, TeamViewer), except that the prompt says plainly the "technician" is an AI, because the person may not know.
@@ -90,7 +90,7 @@ Every capture and input tool takes a `level` argument, `application` (the defaul
 | Focus, minimize, restore a window | `focus_window` | same as `click` | same as `click` |
 | Lock the screen | `lock_screen` | `desktop:lock` (no level) | — |
 | Ask the person at the computer for access (shows the consent prompt) | `request_desktop_access` | `desktop:consent_request` + the scopes of the access asked for: `desktop:app_capture` to view; also `desktop:app_act` + `computer:execute` to control | as `application`, plus `desktop:capture` (view) or `desktop:act` (control) |
-| End an access session early | `end_desktop_access` | `desktop:observe` (no level) | — |
+| End an access session early | `end_desktop_access` | `desktop:consent_request` (no level) | — |
 
 - **Every capture and input call also needs a live authorization:** an access session granted through `request_desktop_access`, or a standing authorization the owner accepted (see "Consent from the person at the computer" and "Advanced Authorization"). Scopes are checked first, at the gateway and on the device; the session is checked on the device. A call outside a live session, or beyond what the session covers, is refused with `consent_required`.
 - **Why `lock_screen` has its own scope, `desktop:lock`:** it can only take access away, and locking is never paired with unlocking: no tool unlocks a screen or types into a sign-in prompt. But it interrupts the person at the computer, and a client allowed to read window titles could otherwise lock the screen repeatedly. So locking needs `desktop:lock`, which is not in `LEGACY_SCOPES` (changed after review of milestone 2.2). It needs no access session.
@@ -264,6 +264,27 @@ While it is live:
 - the decision and the button pressed;
 - the mode, level, applications and duration granted;
 - the client.
+
+### Who can end access, and who can restore it
+
+**A person's authorization grants access. An AI or a person can give it up. Only a person's authorization can restore it.** (Owner's decision, 2026-12-31.) This holds for every assistant alike, whichever company makes it.
+
+An AI should end its own session, with `end_desktop_access`, as soon as one of these is true. It names which as `reason`:
+
+| `reason` | When |
+|---|---|
+| `task_complete` | The assigned task is done |
+| `no_longer_needed` | It can go on without the desktop |
+| `sensitive_information` | It came across something it should not see |
+| `cannot_continue_safely` | It can't go on safely |
+| `user_request` | The user asked it to disconnect |
+
+- **Only its own.** A session belongs to one client's grant. Another client's call ends nothing and answers `ended: false`.
+- **Without approval, and always possible.** It needs only `desktop:consent_request`, which every client that could ask for access holds. An unknown `reason` is logged as `unspecified`; it never keeps the session open.
+- **At once, for viewing and control.** The gateway drops its live view first, so nothing more is given out even if the device can't be reached. Then the device ends the session: capture stops, and a running action stops at its next step and lets go.
+- **Coming back needs a new authorization.** Nothing is remembered from the ended session. Giving access back starts no cooldown, unlike Deny and Stop, so leaving early costs an assistant nothing. (Under Advanced Authorization, not built yet, the owner's standing authorization is that authorization.)
+- **On the record.** The device's `desktop_access_ended` entry holds when, which client (its key and what it calls itself), `reason: client` and the AI's own reason as `why`.
+- **What it can't do.** Ending access doesn't undo what the AI has already seen. Whether an AI leaves when it should is up to the AI; the time limit, the banner and Stop don't depend on it.
 
 ### What the on-screen prompt can and cannot guarantee
 

@@ -27,7 +27,15 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from ..computer.scopes import SCOPE_DESKTOP_APP_CAPTURE, SCOPE_DESKTOP_CONSENT_REQUEST
+from ..computer.scopes import (
+    SCOPE_DESKTOP_ACT,
+    SCOPE_DESKTOP_APP_ACT,
+    SCOPE_DESKTOP_APP_CAPTURE,
+    SCOPE_DESKTOP_CAPTURE,
+    SCOPE_DESKTOP_CONSENT_REQUEST,
+    SCOPE_DESKTOP_LIVE,
+    SCOPE_EXECUTE,
+)
 from . import totp
 
 try:
@@ -129,7 +137,8 @@ def check_passphrase(passphrase: str, stored: str) -> bool:
     return hmac.compare_digest(actual, base64.b64decode(digest))
 
 
-_ACCESS_SCOPES = frozenset({SCOPE_DESKTOP_APP_CAPTURE, SCOPE_DESKTOP_CONSENT_REQUEST})
+_ACCESS_SCOPES = frozenset({SCOPE_DESKTOP_APP_CAPTURE, SCOPE_DESKTOP_CONSENT_REQUEST, SCOPE_DESKTOP_CAPTURE,
+                            SCOPE_DESKTOP_LIVE, SCOPE_DESKTOP_APP_ACT, SCOPE_DESKTOP_ACT})
 
 
 class GrantWatcher:
@@ -781,7 +790,9 @@ class OAuthStore:
             # something running there: a managed browser, or an access session someone granted.
             for device, old_scopes in previous.items():
                 lost = set(old_scopes) - set(kept.get(device, ()))
-                if any(s.startswith("browser:") or s in _ACCESS_SCOPES for s in lost):
+                # Control of the desktop needs computer:execute as well, so losing that ends it too.
+                acts = SCOPE_DESKTOP_ACT in old_scopes and SCOPE_EXECUTE in lost
+                if acts or any(s.startswith("browser:") or s in _ACCESS_SCOPES for s in lost):
                     old_rev = self.grant_revision(grant)
                     grant["revision"] = old_rev + 1
                     superseded_revision = [(str(grant["client_id"]), str(grant_id), old_rev)]

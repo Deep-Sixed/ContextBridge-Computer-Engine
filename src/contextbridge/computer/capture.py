@@ -180,6 +180,23 @@ def count_hidden(windows_top_down: Sequence[Window], chooser: Chooser, area: Rec
     return sum(1 for w in drawn(windows_top_down) if chooser.sensitive(w) and not w.outer.intersect(area).empty)
 
 
+def visible_whole(windows_top_down: Sequence[Window], chooser: Chooser, area: Rect) -> list[Rect]:
+    """All of ``area`` except sensitive windows, for whole-desktop viewing: disjoint rectangles.
+
+    Painted bottom to top like :func:`visible_chosen`. A window lying over a sensitive one shows normally. A window
+    whose program can't be told is hidden too, since it can't be checked against the list."""
+    shown = [area]
+    for window in reversed(drawn(windows_top_down)):
+        hide = window.executable is None or chooser.sensitive(window)
+        cover = (window.outer if hide else window.frame.intersect(window.outer)).intersect(area)
+        if cover.empty:
+            continue
+        shown = [part for rect in shown for part in subtract(rect, cover)]
+        if not hide:
+            shown.append(cover)
+    return shown
+
+
 # --------------------------------------------------------------------------------------------- composition
 
 def compose(pixels: bytes, area: Rect, shown: Sequence[Rect]) -> Any:
@@ -367,6 +384,54 @@ def capture(screen: Screen, chooser: Chooser, *, max_pixels: int, monitor: int |
         "sensitive_hidden": hidden,
         "expires_in_seconds": int(captures.ttl),
     }
+
+
+class WholeScreen:
+    """Successive pictures of one monitor, with sensitive windows hidden, for a live view.
+
+    The window list and the pixels can't be read at the same instant, and Windows can still be drawing a window where
+    it was, or as it was, after it reports a change. While windows are moving, pictures therefore go on but hide more:
+    every sensitive window in full, also where another window covers it, and one that moves along its whole way."""
+
+    LINGER_SECONDS = 0.5  # how long after a change what was sensitive stays hidden
+    MARGIN = 64  # pixels around the way of a moving sensitive window, which is seen only at some points of it
+
+    def __init__(self, screen: Screen, chooser: Chooser, area: Rect, clock: Callable[[], float] = time.monotonic) -> None:
+        self.screen, self.chooser, self.area, self.clock = screen, chooser, area, clock
+        self._seen: dict[tuple[int, Rect], float] = {}  # which sensitive window was where, and when last
+        self._key: tuple | None = None
+        self._changed = clock()
+
+    def _hidden(self, windows: Sequence[Window]) -> list[Window]:
+        return [w for w in drawn(windows) if w.executable is None or self.chooser.sensitive(w)]
+
+    def picture(self) -> Any:
+        """The next picture, or None when the screen can't be shown now (locked, a UAC prompt)."""
+        if not self.screen.session().get("usable"):
+            return None
+        before = self.screen.windows()
+        pixels = self.screen.pixels(self.area)
+        after = self.screen.windows()
+        if max(len(before), len(after)) >= MAX_WINDOWS:  # cut off, so a sensitive window may be missing
+            return None
+        now = self.clock()
+        keys = _snapshot_key(before, self.chooser), _snapshot_key(after, self.chooser)
+        if not self._key == keys[0] == keys[1]:
+            self._changed = now
+        self._key = keys[1]
+        for window in (*self._hidden(before), *self._hidden(after)):
+            self._seen[window.handle, window.outer] = now
+        self._seen = {place: when for place, when in self._seen.items() if now - when <= self.LINGER_SECONDS}
+
+        shown = visible_whole(after, self.chooser, self.area)
+        if now - self._changed <= self.LINGER_SECONDS:
+            for handle in {handle for handle, _ in self._seen}:
+                places = [outer for seen, outer in self._seen if seen == handle]
+                margin = self.MARGIN if len(places) > 1 else 0
+                way = Rect(min(r.left for r in places) - margin, min(r.top for r in places) - margin,
+                           max(r.right for r in places) + margin, max(r.bottom for r in places) + margin)
+                shown = [part for rect in shown for part in subtract(rect, way)]
+        return compose(pixels, self.area, shown)
 
 
 # ------------------------------------------------------------------------------------------------- Windows

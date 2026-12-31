@@ -26,7 +26,7 @@ For games or video editing, keep using Parsec, or Sunshine with Moonlight. Match
 
 Phase 1's principles hold: nothing gained by default, no elevation by the agent, fail closed. In addition:
 
-1. **For people, never for AI clients.** There is no MCP tool, no scope and no grant for it. No OAuth or static token can open a stream, so no existing or future AI grant includes it.
+1. **For people, never for AI clients.** There is no MCP tool, no scope and no grant for it. No OAuth or static token can open a stream, so no existing or future AI grant includes it. A live view for AI clients is a separate proposal with its own scope and prompt ([`webrtc-desktop-design.md`](webrtc-desktop-design.md)); it does not open these sessions to them.
 2. **It is as powerful as sitting at the computer.** In R1, opening a session asks for the authenticator code again. The owner found that too much for reaching their own computers; [R2](#r2-mouse-keyboard-and-signing-in-once) replaces it with a trusted computer.
 3. **The device decides.** It is off in the device's own config by default. A gateway cannot turn it on.
 4. **Visible and stoppable at the device.** A banner shows for the whole session, and the person there can end it.
@@ -155,6 +155,7 @@ The first keyframe was 650 KB. So processor encoding looked affordable without a
 
 - **Latest frame wins, end to end.** The browser acknowledges frames. The device keeps at most two unacknowledged; beyond that it skips capturing. A skipped capture is never encoded, so the stream stays decodable.
 - **The bitrate follows the acknowledgements,** between a floor and `max_bitrate_mbit`, so a move from direct to DERP slows the stream instead of stalling it. The frame rate drops before the text becomes unreadable.
+  - `libx264` follows a change within about a second, without a keyframe; a test measures it.
 - **A still screen sends nothing.** Desktop Duplication reports changes, so an idle desktop costs almost no bandwidth.
 - **The pointer is drawn by the browser** from its position and shape, not baked into the video, so it moves without waiting for a round trip.
 
@@ -453,6 +454,19 @@ Load on Thanatos: capture and encoding 28% of one core, the agent 4%.
 - The P70 managed 27 fps, because capturing and encoding took turns. They now overlap, and it holds 30.
 
 **Also seen:** during Ctrl+Alt+Del the viewer explained that the screen can't be shown, and the picture came back by itself. UAC could not be tested, because both computers approve administrator requests without asking. PyAV 19.1 could not use the P70's NVIDIA encoder with driver 537.70, and used the Intel one.
+
+## Encoder qualification
+
+An encoder is qualified on real hardware with `scripts/qualify_encoder.py <encoder>`: the bitrate that comes out, keyframes, latency and decoding across 4 → 12 → 2 → 8 → 1.5 Mbit/s, and with the rate moving every second as `Flow.adjust` moves it. An encoder that can only change its rate with a keyframe may use one when the rate has moved by a quarter, or when a smaller change has lasted two seconds by the clock; small changes to and fro excuse none. Both are also tried at 10 pictures a second. The owner accepted these two exceptions on 2026-12-31. An encoder with no hardware to test it on stays unqualified.
+
+2026-12-31, PyAV 19.1.0 (FFmpeg 9.1), 1080p at 30 fps, a generated picture; no screen was captured and no network used:
+
+| Encoder | Hardware | Result |
+|---|---|---|
+| `h264_nvenc` | Thanatos, RTX 4070 Ti, driver 621.47 | **Failed** as it was: the bitrate follows, but every change forces a keyframe, 8% ones included. **Passed** once small changes wait: one keyframe 2.0 to 2.1 s after a small lasting change, at 30 and at 10 pictures a second, and none for changes to and fro |
+| `h264_nvenc` | Friday, RTX 3060 Ti, driver 610.43.02 | The same, before and after |
+| `h264_qsv` | P70, HD Graphics 530, driver 31.0.101.2111 | **Passed** unchanged |
+| `h264_amf` | None | **Unqualified.** By FFmpeg's source it reads the bitrate only when opened, so a change would have no effect |
 
 ## Out of scope
 

@@ -112,7 +112,7 @@ class FakeUI:
             self.during()
         return CANCELLED if cancelled() else self.answer
 
-    def show_banner(self, text, on_stop):
+    def show_banner(self, text, on_stop, title=None):
         self.text, self.stop, self.banner = text, on_stop, FakeBanner()
         return self.banner
 
@@ -278,7 +278,7 @@ def test_a_desktop_that_changes_under_the_prompt_is_a_refusal(env, change):
 
 
 def test_what_is_not_available_yet_is_refused_without_a_prompt(env):
-    for kwargs, message in (({"mode": "control"}, "2.4"), ({"mode": " Control "}, "2.4"), ({"level": "desktop"}, "2.6")):
+    for kwargs, message in (({"mode": "control"}, "2.4"), ({"mode": " Control "}, "2.4"), ({"level": "desktop"}, "desktop.live")):
         with pytest.raises(PolicyViolation, match=message):
             env.call(env.access.request, **kwargs)
     for kwargs in ({"mode": "x"}, {"level": "x"}, {"minutes": 20}, {"reason": "a" * 201}):
@@ -528,10 +528,32 @@ def policy_with(tmp_path, **desktop):
     return load_policy(cfg, windows=True)
 
 
+@pytest.mark.parametrize("given, logged", [
+    ("task_complete", "task_complete"), (" Sensitive_Information ", "sensitive_information"),
+    ("user_request", "user_request"), (None, "unspecified"), ("because\nI say so", "unspecified"), (7, "unspecified"),
+])
+def test_an_ai_can_always_leave_and_the_log_says_who_and_why(env, given, logged):
+    env.call(env.access.request)
+    assert env.call(env.access.end_own, given)["ended"] is True
+    [ended] = [e for e in env.log() if e["event"] == "desktop_access_ended"]
+    assert (ended["reason"], ended["why"], ended["client_name"]) == ("client", logged, "Claude") and ended["ts"]
+    assert env.ui.banner.closed
+
+
+def test_leaving_costs_nothing_but_coming_back_needs_the_person(env):
+    env.call(env.access.request)
+    env.call(env.access.end_own, "no_longer_needed")
+    with pytest.raises(ConsentRequired):
+        env.call(env.access.require)
+    env.ui.answer = DENY
+    assert env.call(env.access.request)["decision"] == "denied" and len(env.ui.prompts) == 2
+
+
 def test_scopes():
     assert SCOPE_DESKTOP_CONSENT_REQUEST in ALL_SCOPES and SCOPE_DESKTOP_CONSENT_REQUEST not in LEGACY_SCOPES
     assert required_scopes("request_desktop_access") == (SCOPE_DESKTOP_CONSENT_REQUEST, SCOPE_DESKTOP_APP_CAPTURE)
-    assert required_scopes("end_desktop_access") == (SCOPE_DESKTOP_OBSERVE,)
+    # Whoever can ask can leave: nothing else is needed to give access back.
+    assert set(required_scopes("end_desktop_access")) <= set(required_scopes("request_desktop_access"))
     for tool in ACCESS_TOOLS:
         assert needs_explicit_authorization(tool)
     for held in ([SCOPE_DESKTOP_APP_CAPTURE], [SCOPE_DESKTOP_CONSENT_REQUEST], LEGACY_SCOPES):
@@ -562,7 +584,7 @@ def test_consent_settings_that_do_not_load(tmp_path, consent, message):
 
 
 def test_tools_come_together_and_only_with_capture(tmp_path):
-    assert ACCESS_TOOLS <= available_tools(policy_with(tmp_path))
+    assert ACCESS_TOOLS & available_tools(policy_with(tmp_path)) == ACCESS_TOOLS - {"live_view", "live_act"}
     assert not ACCESS_TOOLS & available_tools(policy_with(tmp_path, capture="off"))
     assert not call_succeeded("request_desktop_access", {"decision": "denied"})
     assert call_succeeded("request_desktop_access", {"decision": "granted"})
@@ -638,7 +660,7 @@ def test_through_a_gateway(tmp_path, workspace, remote_ui):
     async def run():
         async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw, **DESKTOP) as env:
             async with mcp(gw) as client:
-                assert ACCESS_TOOLS <= {t.name for t in await client.list_tools()}
+                assert ACCESS_TOOLS - {"live_view", "live_act"} <= {t.name for t in await client.list_tools()}
                 with pytest.raises(Exception, match="consent_required"):
                     await client.call_tool("capture_screen", {"device": DEVICE})
                 asked = await client.call_tool("request_desktop_access", {"device": DEVICE, "reason": "Check"})
