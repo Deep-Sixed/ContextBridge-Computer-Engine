@@ -4,7 +4,7 @@ Each call looks at the clipboard once, when it is asked. Nothing here watches th
 (Windows+V), or reports when it changed.
 
 Programs such as password managers mark what they copy as not for clipboard monitors, history or sync. Marked
-content is never read, and only the fact that it is marked is reported.
+content is never read, and only which marks it carries is reported.
 
 Windows only for now. The rules are plain Python, kept apart from the Windows calls so they are tested on every
 platform.
@@ -32,10 +32,13 @@ IMAGE_FORMATS = frozenset({CF_BITMAP, CF_DIB, CF_DIBV5})
 TEXT_FORMATS = frozenset({CF_TEXT, CF_UNICODETEXT})
 PNG_FORMAT = "png"  # registered names are compared in lower case, as Windows does
 
-# How programs mark content as private. Present at all:
-SENSITIVE_MARKERS = frozenset({"excludeclipboardcontentfrommonitorprocessing", "clipboard viewer ignore"})
-# A number, where 0 means "not in the history" or "not to other devices":
-SENSITIVE_WHEN_ZERO = frozenset({"canincludeinclipboardhistory", "canuploadtocloudclipboard"})
+# How programs mark content as private (names compared in lower case, as Windows does). Present at all:
+SENSITIVE_MARKERS = {
+    "excludeclipboardcontentfrommonitorprocessing": "ExcludeClipboardContentFromMonitorProcessing",
+    "clipboard viewer ignore": "Clipboard Viewer Ignore",
+}
+# Numbers, where 0 means "not in the clipboard history" and "not to other devices":
+HISTORY_MARKER, UPLOAD_MARKER = "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"
 
 MAX_SOURCE_BYTES = 300 * 1024 * 1024
 MAX_SOURCE_PIXELS = 2 * 7680 * 4320
@@ -74,17 +77,22 @@ class Clipboard:
 
 # --------------------------------------------------------------------------------------------------- rules
 
-def is_sensitive(reader: Reader, formats: list[tuple[int, str]]) -> bool:
-    """Whether the program that copied this marked it as private. A mark that can't be read counts."""
-    for number, name in formats:
-        name = name.lower()
-        if name in SENSITIVE_MARKERS:
-            return True
-        if name in SENSITIVE_WHEN_ZERO:
-            value = reader.data(number)
-            if not value or len(value) < 4 or int.from_bytes(value[:4], "little") == 0:
-                return True
-    return False
+def private_marks(reader: Reader, formats: list[tuple[int, str]]) -> list[str]:
+    """The marks by which the program that copied this made it private; none means it may be read.
+
+    A number that can't be read counts as 0, and is named as unreadable. Keeping a picture out of the history alone
+    does not make it private when the same program says it may go to other devices: Snipping Tool marks its
+    screenshots that way. With text (or anything else) on the clipboard it does, because that may be a password."""
+    names = {name.lower(): number for number, name in formats}
+    marks = [shown for name, shown in SENSITIVE_MARKERS.items() if name in names]
+    values: dict[str, int | None] = {}
+    for marker in (HISTORY_MARKER, UPLOAD_MARKER):
+        if marker.lower() in names:
+            data = reader.data(names[marker.lower()])
+            values[marker] = int.from_bytes(data[:4], "little") if data and len(data) >= 4 else None
+    if values.get(HISTORY_MARKER) == 0 and values.get(UPLOAD_MARKER) == 1 and content_types(formats) == ["image"]:
+        del values[HISTORY_MARKER]
+    return marks + [marker if value == 0 else f"{marker} (unreadable)" for marker, value in values.items() if not value]
 
 
 def content_types(formats: list[tuple[int, str]]) -> list[str]:
@@ -169,16 +177,19 @@ def describe(clipboard: Clipboard) -> dict[str, Any]:
     _check_session(clipboard)
     with clipboard.open() as reader:
         formats = reader.formats()
-        # Of marked content nothing is said, not even its type: a size would give away a password's length.
-        sensitive = is_sensitive(reader, formats)
+        # Of marked content only the marks are told, not even its type: a size would give away a password's length.
+        marks = private_marks(reader, formats)
+        sensitive = bool(marks)
         types = [] if sensitive else content_types(formats)
         numbers = {number for number, _ in formats}
         text_bytes = None
         if "text" in types:
             text_bytes = reader.size(CF_UNICODETEXT if CF_UNICODETEXT in numbers else CF_TEXT)
         sources = _image_sources(reader, formats) if "image" in types else []
-    mark_started(content_types=types, sensitive=sensitive)
+    mark_started(content_types=types, sensitive=sensitive, **({"private_marks": marks} if marks else {}))
     result: dict[str, Any] = {"empty": not formats, "sensitive": sensitive, "content_types": types}
+    if marks:
+        result["private_marks"] = marks
     if "image" in types:
         try:
             width, height = decode(sources, pixels=False)
@@ -196,9 +207,9 @@ def read_image(clipboard: Clipboard, *, max_pixels: int) -> dict[str, Any]:
         formats = reader.formats()
         if not formats:
             raise ClipboardError("no_image: the clipboard is empty")
-        if is_sensitive(reader, formats):
-            raise ClipboardError("clipboard_sensitive: the program that copied this marked it as private, so it is "
-                                 "never read")
+        if marks := private_marks(reader, formats):
+            raise ClipboardError("clipboard_sensitive: the program that copied this marked it as private "
+                                 f"({', '.join(marks)}), so it is never read")
         types = content_types(formats)
         if "image" not in types:
             raise ClipboardError(f"no_image: the clipboard holds {' and '.join(types)}, not an image")

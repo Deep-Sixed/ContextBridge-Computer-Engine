@@ -1369,7 +1369,7 @@ def create_computer_server(
         """Say what kind of content is on a computer's clipboard now, never the content itself. content_types
         lists image, text, files or other (one copy can offer several), with the image's width and height and
         each size_bytes. sensitive is true when the program that copied it, such as a password manager, marked
-        it as private; nothing else is said about it then. Windows only. Needs clipboard.observe on the device
+        it as private; then only private_marks, the marks it used, is added. Windows only. Needs clipboard.observe on the device
         and the clipboard:observe scope."""
         return await run(device, "get_clipboard_info", {})
 
