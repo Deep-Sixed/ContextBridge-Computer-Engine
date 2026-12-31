@@ -1,6 +1,6 @@
 # Remote desktop: lock screen and administrator windows (R3, design)
 
-Status: **proposal, nothing authorized.** Continues [`remote-desktop-design.md`](remote-desktop-design.md). Building, installing and turning on each need the owner's separate approval.
+Status: **proposal; L1 (the prototype) was approved and run on 2026-12-31, nothing else is authorized.** Continues [`remote-desktop-design.md`](remote-desktop-design.md). Building, installing and turning on each need the owner's separate approval.
 
 ## What is really missing
 
@@ -29,6 +29,21 @@ So R3 is worth building for two things: **unlocking after Win+L**, and **control
 | **L4** | The owner installs it on Thanatos and tests | The service | Keep it? |
 
 L0 costs nothing and could make the rest unnecessary.
+
+## L1 results
+
+Measured on Thanatos (Windows 11, RTX 4070 Ti) on 2026-12-31 with a temporary program running as SYSTEM in the screen's session. It had no network connection, kept numbers and no pictures, and has been removed.
+
+| Question | Result |
+|---|---|
+| Can SYSTEM capture the locked screen? | **Yes,** with the same method as today, at 28 to 30 frames a second |
+| Does the encoder survive the switch? | **Yes.** The same NVIDIA encoder ran on through locking, both lock screens and unlocking |
+| How long is the gap when the screen changes? | Capture has to start again each time; the first picture came 0.1 seconds after that |
+| Does a key press reach it? | **Yes.** An Up key on the clock page brought up the sign-in page within 0.1 seconds |
+
+**Windows 11 has two lock screens, on different desktops.** After about a second on the secure desktop (`Winlogon`), the clock page is shown on the *normal* one (`Default`), and the sign-in page on `Winlogon` again. The name of the desktop therefore doesn't say whether the computer is locked; Windows' session flag does. The broker has to follow both.
+
+**Not tested:** mouse input there, typing a PIN, administrator windows, the sign-in screen with nobody signed in, and whether the picture looks right (nobody has seen it: only brightness was measured, and one reading of the clock page was completely dark).
 
 ## How it would work
 
@@ -92,9 +107,9 @@ P70 browser ── Tailscale ──> front (own low-rights service account: web 
 | **L-D3** | Which computers may reach the lock screen? | The P70 only |
 | **L-D4** | Ask for an authenticator code for the lock screen? | No: Windows asks for its own PIN or password. Yes, if the account has none |
 
-## To verify in L1
+## Still to verify, in L2
 
-- That `ddagrab` can capture the secure desktop from SYSTEM. If not, a slower method has to do, which is enough for a sign-in screen.
-- That the picture's encoder survives the switch between desktops.
+- **By eye, that the lock screen's picture is right.** L1 measured only numbers.
+- Mouse input on the sign-in page, and input to administrator windows.
 - Whether Tailscale stays connected at the sign-in screen when nobody is signed in. On Windows that may need its "run unattended" setting.
 - `Ctrl+Alt+Del`: Windows accepts it from a service only with a policy that is not set on Thanatos. It isn't needed to unlock there.
