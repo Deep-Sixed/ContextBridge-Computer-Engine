@@ -55,7 +55,7 @@ def test_a_stream_is_decoded_back_and_a_lost_picture_is_seen(qualify):
     report = stream.report()
     assert report["frames"] == report["decoded"] == 12 and not report["decoder_errors"] + report["wrong_pictures"]
     assert [i for i, f in enumerate(stream.frames) if f["key"]] == [0, 6] and not report["unasked_keyframes"]
-    assert report["psnr_min"] > qualify.MIN_PSNR
+    assert report["psnr_min"] > qualify.MIN_PSNR and len(report["codecs"]) == 1
 
     skipping = qualify.Stream(source, 4000, False)
     for number in range(8):
@@ -71,6 +71,12 @@ def test_a_keyframe_is_excused_only_by_a_large_change_since_the_last(qualify):
                              (10_884, True, False), (5000, True, False), (5400, True, True), (5400, True, False)):
         stream.frames.append({"kbit": kbit, "key": key, "asked": asked, "bytes": 2048})
     assert stream.unasked() == ([[4, 2], [5, 2]], [[1, 2], [7, 2]])
+
+
+def test_the_codec_is_read_from_any_sequence_header(qualify):
+    for header in (0x67, 0x27):  # Intel's encoder writes the second
+        assert qualify.codec_of(b"\0\0\0\1\x09\x10\0\0\0\1" + bytes([header, 0x64, 0, 0x28, 1])) == "avc1.640028"
+    assert qualify.codec_of(b"\0\0\0\1\x61\x88\x84\0\0\0") == ""
 
 
 def test_an_encoder_that_cannot_open_stays_unqualified(qualify, monkeypatch, capsys, tmp_path):

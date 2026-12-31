@@ -74,6 +74,16 @@ def psnr(a: bytes, b: bytes) -> float:
     return round(10 * math.log10(65025 / max(sum((x - y) ** 2 for x, y in zip(a, b)) / len(a), 1e-3)), 1)
 
 
+def codec_of(data: bytes) -> str:
+    """The codec string in a sequence header, whatever importance the encoder gives it; empty if there is none."""
+    at = data.find(b"\x00\x00\x01")
+    while at >= 0 and len(data) > at + 6:
+        if data[at + 3] & 31 == 7:
+            return "avc1." + data[at + 4:at + 7].hex()
+        at = data.find(b"\x00\x00\x01", at + 3)
+    return ""
+
+
 class Stream:
     """One encoder and one decoder, fed one picture at a time."""
 
@@ -104,8 +114,7 @@ class Stream:
                             "bytes": sum(len(d) for _, d in packets), "key": any(k for k, _ in packets),
                             "asked": key or index == 0, "kbit": kbit})
         for _, data in packets:
-            at = data.find(b"\x00\x00\x01\x67")
-            if at >= 0 and (codec := "avc1." + data[at + 4:at + 7].hex()) not in self.codecs:
+            if (codec := codec_of(data)) and codec not in self.codecs:
                 self.codecs.append(codec)
             self._decode(av.Packet(data))
 
