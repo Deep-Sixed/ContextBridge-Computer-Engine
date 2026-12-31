@@ -7,7 +7,10 @@ UI Automation's ``Invoke`` (which sends ``BM_CLICK``) can't allow anything. Remo
 ``SendInput`` too, so they can refuse but not allow, and the prompt says so. This still isn't a security boundary: another
 program of the same user can interfere with this process in other ways.
 
-Both windows' titles contain "ContextBridge", which is on the built-in sensitive list, so captures blank them.
+All windows' titles contain "ContextBridge", which is on the built-in sensitive list, so an AI's captures blank them.
+
+The bar of the owner's remote desktop is also left out of every capture by Windows itself: it is for the person at the
+computer, and only covered part of the picture for the viewer. Since the viewer can't see it, remote clicks pass through.
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ from .consent import (
     INTERRUPTED,
     TIMEOUT,
     Prompt,
+    SessionStatus,
 )
 from .desktop import DesktopUnavailable, per_monitor_dpi
 
@@ -44,6 +48,9 @@ NEEDS_HARDWARE_TEXT = ("It was not allowed. \u201c{}\u201d only works with this 
 BANNER_TITLE = "ContextBridge: an AI can see your screen"
 # Red with white text (0x00BBGGRR): a grey bar went unnoticed by the person it was there to warn.
 BANNER_COLOR, BANNER_TEXT_COLOR = 0x001C1CB7, 0x00FFFFFF
+# The session bar: the viewer's own colours, and the same red behind who is connected.
+BAR_COLOR, BAR_LABEL_COLOR, BAR_TEXT_COLOR = 0x001E1916, 0x00AFA39A, 0x00EDEAE8
+LET_THROUGH_SECONDS = 0.4  # how long the bar lets clicks through after the last remote one
 
 WM_DESTROY, WM_CLOSE, WM_SETFONT, WM_CTLCOLORSTATIC = 0x0002, 0x0010, 0x0030, 0x0138
 WM_KEYDOWN, WM_KEYUP, WM_KEYLAST, WM_TIMER = 0x0100, 0x0101, 0x0109, 0x0113
@@ -164,6 +171,9 @@ class _Api:  # pragma: no cover - Windows
         sig(u.RegisterHotKey, w.BOOL, w.HWND, INT, w.UINT, w.UINT)
         sig(u.UnregisterHotKey, w.BOOL, w.HWND, INT)
         sig(u.GetCurrentInputMessageSource, w.BOOL, ctypes.POINTER(INPUT_MESSAGE_SOURCE))
+        sig(u.SetWindowDisplayAffinity, w.BOOL, w.HWND, w.DWORD)
+        sig(u.SetLayeredWindowAttributes, w.BOOL, w.HWND, w.DWORD, ctypes.c_ubyte, w.DWORD)
+        sig(u.SetWindowLongPtrW, ctypes.c_ssize_t, w.HWND, INT, ctypes.c_ssize_t)
         sig(g.CreateFontW, w.HANDLE, INT, INT, INT, INT, INT, w.DWORD, w.DWORD, w.DWORD, w.DWORD, w.DWORD, w.DWORD,
             w.DWORD, w.DWORD, w.LPCWSTR)
         sig(g.SelectObject, w.HANDLE, w.HDC, w.HANDLE)
@@ -185,7 +195,10 @@ WM_CHANGEUISTATE, UIS_CLEAR, UISF_HIDEFOCUS = 0x0127, 2, 1
 WS_POPUP, WS_CAPTION, WS_SYSMENU, WS_CHILD, WS_VISIBLE = 0x80000000, 0x00C00000, 0x00080000, 0x40000000, 0x10000000
 WS_TABSTOP, WS_BORDER = 0x00010000, 0x00800000
 WS_EX_TOPMOST, WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE = 0x8, 0x80, 0x08000000
-SS_NOPREFIX = 0x80
+WS_EX_TRANSPARENT, WS_EX_LAYERED = 0x20, 0x80000
+WDA_EXCLUDEFROMCAPTURE, LWA_ALPHA, GWL_EXSTYLE = 0x11, 0x2, -20
+SS_NOPREFIX, SS_CENTERIMAGE, SS_CENTER = 0x80, 0x200, 0x1
+DT_SINGLELINE = 0x20
 DT_WORDBREAK, DT_CALCRECT, DT_NOPREFIX = 0x10, 0x400, 0x800
 HWND_TOPMOST = -1
 SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE = 0x1, 0x2, 0x10
@@ -276,6 +289,18 @@ class _Window:  # pragma: no cover - Windows
         finally:
             api.user32.ReleaseDC(self.hwnd, dc)
         return rect.bottom + self.px(2)
+
+    def text_width(self, text: str, font: Any) -> int:
+        api = self.api
+        rect = api.w.RECT(0, 0, 0, 0)
+        dc = api.user32.GetDC(self.hwnd)
+        try:
+            old = api.gdi32.SelectObject(dc, font)
+            api.user32.DrawTextW(dc, text, -1, api.ctypes.byref(rect), DT_SINGLELINE | DT_CALCRECT | DT_NOPREFIX)
+            api.gdi32.SelectObject(dc, old)
+        finally:
+            api.user32.ReleaseDC(self.hwnd, dc)
+        return rect.right + self.px(2)
 
     def child(self, kind: str, text: str, font: Any, x: int, y: int, width: int, height: int, style: int = 0) -> Any:
         hwnd = self.api.user32.CreateWindowExW(0, kind, text, WS_CHILD | WS_VISIBLE | style, x, y, width, height,
@@ -539,6 +564,133 @@ class WindowsBanner:  # pragma: no cover - Windows
             window.dispose()
 
 
+class WindowsSessionBar(WindowsBanner):  # pragma: no cover - Windows
+    """The bar on the computer during the owner's remote desktop, like the one in the viewer. The viewer doesn't see it."""
+
+    # The widest each figure gets, so that the bar doesn't jump about as they change.
+    _WIDEST = {"Connection": "Finding a route", "Latency": "8888 ms", "Bitrate": "88.8 Mbit/s", "FPS": "888",
+               "Time left": "888 min"}
+
+    def __init__(self, api: _Api, status: Callable[[], SessionStatus], on_stop: Callable[[str], None], title: str) -> None:
+        self._status = status
+        self._hidden = self._through = False
+        self._through_until = 0.0
+        super().__init__(api, lambda: status().headline, on_stop, title)
+
+    def let_through(self) -> None:
+        self._through_until = time.monotonic() + LET_THROUGH_SECONDS
+        if not self._through:
+            self._set(True)
+
+    def solid(self) -> None:
+        self._through_until = 0.0
+        if self._through:
+            self._set(False)
+
+    def _set(self, through: bool) -> None:
+        # No lock: Windows sends this to the bar's own thread and waits, which may be about to do the same. If the two
+        # cross, the bar's next tick makes it solid.
+        hwnd = self._hwnd
+        if self._hidden and hwnd:  # a bar the viewer does see works for them too
+            self._through = through
+            self._api.user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, self._ex_style | (WS_EX_TRANSPARENT if through else 0))
+
+    _ex_style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED
+
+    def _loop(self) -> str:
+        api, u = self._api, self._api.user32
+        why: list[str] = []
+        colors: dict[int, tuple[int, int, Any]] = {}  # each text's own colour, background and brush
+        values: dict[str, Any] = {}
+        ticks = 0
+
+        def stop(reason: str) -> None:
+            why.append(reason)
+            u.DestroyWindow(window.hwnd)
+
+        def on_message(message: int, wparam: int, lparam: int) -> int | None:
+            nonlocal ticks
+            if message == WM_CTLCOLORSTATIC and lparam in colors:
+                text, back, brush = colors[lparam]
+                api.gdi32.SetTextColor(wparam, text)
+                api.gdi32.SetBkColor(wparam, back)
+                return brush
+            if message == WM_TIMER:
+                if self._closing.is_set():
+                    u.DestroyWindow(window.hwnd)
+                    return 0
+                if time.monotonic() >= self._through_until:
+                    self._set(False)  # whatever became of the remote input, the person here can always press Stop
+                ticks += 1
+                if ticks % 5 == 0:
+                    status = self._status()
+                    u.SetWindowTextW(headline, status.headline)
+                    for name, value in status.figures:
+                        if name in values:
+                            u.SetWindowTextW(values[name], value)
+                    window.keep_on_top()
+                return 0
+            if message == WM_COMMAND and wparam >> 16 == 0:  # BN_CLICKED
+                stop("stop_button")  # stopping is always safe, so any press counts here, physical or not
+                return 0
+            if message == WM_HOTKEY:
+                stop("hotkey")
+                return 0
+            if message == WM_WTSSESSION_CHANGE and wparam in SESSION_ENDS:
+                stop(SESSION_ENDS[wparam])
+                return 0
+            if message == WM_NCHITTEST:
+                return 2  # HTCAPTION: the bar can be dragged by its text
+            return None
+
+        window = _Window(api, self._title, style=WS_POPUP, ex_style=self._ex_style, on_message=on_message, color=BAR_COLOR)
+        red = api.gdi32.CreateSolidBrush(BANNER_COLOR)
+        try:
+            u.SetLayeredWindowAttributes(window.hwnd, 0, 255, LWA_ALPHA)  # fully opaque; only so that clicks can pass
+            # Before Windows 10 2004 this fails: then the viewer sees the bar, and may press Stop, as before.
+            self._hidden = bool(u.SetWindowDisplayAffinity(window.hwnd, WDA_EXCLUDEFROMCAPTURE))
+            status, pad, gap, height = self._status(), window.px(16), window.px(6), window.px(48)
+            bold, plain = window.font(12, bold=True), window.font(11)
+
+            def text(what: str, font: Any, x: int, width: int, color: int, back: int, brush: Any, style: int = 0) -> Any:
+                hwnd = window.child("STATIC", what, font, x, 0, width, height, SS_NOPREFIX | SS_CENTERIMAGE | style)
+                colors[int(hwnd)] = color, back, brush
+                return hwnd
+
+            x = window.text_width(status.headline, bold) + 2 * pad
+            headline = text(status.headline, bold, 0, x, BANNER_TEXT_COLOR, BANNER_COLOR, red, SS_CENTER)
+            for name, value in status.figures:
+                x += pad
+                width = window.text_width(name, plain)
+                text(name, plain, x, width, BAR_LABEL_COLOR, BAR_COLOR, window._brush)
+                x += width + gap
+                width = window.text_width(self._WIDEST.get(name, value), plain)
+                values[name] = text(value, plain, x, width, BAR_TEXT_COLOR, BAR_COLOR, window._brush)
+                x += width
+            x += pad
+            window.child("BUTTON", "Stop", bold, x, window.px(7), window.px(96), height - window.px(14))
+            if not api.wtsapi32.WTSRegisterSessionNotification(window.hwnd, 0):
+                raise DesktopUnavailable("cannot watch for the session being locked")
+            u.RegisterHotKey(window.hwnd, HOTKEY_ID, MOD_ALT_CTRL_SHIFT_NOREPEAT, ord("S"))
+            if not u.SetTimer(window.hwnd, 1, 200, None):
+                raise DesktopUnavailable("cannot update the bar")
+            window.place(x + window.px(96) + pad, height, top=True)
+            self._hwnd = window.hwnd
+            self._ready.set()
+
+            message = api.w.MSG()
+            while u.GetMessageW(api.ctypes.byref(message), None, 0, 0) > 0:
+                u.TranslateMessage(api.ctypes.byref(message))
+                u.DispatchMessageW(api.ctypes.byref(message))
+            return why[0] if why else "banner_closed"
+        finally:
+            self._hwnd = None
+            u.UnregisterHotKey(window.hwnd, HOTKEY_ID)
+            api.wtsapi32.WTSUnRegisterSessionNotification(window.hwnd)
+            window.dispose()
+            api.gdi32.DeleteObject(red)
+
+
 class WindowsConsentUI:  # pragma: no cover - Windows
     def __init__(self) -> None:
         self._api: _Api | None = None
@@ -586,3 +738,7 @@ class WindowsConsentUI:  # pragma: no cover - Windows
     def show_banner(self, text: Callable[[], str], on_stop: Callable[[str], None], *,
                     title: str = BANNER_TITLE, bottom: bool = False) -> WindowsBanner:
         return WindowsBanner(self.api, text, on_stop, title, bottom)
+
+    def show_session_bar(self, status: Callable[[], SessionStatus], on_stop: Callable[[str], None], *,
+                         title: str) -> WindowsSessionBar:
+        return WindowsSessionBar(self.api, status, on_stop, title)

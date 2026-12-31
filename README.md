@@ -403,7 +403,7 @@ The picture goes straight from the device to the owner's browser over Tailscale 
 3. On the device: `tailscale serve --bg --https=8443 http://127.0.0.1:8796`. This needs HTTPS certificates enabled for the tailnet, and it puts the device's Tailscale name in the public certificate log. Never use `tailscale funnel` for it: a device refuses to open sessions while Funnel publishes that address.
 4. Check it with `contextbridge-doctor desktop`.
 
-**Connecting.** On **Devices**, choose **Connect** and enter a fresh authenticator code (not the one you signed in with). Unless the device is `unattended`, someone there must click **Allow viewing** (or **Allow control**) with its own mouse or keyboard; a click through Parsec or another remote-control program doesn't count. The viewer then opens and shows the connection type, latency, bitrate and frame rate.
+**Connecting.** On **Devices**, choose **Connect** and enter a fresh authenticator code (not the one you signed in with). Unless the device is `unattended`, someone there must click **Allow viewing** (or **Allow control**) with its own mouse or keyboard; a click through Parsec or another remote-control program doesn't count. The viewer then opens and shows the connection type, latency, bitrate and frame rate. **Disconnect** takes you back to the page you came from, **My computers** or **Devices**. When the session ends for another reason, the viewer says why for a few seconds first.
 
 **Signing in once.** Tick **Trust this computer for remote desktop** when you sign in (or when you enter a code to connect). That browser then opens **My computers** directly and connects without a code. With `unattended: true` in a device's own config, nobody has to click Allow on that device either. Together that means: open the page, click **Connect**.
 
@@ -415,7 +415,7 @@ The picture goes straight from the device to the owner's browser over Tailscale 
 | Rule | Detail |
 | --- | --- |
 | Who can view | The browser's computer must be signed in to Tailscale as the **same user** as the device, and hold the single-use ticket the dashboard issued. Tagged machines, other users and Funnel are refused |
-| At the device | A banner stays up for the whole session. Its Stop button and Ctrl+Alt+Shift+S end it. Pressed at the device, they also refuse new requests for 5 minutes; pressed through the viewer, they only disconnect. "Don't ask again today" lasts until midnight |
+| At the device | A bar stays up for the whole session: who is connected, connection, latency, bitrate, FPS, time left and **Stop**. The viewer doesn't see it, and clicks from there pass through it. Nor does any other capture: someone at the device through Parsec, say, won't see it either. Stop and Ctrl+Alt+Shift+S end the session. Pressed at the device, they also refuse new requests for 5 minutes; the keys pressed through the viewer only disconnect. "Don't ask again today" lasts until midnight |
 | What ends it | Stop, Disconnect, signing out of the dashboard, a passphrase change, locking the device, `max_minutes`, the viewer gone for 10 seconds, or the gateway unreachable for 10 seconds |
 | Mouse and keyboard | Only with `mode: control`, which the device checks for every message. Everything held down is let go when the viewer loses focus, disconnects or is silent for 2 seconds |
 | Who comes first | Someone using the device's own mouse or keyboard pauses remote input until a second after they stop. It is also held back while an AI client's request is on the screen, so that request can't be answered remotely |
