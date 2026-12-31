@@ -117,7 +117,22 @@ def make_room(receiver: Any) -> None:
     """Let aiortc's ``receiver`` put pictures of up to ``PICTURE_PACKETS`` together."""
     from aiortc.jitterbuffer import JitterBuffer
 
-    receiver._RTCRtpReceiver__jitter_buffer = JitterBuffer(capacity=PICTURE_PACKETS, is_video=True)
+    class Room(JitterBuffer):
+        """aiortc goes through every packet it holds each time one arrives, which for a large picture takes longer than
+        the packets take to arrive. No picture is complete without its last packet, so there is no need before that."""
+
+        last: tuple[Any, ...] = ()  # the last packets of pictures, while they are held
+
+        def add(self, packet: Any, *args: Any, **kwargs: Any) -> Any:
+            if packet.marker:
+                self.last = (*self.last, packet)
+            return super().add(packet, *args, **kwargs)
+
+        def _remove_frames(self, keep: int) -> Any:
+            self.last = tuple(p for p in self.last if self._packets[p.sequence_number % self._capacity] is p)
+            return super()._remove_frames(keep) if self.last else []
+
+    receiver._RTCRtpReceiver__jitter_buffer = Room(capacity=PICTURE_PACKETS, is_video=True)
 
 
 def _h264() -> list[Any]:

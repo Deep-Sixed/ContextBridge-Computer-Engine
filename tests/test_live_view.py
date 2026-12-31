@@ -6,6 +6,7 @@ import asyncio
 import base64
 import io
 import json
+import random
 import time
 
 import pytest
@@ -568,3 +569,51 @@ def test_the_gateway_puts_a_large_picture_together(packets):
         assert [f.data for f in whole] == [b"".join(n.to_bytes(2, "big") for n in range(packets))]
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_it_gives_the_same_pictures_as_aiortc(seed):
+    """Whatever is lost, late, sent again or never arrives."""
+    pytest.importorskip("aiortc")
+    from types import SimpleNamespace
+
+    from aiortc.jitterbuffer import JitterBuffer
+    from aiortc.rtp import RtpPacket
+
+    rnd, arriving, at = random.Random(seed), [], 65_000
+    for picture in range(60):
+        size = rnd.choice((1, 3, 40, 200))
+        for number in range(size):
+            packet = RtpPacket(payload_type=96, sequence_number=at % 65_536, timestamp=picture * 18_000)
+            packet.marker, packet._data = int(number == size - 1), at.to_bytes(4, "big")
+            if rnd.random() < 0.02:  # lost: sent again a little later, or never
+                if rnd.random() < 0.7:
+                    arriving.append((len(arriving) + rnd.randrange(400), True, packet))
+            else:
+                arriving.append((len(arriving) + rnd.choice((0, 0, 0, 3)), False, packet))
+            at += 1
+    receiver = SimpleNamespace()
+    live_worker.make_room(receiver)
+    ours, theirs = receiver._RTCRtpReceiver__jitter_buffer, JitterBuffer(live_worker.PICTURE_PACKETS, is_video=True)
+    given = 0
+    for _, again, packet in sorted(arriving, key=lambda a: a[0]):
+        (ask, frames), (their_ask, their_frames) = ours.add(packet, again), theirs.add(packet, again)
+        assert (ask, [(f.timestamp, f.data) for f in frames]) == (their_ask, [(f.timestamp, f.data) for f in their_frames])
+        given += len(frames)
+    assert given > 20
+
+
+def test_a_large_picture_is_not_gone_through_for_every_packet(monkeypatch):
+    """That took longer than the packets took to arrive, so more of them were lost."""
+    pytest.importorskip("aiortc")
+    from types import SimpleNamespace
+
+    from aiortc.jitterbuffer import JitterBuffer
+
+    times, whole = [], JitterBuffer._remove_frames
+    monkeypatch.setattr(JitterBuffer, "_remove_frames", lambda self, keep: (times.append(1), whole(self, keep))[1])
+    receiver = SimpleNamespace()
+    live_worker.make_room(receiver)
+    released = [f for p in picture_of(870) for f in receiver._RTCRtpReceiver__jitter_buffer.add(p)[1]]
+    assert len(released) == 1
+    assert len(times) <= 2
