@@ -115,6 +115,7 @@ class Window:
     title: str = ""
     cloaked: bool = False  # DWM does not draw it (another virtual desktop, a suspended app)
     minimized: bool = False
+    unsure: bool = False  # its title could not be read, so it may be a sensitive one
 
 
 @dataclass(frozen=True)
@@ -130,6 +131,8 @@ class Chooser:
         return path.lower() if self.case_insensitive else path
 
     def sensitive(self, window: Window) -> bool:
+        if window.unsure:
+            return True
         if window.executable:
             stem = os.path.basename(window.executable.replace("\\", "/"))
             if stem.lower().endswith(".exe"):
@@ -318,8 +321,14 @@ def capture(screen: Screen, chooser: Chooser, *, max_pixels: int, monitor: int |
     if not session.get("usable"):
         raise CaptureError(f"capture_unavailable: {session.get('reason') or 'the desktop cannot be read'}")
 
+    def listed() -> Sequence[Window]:
+        windows = screen.windows()
+        if len(windows) >= MAX_WINDOWS:  # cut off, so a sensitive window may be missing
+            raise CaptureError("capture_unavailable: too many windows are open to tell which are sensitive")
+        return windows
+
     for _ in range(SNAPSHOT_TRIES):
-        before = screen.windows()[:MAX_WINDOWS]
+        before = listed()
         target_window = None
         if window is not None:
             try:
@@ -347,7 +356,7 @@ def capture(screen: Screen, chooser: Chooser, *, max_pixels: int, monitor: int |
         if area.empty:
             raise CaptureError("capture_unavailable: the window is off screen")
         pixels = screen.pixels(area)
-        after = screen.windows()[:MAX_WINDOWS]
+        after = listed()
         if _snapshot_key(before, chooser) == _snapshot_key(after, chooser):
             break
     else:
@@ -409,9 +418,12 @@ class WholeScreen:
         """The next picture, or None when the screen can't be shown now (locked, a UAC prompt)."""
         if not self.screen.session().get("usable"):
             return None
-        before = self.screen.windows()
-        pixels = self.screen.pixels(self.area)
-        after = self.screen.windows()
+        try:
+            before = self.screen.windows()
+            pixels = self.screen.pixels(self.area)
+            after = self.screen.windows()
+        except IncompleteList:
+            return None
         if max(len(before), len(after)) >= MAX_WINDOWS:  # cut off, so a sensitive window may be missing
             return None
         now = self.clock()
@@ -435,6 +447,28 @@ class WholeScreen:
 
 
 # ------------------------------------------------------------------------------------------------- Windows
+
+class IncompleteList(CaptureError):
+    """Windows did not list all its windows, so one that must stay hidden may be missing."""
+
+    def __init__(self) -> None:
+        super().__init__("capture_unavailable: Windows did not list all its windows; try again")
+
+
+def _title(hwnd: Any, user32: Any, set_error: Callable[[int], Any], get_error: Callable[[], int]) -> tuple[str, bool]:
+    """A window's title, and whether it could be read. Windows gives 0 both for no title and for a failure; only the
+    error number, cleared first, tells them apart."""
+    import ctypes
+
+    set_error(0)
+    length = user32.GetWindowTextLengthW(hwnd)
+    if length <= 0:
+        return "", get_error() == 0
+    buffer = ctypes.create_unicode_buffer(length + 1)
+    if user32.GetWindowTextW(hwnd, buffer, len(buffer)) <= 0:
+        return "", False
+    return buffer.value, True
+
 
 def _windows_screen() -> Screen:  # pragma: no cover - exercised on Windows
     import ctypes
@@ -464,7 +498,10 @@ def _windows_screen() -> Screen:  # pragma: no cover - exercised on Windows
     gdi32.GetDIBits.argtypes = [HANDLE, HANDLE, wintypes.UINT, wintypes.UINT, ctypes.c_void_p, ctypes.c_void_p,
                                 wintypes.UINT]
     HWND = wintypes.HWND
-    user32.IsWindowVisible.argtypes = [HWND]
+    user32.IsWindowVisible.argtypes = user32.IsWindow.argtypes = [HWND]
+    titles = ctypes.WinDLL("user32", use_last_error=True)  # only this way does the error number survive the call
+    titles.GetWindowTextLengthW.argtypes = [HWND]
+    titles.GetWindowTextW.argtypes = [HWND, wintypes.LPWSTR, ctypes.c_int]
     user32.IsIconic.argtypes = [HWND]
     user32.GetWindowRect.argtypes = [HWND, ctypes.POINTER(wintypes.RECT)]
     user32.GetWindowThreadProcessId.argtypes = [HWND, ctypes.POINTER(wintypes.DWORD)]
@@ -520,7 +557,7 @@ def _windows_screen() -> Screen:  # pragma: no cover - exercised on Windows
                 return True
             outer = wintypes.RECT()
             if not user32.GetWindowRect(hwnd, ctypes.byref(outer)):
-                return True
+                return not user32.IsWindow(hwnd)  # closed just now; or somewhere, and where can't be told
             frame = wintypes.RECT()
             if dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(frame),
                                             ctypes.sizeof(frame)) != 0:
@@ -530,18 +567,15 @@ def _windows_screen() -> Screen:  # pragma: no cover - exercised on Windows
                 cloaked.value = 0
             pid = wintypes.DWORD()
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            length = min(user32.GetWindowTextLengthW(hwnd), 512)
-            title = ""
-            if length > 0:
-                buffer = ctypes.create_unicode_buffer(length + 1)
-                user32.GetWindowTextW(hwnd, buffer, len(buffer))
-                title = buffer.value
+            title, read = _title(hwnd, titles, ctypes.set_last_error, ctypes.get_last_error)
             handle = int(hwnd or 0)
             found.append(Window(handle, rect(outer), rect(frame), executable(pid.value, cache), title,
-                                cloaked=bool(cloaked.value), minimized=bool(user32.IsIconic(hwnd))))
+                                cloaked=bool(cloaked.value), minimized=bool(user32.IsIconic(hwnd)), unsure=not read))
             return True
 
-        user32.EnumWindows(callback, 0)
+        # False also when the callback ended it: at MAX_WINDOWS, which callers look for, at a failure or by an exception.
+        if not user32.EnumWindows(callback, 0) and len(found) < MAX_WINDOWS:
+            raise IncompleteList
         return found
 
     def monitors() -> list[Rect]:

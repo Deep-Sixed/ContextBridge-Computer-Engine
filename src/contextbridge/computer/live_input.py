@@ -16,7 +16,7 @@ import time
 from collections.abc import Callable, Sequence
 from typing import Any, Protocol
 
-from .capture import Chooser, Window
+from .capture import MAX_WINDOWS, Chooser, Window
 from .remote_input import KEYS, MAX_TEXT, YIELD_SECONDS, Bounds, Event, InputState
 
 ACTIONS = ("click", "move", "drag", "scroll", "type", "press")
@@ -61,7 +61,10 @@ class Backend(Protocol):
         """The top-level window that would receive keys."""
 
     def elevated(self, window: int) -> bool:
-        """Whether that window's program would silently ignore this one's input."""
+        """Whether that window's program runs as administrator, or this can't be told."""
+
+    def let_go(self) -> bool:
+        """Release what typing left down when it failed half way; False if some of it may still be down."""
 
     def close(self) -> None: ...
 
@@ -199,6 +202,8 @@ class LiveInput:
                 route = _Route(steps, action["action"] == "drag")
                 windows = self._listed()
                 route.found = {place: self._receiver(backend, place, windows) for place in route.places}
+                if route.uses_front:
+                    route.front = self._receiver(backend, None, windows)
                 described["program"] = route.target.executable
                 self._record("live_input_started", **described)  # audited before it takes effect
                 for step in steps:
@@ -218,7 +223,12 @@ class LiveInput:
                     result["characters_sent"] = sent
             finally:
                 if backend is not None:
-                    if not self._let_go(backend, [*owed, *state.release()]):
+                    released = self._let_go(backend, [*owed, *state.release()])
+                    try:
+                        released = backend.let_go() and released
+                    except Exception:  # noqa: BLE001 -- not knowing counts as still down
+                        released = False
+                    if not released:
                         result = {**result, "outcome": "indeterminate", "reason": "a key or mouse button may still be held "
                                   "down on the computer; ask the person there to press and release it"}
                     with contextlib.suppress(Exception):
@@ -264,15 +274,18 @@ class LiveInput:
         windows = self._listed()
         # The place is looked up after the list, so that as little as possible lies between that and the input.
         self._receiver(backend, place, windows, route.expected(place))
-        if place is not None and step["type"] in ("key", "wheel"):
-            # Keys go to the window in front even here, and so does the wheel on a computer set that way.
-            self._receiver(backend, None, windows)
+        if route.uses_front:
+            # Modifiers go to the window in front even here, and so does the wheel on a computer set that way.
+            self._receiver(backend, None, windows, route.expected_front())
 
     def _listed(self) -> dict[int, Window]:
         try:
-            return {w.handle: w for w in self._windows()}
+            windows = self._windows()
         except Exception as exc:  # noqa: BLE001 -- not knowing counts as hidden
             raise ActionRefused(_UNSURE) from exc
+        if len(windows) >= MAX_WINDOWS:  # cut off
+            raise ActionRefused(_UNSURE)
+        return {w.handle: w for w in windows}
 
     def _receiver(self, backend: Backend, place: Place | None, windows: dict[int, Window],
                   expected: Sequence[Window] | None = None) -> Window:
@@ -293,8 +306,8 @@ class LiveInput:
                 raise ActionRefused("that window is hidden from you, so you can't use it" if place is not None else
                                     "the window in front is hidden from you, or there is none, so keys can't go to it")
             if backend.elevated(handle):
-                raise ActionRefused("that program runs as administrator, and Windows doesn't let this one control it; ask "
-                                    "the person at the computer")
+                raise ActionRefused("that program runs as administrator, so you can't control it; ask the person at the "
+                                    "computer")
         except ActionRefused:
             raise
         except Exception as exc:  # noqa: BLE001 -- not knowing counts as hidden
@@ -316,6 +329,10 @@ class _Route:
         self.places: list[Place | None] = list(dict.fromkeys(places)) or [None]
         self.found: dict[Place | None, Window] = {}
         self._at: Place | None = None
+        # A pointer action with modifiers or the wheel depends on two windows, which can change one without the other.
+        self.uses_front = bool(places) and any(step["type"] in ("key", "wheel") for step in steps)
+        self.front: Window | None = None
+        self._pressing = self._pressed = False
 
     @staticmethod
     def _place(step: Message) -> Place | None:
@@ -328,8 +345,16 @@ class _Route:
     def follow(self, step: Message) -> Place | None:
         """Where the pointer is for this step; None for keys alone."""
         self._at = self._place(step) or self._at
+        self._pressing = step["type"] == "button" and step["down"]
         return self._at
 
     def expected(self, place: Place | None) -> list[Window]:
         """What may be there: what was there at the start and, during a drag, the window dragged from, which may follow."""
         return [self.found[place], *([self.target] if self.drag else [])]
+
+    def expected_front(self) -> list[Window]:
+        """What may be in front: what was at the start and, once a button was pressed, the window that was clicked."""
+        assert self.front is not None
+        allowed = [self.front, *([self.target] if self._pressed else [])]
+        self._pressed = self._pressed or self._pressing
+        return allowed

@@ -30,6 +30,7 @@ CONTROL_SCOPES = {*LIVE_SCOPES, "desktop:app_act", "desktop:act", "computer:exec
 class FakeBackend:
     def __init__(self):
         self.played, self.person, self.front, self.admin, self.closed, self.on_play = [], False, 1, False, 0, None
+        self.stuck = False
 
     def play(self, found):
         self.played += found
@@ -47,6 +48,9 @@ class FakeBackend:
 
     def elevated(self, window):
         return self.admin
+
+    def let_go(self):
+        return not self.stuck
 
     def close(self):
         self.closed += 1
@@ -300,9 +304,58 @@ def test_modifiers_and_the_wheel_need_an_allowed_window_in_front_too(desk):
     desk.backend.front = 2  # the password manager in front, and the pointer over another window
     for name in ("click", "scroll"):
         result = desk.run(**ACTIONS[name])
-        assert "in front is hidden" in result["reason"]
-    assert {e[0] for e in desk.backend.played} == {"move"}
+        assert result["outcome"] == "refused" and "in front is hidden" in result["reason"]
+    assert desk.backend.played == []
     assert desk.run(**CLICK) == {"outcome": "completed"}  # a plain click goes only where the pointer is
+
+
+@pytest.mark.parametrize("front", [3, 77, 0])  # another harmless window, an unknown one, none
+@pytest.mark.parametrize("name, keys", [("scroll", None), ("click", "ctrl"), ("click", "ctrl+shift"), ("drag", "shift"),
+                                        ("scroll", "ctrl")])
+def test_the_window_in_front_may_not_change_although_the_one_under_the_pointer_stays(desk, name, keys, front):
+    desk.input._windows = lambda: [win(1, (0, 0, 900, 500)), win(3, (0, 0, 900, 500))]
+    at = []
+
+    def once():
+        if not at:
+            at.append(len(desk.backend.played))
+            desk.backend.front = front
+
+    desk.backend.on_play = once
+    result = desk.run(**{**ACTIONS[name], **({"keys": keys} if keys else {})})
+    assert result == {"outcome": "indeterminate", "reason": "another window came to the front"}
+    assert not desk.backend.held and all(e[-1] is False for e in desk.backend.played[at[0]:])
+
+
+@pytest.mark.parametrize("name", ["scroll", "click", "drag"])
+def test_the_window_under_the_pointer_may_not_change_although_the_one_in_front_stays(desk, name):
+    desk.input._windows = lambda: [win(1, (0, 0, 900, 500)), win(3, (0, 0, 900, 500))]
+    desk.backend.on_play = lambda: setattr(desk.backend, "window_at", lambda x, y: 3)
+    result = desk.run(**ACTIONS[name])
+    assert result == {"outcome": "indeterminate", "reason": "another window is there now"} and not desk.backend.held
+
+
+def test_a_modified_click_may_bring_its_own_window_to_the_front(desk):
+    desk.input._windows = lambda: [win(1, (0, 0, 900, 500)), win(3, (0, 0, 900, 500))]
+    desk.backend.front = 3  # and the click goes to window 1, behind it
+    desk.backend.on_play = lambda: setattr(desk.backend, "front", 1) if ("button", "left") in desk.backend.held else None
+    assert desk.run(action="click", x=0.5, y=0.5, keys="ctrl", double=True) == {"outcome": "completed"}
+    assert desk.backend.played.count(("button", "left", True)) == 2
+
+
+def test_what_typing_left_down_is_said(desk):
+    desk.backend.stuck = True
+    result = desk.run(**ACTIONS["type"])
+    assert result["outcome"] == "indeterminate" and "still be held down" in result["reason"]
+    desk.backend.let_go = lambda: 1 / 0
+    assert "still be held down" in desk.run(**ACTIONS["type"])["reason"]
+
+
+def test_a_window_list_that_was_cut_off_is_not_trusted(desk):
+    desk.input._windows = lambda: [win(1, (0, 0, 900, 500))] * live_input.MAX_WINDOWS
+    for action in ACTIONS.values():
+        assert "couldn't tell" in desk.input.run(action)["reason"]
+    assert desk.backend.played == []
 
 
 def test_keys_that_change_the_window_in_front_still_work(desk):

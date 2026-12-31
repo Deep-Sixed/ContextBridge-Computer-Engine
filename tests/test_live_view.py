@@ -7,6 +7,7 @@ import base64
 import io
 import json
 import time
+from dataclasses import replace
 
 import pytest
 
@@ -127,6 +128,12 @@ def test_no_picture_while_locked_or_when_the_window_list_is_cut_off():
     assert screen.whole.picture() is None
     screen.usable = True
     screen.windows = [win(n, (0, 0, 10, 10)) for n in range(capture.MAX_WINDOWS)]
+    assert screen.whole.picture() is None
+
+    def incomplete():
+        raise capture.IncompleteList
+
+    screen.whole.screen = replace(screen.whole.screen, windows=incomplete)
     assert screen.whole.picture() is None
 
 
