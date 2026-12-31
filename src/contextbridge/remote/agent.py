@@ -613,7 +613,7 @@ class Agent:
                     elif msg["type"] == "end_clipboard_access":
                         # On the loop, so a call that arrives after this can't use what it ends.
                         if self.engine.clipboard is not None:
-                            self.engine.clipboard.end_all("scope_removed")
+                            self.engine.clipboard.end_all("registry_changed")
                     elif msg["type"] == "remote_desktop" and self.remote_desktop is not None:
                         self.remote_desktop.handle(msg)
                     elif msg["type"] == "error":

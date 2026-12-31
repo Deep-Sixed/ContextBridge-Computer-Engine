@@ -99,11 +99,16 @@ class DeviceRecord:
         return True
 
 
+def _revision(state: dict[str, Any]) -> int:
+    value = state.get("revision")
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+
 class DeviceRegistry:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self._state: dict[str, Any] | None = None
-        self._stamp: tuple[int, int, int] | None = None
+        self._stamp: tuple[int, ...] | None = None
 
     # -------------------------------------------------------------- storage
 
@@ -127,6 +132,7 @@ class DeviceRegistry:
         return state
 
     def _write(self, state: dict[str, Any]) -> None:
+        state["revision"] = _revision(state) + 1  # beside the devices, where an older gateway ignores it
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=f".{self.path.name}.", suffix=".tmp")
         try:
@@ -142,13 +148,13 @@ class DeviceRegistry:
         self._state = state
         self._stamp = self._file_stamp()
 
-    def _file_stamp(self) -> tuple[int, int, int] | None:
+    def _file_stamp(self) -> tuple[int, ...] | None:
         """Identity of the file on disk; every atomic write replaces the inode."""
         try:
             st = self.path.stat()
         except FileNotFoundError:
             return None
-        return (st.st_ino, st.st_mtime_ns, st.st_size)
+        return (st.st_ino, st.st_mtime_ns, st.st_size, st.st_ctime_ns)
 
     @contextlib.contextmanager
     def _locked(self) -> Iterator[dict[str, Any]]:
@@ -189,6 +195,13 @@ class DeviceRegistry:
     @property
     def gateway_id(self) -> str:
         return self.state["gateway_id"]
+
+    @property
+    def generation(self) -> tuple[int, tuple[int, ...] | None]:
+        """Which version of the registry this is. Every change makes another one, for good: a change that is undone
+        does not bring the earlier one back. ``revision`` counts the changes made here; the file's own identity also
+        tells of one made by hand, seen or not."""
+        return _revision(self.state), self._stamp
 
     # ------------------------------------------------------------- queries
 

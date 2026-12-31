@@ -45,7 +45,6 @@ from ..computer.dispatch import (
     RESERVED_TOOL_NAMES,
 )
 from ..computer.federation import FederatedTool, tools_from_wire
-from ..computer.scopes import SCOPE_CLIPBOARD_READ_TEXT
 from ..computer.policy import PolicyViolation
 from ..oauth.store import GrantWatcher
 from .protocol import (
@@ -200,8 +199,8 @@ class AgentConnection:
     last_seen: float = field(default_factory=time.monotonic)
     pending: dict[str, _Pending] = field(default_factory=dict)
     dropped: bool = False
-    # How often this device lost the scope for copied text while connected: what was allowed before doesn't count after.
-    clipboard_losses: int = 0
+    # The version of the registry under which this device may have approvals for copied text. Another version ends them.
+    clipboard_generation: Any = None
     clipboard_end: asyncio.Task[None] | None = None  # telling the agent so
     _seq: itertools.count = field(default_factory=lambda: itertools.count(1))
     _send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -419,8 +418,8 @@ class AgentHub:
                 raise RemoteDenied(f"Device '{name}' runs an agent that can't end access to copied text; upgrade it.")
             self._recheck_clipboard(conn, needs)
             if conn.clipboard_end is not None:
-                await asyncio.shield(conn.clipboard_end)  # the agent hears of an earlier loss before this call
-        losses = conn.clipboard_losses
+                await asyncio.shield(conn.clipboard_end)  # the agent hears of it before this call
+        generation = conn.clipboard_generation
         request_id = call.request_id if call is not None else uuid.uuid4().hex[:16]
         future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         conn.pending[request_id] = _Pending(future, call)
@@ -446,8 +445,8 @@ class AgentHub:
         if tool == CLIPBOARD_TEXT_TOOL:
             # The person may have taken a while to answer, and the device hears of a loss later than this gateway.
             self._recheck_clipboard(conn, needs)
-            if conn.clipboard_losses != losses:
-                raise RemoteDenied(f"Device '{name}' lost permission for '{tool}' during the call.")
+            if conn.clipboard_generation != generation:
+                raise RemoteDenied(f"The device registry changed during the call to '{tool}'; ask again.")
         if reply.get("ok") is True and isinstance(reply.get("result"), dict):
             return reply["result"]
         problem = reply.get("error") if isinstance(reply.get("error"), dict) else {}
@@ -471,18 +470,19 @@ class AgentHub:
 
     def _note_scopes(self, conn: AgentConnection, record: DeviceRecord) -> None:
         """Record a change of a connected device's scopes and tell clients to list tools again. Calls already follow
-        the registry; what someone allowed for copied text ends when that scope goes, so it isn't there again when
-        the scope comes back."""
-        if record.scopes == conn.device.scopes:
-            return
-        self._log("device_scopes_changed", device=record.name, device_id=record.device_id,
-                  before=conn.device.scopes, after=record.scopes)
-        if SCOPE_CLIPBOARD_READ_TEXT in conn.device.scopes and SCOPE_CLIPBOARD_READ_TEXT not in record.scopes:
-            conn.clipboard_losses += 1
-            if FEATURE_CLIPBOARD_END in conn.features:
+        the registry.
+
+        What someone allowed for copied text ends with any change to the registry. Looking for the scope alone would
+        miss one that was taken away and given back between two looks."""
+        if conn.clipboard_generation != self.registry.generation:
+            conn.clipboard_generation = self.registry.generation
+            if CLIPBOARD_TEXT_TOOL in conn.tools:
                 conn.clipboard_end = asyncio.create_task(self._send_clipboard_end(conn))
-        conn.device = record
-        self._tools_changed()
+        if record.scopes != conn.device.scopes:
+            self._log("device_scopes_changed", device=record.name, device_id=record.device_id,
+                      before=conn.device.scopes, after=record.scopes)
+            conn.device = record
+            self._tools_changed()
 
     @staticmethod
     async def _send_clipboard_end(conn: AgentConnection) -> None:
@@ -619,6 +619,7 @@ class AgentHub:
         self, ws: ServerConnection, msg: dict[str, Any], peer: str | None
     ) -> AgentConnection | None:
         self.registry.refresh()
+        generation = self.registry.generation
         device_id = msg.get("device_id")
         device = self.registry.get(device_id) if isinstance(device_id, str) else None
         if device is None or not device.active:
@@ -659,6 +660,7 @@ class AgentHub:
             federated=tools_from_wire(caps.get("federated"), reserved=RESERVED_TOOL_NAMES, unknown_scope=unknown_scope),
             features=features_from_wire(caps.get("features")),
             address=peer,
+            clipboard_generation=generation,
         )
         # One admission per device at a time, so two newcomers cannot both get past a live connection.
         async with self._admitting.setdefault(device.device_id, asyncio.Lock()):
@@ -923,7 +925,7 @@ class AgentHub:
             elif now - conn.last_seen > self.heartbeat_seconds * 3:
                 self._log("device_heartbeat_lost", device=conn.device.name, device_id=conn.device.device_id)
                 self._disconnect(conn, "heartbeat", "no heartbeat received")
-            else:
+            elif readable:
                 self._note_scopes(conn, record)
         if not readable:
             raise RegistryError(f"device registry unreadable: {unreadable}")

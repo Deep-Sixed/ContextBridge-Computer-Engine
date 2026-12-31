@@ -101,6 +101,13 @@ class TextPrompt:
         )
 
 
+SESSION_PROBLEMS = {
+    "locked": "the session is locked", "disconnected": "the session is not connected",
+    "session_unknown": "it can't be told whether this computer is unlocked and who is signed in",
+    "desktop_unusable": "the desktop can't be used now",
+}
+
+
 def session_problem(found: dict[str, Any]) -> str | None:
     """Why copied text can't be read in this Windows session: a word for the log, or None when it can. Stricter than
     the ``usable`` flag other tools go by, which also holds while the lock or connection state is unknown."""
@@ -111,6 +118,8 @@ def session_problem(found: dict[str, Any]) -> str | None:
     if found.get("locked") is not False or found.get("state") is None or not found.get("user") \
             or found.get("session_id") is None:
         return "session_unknown"
+    if found.get("usable") is not True:
+        return "desktop_unusable"  # the secure desktop is showing: sign-in, Ctrl+Alt+Del or a UAC prompt
     return None
 
 
@@ -194,6 +203,9 @@ class ClipboardAccess:
         if period is None:
             self._may_ask(client)
         clipboard = self._clipboard()
+        # Again, right before the clipboard is opened: a session that is no longer as it was ends the read here.
+        self._desktop(desktop)
+        self._still(owner, period)
         look = look_at_text(clipboard)
         if look.refused is not None:
             return self._refusal(look.refused, **({"private_marks": list(look.marks)} if look.marks else {}))
@@ -214,39 +226,45 @@ class ClipboardAccess:
     def _release(self, clipboard: Clipboard, look: TextLook, owner: str, desktop: dict[str, Any],
                  period: _Period | None) -> dict[str, Any]:
         """Everything the approval rests on, checked again; then the text of that one look."""
-        if _os_identity(self._desktop()) != _os_identity(desktop):
-            raise ClipboardError("clipboard_unavailable: the desktop session changed")
+        self._desktop(desktop)
         if clipboard.sequence() != look.sequence:
             return self._refusal("clipboard_changed")
         with self._lock:
-            self._check_owner(owner)
+            self._still(owner, period)
             if period is not None:
-                if self._live() is not period:
-                    raise PolicyViolation("consent_required: the approval to read copied text ended; ask again")
                 period.reads += 1
                 period.last_read = time.strftime("%H:%M", time.localtime(self._now()))
         return {"decision": "released", "text": look.text, "truncated": look.truncated, "note": UNTRUSTED}
 
-    def _desktop(self) -> dict[str, Any]:
-        """The desktop session, if copied text may be read in it. Otherwise the 15 minutes end too, whoever has them."""
+    def _still(self, owner: str, period: _Period | None) -> None:
+        """Raise unless the caller isn't revoked and the period it reads under, if any, is still the live one."""
+        with self._lock:
+            self._check_owner(owner)
+            if period is not None and self._live() is not period:
+                raise PolicyViolation("consent_required: the approval to read copied text ended; ask again")
+
+    def _desktop(self, expected: dict[str, Any] | None = None) -> dict[str, Any]:
+        """The desktop session as it is now. The one place that judges it, for reads, prompts and the watch alike:
+        if text may not be read in it, or it isn't the ``expected`` one, this raises. The 15 minutes end with it,
+        whoever has them, and also when they began in another session than this one."""
+        with self._lock:
+            period = self._period
         try:
             found = self.ui.session()
         except Exception:
-            self._end_period("session_unknown")
+            self._end_if(period, "session_unknown")
             raise
-        problem = session_problem(found)
-        if problem is not None:
-            self._end_period(problem)
-        if problem is not None or not found.get("usable"):
-            why = found.get("reason") or {
-                "locked": "the session is locked", "disconnected": "the session is not connected"}.get(
-                problem or "", "it can't be told whether this computer is unlocked and who is signed in")
+        if problem := session_problem(found):
+            self._end_if(period, problem)
+            why = found.get("reason") or SESSION_PROBLEMS[problem]
             raise ClipboardError(f"clipboard_unavailable: {why}")
+        if period is not None and _os_identity(found) != period.os_session:
+            self._end(period, "session_changed")
+        if expected is not None and _os_identity(found) != _os_identity(expected):
+            raise ClipboardError("clipboard_unavailable: the desktop session changed")
         return found
 
-    def _end_period(self, why: str) -> None:
-        with self._lock:
-            period = self._period
+    def _end_if(self, period: _Period | None, why: str) -> None:
         if period is not None:
             self._end(period, why)
 
@@ -301,8 +319,9 @@ class ClipboardAccess:
                 known = answer if answer in (TIMEOUT, CANCELLED, INTERRUPTED) else CANCELLED
                 decided("no_one_answered", known)
                 return "no_one_answered", None
-            after = self.ui.session()
-            if session_problem(after) or not after.get("usable") or _os_identity(after) != _os_identity(desktop):
+            try:
+                self._desktop(desktop)
+            except Exception:  # noqa: BLE001 -- whatever is wrong with the session, the answer doesn't count
                 decided("no_one_answered", INTERRUPTED)  # locked, someone else's desktop by now, or unknown
                 return "no_one_answered", None
             # Recorded before it takes effect: an approval that can't be recorded isn't used.
@@ -354,26 +373,11 @@ class ClipboardAccess:
         return period
 
     def _own_period(self, owner: str) -> _Period | None:
-        """The caller's live period, checked against the desktop as it is now."""
+        """The caller's live period."""
         with self._lock:
             self._check_owner(owner)
             period = self._live()
-        if period is None:
-            return None
-        self._check_desktop(period)
-        with self._lock:
-            return period if self._live() is period and period.owner == owner else None
-
-    def _check_desktop(self, period: _Period) -> None:
-        try:
-            desktop = self.ui.session()
-        except Exception:  # noqa: BLE001 -- a desktop that can't be described can't be shown to be the same one
-            self._end(period, "session_unknown")
-            return
-        if problem := session_problem(desktop):
-            self._end(period, problem)
-        elif _os_identity(desktop) != period.os_session:
-            self._end(period, "session_changed")
+            return period if period is not None and period.owner == owner else None
 
     def _end(self, period: _Period, why: str) -> None:
         with self._lock:
@@ -448,5 +452,6 @@ class ClipboardAccess:
                     return
                 left = period.deadline - self._monotonic()
             self._checks()
-            self._check_desktop(period)
+            with contextlib.suppress(Exception):  # which has then ended it
+                self._desktop()
             time.sleep(min(WATCH_SECONDS, max(0.01, left)))
