@@ -122,16 +122,22 @@ def make_room(receiver: Any) -> None:
         the packets take to arrive. No picture is complete without its last packet, so there is no need before that."""
 
         last: tuple[Any, ...] = ()  # the last packets of pictures, while they are held
+        adding: Any = None  # aiortc may look for pictures before it stores this one, when the sender starts again
 
         def add(self, packet: Any, *args: Any, **kwargs: Any) -> Any:
             if packet.marker:
                 self.last = (*self.last, packet)
+            self.adding = packet
             return super().add(packet, *args, **kwargs)
 
         def _remove_frames(self, keep: int) -> Any:
-            self.last = tuple(p for p in self.last if self._packets[p.sequence_number % self._capacity] is p)
+            self.last = tuple(p for p in self.last
+                              if p is self.adding or self._packets[p.sequence_number % self._capacity] is p)
             return super()._remove_frames(keep) if self.last else []
 
+    # A private name: were it another one in some aiortc, setting it would do nothing, and nobody would notice.
+    if not isinstance(getattr(receiver, "_RTCRtpReceiver__jitter_buffer", None), JitterBuffer):
+        raise RuntimeError("this version of aiortc keeps its packets elsewhere; the live view needs aiortc 1.18")
     receiver._RTCRtpReceiver__jitter_buffer = Room(capacity=PICTURE_PACKETS, is_video=True)
 
 

@@ -291,6 +291,13 @@ Agreed with the owner on 2026-12-31. After deployment, ChatGPT itself watches Th
 
 What is left is mostly the time one such picture takes to send. No server setting was changed.
 
+An independent review (2026-12-31) found that the gateway's version of 3 could hold a picture back when packet numbers jump, as when the sender starts again. That is corrected. The figures above were measured before the correction, which changes only that case. These points stay open:
+
+- **Before AI control, measure how long an action takes to reach the device while a large picture is being sent and packets are lost.** The device sends lost packets again from the same loop that receives actions, and those now wait their turn as well (about 0.3 s for the largest pictures). Read from aiortc's code, not measured.
+- **With a gap in a picture whose last packet is there,** the gateway goes through all its packets for each new one again, as aiortc does.
+- **The last packet of a picture must be marked as such.** aiortc's sender, which the device uses, does that.
+- **An uplink slower than 25 Mbit/s** can still lose packets, at the home router.
+
 ## Acceptance criteria for W1
 
 1. No existing grant, and no grant without `desktop:live`, can open a session.
