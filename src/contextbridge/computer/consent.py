@@ -166,6 +166,24 @@ class Banner(Protocol):
     def close(self) -> None: ...
 
 
+@dataclass(frozen=True)
+class SessionStatus:
+    """What the bar on the computer says during the owner's remote desktop."""
+
+    headline: str  # who is doing what
+    figures: tuple[tuple[str, str], ...] = ()  # each with its label, as in the viewer
+
+
+class SessionBar(Banner, Protocol):
+    """A bar the viewer doesn't see, so its clicks must not land on it."""
+
+    def let_through(self) -> None:
+        """A remote click or move comes next: let it through to what lies under the bar, for a moment."""
+
+    def solid(self) -> None:
+        """The person at the computer is there: they can press Stop."""
+
+
 class ConsentUI(Protocol):
     """The device's own screen. Implementations never report ALLOW for anything but a physical click or key."""
 
@@ -180,6 +198,10 @@ class ConsentUI(Protocol):
     def show_banner(self, text: Callable[[], str], on_stop: Callable[[str], None], *, title: str = ...) -> Banner:
         """Put the banner up (raising if it can't be shown). ``on_stop(reason)`` is called when the person
         stops the session, the session locks or changes, or the banner disappears for any other reason."""
+
+    def show_session_bar(self, status: Callable[[], SessionStatus], on_stop: Callable[[str], None], *,
+                         title: str) -> SessionBar:
+        """The same for the owner's remote desktop: a bar with the session's figures, left out of what is captured."""
 
 
 # ------------------------------------------------------------------------------------------------ prompt limits

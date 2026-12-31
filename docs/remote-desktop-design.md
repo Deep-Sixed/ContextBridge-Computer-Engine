@@ -238,7 +238,7 @@ This is where a person's remote session and phase 2 meet, and it needs explicit 
 | **The trust works only from that computer** | On first use the device reports which Tailscale machine connected, and the trust is tied to it. The device refuses a session opened with that trust from any other machine, so a copied cookie is useless elsewhere |
 | **Only the owner's Tailscale user** | As in R1: another user, a tagged machine and Funnel are refused |
 | **Each device decides** | `mode: control` and `unattended: true` are set in the device's own config. Without `unattended`, someone there still has to click Allow. The gateway cannot change either |
-| **Visible and stoppable** | The red banner stays for the whole session, naming the viewing computer. Stop and the hotkey work, and block new sessions for 5 minutes |
+| **Visible and stoppable** | A bar stays for the whole session, naming the viewing computer. Stop and the hotkey work, and block new sessions for 5 minutes |
 | **It is recorded** | Every session is in the audit log, and the dashboard shows the latest ones |
 
 ### What this gives up
@@ -258,6 +258,7 @@ As described in [Mouse and keyboard](#mouse-and-keyboard): positions as fraction
 - **The device checks each message itself** and drops all input with `mode: view`.
 - **The pointer is drawn by the browser,** so it doesn't lag behind the hand.
 - **The person at the computer wins:** their own mouse or keyboard pauses remote input until a second after they stop. Windows raw input tells a real device from input a program sent; if it can't be read, control doesn't start.
+- **The bar on the device is only for the person there.** Windows leaves it out of every capture (`WDA_EXCLUDEFROMCAPTURE`), so it doesn't cover part of the viewer's picture. An invisible Stop button would then be a trap, so clicks from the viewer pass through the bar. It takes clicks again as soon as someone uses the device's own mouse or keyboard, and otherwise 0.4 to 0.6 seconds after the last remote click or move. Before Windows 10 2004 the viewer sees the bar and can press Stop, as before. The banner of an AI's access is unchanged.
 - **An AI's consent prompt still can't be allowed remotely.** ContextBridge refuses to send input while one is open.
 
 ### Your own computers, and someone else's

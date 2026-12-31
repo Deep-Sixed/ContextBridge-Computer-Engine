@@ -37,7 +37,7 @@ from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Request, Response
 
 from . import tailnet_serve
-from .consent import ALLOW, DENY, DENY_TODAY, DISMISSED, HOTKEY_TEXT
+from .consent import ALLOW, DENY, DENY_TODAY, DISMISSED, HOTKEY_TEXT, SessionStatus
 from .policy import RemoteDesktopPolicy
 from .proctree import ProcessTree
 from .remote_input import InputThread, WindowsBackend
@@ -57,6 +57,7 @@ STATIC = Path(__file__).parent / "static"
 PAGES = {"/": ("viewer.html", "text/html; charset=utf-8"), "/viewer.js": ("viewer.js", "text/javascript; charset=utf-8"),
          "/viewer.css": ("viewer.css", "text/css; charset=utf-8")}
 STREAM_PATH = "/stream"
+ROUTE_NAMES = {"direct": "Direct", "peer_relay": "Peer relay", "derp": "DERP"}
 BANNER_TITLE = "ContextBridge: your screen is being viewed"
 CONTROL_BANNER_TITLE = "ContextBridge: your computer is being controlled"
 INPUT_MESSAGES = frozenset({"move", "by", "button", "wheel", "key", "text", "release"})
@@ -132,6 +133,7 @@ class Session:
     connection: ServerConnection | None = None
     routes: list[str] = field(default_factory=list)
     sent_bytes: int = 0
+    measured: deque[tuple[float, int, int]] = field(default_factory=lambda: deque(maxlen=2))  # when, bytes, frames
     acked: int = 0
     clicks: int = 0
     keys: int = 0
@@ -415,13 +417,13 @@ class RemoteDesktop:
                 await self._pause(session, 0.25)
             if session.reason:
                 return
-            banner = await asyncio.to_thread(self.ui.show_banner, lambda: self._banner_text(session),
+            banner = await asyncio.to_thread(self.ui.show_session_bar, lambda: self._bar_status(session),
                                              lambda why: self._stopped(session, why),
                                              title=CONTROL_BANNER_TITLE if session.control else BANNER_TITLE)
             if session.reason:
                 return
             if session.control:
-                self._input = await asyncio.to_thread(self._start_input)
+                self._input = await asyncio.to_thread(self._start_input, banner)
             self._start_worker(session)
             await self._tell({"session": session.session_id, "state": "live", **self._summary(session)})
             await self._pump(session)
@@ -514,11 +516,22 @@ class RemoteDesktop:
                     self.end("session_changed")
             await asyncio.sleep(0.5)
 
-    def _banner_text(self, session: Session) -> str:
+    def _bar_status(self, session: Session) -> SessionStatus:
+        """What the bar on this computer says: who, and the figures the viewer shows. Called on the bar's own thread."""
         left = max(1, math.ceil((session.deadline - self._clock()) / 60))
-        where = f" from {session.viewer.name}" if session.viewer and session.viewer.name else ""
-        doing = "controlling your computer" if session.control else "watching your screen"
-        return f"This device's owner is {doing}{where}. {left} minute{'' if left == 1 else 's'} left."
+        viewer = session.viewer
+        who = viewer.name if viewer and viewer.name else "The owner"
+        route = ROUTE_NAMES.get(viewer.route, "Finding a route") if viewer else "Finding a route"
+        latency = self._flow.latency_ms(self._clock())
+        bitrate = fps = "\u2013"
+        measured = list(session.measured)
+        if len(measured) == 2 and (seconds := measured[1][0] - measured[0][0]) > 0:
+            bitrate = f"{(measured[1][1] - measured[0][1]) * 8 / seconds / 1e6:.1f} Mbit/s"
+            fps = str(round((measured[1][2] - measured[0][2]) / seconds))
+        return SessionStatus(
+            f"{who} is {'controlling this computer' if session.control else 'watching this screen'}",
+            (("Connection", route), ("Latency", f"{round(latency)} ms" if latency is not None else "\u2013"),
+             ("Bitrate", bitrate), ("FPS", fps), ("Time left", f"{left} min")))
 
     def _summary(self, session: Session) -> dict[str, Any]:
         return {"viewer": session.viewer.name if session.viewer else None,
@@ -652,12 +665,12 @@ class RemoteDesktop:
         session = self._session
         return self._input is not None or (session is not None and session.control and not session.reason)
 
-    def _start_input(self) -> InputThread:
+    def _start_input(self, bar: Any = None) -> InputThread:
         if self._input_backend is not None:
             backend = self._input_backend()
         else:
             backend = WindowsBackend()
-        return InputThread(backend, refused=self._input_refused)
+        return InputThread(backend, refused=self._input_refused, bar=bar)
 
     def _bounds(self) -> tuple[int, int, int, int] | None:
         """Where on the desktop the picture is, so a click lands where it was aimed."""
@@ -791,6 +804,7 @@ class RemoteDesktop:
             if session.connection is None:
                 continue
             self._flow.adjust(now)
+            session.measured.append((now, session.sent_bytes, session.acked))
             if self._worker is not None:
                 self._worker.tell(f"b {self._flow.kbit}")
             self._grant()

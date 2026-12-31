@@ -928,3 +928,47 @@ def test_real_windows_banner_shows_and_closes():
     banner.close()
     banner._thread.join(5)
     assert not banner._thread.is_alive() and stopped == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows prompt and banner")
+def test_real_windows_session_bar_is_there_for_the_person_only():
+    import ctypes
+    from ctypes import wintypes
+
+    from contextbridge.computer.consent import SessionStatus
+    from contextbridge.computer.consent_windows import WindowsConsentUI
+    from contextbridge.computer.desktop import per_monitor_dpi
+
+    ui = WindowsConsentUI()
+    if not ui.session().get("usable"):
+        pytest.skip("no usable desktop")
+    user32, stopped = ctypes.WinDLL("user32"), []
+    user32.WindowFromPoint.restype = user32.GetAncestor.restype = ctypes.c_void_p
+    user32.WindowFromPoint.argtypes = [wintypes.POINT]
+    user32.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+    user32.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.RECT)]
+    with per_monitor_dpi():
+        bar = ui.show_session_bar(lambda: SessionStatus("p70 is watching this screen", (("FPS", "30"),)), stopped.append,
+                                  title="ContextBridge: automated test, closes by itself")
+        try:
+            rect = wintypes.RECT()
+            user32.GetWindowRect(bar._hwnd, ctypes.byref(rect))
+            on_stop = wintypes.POINT(rect.right - 60, (rect.top + rect.bottom) // 2)
+
+            def takes_clicks():
+                return user32.GetAncestor(user32.WindowFromPoint(on_stop), 2) == bar._hwnd
+
+            if not bar._hidden:
+                pytest.skip("this Windows can't leave a window out of captures")
+            assert takes_clicks()
+            bar.let_through()
+            assert not takes_clicks()
+            bar.solid()
+            assert takes_clicks()
+            bar.let_through()
+            time.sleep(1)
+            assert takes_clicks()  # by itself, should the remote input have died
+        finally:
+            bar.close()
+    time.sleep(0.3)
+    assert stopped == []

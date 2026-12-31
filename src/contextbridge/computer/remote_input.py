@@ -178,8 +178,10 @@ class InputThread:
     """Plays a session's input in order, on its own thread: a slow program must not hold up the stream."""
 
     def __init__(self, backend: Backend, *, refused: Callable[[], bool] = lambda: False,
-                 clock: Callable[[], float] = time.monotonic) -> None:
-        self.state = InputState()
+                 clock: Callable[[], float] = time.monotonic, bar: Any = None) -> None:
+        """``bar`` is the session's bar on this computer's screen, which the viewer doesn't see: remote clicks go through
+        it, and it is there again for the person at the computer as soon as they move."""
+        self.state, self._bar = InputState(), bar
         self.backend, self._refused, self._clock = backend, refused, clock
         self._queue: queue.Queue[tuple[dict[str, Any], Bounds | None] | None] = queue.Queue(MAX_QUEUED)
         self._heard = clock()
@@ -248,9 +250,12 @@ class InputThread:
         self._notice()
         if self.yielding and not (message.get("type") in ("key", "button") and message.get("down") is False):
             self._play(self.state.release())
+            self._tell_bar("solid")
             return
         if message.get("here") is True and message.get("down") is True and not self._shown(bounds):
             return
+        if message.get("type") in ("move", "by", "button", "wheel"):
+            self._tell_bar("let_through")
         self._play(self.state.events(message, bounds))
 
     def _shown(self, bounds: Bounds | None) -> bool:
@@ -262,6 +267,11 @@ class InputThread:
             return False
         return found is not None and bounds is not None and (
             0 <= found[0] - bounds[0] < bounds[2] and 0 <= found[1] - bounds[1] < bounds[3])
+
+    def _tell_bar(self, what: str) -> None:
+        if self._bar is not None:
+            with contextlib.suppress(Exception):  # it turns solid by itself, so the worst is a remote press on Stop
+                getattr(self._bar, what)()
 
     def _play(self, events: list[Event]) -> None:
         if events:

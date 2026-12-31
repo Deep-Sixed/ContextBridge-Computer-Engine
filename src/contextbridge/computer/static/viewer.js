@@ -16,6 +16,7 @@
     gateway_lost: 'The device lost its ContextBridge gateway, so the session ended.', agent_stopped: 'ContextBridge stopped on the device.',
     capture_stopped: 'The device could not go on capturing its screen.', banner_closed: 'The notice on the device was closed.',
   };
+  const RETURNING = ' Going back to your computers…', READ_SECONDS = 6;
   let socket = null, decoder = null, codec = '', bytes = 0, drawn = 0, over = false, retryUntil = 0, left = 0, live = false;
   let control = false, aim = null, by = null, aimed = false, hover = false;
   // Locking the mouse: asked for; whether the program on the device shows a pointer; whether it has hidden it since.
@@ -232,6 +233,15 @@
 
   const finish = text => { take(false); over = true; note(text); $('bye').disabled = true; for (const id of ['route', 'latency', 'bitrate', 'fps', 'left']) $(id).textContent = '–'; };
 
+  // To the page this one was opened from: "My computers", or "Devices" when signed in. Not a link there: the visit would
+  // start on this site, and browsers then leave out the dashboard's cookie. In a tab without that page nothing happens.
+  let leaving = false;
+  const goBack = (seconds = 0) => {
+    if (leaving) return;
+    leaving = true;
+    setTimeout(() => history.back(), seconds * 1000);
+  };
+
   const connect = () => {
     const mine = socket = new WebSocket(`wss://${location.host}/stream`);
     mine.binaryType = 'arraybuffer';
@@ -243,12 +253,19 @@
     };
     mine.onclose = event => {
       if (mine !== socket || over) return;
-      if (event.code === 4000) return finish(ENDED[event.reason] || `The session ended: ${event.reason}.`);
+      if (event.code === 4000) {
+        const asked = event.reason === 'disconnected';
+        finish((ENDED[event.reason] || `The session ended: ${event.reason}.`) + (asked || history.length < 2 ? '' : RETURNING));
+        return goBack(asked ? 0 : READ_SECONDS);
+      }
       if (event.code === 4001) return finish('This link was already used or has expired. Connect again from the ContextBridge dashboard.');
       if (event.code === 4002) return finish('This session continues in another window.');
       if (kind !== 'resume') return finish('Could not connect to the device over Tailscale. Connect again from the ContextBridge dashboard.');
       retryUntil = retryUntil || performance.now() + 9000;
-      if (performance.now() > retryUntil) return finish(ENDED.viewer_left);
+      if (performance.now() > retryUntil) {
+        finish(ENDED.viewer_left + (history.length < 2 ? '' : RETURNING));
+        return goBack(READ_SECONDS);
+      }
       note('Connection lost. Reconnecting…');
       live = false;
       setTimeout(connect, 500);
@@ -265,7 +282,13 @@
     say({type: 'ping', t: performance.now()});
   }, 1000);
 
-  $('bye').onclick = () => { say({type: 'bye'}); finish(ENDED.disconnected); };
+  $('bye').onclick = () => {
+    say({type: 'bye'});
+    finish(ENDED.disconnected);
+    // Once the device has closed it, so that the message arrives and you can connect again at once; or soon anyway.
+    if (socket && socket.readyState < 2) socket.onclose = () => goBack();
+    setTimeout(goBack, 3000);
+  };
   // In full screen, Edge and Chrome also pass on Alt+Tab, Ctrl+W and the Windows key. Hold Esc to leave.
   const fill = async () => {
     if (!document.fullscreenElement) await $('stage').requestFullscreen();
