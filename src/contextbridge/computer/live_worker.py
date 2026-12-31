@@ -43,6 +43,10 @@ SETTLE_SECONDS, CALM_SECONDS = 1.5, 0.3  # after an action: how long to wait for
 REMEMBERED = 32  # pictures given out that an action may still refer to
 AROUND = 16  # quarter-size pixels around a target that must not have changed since
 RTP_CLOCK = 90_000
+# A page that changes all at once is some 400 packets. Sent in one go they overflow the gateway's receive buffer, which
+# Linux keeps to about 180 of them (net.core.rmem_max), and the picture stops until they have been sent again. So no more
+# than PACE_BURST bytes leave at once, and the rest at PACE_KBIT, or at three times the picture's bitrate if that is more.
+PACE_KBIT, PACE_BURST = 25_000, 64 * 1024
 _CANDIDATE = re.compile(r"a=candidate:(\S+) 1 udp \d+ (\S+) (\d+) typ host\b.*", re.IGNORECASE)
 
 
@@ -75,6 +79,35 @@ def _connection(stun: list[str]) -> Any:
 
     # An empty list, not None: aiortc would otherwise use a public STUN server.
     return RTCPeerConnection(RTCConfiguration(iceServers=[RTCIceServer(urls=stun)] if stun else []))
+
+
+class Pace:
+    """When each packet may leave: up to ``burst`` bytes at once, then at ``kbit``."""
+
+    def __init__(self, kbit: int, burst: int = PACE_BURST) -> None:
+        self._second = kbit * 1000 / 8  # bytes
+        self._ahead = burst / self._second
+        self._due = 0.0
+
+    def delay(self, size: int, now: float) -> float:
+        """How long a packet of ``size`` bytes has to wait. Those after it wait for it too."""
+        self._due = max(self._due, now - self._ahead) + size / self._second
+        return max(0.0, self._due - now)
+
+
+def pace(transport: Any, kbit: int) -> None:
+    """Spread out what leaves through aiortc's ``transport``, which sends every packet of a picture at once. Reports
+    about the connection (RTCP) don't wait."""
+    from aiortc.rtp import is_rtcp
+
+    send, paced = transport._send_rtp, Pace(max(PACE_KBIT, 3 * kbit))
+
+    async def send_paced(data: bytes) -> None:
+        if not is_rtcp(data) and (delay := paced.delay(len(data), time.monotonic())) > 0:
+            await asyncio.sleep(delay)
+        await send(data)
+
+    transport._send_rtp = send_paced
 
 
 def _h264() -> list[Any]:
@@ -240,6 +273,7 @@ async def send(config: dict[str, Any], say: Callable[[dict[str, Any]], None], cl
         say({"answer": pc.localDescription.sdp, **place})
         if not await _connected(pc):
             return
+        pace(sender.transport, int(config["kbit"]))
         # Nothing is captured before someone is there to receive it.
         capturer.start()
         while pc.connectionState == "connected" and not closed.is_set():

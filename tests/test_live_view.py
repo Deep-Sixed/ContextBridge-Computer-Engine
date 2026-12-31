@@ -427,3 +427,106 @@ def test_the_device_answers_a_request_for_a_keyframe(monkeypatch):
         await pc.close()
 
     asyncio.run(run())
+
+
+# ---- a large picture is not sent in one burst ----
+
+RTP, RTCP = bytes([0x80, 96]), bytes([0x80, 200])  # how each kind of packet begins
+PACKET = 1200
+
+
+class Line:
+    """Stands in for aiortc's transport, on a clock that only sleeping moves on: the tests depend on no real time."""
+
+    def __init__(self, monkeypatch) -> None:
+        self.now, self.left = 1000.0, []
+        monkeypatch.setattr(live_worker.time, "monotonic", lambda: self.now)
+        monkeypatch.setattr(live_worker.asyncio, "sleep", self.sleep)
+
+    async def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+    async def _send_rtp(self, data: bytes) -> None:
+        self.left.append((self.now, data))
+
+    def most(self, seconds: float) -> int:
+        """The most bytes that left within any ``seconds``."""
+        return max(sum(len(d) for t, d in self.left if start <= t <= start + seconds) for start, _ in self.left)
+
+
+@pytest.mark.parametrize("kbit, rate", [(4000, 25_000), (20_000, 60_000)])
+def test_a_large_picture_is_spread_out(monkeypatch, kbit, rate):
+    """Some 400 packets at once overflowed the gateway's receive buffer (213 KB asked for, about 180 packets), and the
+    picture stood still for up to 1.8 s."""
+    pytest.importorskip("aiortc")
+    line = Line(monkeypatch)
+    live_worker.pace(line, kbit)
+    picture = [RTP + number.to_bytes(2, "big") + bytes(PACKET - 4) for number in range(420)]
+
+    async def send():
+        for packet in picture:
+            await line._send_rtp(packet)
+
+    asyncio.run(send())
+    assert [d for _, d in line.left] == picture  # every one, in order
+    in_10_ms = rate * 1000 / 8 * 0.01
+    assert line.most(0.01) <= live_worker.PACE_BURST + in_10_ms + PACKET
+    assert line.most(0.01) < 180 * PACKET
+    size = 420 * PACKET
+    assert line.now - 1000 == pytest.approx((size - live_worker.PACE_BURST) / (rate * 125), rel=0.01)
+
+
+def test_ordinary_pictures_and_reports_do_not_wait(monkeypatch):
+    pytest.importorskip("aiortc")
+    line = Line(monkeypatch)
+    live_worker.pace(line, 4000)
+
+    async def send():
+        for _ in range(50):  # five pictures a second of 48 KB each, for 10 seconds
+            before = line.now
+            for _ in range(40):
+                await line._send_rtp(RTP + bytes(PACKET - 2))
+            assert line.now == before
+            line.now += 0.2
+        for _ in range(200):  # a large one, then a report about the connection
+            await line._send_rtp(RTP + bytes(PACKET - 2))
+        before = line.now
+        await line._send_rtp(RTCP + bytes(60))
+        assert line.now == before
+
+    asyncio.run(send())
+
+
+def test_time_without_pictures_does_not_allow_a_larger_burst():
+    pace = live_worker.Pace(8000, burst=10_000)  # a million bytes a second
+    assert pace.delay(10_000, 50.0) == pytest.approx(0)
+    assert pace.delay(1000, 50.0) == pytest.approx(0.001)
+    assert pace.delay(1000, 50.0) == pytest.approx(0.002)
+    assert pace.delay(10_000, 9000.0) == pytest.approx(0)
+    assert pace.delay(1000, 9000.0) == pytest.approx(0.001)
+
+
+def test_the_device_sends_its_pictures_spread_out(monkeypatch):
+    """The whole way through aiortc: what leaves for the gateway has gone through the pace."""
+    pytest.importorskip("aiortc")
+    from aiortc import RTCSessionDescription
+
+    sizes, delay = [], live_worker.Pace.delay
+    monkeypatch.setattr(live_worker.Pace, "delay", lambda self, size, now: (sizes.append(size), delay(self, size, now))[1])
+
+    async def run():
+        pc, answered, closed, tracks = live_worker._connection([]), asyncio.Queue(), asyncio.Event(), []
+        pc.on("track", tracks.append)
+        pc.addTransceiver("video", direction="recvonly").setCodecPreferences(live_worker._h264())
+        await pc.setLocalDescription(await pc.createOffer())
+        sending = asyncio.create_task(live_worker.send(
+            {"offer": pc.localDescription.sdp, "monitor": 0, "fps": 15, "kbit": 1000, "max_pixels": 1_000_000,
+             "source": "pattern"}, answered.put_nowait, closed))
+        await pc.setRemoteDescription(RTCSessionDescription((await answered.get())["answer"], "answer"))
+        await asyncio.wait_for(tracks[0].recv(), 20)
+        assert sizes  # the first picture was not sent before the pace was in place
+        closed.set()
+        await sending
+        await pc.close()
+
+    asyncio.run(run())
