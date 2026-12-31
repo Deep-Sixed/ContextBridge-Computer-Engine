@@ -79,6 +79,7 @@ NOT_EXERCISED = {
     "lock_screen": "locks the desktop; Windows only, and the device policies leave desktop observation off",
     "capture_screen": "needs an interactive Windows desktop; the device policies leave desktop capture off",
     "live_view": "needs an interactive Windows desktop; the device policies leave desktop.live off",
+    "live_act": "acts in a live_view; the device policies leave desktop.live off",
     "request_desktop_access": "shows a prompt on an interactive Windows desktop; desktop capture is off",
     "end_desktop_access": "ends access from request_desktop_access; desktop capture is off",
     "get_clipboard_info": "Windows only; the device policies leave the clipboard off",

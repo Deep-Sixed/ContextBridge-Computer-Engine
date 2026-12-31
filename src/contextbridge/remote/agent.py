@@ -474,6 +474,8 @@ class Agent:
         self.remote_desktop: Any = None
         if config.policy.remote_desktop.mode != "off":
             self._attach_remote_desktop()
+        if self.remote_desktop is not None and self.engine.live is not None:
+            self.engine.live.owner_in_control = lambda: self.remote_desktop.in_control
         self.connected = asyncio.Event()
         self._ws: ClientConnection | None = None
         self._loop: asyncio.AbstractEventLoop | None = None

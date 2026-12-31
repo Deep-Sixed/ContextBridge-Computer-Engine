@@ -75,6 +75,14 @@ def normalize_level(level: Any) -> str:
     return value
 
 
+def normalize_mode(mode: Any) -> str:
+    """``view``, or ``control``: the mouse and keyboard too."""
+    value = mode.strip().lower() if isinstance(mode, str) else None
+    if value not in ("view", "control"):
+        raise ValueError("mode must be view or control")
+    return value
+
+
 def program_label(path: str) -> str:
     name = path.replace("\\", "/").rsplit("/", 1)[-1]
     return name[:-4] if name.lower().endswith(".exe") else name
@@ -91,8 +99,19 @@ class Prompt:
     hotkey: bool = True  # whether the stop hotkey could be registered
     level: str = "application"  # desktop: the whole screen, live
 
-    title: str = "ContextBridge: an AI is asking to see your screen"
-    heading: str = "An AI assistant is asking to see your screen."
+    control: bool = False  # and the mouse and keyboard
+
+    @property
+    def title(self) -> str:
+        return f"ContextBridge: an AI is asking to {'control your computer' if self.control else 'see your screen'}"
+
+    @property
+    def heading(self) -> str:
+        return f"An AI assistant is asking to {'see and control your computer' if self.control else 'see your screen'}."
+
+    @property
+    def allow_label(self) -> str:
+        return "Allow control" if self.control else "Allow viewing"
 
     @property
     def labels(self) -> str:
@@ -107,8 +126,10 @@ class Prompt:
             f"The client calls itself \u201c{self.client_name}\u201d.",
             f"It will be able to: see only {self.labels}, for {self.minutes} minutes." if self.level == "application" else
             f"It will be able to: watch EVERYTHING on your screen, live, for {self.minutes} minutes. Password managers "
-            "and similar windows are hidden, but close anything else you want to keep private. It can't use your mouse "
-            "or keyboard.",
+            "and similar windows are hidden, but close anything else you want to keep private. " + (
+                "It will also USE YOUR MOUSE AND KEYBOARD, in any program: it can open, change, send and delete things as "
+                "you could. Your own mouse and keyboard always take over." if self.control
+                else "It can't use your mouse or keyboard."),
             f"The AI's reason (written by the AI): \u201c{self.reason}\u201d" if self.reason
             else "The AI gave no reason.",
             f"You can stop it at any time {stop}.",
@@ -119,10 +140,12 @@ class Prompt:
         return "\n\n".join((self.heading, *self.paragraphs))
 
 
-def banner_text(client_name: str, applications: tuple[str, ...], seconds_left: float, level: str = "application") -> str:
+def banner_text(client_name: str, applications: tuple[str, ...], seconds_left: float, level: str = "application",
+                control: bool = False) -> str:
     left = max(1, math.ceil(seconds_left / 60))
     labels = ", ".join(program_label(a) for a in applications)
-    seen = f"can view: {labels}" if level == "application" else "can watch EVERYTHING on your screen, live"
+    seen = f"can view: {labels}" if level == "application" else (
+        "can watch EVERYTHING on your screen, live" + (", and USE YOUR MOUSE AND KEYBOARD" if control else ""))
     return (f"An AI assistant (calls itself \u201c{client_name}\u201d) {seen}. "
             f"{left} minute{'' if left == 1 else 's'} left.")
 
@@ -144,7 +167,7 @@ class ConsentUI(Protocol):
     def ask(self, prompt: Prompt, timeout: float, cancelled: Callable[[], bool]) -> str:
         """Show the prompt and wait; returns one of the endings above."""
 
-    def show_banner(self, text: Callable[[], str], on_stop: Callable[[str], None]) -> Banner:
+    def show_banner(self, text: Callable[[], str], on_stop: Callable[[str], None], *, title: str = ...) -> Banner:
         """Put the banner up (raising if it can't be shown). ``on_stop(reason)`` is called when the person
         stops the session, the session locks or changes, or the banner disappears for any other reason."""
 
@@ -239,6 +262,7 @@ class AccessSession:
     banner: Banner | None = None
     ended: str | None = None  # why it ended; set once, possibly before it came into force
     level: str = "application"
+    mode: str = "view"
     on_end: list[Callable[[], None]] = field(default_factory=list)  # what stops with it, such as a live view
 
 
@@ -278,9 +302,11 @@ class DesktopAccess:
         watch: bool = True,
         application: bool = True,
         live: bool = False,
+        control: bool = False,
     ) -> None:
         self.policy = policy
         self.levels = {"application": application, "desktop": live}  # which this device offers
+        self.control = control
         self.applications = applications
         self.ui = ui
         self.limits = PromptLimits(policy, state / "desktop-prompts.json" if state is not None else None, now)
@@ -298,15 +324,17 @@ class DesktopAccess:
 
     def request(self, *, mode: str = "view", level: str = "application", minutes: int = 15,
                 reason: str = "") -> dict[str, Any]:
-        mode, level = mode.strip().lower(), normalize_level(level)
-        if mode not in ("view", "control"):
-            raise ValueError("mode must be view")
-        if mode == "control":
-            raise PolicyViolation("mode: control is not available yet (phase 2 milestone 2.4); ask for view")
+        mode, level = normalize_mode(mode), normalize_level(level)
         if not self.levels[level]:
             raise PolicyViolation("this device doesn't offer the whole desktop (desktop.live); ask for level: application"
                                   if level == "desktop" else
                                   "this device doesn't offer chosen applications (desktop.capture); ask for level: desktop")
+        if mode == "control" and level != "desktop":
+            raise PolicyViolation("mode: control is available only with level: desktop, not for chosen applications yet "
+                                  "(phase 2 milestone 2.4)")
+        if mode == "control" and not self.control:
+            raise PolicyViolation("this device doesn't let an AI use its mouse and keyboard (desktop.live.control); ask for "
+                                  "mode: view")
         if minutes not in MINUTES:
             raise ValueError("minutes must be 15, 30 or 60")
         if minutes > self.policy.max_minutes:
@@ -330,8 +358,8 @@ class DesktopAccess:
             if live is not None:
                 if live.owner != owner:
                     raise PromptLimited("prompt_limited: another client has desktop access on this device now")
-                if live.level != level:
-                    raise PolicyViolation(f"you already have access at level: {live.level}; end it with "
+                if (live.level, live.mode) != (level, mode):
+                    raise PolicyViolation(f"you already have access with level: {live.level}, mode: {live.mode}; end it with "
                                           "end_desktop_access before asking for another")
                 # Asked again, perhaps because the first answer never reached the client. Nothing is extended.
                 return {**self._granted(live), "already_active": True}
@@ -364,7 +392,7 @@ class DesktopAccess:
             return {"decision": "no_one_answered", "reason": why}
 
         prompt = Prompt(client_name=name, applications=self.applications, minutes=minutes,
-                        reason=clean_text(reason, MAX_REASON), hotkey=self.ui.hotkey_available(), level=level)
+                        reason=clean_text(reason, MAX_REASON), hotkey=self.ui.hotkey_available(), level=level, control=mode == "control")
         self.limits.prompted(client)
         stop_watch = threading.Event()
         if self._watch and self.on_watch:
@@ -392,7 +420,7 @@ class DesktopAccess:
         seconds = minutes * 60
         session = AccessSession(
             access_id=f"acc_{secrets.token_hex(8)}", owner=pending.owner, client=client, client_name=name,
-            applications=self.applications if level == "application" else (), level=level, os_session=_os_identity(after), minutes=minutes,
+            applications=self.applications if level == "application" else (), level=level, mode=mode, os_session=_os_identity(after), minutes=minutes,
             deadline=self._monotonic() + seconds, expires_at=self._now() + seconds,
             record=self._recorder(call, client),
         )
@@ -400,8 +428,9 @@ class DesktopAccess:
         decided("granted", ALLOW, access_id=session.access_id)
         try:
             banner = self.ui.show_banner(
-                lambda: banner_text(name, session.applications, session.deadline - self._monotonic(), level),
+                lambda: banner_text(name, session.applications, session.deadline - self._monotonic(), level, mode == "control"),
                 lambda why: self._end(session, why),
+                **({"title": "ContextBridge: an AI can control your computer"} if mode == "control" else {}),
             )
         except Exception:
             self._end(session, "banner_failed")  # no banner, no access
@@ -423,7 +452,7 @@ class DesktopAccess:
         return {
             "decision": "granted",
             "access_id": session.access_id,
-            "mode": "view",
+            "mode": session.mode,
             "level": session.level,
             "applications": list(session.applications),
             "expires_at": datetime.fromtimestamp(session.expires_at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),

@@ -18,12 +18,13 @@ import subprocess
 import sys
 import threading
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 from .audit import current_call, mark_started
-from .capture import CaptureError, capture_supported
+from .capture import CaptureError, Chooser, Window, capture_supported
+from .live_input import LiveInput, describe, plan
 from .policy import DesktopPolicy, PolicyViolation
 from .proctree import ProcessTree
 
@@ -34,6 +35,8 @@ MAX_VIEWS = 4  # live views open on this gateway at once
 MAX_WAIT_SECONDS = 20.0
 FIRST_PICTURE_SECONDS = 10.0
 GAP_SECONDS = 3.0
+ACT_TIMEOUT_SECONDS = 45.0
+MAX_WAITING = 4  # actions a device holds while one runs
 
 
 class LiveViewError(CaptureError):
@@ -61,7 +64,9 @@ class Worker:
             env=_worker_env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             require_containment=True)
         self._replies: queue.Queue[dict[str, Any] | None] = queue.Queue()
+        self._inputs: queue.Queue[dict[str, Any] | None] = queue.Queue(MAX_WAITING)
         self._lock = threading.Lock()
+        self._writing = threading.Lock()
         self._stopped = False
         self._stopping = threading.Lock()
         threading.Thread(target=self._read, name="live-view-replies", daemon=True).start()
@@ -69,17 +74,43 @@ class Worker:
     def _read(self) -> None:
         with contextlib.suppress(OSError, ValueError):  # closed underneath, or not JSON: the worker is of no more use
             while line := self._tree.proc.stdout.readline(MAX_LINE):
-                self._replies.put(json.loads(line))
+                message = json.loads(line)
+                if "input" not in message:
+                    self._replies.put(message)
+                    continue
+                try:
+                    self._inputs.put_nowait(message)
+                except queue.Full:
+                    self.tell({"op": "acted", "id": message["input"],
+                               "result": {"outcome": "refused", "reason": "too many actions at once"}})
         self._replies.put(None)
+        with contextlib.suppress(queue.Full):
+            self._inputs.put_nowait(None)
+
+    def tell(self, message: dict[str, Any]) -> None:
+        with self._writing, contextlib.suppress(OSError, ValueError):  # it has ended
+            self._tree.proc.stdin.write(json.dumps(message).encode() + b"\n")
+            self._tree.proc.stdin.flush()
+
+    def answer_inputs(self, run: Callable[[dict[str, Any]], dict[str, Any]]) -> None:
+        """Run the actions the worker hands over, one after another, and tell it how each went."""
+        def serve() -> None:
+            while self.running:
+                with contextlib.suppress(queue.Empty):
+                    message = self._inputs.get(timeout=1)
+                    if message is None:
+                        return
+                    self.tell({"op": "acted", "id": message["input"], "result": run(message["action"])})
+
+        threading.Thread(target=serve, name="live-input", daemon=True).start()
 
     def ask(self, message: dict[str, Any], timeout: float) -> dict[str, Any]:
         """Send ``message`` and wait for the answer. A worker that fails or doesn't answer is stopped."""
         with self._lock:
+            self.tell(message)
             try:
-                self._tree.proc.stdin.write(json.dumps(message).encode() + b"\n")
-                self._tree.proc.stdin.flush()
                 reply = self._replies.get(timeout=timeout)
-            except (OSError, ValueError, queue.Empty):
+            except queue.Empty:
                 reply = None
         if reply is None or "error" in reply:
             self.stop()
@@ -108,10 +139,11 @@ class LiveSender:
 
     source = "screen"  # tests use a generated picture
 
-    def __init__(self, policy: DesktopPolicy, sensitive_processes: frozenset[str], sensitive_titles: tuple[str, ...],
-                 start: Callable[[str], Worker] = Worker) -> None:
-        self._policy, self._start = policy, start
-        self._sensitive = {"sensitive_processes": sorted(sensitive_processes), "sensitive_titles": list(sensitive_titles)}
+    def __init__(self, policy: DesktopPolicy, chooser: Chooser, start: Callable[[str], Worker] = Worker) -> None:
+        self._policy, self._chooser, self._start = policy, chooser, start
+        self._sensitive = {"sensitive_processes": sorted(chooser.sensitive_processes),
+                           "sensitive_titles": list(chooser.sensitive_titles)}
+        self.owner_in_control: Callable[[], bool] = lambda: False  # set by the agent: the owner's own remote desktop
         self._lock = threading.Lock()
         self._worker: Worker | None = None
 
@@ -132,12 +164,58 @@ class LiveSender:
             answer = worker.ask(
                 {"offer": offer, "monitor": monitor, "fps": live.max_fps, "kbit": live.max_bitrate_mbit * 1000,
                  "max_pixels": self._policy.max_capture_pixels, "stun": list(live.stun_servers), "source": self.source,
-                 **self._sensitive}, ANSWER_SECONDS)
+                 "control": session.mode == "control", **self._sensitive}, ANSWER_SECONDS)
+            if session.mode == "control":
+                actions = self._input(access, session, answer)
+                session.on_end.insert(0, actions.stop)
+                worker.answer_inputs(actions.run)
             access.still_live(session)  # ended before the worker was known to it
         except Exception:
             worker.stop()
             raise
-        return answer
+        return {**answer, "mode": session.mode}
+
+    def _input(self, access: Any, session: Any, place: dict[str, Any]) -> LiveInput:
+        call = current_call()
+
+        def record(event: str, **fields: Any) -> None:
+            if call is not None:
+                call.log.record(event, client=call.client, access_id=session.access_id,
+                                **({"device": call.device} if call.device else {}), **fields)
+
+        def occupied() -> str | None:
+            if access.prompt_open:
+                return "a permission prompt is open on the computer"
+            if self.owner_in_control():
+                return "owner"
+            return None if self.usable() else "the screen is locked or showing a Windows permission prompt"
+
+        origin = place["origin"]
+        return LiveInput((origin["x"], origin["y"], place["screen_width"], place["screen_height"]), self._chooser,
+                         self.backend, self.windows, allowed=lambda: access.still_live(session), occupied=occupied,
+                         record=record)
+
+    # Windows itself, kept apart so that tests can stand in for it.
+
+    @staticmethod
+    def backend() -> Any:  # pragma: no cover - Windows
+        from .remote_input import WindowsBackend
+
+        return WindowsBackend()
+
+    @staticmethod
+    def windows() -> Sequence[Window]:  # pragma: no cover - Windows
+        from .capture import _windows_screen
+        from .desktop import per_monitor_dpi
+
+        with per_monitor_dpi():
+            return _windows_screen().windows()
+
+    @staticmethod
+    def usable() -> bool:  # pragma: no cover - Windows
+        from .desktop import _windows_session
+
+        return bool(_windows_session().get("usable"))
 
     def _stop(self) -> None:
         worker, self._worker = self._worker, None
@@ -157,6 +235,7 @@ class _View:
     monitor: int
     place: dict[str, Any]
     connection: Any  # the agent's connection it was opened over
+    size: dict[str, int] = field(default_factory=dict)  # of the pictures given out
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -167,6 +246,7 @@ class LiveViews:
         self._router, self._start = router, start
         self._views: OrderedDict[tuple[str, str], _View] = OrderedDict()
         self._opening: dict[tuple[str, str], asyncio.Lock] = {}
+        self._actions = 0
 
     async def look(self, device: str, *, monitor: int = 0, after: int | None = None, wait: float = 0) -> dict[str, Any]:
         if not live_installed():
@@ -197,6 +277,51 @@ class LiveViews:
                 raise LiveViewError("live_unavailable: the device sent no picture; its screen may be locked or showing a "
                                     "Windows permission prompt")
             return self._result(view, picture)
+
+    async def forget(self, device: str) -> None:
+        """Drop the caller's live view: it is giving its access back, or asking for another."""
+        call = current_call()
+        if call is not None and call.transfer_owner:
+            await self._drop((call.transfer_owner, device))
+
+    async def act(self, device: str, frame: int, action: dict[str, Any]) -> dict[str, Any]:
+        """Carry out one action, decided on picture ``frame``, over the client's open live view."""
+        call = current_call()
+        if call is None or not call.transfer_owner:
+            raise PolicyViolation("live_act needs an authenticated client")
+        key = (call.transfer_owner, device)
+        async with self._opening.setdefault(key, asyncio.Lock()):
+            view = self._views.get(key)
+            if view is None or not view.worker.running or view.connection is not self._connection(device):
+                raise LiveViewError("live_unavailable: there is no live view open; look with live_view first")
+            if view.place.get("mode") != "control":
+                raise PolicyViolation("consent_required: the person at the computer allowed viewing only; end that access and "
+                                      "call request_desktop_access with mode: control")
+            # From pixels in the picture to a share of it: the device maps that to its own monitor.
+            for name, size in (("x", "width"), ("y", "height"), ("to_x", "width"), ("to_y", "height")):
+                if action.get(name) is None:
+                    action.pop(name, None)
+                elif not 0 <= action[name] < view.size[size]:
+                    raise ValueError(f"{name} lies outside the picture")
+                else:
+                    action[name] = (action[name] + 0.5) / view.size[size]
+            plan(action)  # malformed ones end here; the device checks again
+            mark_started(level="desktop", monitor=view.monitor, **describe(action))
+            self._actions += 1
+            try:
+                reply = await asyncio.to_thread(
+                    view.worker.ask, {"op": "act", "id": self._actions, "frame": frame, "action": action}, ACT_TIMEOUT_SECONDS)
+            except LiveViewError:
+                await self._drop(key)
+                raise LiveViewError("indeterminate: the live view was lost, so the action may have run or not; look before "
+                                    "you try again") from None
+            result = reply.pop("result")
+            if result.get("outcome") != "completed":
+                sent = f" ({result['characters_sent']} characters were typed)" if "characters_sent" in result else ""
+                raise LiveViewError(f"{str(result.get('outcome'))[:20]}: {str(result.get('reason'))[:300]}{sent}")
+            if "image" not in reply:
+                raise LiveViewError("completed, but no picture followed; look with live_view")
+            return self._result(view, reply)
 
     def _connection(self, device: str) -> Any:
         return self._router.hub.connection(device) if self._router.hub is not None else None
@@ -237,9 +362,10 @@ class LiveViews:
     @staticmethod
     def _result(view: _View, picture: dict[str, Any]) -> dict[str, Any]:
         place = view.place
+        view.size = {"width": picture["width"], "height": picture["height"]}
         scale = picture["width"] / place["screen_width"] if place.get("screen_width") else 1.0
         return {**picture, "level": "desktop", "monitor": view.monitor, "monitors": place.get("monitors"),
-                "origin": place.get("origin"), "scale": round(scale, 6)}
+                "origin": place.get("origin"), "scale": round(scale, 6), "mode": place.get("mode")}
 
     async def _drop(self, key: tuple[str, str]) -> None:
         view = self._views.pop(key, None)
@@ -261,4 +387,5 @@ def _place(value: dict[str, Any]) -> dict[str, Any]:
 
     origin = value.get("origin") if isinstance(value.get("origin"), dict) else {}
     return {**{k: whole(value.get(k)) for k in ("monitors", "screen_width", "screen_height")},
-            "origin": {"x": whole(origin.get("x")), "y": whole(origin.get("y"))}}
+            "origin": {"x": whole(origin.get("x")), "y": whole(origin.get("y"))},
+            "mode": "control" if value.get("mode") == "control" else "view"}

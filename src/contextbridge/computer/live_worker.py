@@ -2,11 +2,12 @@
 
 ``python -m contextbridge.computer.live_worker send`` runs on the device: it captures the whole screen, hides sensitive
 windows, encodes and sends. ``... receive`` runs on the gateway: it keeps only the newest picture and gives it out when
-asked. Each runs in a process of its own (started by :mod:`.live`), so a driver crash or a malformed packet can't reach
+asked, and passes the assistant's actions on. Each runs in a process of its own (started by :mod:`.live`), so a driver crash or a malformed packet can't reach
 the agent or the gateway, and killing the process ends the picture at once.
 
 Both speak JSON lines on stdin and stdout, end when stdin closes, and write no picture anywhere else. The connection
-carries one video track from the device to the gateway and nothing else: there is no way to send input through it.
+carries one video track from the device to the gateway, and one channel for actions the other way. The device's worker
+plays no input itself: it hands each action to the agent, which decides, and only where the person allowed control.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ import re
 import sys
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from fractions import Fraction
 from typing import Any
@@ -33,6 +35,12 @@ STALLED_SECONDS = 20.0  # the sender ends when the screen could not be shown for
 JPEG_QUALITY = 85
 VISIBLE_CHANGE = 24  # of 255, on a quarter-size grey picture: more than encoding noise, less than a letter
 MAX_LINE = 1024 * 1024
+MAX_ACTION = 16 * 1024  # bytes of one action's JSON
+ACT_SECONDS = 30.0
+LOST_SECONDS = 2.0  # without a picture for this long, the device is gone or someone pressed Stop
+SETTLE_SECONDS, CALM_SECONDS = 1.5, 0.3  # after an action: how long to wait for its effect, and for it to finish
+REMEMBERED = 32  # pictures given out that an action may still refer to
+AROUND = 16  # quarter-size pixels around a target that must not have changed since
 RTP_CLOCK = 90_000
 _CANDIDATE = re.compile(r"a=candidate:(\S+) 1 udp \d+ (\S+) (\d+) typ host\b.*", re.IGNORECASE)
 
@@ -180,7 +188,8 @@ def _pattern(every: float) -> Callable[[], Any]:
     return picture
 
 
-async def send(config: dict[str, Any], say: Callable[[dict[str, Any]], None], closed: asyncio.Event) -> None:
+async def send(config: dict[str, Any], say: Callable[[dict[str, Any]], None], closed: asyncio.Event,
+               commands: asyncio.Queue[dict[str, Any] | None] | None = None) -> None:
     import av
     from aiortc import MediaStreamTrack, RTCSessionDescription
 
@@ -205,6 +214,22 @@ async def send(config: dict[str, Any], say: Callable[[dict[str, Any]], None], cl
             return packet
 
     pc = _connection(list(config.get("stun") or []))
+    channels: list[Any] = []
+
+    @pc.on("datachannel")
+    def opened(channel: Any) -> None:
+        if channel.label != "input" or channels or config.get("control") is not True or commands is None:
+            return  # without control nothing listens
+        channels.append(channel)
+        channel.on("message", lambda raw: _hand_over(raw, say))
+
+    async def answer() -> None:
+        assert commands is not None
+        while (command := await commands.get()) is not None:
+            if command.get("op") == "acted" and channels and channels[0].readyState == "open":
+                channels[0].send(json.dumps({"id": command["id"], "result": command["result"]}))
+
+    answering = asyncio.ensure_future(answer()) if commands is not None else None
     try:
         await pc.setRemoteDescription(RTCSessionDescription(str(config["offer"]), "offer"))
         sender = pc.addTrack(Track())
@@ -226,7 +251,19 @@ async def send(config: dict[str, Any], say: Callable[[dict[str, Any]], None], cl
                 await asyncio.wait_for(closed.wait(), 0.05)
     finally:
         capturer.stop = True
+        if answering is not None:
+            answering.cancel()
         await pc.close()
+
+
+def _hand_over(raw: Any, say: Callable[[dict[str, Any]], None]) -> None:
+    """Pass an action from the gateway on to the agent, which checks and plays it."""
+    if not isinstance(raw, str) or len(raw) > MAX_ACTION:
+        return
+    with contextlib.suppress(ValueError):
+        message = json.loads(raw)
+        if isinstance(message, dict) and isinstance(message.get("id"), int) and isinstance(message.get("action"), dict):
+            say({"input": message["id"], "action": message["action"]})
 
 
 # ------------------------------------------------------------------------------------------------------ the gateway
@@ -238,7 +275,9 @@ class Newest:
         self.frame: Any = None
         self.number = 0
         self.received = 0.0
+        self.small: Any = None
         self._seen: Any = None
+        self._given: OrderedDict[int, Any] = OrderedDict()
 
     def take(self, frame: Any) -> None:
         from PIL import Image, ImageChops
@@ -249,11 +288,37 @@ class Newest:
                 or ImageChops.difference(small, self._seen).getextrema()[1] > VISIBLE_CHANGE):
             self.number += 1
             self._seen = small
-        self.frame, self.received = frame, time.monotonic()
+        self.small, self.frame, self.received = small, frame, time.monotonic()
 
     @property
     def fresh(self) -> bool:
         return self.frame is not None and time.monotonic() - self.received <= FRESH_SECONDS
+
+    def give(self) -> None:
+        """Remember the picture the assistant is given now, for the action it may decide on."""
+        self._given[self.number] = self.small
+        self._given.move_to_end(self.number)
+        while len(self._given) > REMEMBERED:
+            self._given.popitem(last=False)
+
+    def objection(self, number: Any, action: dict[str, Any]) -> str | None:
+        """Why ``action``, decided on picture ``number``, must not run now; None when it may."""
+        from PIL import ImageChops
+
+        then = self._given.get(number) if isinstance(number, int) else None
+        if then is None:
+            return "frame must be the number of a picture you were given recently; look with live_view first"
+        if then.size != self.small.size:
+            return "the screen changed size since; look again"
+        width, height = then.size
+        for x, y in (("x", "y"), ("to_x", "to_y")):
+            if x in action:
+                at = int(action[x] * width), int(action[y] * height)
+                box = (max(0, at[0] - AROUND), max(0, at[1] - AROUND), min(width, at[0] + AROUND), min(height, at[1] + AROUND))
+                changes = ImageChops.difference(then.crop(box), self.small.crop(box)).histogram()
+                if sum(changes[VISIBLE_CHANGE:]) * 4 > sum(changes):  # over a quarter: not a caret or a highlight
+                    return "the screen has changed there since that picture; look again"
+        return None
 
 
 async def receive(commands: asyncio.Queue[dict[str, Any] | None], say: Callable[[dict[str, Any]], None],
@@ -273,9 +338,20 @@ async def receive(commands: asyncio.Queue[dict[str, Any] | None], say: Callable[
                 await asyncio.to_thread(newest.take, frame)
 
     pulling: list[Any] = []
+    replies: dict[int, asyncio.Future[dict[str, Any]]] = {}
     pc.on("track", lambda track: pulling.append(asyncio.ensure_future(pull(track))))
     try:
         pc.addTransceiver("video", direction="recvonly").setCodecPreferences(_h264())
+        channel = pc.createDataChannel("input")
+
+        @channel.on("message")
+        def replied(raw: Any) -> None:
+            with contextlib.suppress(ValueError, TypeError, KeyError, AttributeError):
+                message = json.loads(raw)
+                future = replies.pop(message["id"], None)
+                if future is not None and not future.done() and isinstance(message["result"], dict):
+                    future.set_result(message["result"])
+
         await pc.setLocalDescription(await pc.createOffer())
         say({"offer": pc.localDescription.sdp})
         while True:
@@ -291,6 +367,8 @@ async def receive(commands: asyncio.Queue[dict[str, Any] | None], say: Callable[
                 say({"connected": await _connected(pc)})
             elif command.get("op") == "view":
                 say(await _view(pc, newest, command))
+            elif command.get("op") == "act":
+                say(await _act(pc, newest, channel, replies, command))
     finally:
         for task in pulling:
             task.cancel()
@@ -308,6 +386,7 @@ async def _view(pc: Any, newest: Newest, command: dict[str, Any]) -> dict[str, A
             return {"closed": True}
         if newest.fresh and (after is None or newest.number != after or now >= deadline):
             frame, number, age = newest.frame, newest.number, now - newest.received
+            newest.give()
             data = await asyncio.to_thread(_jpeg, frame)
             return {"frame": number, "changed": after is None or number != after, "age_ms": round(age * 1000),
                     "width": frame.width, "height": frame.height,
@@ -315,6 +394,40 @@ async def _view(pc: Any, newest: Newest, command: dict[str, Any]) -> dict[str, A
         if not newest.fresh and now >= max(deadline, grace):
             return {"stalled": True}
         await asyncio.sleep(0.02)
+
+
+async def _act(pc: Any, newest: Newest, channel: Any, replies: dict[int, asyncio.Future[dict[str, Any]]],
+               command: dict[str, Any]) -> dict[str, Any]:
+    """Send one action to the device, and give back what became of it with the picture that followed."""
+    action = command["action"]
+    if pc.connectionState != "connected" or channel.readyState != "open" or not newest.fresh:
+        return {"result": {"outcome": "refused", "reason": "the live view stopped; look with live_view first"}}
+    objection = newest.objection(command.get("frame"), action)
+    if objection is not None:
+        return {"result": {"outcome": "refused", "reason": objection}}
+    number = int(command["id"])
+    replies[number] = future = asyncio.get_running_loop().create_future()
+    before = newest.number
+    channel.send(json.dumps({"id": number, "action": action}))
+    deadline = time.monotonic() + ACT_SECONDS
+    while not future.done():
+        now = time.monotonic()
+        if pc.connectionState != "connected" or now > deadline or now - newest.received > LOST_SECONDS:
+            replies.pop(number, None)
+            return {"result": {"outcome": "indeterminate", "reason": "the connection was lost, so it may have run or not"}}
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(asyncio.shield(future), 0.1)
+    result = future.result()
+    if result.get("outcome") != "completed":
+        return {"result": result}
+    settled, last, since = time.monotonic() + SETTLE_SECONDS, before, time.monotonic()
+    while time.monotonic() < settled:
+        if newest.number != last:
+            last, since = newest.number, time.monotonic()
+        elif last != before and time.monotonic() - since >= CALM_SECONDS:
+            break
+        await asyncio.sleep(0.02)
+    return {"result": result, **await _view(pc, newest, {"after": before, "grace": 2})}
 
 
 def _jpeg(frame: Any) -> bytes:
@@ -349,7 +462,7 @@ async def run(role: str) -> None:
         if role == "send":
             config = await commands.get()
             if config is not None:
-                await send(config, say, closed)
+                await send(config, say, closed, commands)
         else:
             await receive(commands, say, closed)
     except Exception as exc:  # noqa: BLE001 -- the parent hears why
