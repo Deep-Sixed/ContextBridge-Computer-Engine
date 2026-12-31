@@ -723,6 +723,29 @@ def test_capture_goes_on_while_a_frame_is_encoded_and_only_the_newest_is_kept(mo
     assert not capture._thread.is_alive()
 
 
+def test_the_encoded_bitrate_follows_a_change_both_ways_without_a_keyframe(monkeypatch):
+    pytest.importorskip("av")
+    from contextbridge.computer import stream_worker as W
+
+    monkeypatch.setattr(W, "ENCODERS", tuple(e for e in W.ENCODERS if e[0] == "libx264"))
+    monkeypatch.setattr(W, "time", SimpleNamespace(monotonic=time.monotonic, sleep=lambda seconds: None))  # unpaced
+    source = W.frames("pattern", 30)
+    pictures = [next(source) for _ in range(60)]
+    source.close()
+    encoder = W.Encoder(pictures[0].width, pictures[0].height, 30, 4000)
+    keys = 0
+    for kbit in (4000, 12_000, 2000, 8000, 1500):
+        sizes = []
+        for picture in pictures:
+            for is_key, data in encoder.encode(picture, key=False, kbit=kbit):
+                sizes.append(len(data))
+                keys += is_key
+        assert len(sizes) == 60  # zero latency: every picture comes straight out
+        measured = sum(sizes[30:]) * 8 / 1000  # the second second, once the change has settled
+        assert measured == pytest.approx(kbit, rel=0.25), f"asked for {kbit} kbit/s, got {measured:.0f}"
+    assert keys == 1  # only the first frame: Flow.adjust changes the bitrate every second, and keyframes are large
+
+
 def test_each_agent_on_a_computer_remembers_its_own_refusals(tmp_path, workspace, monkeypatch):
     from contextbridge.remote import agent as A
 
