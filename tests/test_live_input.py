@@ -376,3 +376,28 @@ def test_an_ai_waits_while_the_owner_has_or_is_given_control():
     assert not in_control(None) and in_control(None, playing=object())
     assert in_control(SimpleNamespace(control=True, reason="")) and not in_control(SimpleNamespace(control=False, reason=""))
     assert not in_control(SimpleNamespace(control=True, reason="disconnected"))
+
+
+def test_a_change_of_colour_alone_counts_as_a_change():
+    """Blue to red, almost equally bright: missed on Thanatos while only brightness was compared."""
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    from contextbridge.computer.live_worker import Newest
+
+    def frame(button, noise=0):
+        picture = Image.new("RGB", (400, 400), (255 - noise,) * 3)
+        picture.paste(tuple(c - noise if c > noise else c for c in button), (120, 172, 280, 228))
+        return SimpleNamespace(width=400, height=400, reformat=lambda width, height, format: SimpleNamespace(
+            to_image=lambda: picture.resize((width, height))))
+
+    blue, red = (0x4A, 0xA3, 0xFF), (0xFF, 0x4A, 0x4A)
+    newest = Newest()
+    newest.take(frame(blue))
+    newest.give()
+    newest.take(frame(blue, noise=10))  # the encoder's own noise is no change
+    assert newest.number == 1 and newest.objection(1, CLICK) is None
+    newest.take(frame(red))
+    assert newest.number == 2 and "changed there" in newest.objection(1, CLICK)
+    assert newest.objection(1, {**CLICK, "x": 0.05, "y": 0.05}) is None  # elsewhere nothing changed

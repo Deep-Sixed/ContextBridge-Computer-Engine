@@ -33,7 +33,8 @@ IDLE_SECONDS = 60.0  # the receiver ends, and with it the capture, when nobody h
 FRESH_SECONDS = 1.0  # a picture older than this is never given out: the device sends all the time while it may
 STALLED_SECONDS = 20.0  # the sender ends when the screen could not be shown for this long
 JPEG_QUALITY = 85
-VISIBLE_CHANGE = 24  # of 255, on a quarter-size grey picture: more than encoding noise, less than a letter
+VISIBLE_CHANGE = 24  # of 255 in brightness, on a quarter-size picture: more than encoding noise, less than a letter
+COLOUR_CHANGE = 48  # of 255 in any one colour: red and blue can be equally bright, and colour is encoded more coarsely
 MAX_LINE = 1024 * 1024
 MAX_ACTION = 16 * 1024  # bytes of one action's JSON
 ACT_SECONDS = 30.0
@@ -268,6 +269,17 @@ def _hand_over(raw: Any, say: Callable[[dict[str, Any]], None]) -> None:
 
 # ------------------------------------------------------------------------------------------------------ the gateway
 
+def changed_pixels(one: Any, other: Any) -> Any:
+    """Where two pictures of the same size visibly differ, in brightness or in colour: 255 there, 0 elsewhere."""
+    from PIL import ImageChops
+
+    colours = ImageChops.difference(one, other).split()
+    strongest = ImageChops.lighter(ImageChops.lighter(colours[0], colours[1]), colours[2])
+    brightness = ImageChops.difference(one.convert("L"), other.convert("L"))
+    return ImageChops.lighter(strongest.point(lambda v: 255 if v > COLOUR_CHANGE else 0),
+                              brightness.point(lambda v: 255 if v > VISIBLE_CHANGE else 0))
+
+
 class Newest:
     """The newest picture, numbered: the number goes up only when the picture visibly changes."""
 
@@ -280,12 +292,10 @@ class Newest:
         self._given: OrderedDict[int, Any] = OrderedDict()
 
     def take(self, frame: Any) -> None:
-        from PIL import Image, ImageChops
-
         size = max(1, frame.width // 4), max(1, frame.height // 4)
-        small: Image.Image = frame.reformat(width=size[0], height=size[1], format="gray").to_image().convert("L")
+        small = frame.reformat(width=size[0], height=size[1], format="rgb24").to_image()
         if (self._seen is None or self._seen.size != small.size
-                or ImageChops.difference(small, self._seen).getextrema()[1] > VISIBLE_CHANGE):
+                or changed_pixels(small, self._seen).getbbox() is not None):
             self.number += 1
             self._seen = small
         self.small, self.frame, self.received = small, frame, time.monotonic()
@@ -303,8 +313,6 @@ class Newest:
 
     def objection(self, number: Any, action: dict[str, Any]) -> str | None:
         """Why ``action``, decided on picture ``number``, must not run now; None when it may."""
-        from PIL import ImageChops
-
         then = self._given.get(number) if isinstance(number, int) else None
         if then is None:
             return "frame must be the number of a picture you were given recently; look with live_view first"
@@ -315,8 +323,8 @@ class Newest:
             if x in action:
                 at = int(action[x] * width), int(action[y] * height)
                 box = (max(0, at[0] - AROUND), max(0, at[1] - AROUND), min(width, at[0] + AROUND), min(height, at[1] + AROUND))
-                changes = ImageChops.difference(then.crop(box), self.small.crop(box)).histogram()
-                if sum(changes[VISIBLE_CHANGE:]) * 4 > sum(changes):  # over a quarter: not a caret or a highlight
+                counts = changed_pixels(then.crop(box), self.small.crop(box)).histogram()
+                if counts[255] * 4 > sum(counts):  # over a quarter: not a caret or a highlight
                     return "the screen has changed there since that picture; look again"
         return None
 
