@@ -424,21 +424,29 @@ def test_large_files_move_in_bounded_memory(engine, workspace):
             fh.write(block)
     expected = hashlib.sha256(source.read_bytes()).hexdigest()
 
-    tracemalloc.start()
-    try:
-        assert engine.execute("file_checksum", {"path": "docs/large.bin"})["sha256"] == expected
-        tid = engine.execute("upload_begin", {"path": "work/copy.bin", "size": size, "sha256": expected})["transfer_id"]
-        offset, first = 0, None
-        while offset < size:  # copy device to device through the transfer tools, as a gateway would
-            got = engine.execute("read_file_bytes", {"path": "docs/large.bin", "offset": offset, "expect_modified_ns": first})
-            first = got["modified_ns"]
-            engine.execute("upload_chunk", {"transfer_id": tid, "offset": offset, "data": got["data"], "sha256": got["sha256"]})
-            offset += got["bytes_read"]
-        done = engine.execute("upload_commit", {"transfer_id": tid})
-        _, peak = tracemalloc.get_traced_memory()
-    finally:
-        tracemalloc.stop()
-    assert done["sha256"] == expected and done["size"] == size
+    def copy_once(name):
+        tracemalloc.start()
+        try:
+            assert engine.execute("file_checksum", {"path": "docs/large.bin"})["sha256"] == expected
+            tid = engine.execute("upload_begin", {"path": name, "size": size, "sha256": expected})["transfer_id"]
+            offset, first = 0, None
+            while offset < size:  # copy device to device through the transfer tools, as a gateway would
+                got = engine.execute("read_file_bytes",
+                                     {"path": "docs/large.bin", "offset": offset, "expect_modified_ns": first})
+                first = got["modified_ns"]
+                engine.execute("upload_chunk",
+                               {"transfer_id": tid, "offset": offset, "data": got["data"], "sha256": got["sha256"]})
+                offset += got["bytes_read"]
+            done = engine.execute("upload_commit", {"transfer_id": tid})
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert done["sha256"] == expected and done["size"] == size
+        return peak
+
+    # Python's own table of interned strings doubles now and then, by several MB in a long test run, and that can
+    # fall within one copy. It can't fall within both; memory the transfer uses shows in both.
+    peak = min(copy_once("work/copy.bin"), copy_once("work/copy2.bin"))
     assert peak < 6 * 1024 * 1024, f"peak {peak} bytes for a {size}-byte file"
 
 

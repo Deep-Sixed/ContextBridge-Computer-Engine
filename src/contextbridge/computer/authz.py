@@ -35,6 +35,7 @@ from .dispatch import (
     DIRECT_WRITE_TOOLS,
     DELETE_TOOL,
     CAPTURE_TOOL,
+    LIVE_TOOL,
     CLIPBOARD_IMAGE_TOOL,
     CLIPBOARD_INFO_TOOL,
     DESKTOP_LOCK_TOOL,
@@ -69,6 +70,7 @@ from .dispatch import (
     WRITE_TOOLS,
 )
 from .browser import normalize_tab_action
+from .consent import normalize_level
 from .logs import normalize_log
 from .policy import PolicyError, PolicyViolation
 from .scopes import (
@@ -82,6 +84,8 @@ from .scopes import (
     SCOPE_CLIPBOARD_OBSERVE,
     SCOPE_CLIPBOARD_READ_IMAGE,
     SCOPE_DESKTOP_APP_CAPTURE,
+    SCOPE_DESKTOP_CAPTURE,
+    SCOPE_DESKTOP_LIVE,
     SCOPE_DESKTOP_CONSENT_REQUEST,
     SCOPE_DESKTOP_LOCK,
     SCOPE_DESKTOP_OBSERVE,
@@ -177,6 +181,8 @@ _MULTI_SCOPE: dict[str, tuple[str, ...]] = {
     **{name: (SCOPE_ADMIN_WRITE, SCOPE_EXECUTE) for name in TASK_WRITE_TOOLS},
     # Putting a prompt on someone's screen, plus what it asks for: viewing only, until milestone 2.4.
     ACCESS_REQUEST_TOOL: (SCOPE_DESKTOP_CONSENT_REQUEST, SCOPE_DESKTOP_APP_CAPTURE),
+    # The whole desktop adds to application access (docs/phase-2-desktop-design.md); watching it live adds to that.
+    LIVE_TOOL: (SCOPE_DESKTOP_APP_CAPTURE, SCOPE_DESKTOP_CAPTURE, SCOPE_DESKTOP_LIVE),
     # A scan reads for the caller, and can keep a disk busy for hours, so the owner chooses who may start one.
     **{name: (SCOPE_READ, SCOPE_DUPLICATE_SCAN) for name in DUPLICATE_SCAN_TOOLS},
     # The report names files the caller must be allowed to read, and is written as a new file.
@@ -223,7 +229,15 @@ def _tab_scopes(action: str) -> tuple[str, ...]:
     return (SCOPE_BROWSER_ACT,) if action != "list" else ()
 
 
+def _level_scopes(level: str) -> tuple[str, ...]:
+    return (SCOPE_DESKTOP_CAPTURE, SCOPE_DESKTOP_LIVE) if level == "desktop" else ()
+
+
 ARGUMENT_SCOPES: dict[str, ArgumentRule] = {
+    # Asking to watch the whole desktop needs the scopes for watching it.
+    ACCESS_REQUEST_TOOL: ArgumentRule(
+        field="level", normalize=normalize_level, scopes=_level_scopes, default="application"
+    ),
     # Every spelling of "security" normalizes to it, so none reads the security log on logs:read alone.
     LOG_TOOL: ArgumentRule(field="log", normalize=normalize_log, scopes=_log_scopes, default="system"),
     # browser_tabs list needs browser:observe; new/select/close also require browser:act.

@@ -68,7 +68,9 @@ from ..computer.server import (
     SCOPE_REGISTRY_READ,
     SCOPE_DIAGNOSTICS_CRASH,
     SCOPE_DESKTOP_APP_CAPTURE,
+    SCOPE_DESKTOP_CAPTURE,
     SCOPE_DESKTOP_CONSENT_REQUEST,
+    SCOPE_DESKTOP_LIVE,
     SCOPE_DESKTOP_LOCK,
     SCOPE_DESKTOP_OBSERVE,
     SCOPE_MEDIA_DISCOVER,
@@ -93,6 +95,14 @@ SCOPE_DESCRIPTIONS = {
     SCOPE_DESKTOP_LOCK: "Lock the screen of authorized desktops (nothing can unlock it remotely)",
     SCOPE_DESKTOP_APP_CAPTURE: (
         "See the windows of the applications this device's owner has chosen, and nothing else on the screen"
+    ),
+    SCOPE_DESKTOP_CAPTURE: (
+        "See everything on the screen. Includes anything open, such as messages, documents and passwords being typed. "
+        "Needs the chosen-applications permission too"
+    ),
+    SCOPE_DESKTOP_LIVE: (
+        "Watch the whole screen live, for as long as the person at the computer allows. Needs the permission to see "
+        "everything on the screen too"
     ),
     SCOPE_DESKTOP_CONSENT_REQUEST: (
         "Ask the person at the computer for desktop access (shows a prompt on their screen)"

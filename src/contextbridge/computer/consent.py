@@ -67,6 +67,14 @@ def clean_text(text: str, limit: int) -> str:
     return kept if len(kept) <= limit else kept[: limit - 1].rstrip() + "\u2026"
 
 
+def normalize_level(level: Any) -> str:
+    """``application`` (the chosen programs) or ``desktop`` (the whole screen, live)."""
+    value = level.strip().lower() if isinstance(level, str) else None
+    if value not in ("application", "desktop"):
+        raise ValueError("level must be application or desktop")
+    return value
+
+
 def program_label(path: str) -> str:
     name = path.replace("\\", "/").rsplit("/", 1)[-1]
     return name[:-4] if name.lower().endswith(".exe") else name
@@ -81,6 +89,7 @@ class Prompt:
     minutes: int
     reason: str
     hotkey: bool = True  # whether the stop hotkey could be registered
+    level: str = "application"  # desktop: the whole screen, live
 
     title: str = "ContextBridge: an AI is asking to see your screen"
     heading: str = "An AI assistant is asking to see your screen."
@@ -96,7 +105,10 @@ class Prompt:
         return (
             "This is an AI system, not a person, connected through ContextBridge on behalf of this device's owner. "
             f"The client calls itself \u201c{self.client_name}\u201d.",
-            f"It will be able to: see only {self.labels}, for {self.minutes} minutes.",
+            f"It will be able to: see only {self.labels}, for {self.minutes} minutes." if self.level == "application" else
+            f"It will be able to: watch EVERYTHING on your screen, live, for {self.minutes} minutes. Password managers "
+            "and similar windows are hidden, but close anything else you want to keep private. It can't use your mouse "
+            "or keyboard.",
             f"The AI's reason (written by the AI): \u201c{self.reason}\u201d" if self.reason
             else "The AI gave no reason.",
             f"You can stop it at any time {stop}.",
@@ -107,10 +119,11 @@ class Prompt:
         return "\n\n".join((self.heading, *self.paragraphs))
 
 
-def banner_text(client_name: str, applications: tuple[str, ...], seconds_left: float) -> str:
+def banner_text(client_name: str, applications: tuple[str, ...], seconds_left: float, level: str = "application") -> str:
     left = max(1, math.ceil(seconds_left / 60))
     labels = ", ".join(program_label(a) for a in applications)
-    return (f"An AI assistant (calls itself \u201c{client_name}\u201d) can view: {labels}. "
+    seen = f"can view: {labels}" if level == "application" else "can watch EVERYTHING on your screen, live"
+    return (f"An AI assistant (calls itself \u201c{client_name}\u201d) {seen}. "
             f"{left} minute{'' if left == 1 else 's'} left.")
 
 
@@ -225,6 +238,8 @@ class AccessSession:
     record: Callable[..., None] | None = None
     banner: Banner | None = None
     ended: str | None = None  # why it ended; set once, possibly before it came into force
+    level: str = "application"
+    on_end: list[Callable[[], None]] = field(default_factory=list)  # what stops with it, such as a live view
 
 
 @dataclass
@@ -261,8 +276,11 @@ class DesktopAccess:
         monotonic: Callable[[], float] = time.monotonic,
         now: Callable[[], float] = time.time,
         watch: bool = True,
+        application: bool = True,
+        live: bool = False,
     ) -> None:
         self.policy = policy
+        self.levels = {"application": application, "desktop": live}  # which this device offers
         self.applications = applications
         self.ui = ui
         self.limits = PromptLimits(policy, state / "desktop-prompts.json" if state is not None else None, now)
@@ -280,22 +298,22 @@ class DesktopAccess:
 
     def request(self, *, mode: str = "view", level: str = "application", minutes: int = 15,
                 reason: str = "") -> dict[str, Any]:
-        mode, level = mode.strip().lower(), level.strip().lower()
+        mode, level = mode.strip().lower(), normalize_level(level)
         if mode not in ("view", "control"):
             raise ValueError("mode must be view")
-        if level not in ("application", "desktop"):
-            raise ValueError("level must be application")
         if mode == "control":
             raise PolicyViolation("mode: control is not available yet (phase 2 milestone 2.4); ask for view")
-        if level == "desktop":
-            raise PolicyViolation("level: desktop is not available yet (phase 2 milestone 2.6); ask for application")
+        if not self.levels[level]:
+            raise PolicyViolation("this device doesn't offer the whole desktop (desktop.live); ask for level: application"
+                                  if level == "desktop" else
+                                  "this device doesn't offer chosen applications (desktop.capture); ask for level: desktop")
         if minutes not in MINUTES:
             raise ValueError("minutes must be 15, 30 or 60")
         if minutes > self.policy.max_minutes:
             raise PolicyViolation(f"this device allows at most {self.policy.max_minutes} minutes (desktop.consent.max_minutes)")
         if len(reason) > MAX_REASON:
             raise ValueError(f"reason must be at most {MAX_REASON} characters")
-        if not self.applications:
+        if level == "application" and not self.applications:
             raise PolicyViolation("desktop.applications is empty, so there is nothing to ask to see")
         if "per_session" not in self.policy.allowed_modes:
             raise PolicyViolation("desktop.consent.allowed_modes does not include per_session, so no access session "
@@ -312,6 +330,9 @@ class DesktopAccess:
             if live is not None:
                 if live.owner != owner:
                     raise PromptLimited("prompt_limited: another client has desktop access on this device now")
+                if live.level != level:
+                    raise PolicyViolation(f"you already have access at level: {live.level}; end it with "
+                                          "end_desktop_access before asking for another")
                 # Asked again, perhaps because the first answer never reached the client. Nothing is extended.
                 return {**self._granted(live), "already_active": True}
             if self._pending is not None:
@@ -326,7 +347,8 @@ class DesktopAccess:
 
     def _ask(self, call: CallAudit | None, pending: _Pending, desktop: dict[str, Any], client: str, name: str,
              mode: str, level: str, minutes: int, reason: str) -> dict[str, Any]:
-        details = {"mode": mode, "level": level, "minutes": minutes, "applications": list(self.applications),
+        details = {"mode": mode, "level": level, "minutes": minutes,
+                   "applications": list(self.applications) if level == "application" else [],
                    "client_name": name, "client_key": client[:12]}
         # The gateway must hear this before anything shows; a dropped connection stops here.
         mark_started(**details)
@@ -342,7 +364,7 @@ class DesktopAccess:
             return {"decision": "no_one_answered", "reason": why}
 
         prompt = Prompt(client_name=name, applications=self.applications, minutes=minutes,
-                        reason=clean_text(reason, MAX_REASON), hotkey=self.ui.hotkey_available())
+                        reason=clean_text(reason, MAX_REASON), hotkey=self.ui.hotkey_available(), level=level)
         self.limits.prompted(client)
         stop_watch = threading.Event()
         if self._watch and self.on_watch:
@@ -370,7 +392,7 @@ class DesktopAccess:
         seconds = minutes * 60
         session = AccessSession(
             access_id=f"acc_{secrets.token_hex(8)}", owner=pending.owner, client=client, client_name=name,
-            applications=self.applications, os_session=_os_identity(after), minutes=minutes,
+            applications=self.applications if level == "application" else (), level=level, os_session=_os_identity(after), minutes=minutes,
             deadline=self._monotonic() + seconds, expires_at=self._now() + seconds,
             record=self._recorder(call, client),
         )
@@ -378,7 +400,7 @@ class DesktopAccess:
         decided("granted", ALLOW, access_id=session.access_id)
         try:
             banner = self.ui.show_banner(
-                lambda: banner_text(name, session.applications, session.deadline - self._monotonic()),
+                lambda: banner_text(name, session.applications, session.deadline - self._monotonic(), level),
                 lambda why: self._end(session, why),
             )
         except Exception:
@@ -402,7 +424,7 @@ class DesktopAccess:
             "decision": "granted",
             "access_id": session.access_id,
             "mode": "view",
-            "level": "application",
+            "level": session.level,
             "applications": list(session.applications),
             "expires_at": datetime.fromtimestamp(session.expires_at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "expires_in_seconds": max(0, int(session.deadline - self._monotonic())),
@@ -426,14 +448,18 @@ class DesktopAccess:
             return None
         return session
 
-    def require(self) -> AccessSession:
-        """The caller's live access session, checked against the desktop as it is now; ConsentRequired if none."""
+    def require(self, level: str = "application") -> AccessSession:
+        """The caller's live access session, checked against the desktop as it is now; ConsentRequired if none, or if
+        what the person allowed doesn't include ``level``."""
         owner, _, _ = _identity(current_call())
         with self._lock:
             session = self._live()
         if session is None or session.owner != owner:
             raise ConsentRequired("consent_required: the person at the computer has not allowed this client to see the "
                                   "screen, or that access has ended; call request_desktop_access first")
+        if session.level != level and level == "desktop":
+            raise ConsentRequired("consent_required: the person allowed only the chosen applications; end that access and call "
+                                  "request_desktop_access with level: desktop")
         self._check_desktop(session)
         self.still_live(session)
         return session
@@ -482,6 +508,9 @@ class DesktopAccess:
         if why in ("stop_button", "hotkey"):
             # Someone who just pressed Stop shouldn't be asked again straight away.
             self.limits.refused(session.client)
+        for stop in list(session.on_end):
+            with contextlib.suppress(Exception):
+                stop()
         self._close_banner(session)
         if session.record is not None:
             with contextlib.suppress(Exception):  # the session has ended whether or not it can be recorded
