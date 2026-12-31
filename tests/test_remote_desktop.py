@@ -723,6 +723,18 @@ def test_capture_goes_on_while_a_frame_is_encoded_and_only_the_newest_is_kept(mo
     assert not capture._thread.is_alive()
 
 
+def test_each_agent_on_a_computer_remembers_its_own_refusals(tmp_path, workspace, monkeypatch):
+    from contextbridge.remote import agent as A
+
+    monkeypatch.setattr(R, "supported", lambda: True)
+    for name, state in (("own", tmp_path / "own-state"), ("shared", None)):
+        fake = SimpleNamespace(audit=None, _send=None, _ai_is_asking=lambda: False, config=SimpleNamespace(
+            name=name, state_dir=state, policy=SimpleNamespace(remote_desktop=RemoteDesktopPolicy("view"))))
+        A.Agent._attach_remote_desktop(fake)
+        folder = fake.remote_desktop._refusal.parent
+        assert (folder == state) is (state is not None)
+
+
 def test_small_bitrate_changes_wait_where_each_costs_a_keyframe():
     from contextbridge.computer import stream_worker as W
 
@@ -750,15 +762,3 @@ def test_small_bitrate_changes_wait_where_each_costs_a_keyframe():
     settled = in_force("h264_nvenc", [(8640, False)] * 70)
     assert settled[59] == 8000 and settled[60:] == [8640] * 10  # and the limit is reached in the end
     assert in_force("h264_nvenc", [(8640, False), (8640, True)]) == [8000, 8640]  # nothing extra with a keyframe
-
-
-def test_each_agent_on_a_computer_remembers_its_own_refusals(tmp_path, workspace, monkeypatch):
-    from contextbridge.remote import agent as A
-
-    monkeypatch.setattr(R, "supported", lambda: True)
-    for name, state in (("own", tmp_path / "own-state"), ("shared", None)):
-        fake = SimpleNamespace(audit=None, _send=None, _ai_is_asking=lambda: False, config=SimpleNamespace(
-            name=name, state_dir=state, policy=SimpleNamespace(remote_desktop=RemoteDesktopPolicy("view"))))
-        A.Agent._attach_remote_desktop(fake)
-        folder = fake.remote_desktop._refusal.parent
-        assert (folder == state) is (state is not None)
