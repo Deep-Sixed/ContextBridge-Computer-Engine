@@ -7,7 +7,9 @@ It captures no screen and opens no network connection. Needs PyAV. It reports, a
 
 * bitrate: encoded bytes after each of 4 -> 12 -> 2 -> 8 -> 1.5 Mbit/s, leaving out the first second of each;
 * keyframes: none but the first and those asked for, also when the rate moves every second as ``Flow.adjust`` does. An
-  encoder that can only change its rate with one may do so when the rate has moved by a quarter since the last;
+  encoder that can only change its rate with one may do so when the rate has moved by a quarter since the last, or has
+  moved less and then been steady for two seconds by the clock. Tried with a small change that lasts, at 30 pictures
+  a second and at 10, and with small changes to and fro, which excuse none;
 * latency: the time in ``encode``, and that every picture comes straight out;
 * continuity: one decoder reads the whole stream, and each picture is whole and is the one due: every picture carries
   its number as six black or white squares.
@@ -36,7 +38,13 @@ RATES = (4000, 12_000, 2000, 8000, 1500)
 # What Flow.adjust asks for, second by second: climbing by 8%, then a slow route.
 ADJUSTING = (8000, 8640, 9331, 10_078, 7055, 3528, 3810, 4115)
 TOLERANCE = 0.25
-LARGE_CHANGE = 0.25  # worth a keyframe, if the encoder can't do without
+LARGE_CHANGE, SETTLED_SECONDS = 0.25, 2.0  # worth a keyframe, if the encoder can't do without
+LATE = 0.5  # seconds a settling keyframe may come after that
+# (kbit, seconds): a change under a quarter that lasts, and ones that don't.
+SETTLING = ((8000, 2), (9600, 5))
+OSCILLATING = ((8000, 1), (9600, 1), (8000, 1), (8640, 1), (8000, 1), (9600, 1), (8000, 1))
+SLOW_FPS = 10
+RUNS = ("steps", "adjusting", "settling", "settling_slow", "oscillating")
 MIN_PSNR = 20.0  # dB; a broken picture is far below it, a merely coarse one is not
 SMALL = (96, 54)  # pictures are compared at this size
 BITS = 6
@@ -87,10 +95,10 @@ def codec_of(data: bytes) -> str:
 class Stream:
     """One encoder and one decoder, fed one picture at a time."""
 
-    def __init__(self, source: list[Any], kbit: int, paced: bool) -> None:
+    def __init__(self, source: list[Any], kbit: int, paced: bool, fps: int = FPS) -> None:
         import av
 
-        self.source, self.paced = source, paced
+        self.source, self.paced, self.fps = source, paced, fps
         self.small = [luma(frame) for frame in source]
         self.encoder = W.Encoder(source[0].width, source[0].height, FPS, kbit)
         self.decoder = av.CodecContext.create("h264", "r")
@@ -106,13 +114,13 @@ class Stream:
 
         index = len(self.frames)
         if self.paced:
-            self.due = max(self.due + 1 / FPS, time.perf_counter() - 1 / FPS)
+            self.due = max(self.due + 1 / self.fps, time.perf_counter() - 1 / self.fps)
             time.sleep(max(0.0, self.due - time.perf_counter()))
         began = time.perf_counter()
         packets = self.encoder.encode(self.source[index % len(self.source)], key=key, kbit=kbit)
         self.frames.append({"ms": (time.perf_counter() - began) * 1000, "packets": len(packets),
                             "bytes": sum(len(d) for _, d in packets), "key": any(k for k, _ in packets),
-                            "asked": key or index == 0, "kbit": kbit})
+                            "asked": key or index == 0, "kbit": kbit, "at": began})
         for _, data in packets:
             if (codec := codec_of(data)) and codec not in self.codecs:
                 self.codecs.append(codec)
@@ -133,29 +141,35 @@ class Stream:
     def finish(self) -> None:
         self._decode(None)
 
-    def unasked(self) -> tuple[list[list[int]], list[list[int]]]:
-        """Keyframes nobody asked for, as [frame, KB]: those at a large change of rate, and the rest."""
-        large: list[list[int]] = []
-        rest: list[list[int]] = []
-        since = self.frames[0]["kbit"]
+    def unasked(self) -> dict[str, list[list[float]]]:
+        """Keyframes nobody asked for, as [frame, KB, seconds since the rate was last changed]: those at a large change,
+        those once a small one had settled, and the rest."""
+        found: dict[str, list[list[float]]] = {"large": [], "settled": [], "rest": []}
+        since, changed = self.frames[0]["kbit"], self.frames[0]["at"]
         for index, frame in enumerate(self.frames):
+            if index and frame["kbit"] != self.frames[index - 1]["kbit"]:
+                changed = frame["at"]
             if frame["key"]:
                 if not frame["asked"]:
-                    moved = abs(frame["kbit"] - since) >= LARGE_CHANGE * since
-                    (large if moved else rest).append([index, frame["bytes"] // 1024])
+                    steady = frame["at"] - changed
+                    moved = abs(frame["kbit"] - since)
+                    kind = ("large" if moved >= LARGE_CHANGE * since else
+                            "settled" if moved and steady >= SETTLED_SECONDS - 0.02 else "rest")  # two clock readings
+                    found[kind].append([index, frame["bytes"] // 1024, round(steady, 2)])
                 since = frame["kbit"]
-        return large, rest
+        return found
 
     def report(self) -> dict[str, Any]:
         ms = sorted(f["ms"] for f in self.frames[1:])  # opening the encoder is reported by itself
         changes = [f["ms"] for before, f in zip(self.frames, self.frames[1:]) if before["kbit"] != f["kbit"]]
-        large, rest = self.unasked()
+        unasked = self.unasked()
         return {
             "frames": len(self.frames), "decoded": len(self.psnr), "decoder_errors": self.errors, "codecs": self.codecs,
             "wrong_pictures": self.wrong[:10],
             "psnr_min": min(self.psnr, default=0.0), "psnr_median": statistics.median(self.psnr or [0.0]),
             "held_back": sum(f["packets"] != 1 for f in self.frames),
-            "keyframes_at_large_changes": large, "unasked_keyframes": rest,
+            "keyframes_at_large_changes": unasked["large"], "settling_keyframes": unasked["settled"],
+            "unasked_keyframes": unasked["rest"],
             "missed_keyframes": [i for i, f in enumerate(self.frames) if f["asked"] and not f["key"]],
             "largest_keyframe_kb": max((f["bytes"] // 1024 for f in self.frames if f["key"]), default=0),
             "ms": {"open": round(self.frames[0]["ms"], 1), "median": round(statistics.median(ms), 1),
@@ -192,7 +206,19 @@ def measure(seconds: int, paced: bool) -> dict[str, Any]:
     for n in range(FPS):  # and a keyframe when one is asked for
         adjusting.send(ADJUSTING[-1], key=n == FPS // 2)
     adjusting.finish()
-    return {"rates": found, "steps": steps.report(), "adjusting": adjusting.report()}
+    result = {"rates": found, "steps": steps.report(), "adjusting": adjusting.report()}
+    # These are about time, so they are always paced.
+    for name, plan, fps in (("settling", SETTLING, FPS), ("settling_slow", SETTLING, SLOW_FPS),
+                            ("oscillating", OSCILLATING, FPS)):
+        stream = Stream(source, plan[0][0], True, fps)
+        for kbit, lasting in plan:
+            for _ in range(lasting * fps):
+                stream.send(kbit)
+        stream.finish()
+        result[name] = stream.report()
+        if plan is SETTLING:  # the second before the change, and the last two
+            result[name]["before_and_after"] = [mbit(stream.frames[fps:2 * fps]), mbit(stream.frames[-2 * fps:])]
+    return result
 
 
 def judge(found: dict[str, Any]) -> dict[str, list[str]]:
@@ -201,11 +227,16 @@ def judge(found: dict[str, Any]) -> dict[str, list[str]]:
     for rate in found["rates"]:
         if abs(rate["got"] - rate["asked"]) > TOLERANCE * rate["asked"]:
             wrong["bitrate"].append(f"asked for {rate['asked']} Mbit/s, got {rate['got']}")
-    for name in ("steps", "adjusting"):
+    for name in RUNS:
         run = found[name]
+        for index, _, steady in run["settling_keyframes"]:
+            if steady > SETTLED_SECONDS + LATE:
+                wrong["keyframes"].append(f"{name}: the rate settled only after {steady} seconds, at frame {index}")
+        if "before_and_after" in run and run["before_and_after"][1] < 1.08 * run["before_and_after"][0]:
+            wrong["bitrate"].append(f"{name}: a lasting change of a fifth was not taken up: {run['before_and_after']}")
         if run["unasked_keyframes"]:
             wrong["keyframes"].append(f"{name}: {len(run['unasked_keyframes'])} not asked for, "
-                                      f"at frames {[i for i, _ in run['unasked_keyframes'][:10]]}")
+                                      f"at frames {[i for i, *_ in run['unasked_keyframes'][:10]]}")
         if run["missed_keyframes"]:
             wrong["keyframes"].append(f"{name}: asked for at frames {run['missed_keyframes']} and not made")
         if run["held_back"]:

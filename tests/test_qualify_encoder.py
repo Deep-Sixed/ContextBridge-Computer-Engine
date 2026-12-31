@@ -23,14 +23,19 @@ def qualify(monkeypatch):
 
 def good():
     run = {"frames": 9, "decoded": 9, "decoder_errors": [], "wrong_pictures": [], "psnr_min": 27.0, "held_back": 0, "unasked_keyframes": [],
-           "missed_keyframes": [], "ms": {"p95": 5.0}}
-    return {"rates": [{"asked": 4.0, "got": 3.9}, {"asked": 12.0, "got": 10.0}], "steps": dict(run), "adjusting": dict(run)}
+           "settling_keyframes": [], "missed_keyframes": [], "ms": {"p95": 5.0}}
+    settling = {**run, "settling_keyframes": [[121, 200, 2.02]], "before_and_after": [8.0, 9.6]}
+    return {"rates": [{"asked": 4.0, "got": 3.9}, {"asked": 12.0, "got": 10.0}], "steps": dict(run),
+            "adjusting": dict(run), "settling": dict(settling), "settling_slow": dict(settling), "oscillating": dict(run)}
 
 
 def test_each_kind_of_fault_is_named(qualify):
     assert not any(qualify.judge(good()).values())
-    for check, run, change in (("keyframes", "adjusting", {"unasked_keyframes": [[30, 200]]}),
+    for check, run, change in (("keyframes", "adjusting", {"unasked_keyframes": [[30, 200, 0.0]]}),
                                ("keyframes", "adjusting", {"missed_keyframes": [255]}),
+                               ("keyframes", "oscillating", {"unasked_keyframes": [[30, 200, 0.0]]}),
+                               ("keyframes", "settling_slow", {"settling_keyframes": [[80, 200, 6.0]]}),
+                               ("bitrate", "settling_slow", {"before_and_after": [8.0, 8.1]}),
                                ("latency", "steps", {"held_back": 2}),
                                ("latency", "steps", {"ms": {"p95": 40.0}}),
                                ("continuity", "steps", {"decoded": 8}),
@@ -65,12 +70,26 @@ def test_a_stream_is_decoded_back_and_a_lost_picture_is_seen(qualify):
     assert skipping.report()["wrong_pictures"] == [5, 6, 7]
 
 
-def test_a_keyframe_is_excused_only_by_a_large_change_since_the_last(qualify):
-    stream = qualify.Stream(qualify.pictures(1), 4000, False)
-    for kbit, key, asked in ((8000, True, True), (8640, True, False), (9331, False, False), (10_078, False, False),
-                             (10_884, True, False), (5000, True, False), (5400, True, True), (5400, True, False)):
-        stream.frames.append({"kbit": kbit, "key": key, "asked": asked, "bytes": 2048})
-    assert stream.unasked() == ([[4, 2], [5, 2]], [[1, 2], [7, 2]])
+def test_what_excuses_a_keyframe_nobody_asked_for(qualify):
+    def unasked(*frames):
+        stream = qualify.Stream(qualify.pictures(1), 4000, False)
+        for at, kbit, key, asked in frames:
+            stream.frames.append({"at": at, "kbit": kbit, "key": key, "asked": asked, "bytes": 2048})
+        return {kind: [i for i, *_ in found] for kind, found in stream.unasked().items() if found}
+
+    first = (0.0, 8000, True, True)
+    assert unasked(first, (1.0, 8640, True, False)) == {"rest": [1]}
+    # Small changes add up to a large one; the next is counted from there.
+    assert unasked(first, (1, 8640, False, False), (2, 9331, False, False), (3, 10_078, True, False),
+                   (4, 10_884, True, False), (5, 5000, True, False)) == {"large": [3, 5], "rest": [4]}
+    # A small one that lasts two seconds by the clock is good for one, however few pictures there were.
+    assert unasked(first, (1, 9600, False, False), (2.5, 9600, True, False)) == {"rest": [2]}
+    assert unasked(first, (1, 9600, False, False), (3, 9600, True, False), (6, 9600, True, False)) == {
+        "settled": [2], "rest": [3]}
+    # To and fro starts the time again, and a rate that never moved excuses nothing.
+    assert unasked(first, (1, 9600, False, False), (2, 8000, False, False), (3, 9600, True, False)) == {"rest": [3]}
+    assert unasked(first, (5, 8000, True, False)) == {"rest": [1]}
+    assert unasked(first, (1, 8640, True, True)) == {}
 
 
 def test_the_codec_is_read_from_any_sequence_header(qualify):
