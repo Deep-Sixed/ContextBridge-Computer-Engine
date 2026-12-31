@@ -155,6 +155,7 @@ The first keyframe was 650 KB. So processor encoding looked affordable without a
 
 - **Latest frame wins, end to end.** The browser acknowledges frames. The device keeps at most two unacknowledged; beyond that it skips capturing. A skipped capture is never encoded, so the stream stays decodable.
 - **The bitrate follows the acknowledgements,** between a floor and `max_bitrate_mbit`, so a move from direct to DERP slows the stream instead of stalling it. The frame rate drops before the text becomes unreadable.
+  - `libx264` follows a change within about a second, without a keyframe; a test measures it.
 - **A still screen sends nothing.** Desktop Duplication reports changes, so an idle desktop costs almost no bandwidth.
 - **The pointer is drawn by the browser** from its position and shape, not baked into the video, so it moves without waiting for a round trip.
 
