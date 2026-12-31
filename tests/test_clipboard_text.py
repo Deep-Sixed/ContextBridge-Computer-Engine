@@ -1632,12 +1632,16 @@ def test_every_version_of_the_registry_is_a_new_one(tmp_path):
     DeviceRegistry(path).revoke("b")
     another()
     assert [revision for revision, _ in seen] == sorted({revision for revision, _ in seen})  # kept, and only goes up
+    # An edit by hand is told by the file's times, which move in steps of up to some 16 ms. An approval is always older
+    # than one step when such an edit comes: a person has to give it first.
+    time.sleep(0.05)
     before = path.read_bytes()
     path.write_bytes(before + b" ")
     path.write_bytes(before)
     another()
     if os.name != "nt":  # even when an editor also puts the time back
         stat = path.stat()
+        time.sleep(0.05)
         path.write_bytes(before)
         os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
         another()
