@@ -2,7 +2,7 @@
 
 Lets an assistant look at what you just copied. You press Windows+Shift+S on Thanatos and say "look at my clipboard on Thanatos, what's causing this error?": no saving, uploading or pasting. It works without the screen capture and remote desktop systems.
 
-Status: **C1 is implemented.** The later milestones are a plan.
+Status: **C1 is implemented and qualified** with Claude and ChatGPT on two Windows 11 computers (2026-12-31). The later milestones are a plan.
 
 ## Milestones
 
@@ -34,12 +34,8 @@ A scope is added to the code with the first tool that needs it.
 - **Some programs copy a picture of text.** Spreadsheet cells arrive as both, so an image-only client can see them.
 - **`computer:execute` reaches the clipboard anyway:** a command can read it. These scopes limit clients that don't have it.
 - **The agent must run in the signed-in user's session** (`install-agent.ps1 -AtLogOn`): each session has its own clipboard.
+- **Seeing the image depends on the client.** Claude and ChatGPT both do (tested 2026-12-30). ChatGPT first got only the details, until image results stopped carrying them as structured content as well.
 
-- **Seeing the image depends on the client.** Claude sees it. In a test on 2026-12-29 ChatGPT got the image's details but not the picture, though it was sent the same result. Image results now carry their details as text only, in case ChatGPT preferred the structured copy; whether that helps has to be tested in ChatGPT itself, with a picture whose contents it can't have learned elsewhere.
+## C2
 
-## For C2 to decide
-
-- How a person approves a text read (once, or for some minutes), and whether anything skips it.
-- What to do about ordinary text marked private: Remote Desktop (`mstsc.exe`) puts a zero in both markers on text copied in its window, so C2 as designed would refuse it.
-- Whether text that looks like a key or a sign-in code is refused, or needs approval each time.
-- Writing: text put on the clipboard is one paste away from a terminal, so the person should be able to see that it was replaced, and by which client.
+Copied text, both ways, is planned in [`clipboard-c2-plan.md`](clipboard-c2-plan.md), which lists the decisions it needs from the owner.
