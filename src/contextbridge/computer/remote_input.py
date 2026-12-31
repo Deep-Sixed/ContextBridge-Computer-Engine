@@ -354,9 +354,13 @@ class WindowsBackend:  # pragma: no cover - Windows
                         for i in range(0, len(raw), 2):
                             unit = int.from_bytes(raw[i:i + 2], "little")
                             items += [self._key(unit, 0x0004), self._key(unit, 0x0004 | 0x0002)]
+            missed = 0
             for start in range(0, len(items), 64):
                 part = items[start:start + 64]
-                self._u.SendInput(len(part), (self._INPUT * len(part))(*part), self._c.sizeof(self._INPUT))
+                missed += len(part) - self._u.SendInput(len(part), (self._INPUT * len(part))(*part),
+                                                        self._c.sizeof(self._INPUT))
+        if missed:  # on the secure desktop, say. For a program with more rights Windows doesn't tell
+            raise OSError(f"Windows did not take {missed} of {len(items)} input events")
 
     # ------------------------------------------------------------------------------------------------- looking
 

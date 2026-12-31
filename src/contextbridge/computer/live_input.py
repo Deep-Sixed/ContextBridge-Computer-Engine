@@ -1,9 +1,11 @@
 """An AI's mouse and keyboard in a live view (docs/webrtc-desktop-design.md, milestone W2), on the device.
 
 Each action is complete in itself: a click, a drag, some text, one key combination. Nothing stays held down between two
-actions, so a model that thinks for a minute leaves no key pressed. Before anything moves, and again between its steps,
-the action is checked: the person's permission, the person's own mouse and keyboard, who else is in control, and which
-window would receive it. What is typed is never logged, only counted.
+actions, so a model that thinks for a minute leaves no key pressed. Before anything moves, and again right before
+each step, the action is checked: the person's permission, the person's own mouse and keyboard, who else is in control,
+and which window would receive it: the same one as at the start, and still one the AI may see. If that can't be told, the
+action stops. Windows can't check and send in one go, so a window that changes in the moment between the two is still
+missed. What is typed is never logged, only counted.
 """
 
 from __future__ import annotations
@@ -180,12 +182,13 @@ class LiveInput:
     def run(self, action: Any) -> dict[str, Any]:
         """Carry out ``action``; ``outcome`` is completed, refused (nothing was sent) or indeterminate (part was)."""
         with self._lock:
-            state, sent, backend = InputState(), 0, None
+            state, sent, tried, backend = InputState(), 0, False, None
             described: dict[str, Any] = {}
+            owed: list[Event] = []  # what the step under way lets go of, until it has
             try:
                 if not isinstance(action, dict):
                     raise ActionRefused("malformed action")
-                points, steps = plan(action)
+                _, steps = plan(action)
                 described = describe(action)
                 self._check(None)
                 # Opened for each action: only one part of a program can hear this computer's own mouse and keyboard at a
@@ -193,27 +196,33 @@ class LiveInput:
                 backend = self._make()
                 self._pause(LISTEN)
                 self._check(backend)
-                target = self._target(backend, points)
-                described["program"] = target.executable
+                route = _Route(steps, action["action"] == "drag")
+                windows = self._listed()
+                route.found = {place: self._receiver(backend, place, windows) for place in route.places}
+                described["program"] = route.target.executable
                 self._record("live_input_started", **described)  # audited before it takes effect
                 for step in steps:
                     self._check(backend)
-                    if action["action"] == "type" and backend.window_in_front() != target.handle:
-                        raise ActionRefused("another window came to the front")
+                    self._aim(backend, route, step)
                     events = state.events(step, self._bounds)
+                    tried = True  # it may have been sent even if this fails
+                    owed = [e for e in events if e[0] in ("button", "key") and e[-1] is False]
                     backend.play(events)
+                    owed = []
                     sent += len(step["text"]) if step["type"] == "text" else len(events)
                     self._pause(TYPING_PAUSE if step["type"] == "text" else PAUSE)
                 result: dict[str, Any] = {"outcome": "completed"}
             except Exception as exc:  # noqa: BLE001 -- refused above, the permission is gone, the log can't be written, ...
-                result = {"outcome": "indeterminate" if sent else "refused", "reason": str(exc) or type(exc).__name__}
-                if sent and action["action"] == "type":
+                result = {"outcome": "indeterminate" if tried else "refused", "reason": str(exc) or type(exc).__name__}
+                if tried and action["action"] == "type":
                     result["characters_sent"] = sent
             finally:
                 if backend is not None:
-                    for end in (lambda: backend.play(state.release()), backend.close):
-                        with contextlib.suppress(Exception):
-                            end()
+                    if not self._let_go(backend, [*owed, *state.release()]):
+                        result = {**result, "outcome": "indeterminate", "reason": "a key or mouse button may still be held "
+                                  "down on the computer; ask the person there to press and release it"}
+                    with contextlib.suppress(Exception):
+                        backend.close()
             with contextlib.suppress(Exception):
                 self._record("live_input_ended", **described, **{**result, "reason": result.get("reason", "")[:200] or None})
             return result
@@ -230,18 +239,97 @@ class LiveInput:
         if backend is not None and backend.someone_else(YIELD_SECONDS):
             raise ActionRefused("the person at the computer is using the mouse or keyboard; wait, then look again")
 
-    def _target(self, backend: Backend, points: list[tuple[float, float]]) -> Window:
-        """The window that would receive the action, if the AI may use it."""
-        left, top, width, height = self._bounds
-        handles = [backend.window_at(left + min(width - 1, int(x * width)), top + min(height - 1, int(y * height)))
-                   for x, y in points] or [backend.window_in_front()]
-        found = {w.handle: w for w in self._windows()}
-        for handle in handles:
-            window = found.get(handle)
+    @staticmethod
+    def _let_go(backend: Backend, events: list[Event]) -> bool:
+        """Release everything held; False if some of it may still be down."""
+        if not events:
+            return True
+        with contextlib.suppress(Exception):
+            backend.play(events)
+            return True
+        released = True
+        for event in events:  # one that fails must not keep the others down
+            try:
+                backend.play([event])
+            except Exception:  # noqa: BLE001 -- said in the result
+                released = False
+        return released
+
+    def _aim(self, backend: Backend, route: _Route, step: Message) -> None:
+        """Right before a step: whether it would still reach the window the action began with, and one the AI may use."""
+        place = route.follow(step)
+        lets_go = step.get("down") is False
+        if lets_go and not (route.drag and step["type"] == "button"):
+            return  # always allowed: a key left down would be worse. What a drag drops is still looked at, to say so
+        windows = self._listed()
+        # The place is looked up after the list, so that as little as possible lies between that and the input.
+        self._receiver(backend, place, windows, route.expected(place))
+        if place is not None and step["type"] in ("key", "wheel"):
+            # Keys go to the window in front even here, and so does the wheel on a computer set that way.
+            self._receiver(backend, None, windows)
+
+    def _listed(self) -> dict[int, Window]:
+        try:
+            return {w.handle: w for w in self._windows()}
+        except Exception as exc:  # noqa: BLE001 -- not knowing counts as hidden
+            raise ActionRefused(_UNSURE) from exc
+
+    def _receiver(self, backend: Backend, place: Place | None, windows: dict[int, Window],
+                  expected: Sequence[Window] | None = None) -> Window:
+        """The window that would receive input now, at ``place`` or, for keys, in front; refused unless the AI may use it
+        and, if any are ``expected``, it is one of those."""
+        try:
+            if place is None:
+                handle = backend.window_in_front()
+            else:
+                left, top, width, height = self._bounds
+                handle = backend.window_at(left + min(width - 1, int(place[0] * width)),
+                                           top + min(height - 1, int(place[1] * height)))
+            window = windows.get(handle)
+            if expected is not None and not any(
+                    handle == w.handle and window is not None and window.executable == w.executable for w in expected):
+                raise ActionRefused("another window came to the front" if place is None else "another window is there now")
             if window is None or window.executable is None or self._chooser.sensitive(window):
-                raise ActionRefused("that window is hidden from you, so you can't use it" if points else
+                raise ActionRefused("that window is hidden from you, so you can't use it" if place is not None else
                                     "the window in front is hidden from you, or there is none, so keys can't go to it")
             if backend.elevated(handle):
                 raise ActionRefused("that program runs as administrator, and Windows doesn't let this one control it; ask "
                                     "the person at the computer")
-        return found[handles[0]]
+        except ActionRefused:
+            raise
+        except Exception as exc:  # noqa: BLE001 -- not knowing counts as hidden
+            raise ActionRefused(_UNSURE) from exc
+        return window
+
+
+Place = tuple[float, float]
+_UNSURE = "this computer couldn't tell which window would receive the input"
+
+
+class _Route:
+    """Where an action goes: each place its pointer touches, in order, or the window in front for keys (``None``)."""
+
+    def __init__(self, steps: list[Message], drag: bool) -> None:
+        self.drag = drag
+        places = [place for step in steps if (place := self._place(step)) is not None]
+        # A drag is looked at along its whole way before it starts: stopping half way would drop it there.
+        self.places: list[Place | None] = list(dict.fromkeys(places)) or [None]
+        self.found: dict[Place | None, Window] = {}
+        self._at: Place | None = None
+
+    @staticmethod
+    def _place(step: Message) -> Place | None:
+        return (step["x"], step["y"]) if step["type"] in ("move", "button") and "x" in step else None
+
+    @property
+    def target(self) -> Window:
+        return self.found[self.places[0]]
+
+    def follow(self, step: Message) -> Place | None:
+        """Where the pointer is for this step; None for keys alone."""
+        self._at = self._place(step) or self._at
+        return self._at
+
+    def expected(self, place: Place | None) -> list[Window]:
+        """What may be there: what was there at the start and, during a drag, the window dragged from, which may follow."""
+        return [self.found[place], *([self.target] if self.drag else [])]
