@@ -12,7 +12,7 @@
 
 - **The clipboard tools** never return text that the program it came from marked as private. That is a firm rule.
 - **An unmarked password looks like any other text.** Spotting one is a safety net, not a boundary: `sunflower` may be a password or a word.
-- **Other permissions reach further than these tools.** With `computer:execute` an assistant can run a command that reads the clipboard, marks or not. Claude and ChatGPT both have it on `p70` and `thanatos`. Taking it away would close that route but not every other: screen viewing, a managed browser, reading files and crash dump analysis can each expose a credential in their own way. No single permission gives full protection.
+- **Other permissions reach further than these tools.** With `computer:execute` an assistant can run a command that reads the clipboard, marks or not. Claude and ChatGPT both have it on `p70` and `thanatos`. Taking it away would close that route but not every other. With live control of the desktop (`live_act`) an assistant could paste what you copied and look at it; screen viewing, a managed browser, reading files and crash dump analysis can each expose a credential in their own way. No single permission gives full protection.
 
 ## What it adds
 
@@ -172,7 +172,7 @@ Every gate must pass. **[B]** marks a blocking one: if it fails in live use, the
 | **A6** | A canary text through every success, refusal, validation error, exception and timeout: absent from all output, logs, tracebacks and stored state, together with its exact length and hash |
 | **A7** | Writing: refused characters, suspected secrets, a locked session, no approval, a changed clipboard; an approval used once can't be used again, or for other text |
 | **A8** | The full C1 tests, and the real Windows clipboard in CI |
-| **A9** | Injected clicks and key presses, `BM_CLICK` and UI Automation: can't allow |
+| **A9** | Injected clicks and key presses, those of `live_act` included, `BM_CLICK` and UI Automation: can't allow |
 | **A10** | Each secret shape is caught; a sample of ordinary code, prose and error messages is not; text with instructions in it is returned labelled as content |
 | **A11** | Limits: the 10th write call in a minute goes on and the 11th is `rate_limited`, without a prompt; it works again when the minute has passed; refused and denied calls count; a second assistant, and the same one on another device, are unaffected; the same for the prompt limits, which don't use up those for screen viewing, or the other way round |
 
