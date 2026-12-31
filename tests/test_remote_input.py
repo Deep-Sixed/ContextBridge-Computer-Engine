@@ -150,6 +150,38 @@ def test_someone_at_the_device_or_an_ai_request_stops_remote_input(why):
     thread.close()
 
 
+def test_remote_clicks_go_through_the_bar_until_someone_is_there():
+    backend, order = FakeBackend(), []
+    play = backend.play
+    backend.play = lambda found: (order.append("play"), play(found))
+
+    class Bar:
+        def let_through(self):
+            order.append("through")
+
+        def solid(self):
+            order.append("solid")
+
+    thread = I.InputThread(backend, bar=Bar())
+    thread.put(down(), SCREEN)
+    thread.put(key(), SCREEN)  # keys don't go where the pointer is
+    until(lambda: len(order) == 3)
+    assert order == ["through", "play", "play"]
+    backend.person = True
+    thread.put(MOVE, SCREEN)
+    until(lambda: "solid" in order)
+    assert "through" not in order[3:]
+    thread.close()
+
+
+def test_a_bar_that_fails_does_not_stop_the_input():
+    backend = FakeBackend()
+    thread = I.InputThread(backend, bar=object())
+    thread.put(down(), SCREEN)
+    until(lambda: backend.played)
+    thread.close()
+
+
 def test_a_failing_check_counts_as_someone_there():
     backend = FakeBackend()
     backend.someone_else = lambda: 1 / 0
@@ -180,10 +212,12 @@ def test_the_owner_controls_the_device(tmp_path, workspace, monkeypatch):
             assert "use your mouse and keyboard" in " ".join(prompt.paragraphs)
             await wait_for(lambda: s.ui.banners)
             assert s.ui.banners[0].title == R.CONTROL_BANNER_TITLE and "controlling" in s.ui.text()
+            assert s.ui.banners[0].told == []
             await frames(ws, 3)
             for message in (down(), {**down(), "down": False}, key(), key("ShiftLeft")):
                 await ws.send(json.dumps(message))
             await wait_for(lambda: len(backend.played) == 5)
+            assert set(s.ui.banners[0].told) == {"let_through"}  # the viewer doesn't see the bar, so can't press it
             left, top, width, height = s.service._bounds()
             assert backend.played[:3] == [("move", left + width // 2, top + height // 2), ("button", "left", True),
                                           ("button", "left", False)]
