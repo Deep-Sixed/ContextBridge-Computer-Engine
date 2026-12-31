@@ -29,7 +29,7 @@ def good():
 
 def test_each_kind_of_fault_is_named(qualify):
     assert not any(qualify.judge(good()).values())
-    for check, run, change in (("keyframes", "adjusting", {"unasked_keyframes": [30]}),
+    for check, run, change in (("keyframes", "adjusting", {"unasked_keyframes": [[30, 200]]}),
                                ("keyframes", "adjusting", {"missed_keyframes": [255]}),
                                ("latency", "steps", {"held_back": 2}),
                                ("latency", "steps", {"ms": {"p95": 40.0}}),
@@ -63,6 +63,14 @@ def test_a_stream_is_decoded_back_and_a_lost_picture_is_seen(qualify):
             skipping.source = source[1:] + source[:1]  # number 5 never goes in, and 6 takes its place
         skipping.send(4000)
     assert skipping.report()["wrong_pictures"] == [5, 6, 7]
+
+
+def test_a_keyframe_is_excused_only_by_a_large_change_since_the_last(qualify):
+    stream = qualify.Stream(qualify.pictures(1), 4000, False)
+    for kbit, key, asked in ((8000, True, True), (8640, True, False), (9331, False, False), (10_078, False, False),
+                             (10_884, True, False), (5000, True, False), (5400, True, True), (5400, True, False)):
+        stream.frames.append({"kbit": kbit, "key": key, "asked": asked, "bytes": 2048})
+    assert stream.unasked() == ([[4, 2], [5, 2]], [[1, 2], [7, 2]])
 
 
 def test_an_encoder_that_cannot_open_stays_unqualified(qualify, monkeypatch, capsys, tmp_path):

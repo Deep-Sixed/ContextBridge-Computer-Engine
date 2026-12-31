@@ -6,7 +6,8 @@ Uses the stream worker's own ``Encoder`` with only the named encoder allowed, so
 It captures no screen and opens no network connection. Needs PyAV. It reports, and judges:
 
 * bitrate: encoded bytes after each of 4 -> 12 -> 2 -> 8 -> 1.5 Mbit/s, leaving out the first second of each;
-* keyframes: none but the first and those asked for, also when the rate moves every second as ``Flow.adjust`` does;
+* keyframes: none but the first and those asked for, also when the rate moves every second as ``Flow.adjust`` does. An
+  encoder that can only change its rate with one may do so when the rate has moved by a quarter since the last;
 * latency: the time in ``encode``, and that every picture comes straight out;
 * continuity: one decoder reads the whole stream, and each picture is whole and is the one due: every picture carries
   its number as six black or white squares.
@@ -35,6 +36,7 @@ RATES = (4000, 12_000, 2000, 8000, 1500)
 # What Flow.adjust asks for, second by second: climbing by 8%, then a slow route.
 ADJUSTING = (8000, 8640, 9331, 10_078, 7055, 3528, 3810, 4115)
 TOLERANCE = 0.25
+LARGE_CHANGE = 0.25  # worth a keyframe, if the encoder can't do without
 MIN_PSNR = 20.0  # dB; a broken picture is far below it, a merely coarse one is not
 SMALL = (96, 54)  # pictures are compared at this size
 BITS = 6
@@ -122,15 +124,29 @@ class Stream:
     def finish(self) -> None:
         self._decode(None)
 
+    def unasked(self) -> tuple[list[list[int]], list[list[int]]]:
+        """Keyframes nobody asked for, as [frame, KB]: those at a large change of rate, and the rest."""
+        large: list[list[int]] = []
+        rest: list[list[int]] = []
+        since = self.frames[0]["kbit"]
+        for index, frame in enumerate(self.frames):
+            if frame["key"]:
+                if not frame["asked"]:
+                    moved = abs(frame["kbit"] - since) >= LARGE_CHANGE * since
+                    (large if moved else rest).append([index, frame["bytes"] // 1024])
+                since = frame["kbit"]
+        return large, rest
+
     def report(self) -> dict[str, Any]:
         ms = sorted(f["ms"] for f in self.frames[1:])  # opening the encoder is reported by itself
         changes = [f["ms"] for before, f in zip(self.frames, self.frames[1:]) if before["kbit"] != f["kbit"]]
+        large, rest = self.unasked()
         return {
             "frames": len(self.frames), "decoded": len(self.psnr), "decoder_errors": self.errors, "codecs": self.codecs,
             "wrong_pictures": self.wrong[:10],
             "psnr_min": min(self.psnr, default=0.0), "psnr_median": statistics.median(self.psnr or [0.0]),
             "held_back": sum(f["packets"] != 1 for f in self.frames),
-            "unasked_keyframes": [i for i, f in enumerate(self.frames) if f["key"] and not f["asked"]],
+            "keyframes_at_large_changes": large, "unasked_keyframes": rest,
             "missed_keyframes": [i for i, f in enumerate(self.frames) if f["asked"] and not f["key"]],
             "largest_keyframe_kb": max((f["bytes"] // 1024 for f in self.frames if f["key"]), default=0),
             "ms": {"open": round(self.frames[0]["ms"], 1), "median": round(statistics.median(ms), 1),
@@ -180,7 +196,7 @@ def judge(found: dict[str, Any]) -> dict[str, list[str]]:
         run = found[name]
         if run["unasked_keyframes"]:
             wrong["keyframes"].append(f"{name}: {len(run['unasked_keyframes'])} not asked for, "
-                                      f"at frames {run['unasked_keyframes'][:10]}")
+                                      f"at frames {[i for i, _ in run['unasked_keyframes'][:10]]}")
         if run["missed_keyframes"]:
             wrong["keyframes"].append(f"{name}: asked for at frames {run['missed_keyframes']} and not made")
         if run["held_back"]:
