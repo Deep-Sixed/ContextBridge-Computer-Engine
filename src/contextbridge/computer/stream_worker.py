@@ -39,6 +39,10 @@ ENCODERS: tuple[tuple[str, str, dict[str, str]], ...] = (
     ("h264_amf", "nv12", {"usage": "ultralowlatency", "quality": "speed", "forced_idr": "1"}),
     ("libx264", "yuv420p", {"preset": "ultrafast", "tune": "zerolatency", "forced-idr": "1"}),
 )
+# FFmpeg makes these start again with a keyframe, some 300 KB at 1080p, whenever the bitrate changes, and Flow.adjust
+# changes it every second. So a change waits until it is a large one, or the rate has settled, or a keyframe is due.
+KEYFRAME_AT_A_CHANGE = frozenset({"h264_nvenc"})
+LARGE_CHANGE, SETTLED_SECONDS = 0.25, 2
 
 
 class Commands:
@@ -235,7 +239,14 @@ class Encoder:
         self._context: Any = None
         self.name = ""
         self._format = ""
-        self._kbit = kbit
+        self._kbit = kbit  # in force
+        self._wanted, self._steady = kbit, 0  # last asked for, and for how many pictures since
+
+    def _due(self, kbit: int, key: bool) -> bool:
+        """Whether to change to this bitrate now."""
+        return kbit != self._kbit and (
+            key or self.name not in KEYFRAME_AT_A_CHANGE or abs(kbit - self._kbit) >= LARGE_CHANGE * self._kbit
+            or self._steady >= SETTLED_SECONDS * self._fps)
 
     def _open(self) -> None:
         import av
@@ -253,12 +264,14 @@ class Encoder:
     def encode(self, frame: Any, *, key: bool, kbit: int) -> list[tuple[bool, bytes]]:
         from av.video.frame import PictureType
 
+        self._steady = self._steady + 1 if kbit == self._wanted else 0
+        self._wanted = kbit
         while True:
             try:
                 if self._context is None:
                     self._open()
                     key = True
-                if kbit != self._kbit:
+                if self._due(kbit, key):
                     self._kbit = kbit
                     self._context.bit_rate = kbit * 1000
                 picture = frame.reformat(width=self._context.width, height=self._context.height, format=self._format)
