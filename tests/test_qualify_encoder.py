@@ -1,0 +1,72 @@
+"""The hardware qualification script (scripts/qualify_encoder.py), without the hardware."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "qualify_encoder.py"
+
+
+@pytest.fixture
+def qualify(monkeypatch):
+    pytest.importorskip("av")
+    spec = importlib.util.spec_from_file_location("qualify_encoder", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module.W, "ENCODERS", module.W.ENCODERS)  # main() narrows it
+    return module
+
+
+def good():
+    run = {"frames": 9, "decoded": 9, "decoder_errors": [], "wrong_pictures": [], "psnr_min": 27.0, "held_back": 0, "unasked_keyframes": [],
+           "missed_keyframes": [], "ms": {"p95": 5.0}}
+    return {"rates": [{"asked": 4.0, "got": 3.9}, {"asked": 12.0, "got": 10.0}], "steps": dict(run), "adjusting": dict(run)}
+
+
+def test_each_kind_of_fault_is_named(qualify):
+    assert not any(qualify.judge(good()).values())
+    for check, run, change in (("keyframes", "adjusting", {"unasked_keyframes": [30]}),
+                               ("keyframes", "adjusting", {"missed_keyframes": [255]}),
+                               ("latency", "steps", {"held_back": 2}),
+                               ("latency", "steps", {"ms": {"p95": 40.0}}),
+                               ("continuity", "steps", {"decoded": 8}),
+                               ("continuity", "steps", {"decoder_errors": ["x"]}),
+                               ("continuity", "steps", {"wrong_pictures": [5]}),
+                               ("continuity", "steps", {"psnr_min": 12.0})):
+        found = good()
+        found[run].update(change)
+        assert [name for name, wrong in qualify.judge(found).items() if wrong] == [check], change
+    found = good()
+    found["rates"][1]["got"] = 4.0  # stayed where it was
+    assert [name for name, wrong in qualify.judge(found).items() if wrong] == ["bitrate"]
+
+
+def test_a_stream_is_decoded_back_and_a_lost_picture_is_seen(qualify):
+    qualify.W.ENCODERS = tuple(e for e in qualify.W.ENCODERS if e[0] == "libx264")
+    source = qualify.pictures(12)
+    stream = qualify.Stream(source, 4000, False)
+    for number in range(12):
+        stream.send(4000, key=number == 6)
+    stream.finish()
+    report = stream.report()
+    assert report["frames"] == report["decoded"] == 12 and not report["decoder_errors"] + report["wrong_pictures"]
+    assert [i for i, f in enumerate(stream.frames) if f["key"]] == [0, 6] and not report["unasked_keyframes"]
+    assert report["psnr_min"] > qualify.MIN_PSNR
+
+    skipping = qualify.Stream(source, 4000, False)
+    for number in range(8):
+        if number == 5:
+            skipping.source = source[1:] + source[:1]  # number 5 never goes in, and 6 takes its place
+        skipping.send(4000)
+    assert skipping.report()["wrong_pictures"] == [5, 6, 7]
+
+
+def test_an_encoder_that_cannot_open_stays_unqualified(qualify, monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(qualify.W, "ENCODERS", (("h264_nvenc", "no_such_format", {}),))
+    assert qualify.main(["h264_nvenc", "--json", str(tmp_path / "r.json")]) == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["result"] == "unqualified" and report == json.loads((tmp_path / "r.json").read_text(encoding="utf-8"))
