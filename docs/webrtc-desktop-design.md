@@ -270,6 +270,27 @@ Agreed with the owner on 2026-12-31. After deployment, ChatGPT itself watches Th
 - **The first attempt gave no picture at all,** because the moving window froze the view. That is fixed (see "Hiding for every frame").
 - **The device's load is higher than expected.** Copying the screen takes about 45 ms a picture. Desktop Duplication, which the owner's remote desktop uses, could lower it.
 
+### Large pictures over the internet
+
+2026-12-31, Thanatos to the gateway's server over the direct route, with a generated 1920×1080 page full of small text, replaced every 3 seconds, at 5 pictures a second and 4 Mbit/s. That is harder than ordinary use. When the page changed, the picture stood still for up to 1.7 seconds. There were two reasons, and a third showed once those were gone:
+
+1. **The gateway's receive buffer overflowed.** aiortc sends all the packets of a picture at once, up to 870 here. Linux gave the socket 416 KB, enough for about 180. With nothing changed but that buffer, on one computer, about 17,600 packets were dropped at 64 KB, 490 at 416 KB and none at 2 MB. The device now spreads a picture out: 64 KB at once, then 25 Mbit/s, or three times the bitrate if that is more.
+2. **aiortc can't put a picture of more than 512 packets together.** It threw such pictures away although nothing was lost, and asked for another as large. The gateway now holds 4,096.
+3. **aiortc went through the whole unfinished picture for each packet:** 40 ms for 870 packets, during which the buffer filled again. It now waits for a picture's last packet: 1.5 ms.
+
+| 35 seconds a run | Before (3 runs) | After (3 runs) |
+|---|---|---|
+| Packets the gateway's computer dropped | 3,968 to 4,419 | 0 to 25 |
+| Packets never received | 235 to 439 | 0 |
+| Pictures that arrived | 475 of 517 | 530 of 530 |
+| Longest time without a new picture | 1.25 to 1.68 s | 0.62 to 0.70 s |
+| Times over 1 second | 11 | 0 |
+| Delay above the fastest picture: middle, slowest | 45 ms, 1,102 ms | 42 ms, 715 ms |
+| Memory, gateway's worker | 184 to 230 MB | 182 to 217 MB |
+| Memory, device's worker | 301 to 302 MB | 302 to 303 MB |
+
+What is left is mostly the time one such picture takes to send. No server setting was changed.
+
 ## Acceptance criteria for W1
 
 1. No existing grant, and no grant without `desktop:live`, can open a session.
