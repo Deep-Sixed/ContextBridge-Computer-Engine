@@ -307,7 +307,10 @@ def test_through_a_gateway_and_an_agent(tmp_path, workspace, desktop):
             seen = await call("live_view")
             assert seen["mode"] == "view"
             await refused("consent_required: .*viewing only", frame=seen["frame"], **click)
-            await call("end_desktop_access")
+            await call("end_desktop_access", reason="task_complete")
+            await refused("live_view first", frame=seen["frame"], **click)
+            with pytest.raises(Exception, match="consent_required"):
+                await call("live_view")
 
             await call("request_desktop_access", reason="Fix it", level="desktop", mode="control")
             seen = await call("live_view")
@@ -336,6 +339,9 @@ def test_through_a_gateway_and_an_agent(tmp_path, workspace, desktop):
 
         device = events(env.config.audit_path)
         assert [e["action"] for e in device if e["event"] == "live_input_started"] == ["click", "type"]
+        ended = [e for e in device if e["event"] == "desktop_access_ended"]
+        assert [(e["reason"], e.get("why")) for e in ended] == [("client", "task_complete"), ("stop_button", None)]
+        assert any(e.get("why") == "task_complete" for e in events(gw.audit_path))
         assert "hunter2" not in gw.audit_path.read_text() + env.config.audit_path.read_text()
 
     asyncio.run(run())
