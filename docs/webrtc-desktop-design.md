@@ -167,7 +167,7 @@ The gateway still issues a single-use ticket and renews a lease; the stream stop
 | Locked screen, UAC, open consent prompt | No picture and no input. Programs running as administrator can be seen but not controlled. A technician's work often needs these; they wait for the separate service in `remote-desktop-design.md` (R3) |
 | Audit | Counts and outcomes of actions, route and duration. Never pictures or typed text |
 
-**Blanking is the hardest part.** `capture_screen` reads the window list before and after copying, and retries if anything moved. A live session must do that for every frame and drop any frame in between. The current worker captures the whole screen and never blanks, so it **can't be reused as it is for AI**. A low frame rate (up to 5 fps) makes the check affordable.
+**Blanking is the hardest part.** `capture_screen` reads the window list before and after copying, and retries if anything moved. A live session must check every frame too. The current worker captures the whole screen and never blanks, so it **can't be reused as it is for AI**. A low frame rate (up to 5 fps) makes the check affordable.
 
 **Text on the screen can instruct the model.** A live view gives a hostile page more chances. ContextBridge can't prevent that; and with the whole desktop under control there is no confinement to limit the damage: what remains is the person watching, Stop, the time limit and the audit log.
 
@@ -202,7 +202,7 @@ W0 stops WebRTC if it isn't clearly better than the simple alternative.
 - **Not signed.** The AI's end is the gateway, which the agent already trusts: whoever could change the signalling on that connection could also send the agent commands. Signed fingerprints matter once the AI's end is another program (A).
 - **Finding a route without STUN.** The gateway adds the address the agent connects from to the device's answer, with the same port number. That works with routers that keep ports. `desktop.live.stun_servers` is for the others.
 - **Only a picture less than a second old is given out,** and the device sends all the time while it may, so the view ends within about a second of the access.
-- **Hiding for every frame.** The window list is read before and after each copy, and a frame is dropped if they differ. A sensitive window that moved, closed or changed its title stays blanked where it was for half a second, because Windows may still be drawing it.
+- **Hiding for every frame.** The window list is read before and after each copy. When windows change, pictures go on but hide more for half a second, because Windows may still be drawing the old state: every sensitive window in full, also where another window covers it, and a moving one along its whole recent way. The first version dropped such frames instead, and a trial on Thanatos (2026-12-31) showed that a single moving window then froze the view.
 - **Video only.** The connection has no channel for input; W2 adds one.
 - **Not done:** lowering the bitrate on a slow route.
 

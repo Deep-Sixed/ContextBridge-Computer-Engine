@@ -387,40 +387,50 @@ def capture(screen: Screen, chooser: Chooser, *, max_pixels: int, monitor: int |
 
 
 class WholeScreen:
-    """Successive pictures of one monitor, with sensitive windows hidden, for a live view."""
+    """Successive pictures of one monitor, with sensitive windows hidden, for a live view.
 
-    LINGER_SECONDS = 0.5  # Windows can still be drawing a window where it was, or as it was, after it reports the change
+    The window list and the pixels can't be read at the same instant, and Windows can still be drawing a window where
+    it was, or as it was, after it reports a change. While windows are moving, pictures therefore go on but hide more:
+    every sensitive window in full, also where another window covers it, and one that moves along its whole way."""
+
+    LINGER_SECONDS = 0.5  # how long after a change what was sensitive stays hidden
+    MARGIN = 64  # pixels around the way of a moving sensitive window, which is seen only at some points of it
 
     def __init__(self, screen: Screen, chooser: Chooser, area: Rect, clock: Callable[[], float] = time.monotonic) -> None:
         self.screen, self.chooser, self.area, self.clock = screen, chooser, area, clock
-        self._recent: list[tuple[float, int, Rect]] = []  # when, which and where a sensitive window was last seen
+        self._seen: dict[tuple[int, Rect], float] = {}  # which sensitive window was where, and when last
+        self._key: tuple | None = None
+        self._changed = clock()
 
     def _hidden(self, windows: Sequence[Window]) -> list[Window]:
         return [w for w in drawn(windows) if w.executable is None or self.chooser.sensitive(w)]
 
     def picture(self) -> Any:
-        """The next picture, or None when the screen can't be shown now (locked, a UAC prompt, windows moving)."""
+        """The next picture, or None when the screen can't be shown now (locked, a UAC prompt)."""
         if not self.screen.session().get("usable"):
             return None
-        for _ in range(SNAPSHOT_TRIES):
-            before = self.screen.windows()
-            pixels = self.screen.pixels(self.area)
-            after = self.screen.windows()
-            now = self.clock()
-            hidden = {(w.handle, w.outer) for w in self._hidden(before)} | {(w.handle, w.outer) for w in self._hidden(after)}
-            self._recent = [r for r in self._recent if now - r[0] <= self.LINGER_SECONDS and r[1:] not in hidden]
-            self._recent += [(now, *entry) for entry in hidden]
-            if _snapshot_key(before, self.chooser) == _snapshot_key(after, self.chooser):
-                break
-        else:
+        before = self.screen.windows()
+        pixels = self.screen.pixels(self.area)
+        after = self.screen.windows()
+        if max(len(before), len(after)) >= MAX_WINDOWS:  # cut off, so a sensitive window may be missing
             return None
-        if len(after) >= MAX_WINDOWS:  # the list was cut off, so a sensitive window may be missing from it
-            return None
-        still = {(w.handle, w.outer) for w in self._hidden(after)}
+        now = self.clock()
+        keys = _snapshot_key(before, self.chooser), _snapshot_key(after, self.chooser)
+        if not self._key == keys[0] == keys[1]:
+            self._changed = now
+        self._key = keys[1]
+        for window in (*self._hidden(before), *self._hidden(after)):
+            self._seen[window.handle, window.outer] = now
+        self._seen = {place: when for place, when in self._seen.items() if now - when <= self.LINGER_SECONDS}
+
         shown = visible_whole(after, self.chooser, self.area)
-        for _, handle, outer in self._recent:
-            if (handle, outer) not in still:  # it moved, closed or changed its title a moment ago
-                shown = [part for rect in shown for part in subtract(rect, outer)]
+        if now - self._changed <= self.LINGER_SECONDS:
+            for handle in {handle for handle, _ in self._seen}:
+                places = [outer for seen, outer in self._seen if seen == handle]
+                margin = self.MARGIN if len(places) > 1 else 0
+                way = Rect(min(r.left for r in places) - margin, min(r.top for r in places) - margin,
+                           max(r.right for r in places) + margin, max(r.bottom for r in places) + margin)
+                shown = [part for rect in shown for part in subtract(rect, way)]
         return compose(pixels, self.area, shown)
 
 

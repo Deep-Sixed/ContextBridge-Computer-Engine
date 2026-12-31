@@ -57,43 +57,75 @@ def test_everything_shows_except_sensitive_windows():
 
 
 class Fake:
-    """A screen of one colour whose window list a test changes."""
+    """A white 1000 by 1000 screen whose window list a test changes."""
+
+    AREA = Rect(0, 0, 1000, 1000)
 
     def __init__(self, *windows):
-        self.now, self.usable, self.windows, self.moving = 0.0, True, list(windows), None
-        self.whole = WholeScreen(Screen(lambda: [AREA], self.listed, lambda area: b"\xff" * (area.width * area.height * 4),
-                                        lambda: {"usable": self.usable}), CHOOSER, AREA, lambda: self.now)
+        self.now, self.usable, self.windows, self.next = 10.0, True, list(windows), None
+        self.whole = WholeScreen(Screen(lambda: [self.AREA], self.listed, self.pixels, lambda: {"usable": self.usable}),
+                                 CHOOSER, self.AREA, lambda: self.now)
 
     def listed(self):
-        if self.moving:
-            self.windows = [win(9, next(self.moving))]
         return list(self.windows)
 
-    def shows(self, x, y):
-        return self.whole.picture().getpixel((x, y)) != FILL
+    def pixels(self, area):
+        if self.next is not None:  # what changes while the pixels are being copied
+            self.windows, self.next = self.next, None
+        return b"\xff" * (area.width * area.height * 4)
+
+    def shows(self, *points, after=0.2):
+        self.now += after
+        picture = self.whole.picture()
+        return [picture.getpixel(point) != FILL for point in points]
 
 
-def test_a_sensitive_window_that_moved_or_changed_stays_hidden_where_it_was():
-    screen = Fake(win(1, (0, 0, 40, 40), title="Online Banking"))
-    assert not screen.shows(10, 10) and screen.shows(70, 70)
-    screen.windows = [win(1, (60, 60, 100, 100), title="Online Banking")]
-    screen.now = 0.2
-    assert not screen.shows(10, 10) and not screen.shows(70, 70)
-    screen.windows = [win(1, (60, 60, 100, 100), title="News")]
-    screen.now = 0.4
-    assert not screen.shows(70, 70)
-    screen.now = 2.0
-    assert screen.shows(10, 10) and screen.shows(70, 70)
+def bank(*rect):
+    return win(1, rect, title="Online Banking")
 
 
-def test_no_picture_while_locked_moving_or_when_the_window_list_is_cut_off():
+def test_a_window_in_motion_does_not_stop_the_picture():
+    screen = Fake(win(2, (0, 0, 300, 300)), bank(600, 600, 800, 800))
+    for step in range(1, 20):
+        screen.next = [win(2, (step * 10, 0, 300 + step * 10, 300)), bank(600, 600, 800, 800)]
+        assert screen.shows((50, 50), (950, 50), (700, 700)) == [True, True, False]
+
+
+def test_a_moving_sensitive_window_is_hidden_all_along_its_way():
+    screen = Fake(bank(0, 0, 200, 200))
+    assert screen.shows((100, 100), (500, 100)) == [False, True]
+    screen.next = [bank(600, 0, 800, 200)]
+    # Where it was, where it is, and everywhere between, since Windows may have drawn it anywhere there.
+    assert screen.shows((100, 100), (400, 100), (700, 100), (850, 100), (700, 900)) == [False] * 4 + [True]
+    assert screen.shows((100, 100), (700, 100), after=2) == [True, False]
+
+
+def test_a_sensitive_window_that_closes_or_changes_its_title_stays_hidden_for_a_moment():
+    for then in ([], [win(1, (0, 0, 200, 200), title="News")]):
+        screen = Fake(bank(0, 0, 200, 200))
+        screen.shows(after=2)
+        screen.windows = then
+        assert screen.shows((100, 100)) == [False] and screen.shows((100, 100), after=2) == [True]
+
+
+def test_a_covered_sensitive_window_is_hidden_in_full_while_anything_changes():
+    cover, secret = win(2, (0, 0, 300, 300)), bank(0, 0, 200, 200)
+    screen = Fake(cover, secret)
+    screen.shows()
+    assert screen.shows((100, 100), after=2) == [True]  # settled: the window over it shows
+    screen.next = [cover, secret, win(3, (900, 900, 950, 950))]
+    assert screen.shows((100, 100)) == [False]
+    screen = Fake(secret, cover)  # and when the cover has only just arrived, Windows may not have drawn it yet
+    screen.shows(after=2)
+    screen.windows = [cover, secret]
+    assert screen.shows((100, 100)) == [False] and screen.shows((100, 100), after=2) == [True]
+
+
+def test_no_picture_while_locked_or_when_the_window_list_is_cut_off():
     screen = Fake(win(1, (0, 0, 40, 40)))
     screen.usable = False
     assert screen.whole.picture() is None
     screen.usable = True
-    screen.moving = iter((n, 0, n + 10, 10) for n in range(50))
-    assert screen.whole.picture() is None
-    screen.moving = None
     screen.windows = [win(n, (0, 0, 10, 10)) for n in range(capture.MAX_WINDOWS)]
     assert screen.whole.picture() is None
 
