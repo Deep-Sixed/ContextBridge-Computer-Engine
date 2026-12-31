@@ -1,6 +1,6 @@
 # Live desktop over WebRTC, for AI and for people (design)
 
-Status: **revision 4; W1 (viewing) is implemented**, not yet tried between a real device and gateway. On 2026-12-29 the owner allowed live viewing by an AI with its own permission and prompt, then set the goal: an AI such as Claude or ChatGPT sees **the whole desktop** live and can **take control**, like a live technician (Q1, Q2, Q6). W0 is done. **On 2026-12-30 the owner chose WebRTC (Q7):** an established, tested protocol rather than one of our own. The other [decisions](#decisions-for-the-owner) are open and nothing is implemented. Each milestone needs its own approval.
+Status: **revision 4; W1 (viewing) is implemented** and [tried on a real screen](#w1-trial-on-a-real-screen), not yet between a device and a gateway over the internet. On 2026-12-29 the owner allowed live viewing by an AI with its own permission and prompt, then set the goal: an AI such as Claude or ChatGPT sees **the whole desktop** live and can **take control**, like a live technician (Q1, Q2, Q6). W0 is done. **On 2026-12-30 the owner chose WebRTC (Q7):** an established, tested protocol rather than one of our own. The other [decisions](#decisions-for-the-owner) are open and nothing is implemented. Each milestone needs its own approval.
 
 ## Goal
 
@@ -205,6 +205,25 @@ W0 stops WebRTC if it isn't clearly better than the simple alternative.
 - **Hiding for every frame.** The window list is read before and after each copy. When windows change, pictures go on but hide more for half a second, because Windows may still be drawing the old state: every sensitive window in full, also where another window covers it, and a moving one along its whole recent way. The first version dropped such frames instead, and a trial on Thanatos (2026-12-31) showed that a single moving window then froze the view.
 - **Video only.** The connection has no channel for input; W2 adds one.
 - **Not done:** lowering the bitrate on a slow route.
+
+### W1 trial on a real screen
+
+2026-12-31, Thanatos (Windows 11, 1920×1080), with a temporary gateway and agent both on Thanatos. The owner clicked Allow and Stop. For 40 seconds a client looked at the live screen while one test window changed colour every second and a magenta one, listed as sensitive, moved all the time. Only counts and times were kept, no pictures.
+
+| | Result |
+|---|---|
+| Before Allow | Refused with `consent_required` |
+| First look, connection included | 2.8 s |
+| "What is on the screen now?" | 23 ms median, 40 ms at most |
+| From a change on the screen to the client having the picture | 0.26 s median, 0.42 s at most (39 changes) |
+| Pictures looked at | 211, each about 150 KB |
+| The sensitive window | In none of the 211 pictures. It was on the real screen in all 15 checks |
+| Load, of one core | Device 44%, gateway 32% |
+| Stop | The next look was refused, and no sending process was left |
+| Audit logs | No picture in them |
+
+- **The first attempt gave no picture at all,** because the moving window froze the view. That is fixed (see "Hiding for every frame").
+- **The device's load is higher than expected.** Copying the screen takes about 45 ms a picture. Desktop Duplication, which the owner's remote desktop uses, could lower it.
 
 ## Acceptance criteria for W1
 
