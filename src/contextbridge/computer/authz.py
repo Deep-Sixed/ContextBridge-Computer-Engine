@@ -125,8 +125,8 @@ _BASE_SCOPE: dict[str, str] = {
     **{name: SCOPE_DESKTOP_OBSERVE for name in DESKTOP_TOOLS},
     # Screen content needs its own scope, which no existing grant has (phase 2, milestone 2.3).
     CAPTURE_TOOL: SCOPE_DESKTOP_APP_CAPTURE,
-    # Giving access back only takes something away (milestone 2.3c).
-    ACCESS_END_TOOL: SCOPE_DESKTOP_OBSERVE,
+    # Whoever may ask for access may always give it back, so this needs nothing that asking doesn't.
+    ACCESS_END_TOOL: SCOPE_DESKTOP_CONSENT_REQUEST,
     # Locking changes the person's session, so it needs its own scope, which no existing grant has.
     DESKTOP_LOCK_TOOL: SCOPE_DESKTOP_LOCK,
     # Native Python Playwright browser scopes (independent of computer:execute; never in LEGACY_SCOPES).
@@ -343,7 +343,7 @@ def host_allows(scopes: Iterable[str], ceiling: Collection[str]) -> bool:
 
 # Tools added after devices began checking scopes themselves that need only a legacy scope: no gateway that
 # sends no authorized scopes ever offered them, so a device never runs them for one.
-EXPLICIT_LEGACY_SCOPE_TOOLS = frozenset({"get_desktop_session", ACCESS_END_TOOL}) | DUPLICATE_READ_TOOLS
+EXPLICIT_LEGACY_SCOPE_TOOLS = frozenset({"get_desktop_session"}) | DUPLICATE_READ_TOOLS
 
 
 def needs_explicit_authorization(tool: str, needs: tuple[str, ...] | None = None) -> bool:

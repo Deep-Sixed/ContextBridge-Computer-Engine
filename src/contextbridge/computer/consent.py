@@ -83,6 +83,16 @@ def normalize_mode(mode: Any) -> str:
     return value
 
 
+# Why an AI gives its access back, for the audit log. Anything else counts as unspecified: a word must never keep an
+# assistant from leaving.
+END_REASONS = ("task_complete", "no_longer_needed", "sensitive_information", "cannot_continue_safely", "user_request")
+
+
+def normalize_end_reason(reason: Any) -> str:
+    value = reason.strip().lower() if isinstance(reason, str) else ""
+    return value if value in END_REASONS else "unspecified"
+
+
 def program_label(path: str) -> str:
     name = path.replace("\\", "/").rsplit("/", 1)[-1]
     return name[:-4] if name.lower().endswith(".exe") else name
@@ -515,26 +525,27 @@ class DesktopAccess:
 
     # ------------------------------------------------------------------------------------------------- ending
 
-    def end_own(self) -> dict[str, Any]:
-        """The caller's own session, ended at its request."""
+    def end_own(self, reason: Any = None) -> dict[str, Any]:
+        """The caller's own session, ended at its request: at once, with nobody asked, and never anyone else's."""
+        why = normalize_end_reason(reason)
         owner, _, _ = _identity(current_call())
         with self._lock:
             session = self._live()
         mine = session is not None and session.owner == owner
-        mark_started(access_id=session.access_id if mine else None)
+        mark_started(access_id=session.access_id if mine else None, why=why)
         if mine:
-            self._end(session, "client")
+            self._end(session, "client", why=why)
         return {"ended": mine, **({"access_id": session.access_id} if mine else {})}
 
-    def _end(self, session: AccessSession, why: str) -> None:
+    def _end(self, session: AccessSession, reason: str, **details: Any) -> None:
         """End ``session`` once, whoever gets here first; safe before it is in force and from the banner's thread."""
         with self._lock:
             if session.ended is not None:
                 return
-            session.ended = why
+            session.ended = reason
             if self._session is session:
                 self._session = None
-        if why in ("stop_button", "hotkey"):
+        if reason in ("stop_button", "hotkey"):
             # Someone who just pressed Stop shouldn't be asked again straight away.
             self.limits.refused(session.client)
         for stop in list(session.on_end):
@@ -543,7 +554,7 @@ class DesktopAccess:
         self._close_banner(session)
         if session.record is not None:
             with contextlib.suppress(Exception):  # the session has ended whether or not it can be recorded
-                session.record(access_id=session.access_id, reason=why)
+                session.record(access_id=session.access_id, client_name=session.client_name, reason=reason, **details)
 
     def _close_banner(self, session: AccessSession) -> None:
         with self._lock:
