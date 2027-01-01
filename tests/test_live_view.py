@@ -190,6 +190,8 @@ CHROME, EDGE = r"C:\Program Files\Google\Chrome\Application\chrome.exe", r"C:\Ed
     (CHROME, "passwords.google.com/?pli=1 - Google Chrome"), (CHROME, "Vaults | Bitwarden Web vault - Google Chrome"),
     (EDGE, "Microsoft Password Manager - Personal - Microsoft\u200b Edge"), (EDGE, "Passwords - Microsoft Edge"),
     (EDGE, "Passwords and 3 more pages - Profile 1 - Microsoft\u200b Edge"),
+    (EDGE, "Settings and 3 more pages - Personal - Microsoft\u200b Edge"), (EDGE, "Settings - Microsoft Edge"),
+    (EDGE, "edge://settings/autofill/passwords - Personal - Microsoft\u200b Edge"),
     (r"C:\Firefox\firefox.exe", "Passwords \u2014 Mozilla Firefox"),
     (r"C:\Apps\1Password.exe", "All items"), (r"C:\Apps\KeePass.exe", "Database.kdbx"), (r"C:\Apps\Bitwarden.exe", ""),
 ])
@@ -203,11 +205,17 @@ def test_password_managers_are_hidden_without_any_setting(executable, title):
     "ChatGPT - Google Password Manager not blacked out - Google Chrome", "Google Password Manager test - ChatGPT - Google Chrome",
     "Password manager - Wikipedia - Google Chrome", "The best password managers of 2027 - Google Chrome",
     "Passwords and how to keep them - Google Chrome", "Reset passwords - Google Chrome", "passwordstore/pass: README - Google Chrome",
-    "New Tab - Google Chrome", "",
+    "New Tab - Google Chrome", "", "Settings - Google Chrome", "Settings - Autofill and passwords - Google Chrome",
 ])
 def test_reading_about_passwords_stays_visible(title):
     windows = [win(1, (0, 0, 40, 40), CHROME, title=title), shell(11, (0, 95, 100, 100), "Shell_TrayWnd")]
     assert Chooser(frozenset()).hidden(windows) == frozenset()
+
+
+def test_edge_is_hidden_only_while_its_settings_are_open():
+    for title in ("New tab and 3 more pages - Personal - Microsoft\u200b Edge", "Account settings - Personal - Microsoft\u200b Edge",
+                  "Settings in Edge, explained - Microsoft Edge"):
+        assert Chooser(frozenset()).hidden([win(1, (0, 0, 40, 40), EDGE, title=title)]) == frozenset()
 
 
 def test_the_prompt_promises_only_what_is_hidden():
