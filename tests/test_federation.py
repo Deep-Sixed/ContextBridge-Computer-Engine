@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import sys
 import time
@@ -342,6 +343,16 @@ def test_device_without_the_ledger_scope_offers_no_ledger(tmp_path, workspace):
     anyio.run(run)
 
 
+def _kill_fake_servers() -> None:
+    """End the fake server between calls, as a server with an idle limit does."""
+    for child in psutil.Process().children(recursive=True):
+        # A child, such as the one just crashed, can exit while it is being looked at.
+        with contextlib.suppress(psutil.NoSuchProcess):
+            if any("fake_mcp_server" in part for part in child.cmdline()):
+                child.kill()
+                child.wait(5)
+
+
 def test_server_that_closed_while_idle_does_not_lose_the_next_call(policy, tmp_path, monkeypatch):
     monkeypatch.setattr(fed, "RESTART_INTERVAL_SECONDS", 0.0)
     monkeypatch.setattr(fed, "IDLE_CHECK_SECONDS", 0.0)
@@ -352,18 +363,11 @@ def test_server_that_closed_while_idle_does_not_lose_the_next_call(policy, tmp_p
         with pytest.raises(FederationError):
             federation.call("fake_crash", {})
         assert federation.call("fake_echo", {"text": "two"})["is_error"] is False
-        # End the process between calls, as a server with an idle limit does.
-        for child in psutil.Process().children(recursive=True):
-            if any("fake_mcp_server" in part for part in child.cmdline()):
-                child.kill()
-                child.wait(5)
+        _kill_fake_servers()
         assert federation._servers["fake"].session is not None  # nothing has noticed yet
         assert federation.call("fake_echo", {"text": "three"})["is_error"] is False
         # Callers arriving together all wait for the one restart.
-        for child in psutil.Process().children(recursive=True):
-            if any("fake_mcp_server" in part for part in child.cmdline()):
-                child.kill()
-                child.wait(5)
+        _kill_fake_servers()
         with ThreadPoolExecutor(6) as pool:
             replies = list(pool.map(lambda n: federation.call("fake_echo", {"text": str(n)}), range(6)))
         assert not any(reply["is_error"] for reply in replies)
