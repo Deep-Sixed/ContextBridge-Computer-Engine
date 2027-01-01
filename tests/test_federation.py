@@ -6,6 +6,7 @@ import asyncio
 import json
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import anyio
@@ -358,6 +359,14 @@ def test_server_that_closed_while_idle_does_not_lose_the_next_call(policy, tmp_p
                 child.wait(5)
         assert federation._servers["fake"].session is not None  # nothing has noticed yet
         assert federation.call("fake_echo", {"text": "three"})["is_error"] is False
+        # Callers arriving together all wait for the one restart.
+        for child in psutil.Process().children(recursive=True):
+            if any("fake_mcp_server" in part for part in child.cmdline()):
+                child.kill()
+                child.wait(5)
+        with ThreadPoolExecutor(6) as pool:
+            replies = list(pool.map(lambda n: federation.call("fake_echo", {"text": str(n)}), range(6)))
+        assert not any(reply["is_error"] for reply in replies)
     finally:
         federation.close()
 

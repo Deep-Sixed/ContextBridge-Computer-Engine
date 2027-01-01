@@ -267,6 +267,8 @@ class _Server:
     last_start: float = 0.0
     last_used: float = 0.0
     error: str | None = None
+    # Held while the server is checked or started, so callers arriving together wait for one start.
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 class Federation:
@@ -327,14 +329,15 @@ class Federation:
             await asyncio.sleep(delay)
             delay = min(delay * 2, RETRY_START_MAX_SECONDS)
             for server in self._servers.values():
-                if not self._never_started(server):
-                    continue
-                await self._stop(server)
-                try:
-                    await self._launch(server)
-                except Exception as exc:  # noqa: BLE001 -- still not ready; the first failure was logged
-                    server.error = f"{type(exc).__name__}: {exc}"[:300]
-                    continue
+                async with server.lock:
+                    if not self._never_started(server):
+                        continue
+                    await self._stop(server)
+                    try:
+                        await self._launch(server)
+                    except Exception as exc:  # noqa: BLE001 -- still not ready; the first failure was logged
+                        server.error = f"{type(exc).__name__}: {exc}"[:300]
+                        continue
                 self._rebuild()
                 self._log(f"MCP server '{server.config.name}' started on a retry")
 
@@ -393,11 +396,13 @@ class Federation:
             raise FederationError(f"MCP server '{server.config.name}' did not answer within {timeout:g}s.") from None
 
     async def _call(self, server: _Server, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        if server.session is not None and time.monotonic() - server.last_used > IDLE_CHECK_SECONDS:
-            await self._drop_if_gone(server, server.session)
-        if server.session is None:
-            await self._restart(server)
-        session = server.session
+        async with server.lock:
+            if server.session is not None and time.monotonic() - server.last_used > IDLE_CHECK_SECONDS:
+                await self._drop_if_gone(server, server.session)
+                server.last_used = time.monotonic()
+            if server.session is None:
+                await self._restart(server)
+            session = server.session
         if session is None:
             raise FederationError(f"MCP server '{server.config.name}' is not running.")
         timeout = server.config.timeout_seconds
