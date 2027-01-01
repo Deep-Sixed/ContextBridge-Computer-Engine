@@ -1072,6 +1072,11 @@ def build_router(
     return router
 
 
+def _above_debug(record: logging.LogRecord) -> bool:
+    """For logs that at DEBUG write whole answers, which can hold files and copied text."""
+    return record.levelno > logging.DEBUG
+
+
 def create_computer_server(
     policy: ComputerPolicy | None,
     *,
@@ -1094,8 +1099,7 @@ def create_computer_server(
     stored grant, not the token's claims, whether a call may still hand over copied text.
     """
     for name_of_log in ("sse_starlette.sse", "mcp.server.sse"):
-        # At DEBUG these write whole answers, which can hold files and copied text.
-        logging.getLogger(name_of_log).setLevel(logging.INFO)
+        logging.getLogger(name_of_log).addFilter(_above_debug)
     if router is None:
         router = build_router(policy, audit=audit, hub=hub)
     policy = router.local.policy if router.local is not None else None

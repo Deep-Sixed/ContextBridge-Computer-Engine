@@ -457,8 +457,6 @@ def _caller(tool: str, caller: Any) -> dict[str, Any]:
         found["caller_name"] = name[:200]
     if valid_prompt_limit(caller.get("prompts_per_hour")):
         found["prompt_limit"] = caller["prompts_per_hour"]
-    if tool == CLIPBOARD_TEXT_TOOL and (epoch := _epoch(caller.get("clipboard_epoch"))) is not None:
-        found["clipboard_epoch"] = epoch
     return found
 
 
@@ -495,6 +493,7 @@ class Agent:
         self._browser_calls = asyncio.Semaphore(max(1, config.policy.browser.max_instances))
         self._seen: OrderedDict[str, None] = OrderedDict()
         self._last_seq = 0
+        self._connection = 0  # which connection to the gateway this is, counted since the agent started
         self._gateway_features: frozenset[str] = frozenset()
         self._advertised: list[dict[str, Any]] | None = None  # the federated tools the gateway last heard
         if federation is not None:
@@ -602,6 +601,7 @@ class Agent:
 
             self._ws = ws
             self._last_seq = 0
+            self._connection += 1
             # However the session ends, its loss is a fresh outage, not more of an earlier one.
             self._backoff = 1.0
             self.connected.set()
@@ -757,10 +757,15 @@ class Agent:
 
         self._spawn(tear_down())
 
-    def _clipboard_epoch(self, value: Any) -> None:
-        """Take in the gateway's number for the permissions, here on the loop: before any work that was queued earlier."""
-        if self.engine.clipboard is not None and (epoch := _epoch(value)) is not None:
+    def _clipboard_epoch(self, value: Any) -> tuple[int, int] | None:
+        """Take in the gateway's number for the permissions, here on the loop: before any work that was queued earlier.
+        It is paired with a number of this connection's own, so work left from an earlier one never fits a later one."""
+        if _epoch(value) is None:
+            return None
+        epoch = (self._connection, value)
+        if self.engine.clipboard is not None:
             self.engine.clipboard.advance(epoch)
+        return epoch
 
     def _accept_call(self, msg: dict[str, Any], session: ClientConnection) -> None:
         request_id = msg.get("request_id")
@@ -777,11 +782,12 @@ class Agent:
             self._seen[request_id] = None
             if len(self._seen) > SEEN_REQUEST_IDS:
                 self._seen.popitem(last=False)
+            epoch = None
             if msg.get("tool") == CLIPBOARD_TEXT_TOOL:
                 caller = msg.get("caller")
-                self._clipboard_epoch(caller.get("clipboard_epoch") if isinstance(caller, dict) else None)
+                epoch = self._clipboard_epoch(caller.get("clipboard_epoch") if isinstance(caller, dict) else None)
             self._spawn(self._run_call(request_id, msg.get("tool"), msg.get("args"), session, msg.get("scopes"), msg.get("transfer_owner"),
-                                       msg.get("caller")))
+                                       msg.get("caller"), epoch))
             return
         self._log("denied", request_id=str(request_id)[:64], tool=str(msg.get("tool"))[:64], reason=reason)
         if isinstance(request_id, str):
@@ -794,7 +800,7 @@ class Agent:
 
     async def _run_call(
         self, request_id: str, tool: Any, args: Any, session: ClientConnection, scopes: Any = None,
-        transfer_owner: Any = None, caller: Any = None
+        transfer_owner: Any = None, caller: Any = None, clipboard_epoch: tuple[int, int] | None = None
     ) -> None:
         client = f"gateway:{self.identity.gateway_id}"
         tool_name = tool if isinstance(tool, str) else "<invalid>"
@@ -841,7 +847,7 @@ class Agent:
                     self.audit.record("denied", request_id=request_id, tool=tool, client=client, reason=reason)
                 await self._reply(request_id, session, ok=False, kind="denied", message=reason, started=False)
                 return
-            if tool == CLIPBOARD_TEXT_TOOL and "clipboard_epoch" not in _caller(tool, caller):
+            if tool == CLIPBOARD_TEXT_TOOL and clipboard_epoch is None:
                 reason = "This gateway doesn't say which permissions it read; upgrade the gateway."
                 with contextlib.suppress(AuditError):
                     self.audit.record("denied", request_id=request_id, tool=tool, client=client, reason=reason)
@@ -859,7 +865,8 @@ class Agent:
             future.result(timeout=STARTED_NOTIFY_TIMEOUT_SECONDS)
 
         call = CallAudit(self.audit, request_id, tool, client, on_started=notify_gateway, transfer_owner=owner,
-                         owner_claim=transfer_owner if owner is not None else None, **_caller(tool, caller))
+                         owner_claim=transfer_owner if owner is not None else None,
+                         clipboard_epoch=clipboard_epoch, **_caller(tool, caller))
         semaphore = self._browser_calls if tool in BROWSER_TOOLS else self._calls
         async with semaphore:
             binding = bind_call(call)

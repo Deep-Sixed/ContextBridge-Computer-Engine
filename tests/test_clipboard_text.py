@@ -251,7 +251,7 @@ MOMENTS = [
     ("session 1", LATER, LATER), ("session 2", LATER, LATER), ("open 1", LATER, LATER), ("formats 1", NEITHER, NEITHER),
     ("size 1", NEITHER, NEITHER), ("data 1", NEITHER, NEITHER), ("sequence 1", NEITHER, NEITHER),
     ("closed 1", NEITHER, NEITHER), ("ask 1", NEITHER, OLD), ("session 3", NEITHER, NEITHER), ("session 4", NEITHER, NEITHER),
-    ("session 5", NEITHER, OLD),
+    ("session 5", NEITHER, NEITHER), ("session 6", NEITHER, OLD),
     ("sequence 2", NEITHER, NEITHER),
     ("never 1", OLD, OLD),
 ]
@@ -320,7 +320,7 @@ def test_a1_a_change_at_each_moment_has_one_right_outcome(env, moment, once, in_
     assert (result["decision"], result.get("text")) == (in_period if period else once)
     assert board.seen.count("open") == 1
     happened = {f"{name} {n}" for name in board.seen for n in range(1, board.seen.count(name) + 1)}
-    assert moment in happened or moment == "never 1" or (period and moment in ("ask 1", "session 5"))  # each case was really tried
+    assert moment in happened or moment == "never 1" or (period and moment in ("ask 1", "session 6"))  # each case was really tried
 
 
 # --------------------------------------------------------------------------------- A2: every check that fails
@@ -343,7 +343,7 @@ def test_a2_whatever_fails_is_a_refusal_without_the_text(env, broken, period, mo
     def fails_later(value):
         def call():
             later["n"] += 1
-            return _boom() if later["n"] > ((3 if period else 4) if broken.startswith("session") else 1) else value()
+            return _boom() if later["n"] > ((4 if period else 5) if broken.startswith("session") else 1) else value()
         return call
 
     made = board.clipboard
@@ -415,13 +415,13 @@ SESSION_FAILS = {
 }
 
 
-@pytest.mark.parametrize(("period", "nth"), [(False, 1), (False, 2), (False, 3), (False, 4), (False, 5),
-                                              (True, 1), (True, 2), (True, 3), (True, 4)])
+@pytest.mark.parametrize(("period", "nth"), [(False, 1), (False, 2), (False, 3), (False, 4), (False, 5), (False, 6),
+                                              (True, 1), (True, 2), (True, 3), (True, 4), (True, 5)])
 @pytest.mark.parametrize("fails", SESSION_FAILS)
 def test_a2_a_session_that_fails_at_any_check_ends_the_read_there(env, fails, nth, period):
     """The session is fine until the n-th time it is looked at, and fails from then on. Looks 1 and 2 come before the
-    clipboard is opened and 3 once it is open, before anything on it is looked at. Then 4 after the answer (not in the 15
-    minutes), and the last before the text is handed over."""
+    clipboard is opened, 3 once it is open, before anything on it is looked at, and 4 right before the text is fetched. Then
+    5 after the answer (not in the 15 minutes), and the last before the text is handed over."""
     if period:
         env.ui.answer = ALLOW_PERIOD
         env.read()
@@ -441,14 +441,14 @@ def test_a2_a_session_that_fails_at_any_check_ends_the_read_there(env, fails, nt
     if nth == 1 and fails.startswith("another"):
         env.ui.answer = DENY
         assert env.read()["decision"] == "denied"
-    elif nth == 4 and not period:
+    elif nth == 5 and not period:
         assert env.read()["decision"] == "no_one_answered"
     else:
         with pytest.raises(ClipboardError):
             env.read()
         assert len(looks) == nth  # nothing went on after the look that failed
-        if nth <= 3:
-            assert env.board.opened == opened + (nth == 3) and env.board.read == []
+        if nth <= 4:
+            assert env.board.opened == opened + (nth >= 3) and env.board.read == []
     if period:
         assert banner.closed == 1 and env.access._period is None
         env.ui.session = lambda: dict(USABLE)
@@ -1644,26 +1644,170 @@ def _call(env, epoch, answer=None):
 
 def test_a5_a_call_from_before_a_change_is_refused_however_late_it_runs(env):
     """It waited in the agent while the message that the registry changed came and was taken in."""
-    env.access.advance(5)
-    env.access.advance(6)
-    for epoch in (5, 7, None):
+    env.access.advance((1, 5))
+    env.access.advance((1, 6))
+    for epoch in ((1, 5), (1, 7), (2, 6), None):
         with pytest.raises(PolicyViolation, match="changed during the call"):
             _call(env, epoch, ALLOW_PERIOD)
     assert env.ui.prompts == [] and env.board.opened == 0
-    assert _call(env, 6)["decision"] == "released"
+    assert _call(env, (1, 6))["decision"] == "released"
 
 
 def test_a5_an_older_number_ends_nothing_and_a_newer_one_everything(env):
-    env.access.advance(6)
-    _call(env, 6, ALLOW_PERIOD)
-    env.access.advance(5)
-    env.access.advance(6)
+    env.access.advance((1, 6))
+    _call(env, (1, 6), ALLOW_PERIOD)
+    env.access.advance((1, 5))
+    env.access.advance((1, 6))
     assert env.ui.banner.closed == 0
-    env.access.advance(7)
+    env.access.advance((1, 7))
     assert env.ui.banner.closed == 1
     env.access.advance(None)  # the gateway is gone: nothing it let in counts
     with pytest.raises(PolicyViolation):
-        _call(env, 7)
+        _call(env, (1, 7))
+
+
+def test_a5_work_left_from_an_earlier_connection_gives_no_approval(env):
+    """It was queued when the gateway went away. The new connection happens to use the very same number."""
+    env.access.advance((1, 500))
+    env.access.advance(None)
+    env.access.advance((2, 500))
+    with pytest.raises(PolicyViolation, match="changed during the call"):
+        _call(env, (1, 500), ALLOW_PERIOD)
+    assert env.ui.prompts == [] and env.access._period is None
+    assert _call(env, (2, 500), ALLOW_PERIOD)["decision"] == "released"
+
+
+def test_a5_every_connection_to_the_gateway_has_a_number_of_its_own(tmp_path, workspace, remote, monkeypatch):
+    async def run():
+        async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw, **CONFIG) as env:
+            gw.hub._epochs = iter([7] * 100)  # a gateway that repeats itself
+            first = env.agent._clipboard_epoch(7)
+            old = gw.hub.connection(DEVICE)
+            gw.hub._disconnect(old, "test", "test")
+            await wait_for(lambda: gw.hub.connection(DEVICE) not in (None, old), timeout=15)
+            await wait_for(lambda: env.agent._clipboard_epoch(7) != first)
+            assert env.agent._clipboard_epoch(7) > first
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("fails", ["closed", "never sent"])
+def test_a5_a_device_that_cannot_be_told_loses_its_connection_and_the_period(tmp_path, workspace, remote, monkeypatch, fails):
+    from contextbridge.remote import hub as hub_module
+
+    monkeypatch.setattr(hub_module, "CLIPBOARD_END_SECONDS", 0.2)
+
+    async def run():
+        async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw, **CONFIG):
+            async with signed_in(tmp_path, gw, monkeypatch) as c:
+                remote.ui.answer = ALLOW_PERIOD
+                await c.read()
+                banner, conn = remote.ui.banner, gw.hub.connection(DEVICE)
+                send = conn.send
+
+                async def failing(message):
+                    if message["type"] != "end_clipboard_access":
+                        await send(message)
+                    elif fails == "closed":
+                        raise OSError("reset")
+                    else:
+                        await asyncio.sleep(3600)
+
+                monkeypatch.setattr(conn, "send", failing)
+                _taken_and_given_back(gw.registry, False)
+                await wait_for(lambda: conn.dropped and banner.closed)
+
+    asyncio.run(run())
+
+
+def test_a5_a_registry_that_cannot_be_read_ends_the_period(tmp_path, workspace, remote, monkeypatch):
+    async def run():
+        async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw, **CONFIG):
+            async with signed_in(tmp_path, gw, monkeypatch) as c:
+                remote.ui.answer = ALLOW_PERIOD
+                await c.read()
+                banner, good = remote.ui.banner, gw.registry.path.read_bytes()
+                gw.registry.path.write_text("not json", encoding="utf-8")
+                await wait_for(lambda: banner.closed)  # without any call
+                gw.registry.path.write_bytes(good)
+                remote.ui.answer = DENY
+                await asyncio.sleep(0.6)
+                assert (await c.read())["decision"] == "denied" and len(remote.ui.prompts) == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("during_a_read", [False, True])
+def test_a5_the_supported_way_to_take_a_scope_away_is_never_missed(tmp_path, workspace, remote, monkeypatch, during_a_read):
+    """remove-scopes and add-scopes count, so it doesn't matter what the file's times say: here they never change."""
+    async def run():
+        async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw, **CONFIG):
+            async with signed_in(tmp_path, gw, monkeypatch) as c:
+                remote.ui.answer = ALLOW_PERIOD
+                await c.read()
+                monkeypatch.setattr(gw.hub, "_check_connections", lambda: None)
+                old = gw.registry._file_stamp()
+                monkeypatch.setattr(DeviceRegistry, "_file_stamp", lambda self: old)
+
+                def change():
+                    admin = DeviceRegistry(gw.registry.path)
+                    assert admin.remove_scopes(DEVICE, [SCOPE_CLIPBOARD_READ_TEXT])[1] == [SCOPE_CLIPBOARD_READ_TEXT]
+                    admin.add_scopes(DEVICE, [SCOPE_CLIPBOARD_READ_TEXT])
+
+                if during_a_read:
+                    real, done = remote.board.data, []
+                    monkeypatch.setattr(remote.board, "data", lambda fmt, limit=None: (
+                        done or (done.append(1), change()), real(fmt, limit))[1])
+                    await _refused(c.read())
+                else:
+                    change()
+                remote.ui.answer = DENY
+                assert (await c.read())["decision"] == "denied" and len(remote.ui.prompts) == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("period", [False, True])
+def test_a2_locking_while_the_formats_are_listed_fetches_no_text(env, monkeypatch, period):
+    if period:
+        env.ui.answer = ALLOW_PERIOD
+        env.read()
+    real = env.board.formats
+    monkeypatch.setattr(env.board, "formats", lambda strict=False: env.ui.desktop.update(locked=True) or real(strict))
+    monkeypatch.setattr(env.board, "size", lambda fmt: pytest.fail("asking for the size can make a program deliver it"))
+    env.board.read.clear()
+    with pytest.raises(ClipboardError, match="locked"):
+        env.read()
+    assert env.board.read == []
+
+
+@pytest.mark.parametrize(("said", "passed_on"), [
+    (PHRASE, "it refused to read the copied text, or could not"), (None, "it refused"), ({"a": PHRASE}, "it refused"),
+    ("clipboard_unavailable: " + PHRASE, "clipboard_unavailable: the clipboard can't be read now"),
+    ("consent_required: " + PHRASE, "consent_required: the approval to read copied text ended"),
+    ("prompt_limited: " + PHRASE, "it refused"),
+    ("prompt_limited: this client has already asked 30 times in the last hour; try again in 12 minutes", "30 times in the last hour"),
+    ("prompt_limited: the person at the computer refused; this client may ask again in 1 minute", "may ask again in 1 min"),
+])
+def test_the_gateway_says_what_went_wrong_in_its_own_words(said, passed_on):
+    found = X.clean_problem(said)
+    assert found.startswith(passed_on) or passed_on in found
+    assert PHRASE not in found
+
+
+def test_a_devices_own_words_do_not_reach_the_client_or_the_log(tmp_path, workspace, remote, monkeypatch):
+    def fail(self, reason):
+        raise ClipboardError(f"odd: {PHRASE} {len(PHRASE)}")
+
+    monkeypatch.setattr(ClipboardAccess, "read", fail)
+
+    async def run():
+        async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw, **CONFIG):
+            async with signed_in(tmp_path, gw, monkeypatch) as c:
+                await _refused(c.read(), match="could not")
+            assert PHRASE not in gw.audit_path.read_text(encoding="utf-8")
+
+    asyncio.run(run())
 
 
 MOMENTS_OF_A_READ = ("about to open", "waiting for the clipboard", "clipboard open", "prompt", "answered", "recorded", "banner",
@@ -1677,13 +1821,13 @@ def test_a5_what_ends_at_any_moment_of_a_read_withholds_its_text(env, monkeypatc
     """Also between the answer and the release, where neither a prompt nor a period is there to be ended."""
     if moment == "banner" and answer == ALLOW:
         moment = "recorded"  # there is no banner for one read
-    env.access.advance(1)
+    env.access.advance((1, 1))
     happened = []
 
     def end():
         if not happened:
             happened.append(1)
-            {"epoch": lambda: env.access.advance(2), "end_all": lambda: env.access.end_all("test"),
+            {"epoch": lambda: env.access.advance((1, 2)), "end_all": lambda: env.access.end_all("test"),
              "fence": lambda: env.access.fence("one-g"), "shutdown": env.access.shutdown}[ends]()
 
     made, looks = env.board.clipboard, []
@@ -1724,7 +1868,7 @@ def test_a5_what_ends_at_any_moment_of_a_read_withholds_its_text(env, monkeypatc
         env.ui.show_banner = lambda *a, **k: end() or show(*a, **k)
     env.board.read.clear()
     try:
-        result = _call(env, 1, answer)
+        result = _call(env, (1, 1), answer)
     except PolicyViolation:
         result = {}
     assert happened == [1] and "text" not in result and result.get("decision") != "released"
@@ -1800,7 +1944,7 @@ def test_an_agent_refuses_a_call_without_the_number(tmp_path, workspace, remote,
                     await send(message)
 
                 monkeypatch.setattr(conn, "send_call", without)
-                await _refused(c.read(), match="which permissions it read")
+                await _refused(c.read(), match="needs a newer gateway")
                 assert remote.ui.prompts == []
 
     asyncio.run(run())
@@ -2071,11 +2215,12 @@ def test_a11_prompts_used_up_on_one_device_are_still_there_on_another(tmp_path, 
     asyncio.run(run())
 
 
-def test_an_agent_that_cannot_end_it_is_not_offered_the_tool(tmp_path, workspace, remote, monkeypatch):
+@pytest.mark.parametrize("older", [(), ("clipboard_end_v1",)])  # the second took the message, but knew no numbers
+def test_an_agent_that_does_not_know_the_numbers_is_not_offered_the_tool(tmp_path, workspace, remote, monkeypatch, older):
     from contextbridge.remote import protocol
 
     monkeypatch.setattr(agent_module, "AGENT_FEATURES",
-                        tuple(f for f in protocol.AGENT_FEATURES if f != protocol.FEATURE_CLIPBOARD_END))
+                        (*(f for f in protocol.AGENT_FEATURES if f != protocol.FEATURE_CLIPBOARD_END), *older))
 
     async def run():
         async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw, **CONFIG):
@@ -2202,14 +2347,25 @@ def test_a6_nothing_of_the_text_is_left_behind_on_the_way_through_the_gateway(
 
 
 def test_a6_debug_logs_of_the_connections_leave_answers_out(caplog):
+    """Also when DEBUG is asked for on these very logs. What writes the frames is the real library."""
+    from websockets.protocol import Protocol, Side
+
     from contextbridge.computer.policy import load_policy
     from contextbridge.computer.server import create_computer_server
     from contextbridge.remote.protocol import TRANSPORT_LOG
 
-    caplog.set_level(logging.DEBUG)
     create_computer_server(load_policy({"filesystem": {"roots": ["/"]}}), audit=None)
-    for name in ("sse_starlette.sse", "mcp.server.sse", TRANSPORT_LOG.name):
-        assert logging.getLogger().isEnabledFor(logging.DEBUG) and not logging.getLogger(name).isEnabledFor(logging.DEBUG)
+    names = ("sse_starlette.sse", "mcp.server.sse", "contextbridge.transport")
+    caplog.set_level(logging.DEBUG)
+    for name in names:
+        caplog.set_level(logging.DEBUG, logger=name)
+    for name in names[:2]:
+        logging.getLogger(name).debug("chunk: %s", PHRASE)
+        logging.getLogger(name).warning("still heard")
+    Protocol(Side.SERVER, logger=TRANSPORT_LOG).send_text(PHRASE.encode())
+    assert PHRASE not in caplog.text and caplog.text.count("still heard") == 2
+    Protocol(Side.SERVER, logger=logging.getLogger("another")).send_text(PHRASE.encode())
+    assert PHRASE in caplog.text  # as it would have been
 
 
 def test_losing_the_gateway_ends_the_period(tmp_path, workspace, remote):

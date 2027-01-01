@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import re
 import threading
 import time
 from collections import OrderedDict
@@ -102,6 +103,33 @@ class TextPrompt:
         )
 
 
+_PROBLEMS = (
+    (r"prompt_limited: the person at the computer refused; this client may ask again in (\d{1,4}) minutes?",
+     "prompt_limited: the person at the computer refused; this client may ask again in {} min"),
+    (r"prompt_limited: this client has already asked (\d{1,2}) times in the last hour; try again in (\d{1,4}) minutes?",
+     "prompt_limited: this client has already asked {} times in the last hour; try again in {} min"),
+    (r"prompt_limited: a prompt is already open on this device", "prompt_limited: a prompt is already open on this device"),
+    (r"consent_required: permission to read copied text changed during the call; ask again",
+     "consent_required: permission to read copied text changed during the call; ask again"),
+    (r"consent_required: .*", "consent_required: the approval to read copied text ended; ask again"),
+    (r"clipboard_unavailable: .*", "clipboard_unavailable: the clipboard can't be read now. The computer may be locked, or "
+                                   "another program may be using the clipboard"),
+    (r"this client's access was revoked", "this client's access was revoked"),
+    (r"reason must be at most \d+ characters", f"reason must be at most {MAX_REASON} characters"),
+    (r"This gateway doesn't say which permissions it read; upgrade the gateway.",
+     "the device's agent needs a newer gateway for this"),
+    (r"reading copied text is disabled on this computer", "reading copied text is disabled on this computer"),
+)
+
+
+def clean_problem(message: Any) -> str:
+    """Why a device refused or failed, in words known here: only numbers of minutes and prompts are taken over."""
+    for pattern, said in _PROBLEMS:
+        if isinstance(message, str) and (found := re.fullmatch(pattern, message, re.DOTALL)):
+            return said.format(*found.groups())
+    return "it refused to read the copied text, or could not"
+
+
 def clean_answer(result: Any) -> dict[str, Any] | None:
     """A device's answer, as the gateway passes it on: text only where it was released, and otherwise nothing but words
     known here. None for anything else."""
@@ -176,7 +204,8 @@ class _Turn:
     """What one read was let in under. It is refused as soon as any of it is no longer so."""
 
     owner: str
-    epoch: int | None  # the gateway's number for the permissions it authorized the call under
+    # The connection it came over and the gateway's number for the permissions then; None without a gateway
+    epoch: tuple[int, int] | None
     ends: int  # how often everything had been ended when the read began
 
 
@@ -212,7 +241,7 @@ class ClipboardAccess:
         self._pending: _Pending | None = None
         self._fenced: OrderedDict[str, None] = OrderedDict()
         self._closed = False
-        self._epoch: int | None = None  # the newest the gateway has named; None without one
+        self._epoch: tuple[int, int] | None = None  # the newest there is; None without a gateway
         self._ends = 0
 
     # ----------------------------------------------------------------------------------------------- reading
@@ -459,8 +488,8 @@ class ClipboardAccess:
             self._end(period, why)
         return period is not None or pending is not None
 
-    def advance(self, epoch: int | None) -> None:
-        """The gateway's number for the device's permissions, from a call or from its message that they changed, in
+    def advance(self, epoch: tuple[int, int] | None) -> None:
+        """The connection and the gateway's number for the device's permissions, from a call or from its message that they changed, in
         whichever order those arrive. Another number ends what was allowed under the earlier one; an older one counts
         for nothing. None: the gateway is gone."""
         with self._lock:

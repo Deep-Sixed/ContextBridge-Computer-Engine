@@ -9,6 +9,7 @@ approve clients, or change the owner credentials.
     contextbridge-admin --config configs/computer.yaml pair thanatos
     contextbridge-admin --config configs/computer.yaml devices
     contextbridge-admin --config configs/computer.yaml add-scopes thanatos backup:read
+    contextbridge-admin --config configs/computer.yaml remove-scopes thanatos backup:read
     contextbridge-admin --config configs/computer.yaml revoke thanatos
 
     contextbridge-admin --config configs/computer.yaml owner-init
@@ -118,11 +119,27 @@ def cmd_devices(listener: AgentListenerConfig, args: argparse.Namespace) -> None
         print(f"{pending['name']:<20} {'(pending enrollment)':<22} expires {pending['expires_at']:<22}")
 
 
-def cmd_add_scopes(listener: AgentListenerConfig, args: argparse.Namespace) -> None:
-    scopes = [s.strip() for s in args.scopes.split(",") if s.strip()]
+def _named_scopes(value: str) -> list[str]:
+    scopes = [s.strip() for s in value.split(",") if s.strip()]
     unknown = [s for s in scopes if s not in ALL_SCOPES]
     if unknown:
         raise SystemExit(f"unknown scope(s) {unknown}; valid: {list(ALL_SCOPES)}")
+    return scopes
+
+
+def cmd_remove_scopes(listener: AgentListenerConfig, args: argparse.Namespace) -> None:
+    try:
+        device, removed = DeviceRegistry(listener.registry).remove_scopes(args.name, _named_scopes(args.scopes))
+    except RegistryError as exc:
+        raise SystemExit(str(exc)) from None
+    print(f"Removed: {', '.join(removed) or 'nothing, it had none of them'}")
+    print(f"Scopes:  {', '.join(device.scopes)}")
+    if removed:
+        print("A running gateway refuses them within a second; the device stays connected.")
+
+
+def cmd_add_scopes(listener: AgentListenerConfig, args: argparse.Namespace) -> None:
+    scopes = _named_scopes(args.scopes)
     try:
         device, added = DeviceRegistry(listener.registry).add_scopes(args.name, scopes)
     except RegistryError as exc:
@@ -245,6 +262,11 @@ def main(argv: list[str] | None = None) -> None:
     add_scopes.add_argument("name")
     add_scopes.add_argument("scopes", help=f"comma-separated; valid: {','.join(ALL_SCOPES)}")
     add_scopes.set_defaults(fn=cmd_add_scopes)
+
+    remove_scopes = sub.add_parser("remove-scopes", help="take scopes from an enrolled device, which stays enrolled")
+    remove_scopes.add_argument("name")
+    remove_scopes.add_argument("scopes", help="comma-separated")
+    remove_scopes.set_defaults(fn=cmd_remove_scopes)
 
     revoke = sub.add_parser("revoke", help="revoke a device (or cancel a pending enrollment)")
     revoke.add_argument("name")

@@ -213,7 +213,8 @@ class TextLook:
 def look_at_text(clipboard: Clipboard, ready: Callable[[], None] = lambda: None) -> TextLook:
     """Marks, text and change number from a single opening, so they belong together. The text of marked content is
     not fetched. ``ready`` raises when it may not be read: it is asked before each try to open the clipboard, which can
-    mean waiting for another program, and again once it is open, before anything on it is looked at."""
+    mean waiting for another program, again once it is open, before anything on it is looked at, and right before the
+    text is fetched."""
     with clipboard.open(ready) as reader:
         ready()
         formats = reader.formats(strict=True)
@@ -221,6 +222,7 @@ def look_at_text(clipboard: Clipboard, ready: Callable[[], None] = lambda: None)
             return TextLook("clipboard_sensitive", tuple(marks))
         if CF_UNICODETEXT not in {number for number, _ in formats}:
             return TextLook("no_text")
+        ready()  # once more: going through the formats took a moment, and the program that copied this may fetch it now
         size, raw = reader.size(CF_UNICODETEXT), reader.data(CF_UNICODETEXT, TEXT_BYTES)
         # After the fetch, which can itself make the program that copied this deliver it.
         sequence = clipboard.sequence()
