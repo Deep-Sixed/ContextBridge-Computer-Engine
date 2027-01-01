@@ -1080,17 +1080,19 @@ def test_a9_nothing_a_program_can_send_presses_either_allow_button(way, chosen):
         until(lambda: user32.IsWindowEnabled(button))
         with per_monitor_dpi():
             width, height = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
-            window = capture.Window(1, (0, 0, width, height), (0, 0, width, height), r"C:\x\test.exe", "x")
+            window = capture.Window(1, capture.Rect(0, 0, width, height), capture.Rect(0, 0, width, height), r"C:\x\test.exe", "x")
 
         def live(action):
             """live_act's own path to the mouse and keyboard, with every check before it answered in its favour."""
             class Any_(WindowsBackend):
                 window_at = window_in_front = lambda self, *a: 1
+                windows_with_focus = windows_holding_mouse = lambda self: []
+                window_with_menu = lambda self: 0
                 elevated = lambda self, w: False
 
             with per_monitor_dpi():
-                return LiveInput((0, 0, width, height), SimpleNamespace(sensitive=lambda w: False), Any_, lambda: [window],
-                                 allowed=lambda: None, occupied=lambda: None, record=lambda *a, **k: None).run(action)
+                return LiveInput((0, 0, width, height), capture.Chooser(frozenset(), frozenset(), ()), Any_, lambda: [window],
+                                 allowed=lambda: None, occupied=lambda: None, record=lambda *a, **k: None).run(action, front=1)
 
         if way == "mouse":
             click(button)
@@ -1139,11 +1141,12 @@ def test_a9_live_act_is_refused_while_the_clipboard_prompt_is_open(tmp_path, mon
     engine, ui, _ = _both(tmp_path, monkeypatch)
     sent, results = [], []
     backend = SimpleNamespace(play=sent.extend, someone_else=lambda within=0: False, window_at=lambda x, y: 1,
-                              window_in_front=lambda: 1, elevated=lambda w: False, close=lambda: None)
-    window = capture.Window(1, (0, 0, 100, 100), (0, 0, 100, 100), r"C:\x\a.exe", X.TextPrompt.title)
-
-    def live(occupied):
-        return LiveInput((0, 0, 100, 100), Chooser(frozenset(), frozenset(), ("contextbridge",)), lambda: backend,
+                              window_in_front=lambda: 1, elevated=lambda w: False, close=lambda: None,
+                              windows_with_focus=lambda: [], windows_holding_mouse=lambda: [], window_with_menu=lambda: 0,
+                              let_go=lambda: True)
+    def live(occupied, title=X.TextPrompt.title):
+        window = capture.Window(1, capture.Rect(0, 0, 100, 100), capture.Rect(0, 0, 100, 100), r"C:\x\a.exe", title)
+        return LiveInput((0, 0, 100, 100), Chooser(frozenset(), frozenset(), capture.BUILTIN_SENSITIVE_TITLES), lambda: backend,
                          lambda: [window], allowed=lambda: None, occupied=occupied, record=lambda *a, **k: None,
                          pause=lambda s: None)
 
@@ -1154,8 +1157,11 @@ def test_a9_live_act_is_refused_while_the_clipboard_prompt_is_open(tmp_path, mon
     assert results == [{"outcome": "refused", "reason": "a prompt is open"}]
     # And without that check, the prompt's title keeps its window out of reach.
     for action in ({"action": "click", "x": 0.5, "y": 0.5}, {"action": "press", "keys": "space"}):
-        assert live(lambda: None).run(action)["outcome"] == "refused"
+        result = live(lambda: None).run(action, front=1)
+        assert result["outcome"] == "refused" and "hidden from you" in result["reason"]
     assert sent == []
+    # Nothing else was in the way: the same action goes through to another window.
+    assert live(lambda: None, "Notepad").run({"action": "press", "keys": "space"}, front=1)["outcome"] == "completed" and sent
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows prompt and banner")

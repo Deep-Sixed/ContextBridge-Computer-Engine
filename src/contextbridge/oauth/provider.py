@@ -62,6 +62,7 @@ from ..computer.server import (
     SCOPE_BROWSER_OBSERVE,
     LEGACY_SCOPES,
     SCOPE_EXECUTE,
+    SCOPE_LEDGER_READ,
     SCOPE_LOGS_READ,
     SCOPE_LOGS_SECURITY,
     SCOPE_PROCESS,
@@ -133,6 +134,7 @@ SCOPE_DESCRIPTIONS = {
         "Analyze crash dumps on the device. Dumps contain portions of the computer's memory, which can include "
         "passwords, keys and documents that were open"
     ),
+    SCOPE_LEDGER_READ: "Search the ledger a device offers (reading files does not include this)",
     SCOPE_BACKUP_READ: "Check whether approved disks can be backed up, and list existing backups (never their contents)",
     SCOPE_BACKUP_CREATE: "Copy everything on approved disks, including files hidden from assistants, to the owner's backup folder",
     SCOPE_CLIPBOARD_OBSERVE: "See what kind of content is on the clipboard and its size, never the content",

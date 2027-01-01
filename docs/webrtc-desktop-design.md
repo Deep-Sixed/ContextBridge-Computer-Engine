@@ -213,7 +213,10 @@ W0 stops WebRTC if it isn't clearly better than the simple alternative.
 - **Losing a scope ends it.** That includes `computer:execute` for a client that holds `desktop:act`.
 - **Tied to a picture.** The gateway keeps the last 32 pictures it gave out, at quarter size, and compares 128 by 128 pixels around each target. A change in over a quarter of them refuses the action.
 - **The person goes first.** The listener for this computer's own mouse and keyboard is opened for each action, 0.2 s before it, because only one part of a program can listen at a time and the owner's remote desktop needs it too.
-- **Letting go.** An action checks between its steps, about every 20 ms, and always lets go of what it holds.
+- **Which window, before every step.** Each step looks again, right before it is sent, at which window would receive it: the one the action began with, still one the AI may see, and not one that runs as administrator. A drag is looked at along its whole way before it starts, and the window being dragged may come along. With modifiers or the wheel the window in front counts too: it must also stay the same one, though a click may bring its own window there. If any of this can't be told, the action stops. Until 2026-12-31 the window was judged only once, before the first step, and only typing noticed another one in front.
+- **What remains.** Windows has no way to check and send in one go. A window that comes to the front, or becomes sensitive, in the moment between the two is missed. Each check costs a few milliseconds (reading the window list took 2.5 ms on the P70) and covers one step: one mouse event, one key, or up to 10 characters. What a program does with input it already has is outside this too. Letting go is never held back, so a drag stopped by a change still drops where the pointer is; the action then says it was interrupted.
+- **Letting go.** An action checks between its steps, about every 20 ms, and always lets go of what it holds. A release that fails is tried once more by itself, and if it fails again the AI and the audit log are told that something may still be held down. Typed text is a press and a release for each character, made below the layer that knows what is held. So when Windows takes a press but not its release, `WindowsBackend` releases it at once, types nothing more, and tries again before it plays anything else and when it closes.
+- **What Windows doesn't say.** Windows gives the same answer for a window without a title and for a title it could not read, unless the error number is cleared first and read after. A window whose title can't be read counts as sensitive, in captures and live views too. A window list that Windows broke off, or that reached 1,024 windows, is not used at all. Programs that run as administrator are refused also where the agent does so itself.
 - **Not done:** control confined to chosen applications (phase 2.4), per-action confirmation (2.5).
 
 ### W2 trial on a real computer
@@ -269,6 +272,34 @@ Agreed with the owner on 2026-12-31. After deployment, ChatGPT itself watches Th
 
 - **The first attempt gave no picture at all,** because the moving window froze the view. That is fixed (see "Hiding for every frame").
 - **The device's load is higher than expected.** Copying the screen takes about 45 ms a picture. Desktop Duplication, which the owner's remote desktop uses, could lower it.
+
+### Large pictures over the internet
+
+2026-12-31, Thanatos to the gateway's server over the direct route, with a generated 1920×1080 page full of small text, replaced every 3 seconds, at 5 pictures a second and 4 Mbit/s. That is harder than ordinary use. When the page changed, the picture stood still for up to 1.7 seconds. There were two reasons, and a third showed once those were gone:
+
+1. **The gateway's receive buffer overflowed.** aiortc sends all the packets of a picture at once, up to 870 here. Linux gave the socket 416 KB, enough for about 180. With nothing changed but that buffer, on one computer, about 17,600 packets were dropped at 64 KB, 490 at 416 KB and none at 2 MB. The device now spreads a picture out: 64 KB at once, then 25 Mbit/s, or three times the bitrate if that is more.
+2. **aiortc can't put a picture of more than 512 packets together.** It threw such pictures away although nothing was lost, and asked for another as large. The gateway now holds 4,096.
+3. **aiortc went through the whole unfinished picture for each packet:** 40 ms for 870 packets, during which the buffer filled again. It now waits for a picture's last packet: 1.5 ms.
+
+| 35 seconds a run | Before (3 runs) | After (3 runs) |
+|---|---|---|
+| Packets the gateway's computer dropped | 3,968 to 4,419 | 0 to 25 |
+| Packets never received | 235 to 439 | 0 |
+| Pictures that arrived | 475 of 517 | 530 of 530 |
+| Longest time without a new picture | 1.25 to 1.68 s | 0.62 to 0.70 s |
+| Times over 1 second | 11 | 0 |
+| Delay above the fastest picture: middle, slowest | 45 ms, 1,102 ms | 42 ms, 715 ms |
+| Memory, gateway's worker | 184 to 230 MB | 182 to 217 MB |
+| Memory, device's worker | 301 to 302 MB | 302 to 303 MB |
+
+What is left is mostly the time one such picture takes to send. No server setting was changed.
+
+An independent review (2026-12-31) found that the gateway's version of 3 could hold a picture back when packet numbers jump, as when the sender starts again. That is corrected. The figures above were measured before the correction, which changes only that case. These points stay open:
+
+- **Before AI control, measure how long an action takes to reach the device while a large picture is being sent and packets are lost.** The device sends lost packets again from the same loop that receives actions, and those now wait their turn as well (about 0.3 s for the largest pictures). Read from aiortc's code, not measured.
+- **With a gap in a picture whose last packet is there,** the gateway goes through all its packets for each new one again, as aiortc does.
+- **The last packet of a picture must be marked as such.** aiortc's sender, which the device uses, does that.
+- **An uplink slower than 25 Mbit/s** can still lose packets, at the home router.
 
 ## Acceptance criteria for W1
 

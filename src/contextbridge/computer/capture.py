@@ -18,6 +18,7 @@ import base64
 import io
 import math
 import os
+import re
 import secrets
 import threading
 import time
@@ -35,6 +36,7 @@ CAPTURE_TTL_SECONDS = 30.0
 MAX_CAPTURES = 64
 MAX_WINDOWS = 1024
 SNAPSHOT_TRIES = 3
+START_SECONDS = 2.0  # how long a live view waits for windows to rest before its first picture
 
 # Never shown, at any level, whatever the config says (add-only: desktop.sensitive_windows adds to these).
 # Process names are compared without ".exe", case-insensitively; titles by case-insensitive substring.
@@ -44,7 +46,30 @@ BUILTIN_SENSITIVE_PROCESSES = frozenset({
     "logonui",  # sign-in screen
     "lockapp",  # lock screen
 })
-BUILTIN_SENSITIVE_TITLES = ("contextbridge",)  # the dashboard and consent pages, in any browser
+# ContextBridge's own pages, in any browser, and its own windows: the titles they have, and their address, which a browser
+# shows until a page has loaded. Not the bare name: a chat or a repository about ContextBridge is none of them.
+BUILTIN_SENSITIVE_TITLES = ("· contextbridge", "contextbridge:", "contextbridge authorization", "contextbridge.",
+                            ".contextbridge")
+# Password managers, as the consent prompt promises. The programs, by name:
+PASSWORD_PROGRAMS = frozenset({
+    "1password", "bitwarden", "dashlane", "enpass", "icloudpasswords", "keepass", "keepassxc", "keeperpasswordmanager",
+    "lastpass", "nordpass", "proton pass", "protonpass", "roboform",
+})
+# And the pages of the browsers' own, while they are the open tab: by the whole name of the page, which the browser's own
+# follows, so that an article or a chat about passwords stays visible. A page that is loading shows its address instead.
+PASSWORD_PAGE = re.compile(
+    r"(?:(?:(?:google|microsoft|edge) )?password manager|passwords|bitwarden web vault|[^|]+ \| bitwarden web vault)"
+    r"(?: and \d+ more pages?)?"
+    r"(?: [-\u2013\u2014] (?:(?:google chrome|chromium|brave|vivaldi|opera|mozilla firefox)\b.*|(?:.+ [-\u2013\u2014] )?microsoft edge.*))?"
+    r"|(?:\w+://)?(?:password-manager|wallet/passwords|passwords\.google\.com)(?:/.*| .*)?")
+# Edge shows its passwords, and the cards it keeps, within its settings, which are called the same on every page of them.
+EDGE_PROGRAM = "msedge"
+EDGE_SETTINGS = re.compile(r"settings(?: and \d+ more pages?)?(?: [-\u2013\u2014] (?:.+ [-\u2013\u2014] )?microsoft edge.*)?"
+                           r"|edge://settings\b.*")
+# What Windows' own shell may show whoever is open: everything else of its (the taskbar, its previews, Alt+Tab, Task View,
+# whatever a later Windows calls them) names other programs' windows, or shows them.
+SHELL_PROGRAM = "explorer"
+SHELL_HARMLESS = frozenset({"progman", "workerw", "cabinetwclass", "explorewclass", "#32770"})  # desktop, folders, dialogs
 
 
 class CaptureError(DesktopUnavailable):
@@ -115,6 +140,10 @@ class Window:
     title: str = ""
     cloaked: bool = False  # DWM does not draw it (another virtual desktop, a suspended app)
     minimized: bool = False
+    kind: str = ""  # the window class
+    tool: bool = False  # a tool window: the taskbar and Alt+Tab leave it out
+    uncaptured: bool = False  # Windows leaves it out of every capture, and copies what lies under it
+    unsure: bool = False  # its title could not be read, so it may be a sensitive one
 
 
 @dataclass(frozen=True)
@@ -130,22 +159,42 @@ class Chooser:
         return path.lower() if self.case_insensitive else path
 
     def sensitive(self, window: Window) -> bool:
-        if window.executable:
-            stem = os.path.basename(window.executable.replace("\\", "/"))
-            if stem.lower().endswith(".exe"):
-                stem = stem[:-4]
-            if stem.lower() in self.sensitive_processes:
-                return True
-        title = window.title.lower()
-        return any(t in title for t in self.sensitive_titles)
+        return _program(window) in self.sensitive_processes or self._private(window)
+
+    def _private(self, window: Window) -> bool:
+        """Whether its title is one of the sensitive ones or couldn't be read, or it is a password manager."""
+        if window.unsure:
+            return True
+        title = window.title.lower().replace("\u200b", "").strip()  # Edge puts one in its own name
+        return (any(t in title for t in self.sensitive_titles) or _program(window) in PASSWORD_PROGRAMS
+                or PASSWORD_PAGE.fullmatch(title) is not None
+                or _program(window) == EDGE_PROGRAM and EDGE_SETTINGS.fullmatch(title) is not None)
+
+    def hidden(self, windows: Iterable[Window]) -> frozenset[int]:
+        """The windows never shown: the sensitive ones, those whose program can't be told, and, while a sensitive one is
+        open, even minimized or on another desktop, the taskbar and whatever else of the shell would name or preview it.
+        One whose program can't be told doesn't count for that either: each one running as administrator is such.
+
+        Windows' own prompts don't count for that: they name nothing of the owner's, and the lock screen is always there."""
+        windows = list(windows)
+        named = any(not w.tool and (self._private(w) or _program(w) in self.sensitive_processes - BUILTIN_SENSITIVE_PROCESSES)
+                    for w in windows)
+        return frozenset(w.handle for w in windows if w.executable is None or self.sensitive(w) or (
+            named and _program(w) == SHELL_PROGRAM and w.kind.lower() not in SHELL_HARMLESS))
 
     def chosen(self, window: Window) -> bool:
         return (window.executable is not None and self._norm(window.executable) in self.applications
                 and not self.sensitive(window))
 
 
+def _program(window: Window) -> str:
+    """The name of the window's program, lower case and without .exe; empty when it can't be told."""
+    name = os.path.basename((window.executable or "").replace("\\", "/")).lower()
+    return name.removesuffix(".exe")
+
+
 def drawn(windows: Iterable[Window]) -> list[Window]:
-    return [w for w in windows if not w.cloaked and not w.minimized]
+    return [w for w in windows if not w.cloaked and not w.minimized and not w.uncaptured]
 
 
 def visible_chosen(windows_top_down: Sequence[Window], chooser: Chooser, area: Rect) -> list[Rect]:
@@ -181,13 +230,13 @@ def count_hidden(windows_top_down: Sequence[Window], chooser: Chooser, area: Rec
 
 
 def visible_whole(windows_top_down: Sequence[Window], chooser: Chooser, area: Rect) -> list[Rect]:
-    """All of ``area`` except sensitive windows, for whole-desktop viewing: disjoint rectangles.
+    """All of ``area`` except what :meth:`Chooser.hidden` names, for whole-desktop viewing: disjoint rectangles.
 
-    Painted bottom to top like :func:`visible_chosen`. A window lying over a sensitive one shows normally. A window
-    whose program can't be told is hidden too, since it can't be checked against the list."""
+    Painted bottom to top like :func:`visible_chosen`. A window lying over a hidden one shows normally."""
     shown = [area]
+    hidden = chooser.hidden(windows_top_down)
     for window in reversed(drawn(windows_top_down)):
-        hide = window.executable is None or chooser.sensitive(window)
+        hide = window.handle in hidden
         cover = (window.outer if hide else window.frame.intersect(window.outer)).intersect(area)
         if cover.empty:
             continue
@@ -302,7 +351,7 @@ class Screen:
 
 
 def _snapshot_key(windows: Sequence[Window], chooser: Chooser) -> tuple:
-    return tuple((w.handle, w.outer, w.frame, w.executable, w.cloaked, w.minimized, chooser.sensitive(w))
+    return tuple((w.handle, w.outer, w.frame, w.executable, w.cloaked, w.minimized, w.uncaptured, chooser.sensitive(w))
                  for w in windows)
 
 
@@ -318,8 +367,14 @@ def capture(screen: Screen, chooser: Chooser, *, max_pixels: int, monitor: int |
     if not session.get("usable"):
         raise CaptureError(f"capture_unavailable: {session.get('reason') or 'the desktop cannot be read'}")
 
+    def listed() -> Sequence[Window]:
+        windows = screen.windows()
+        if len(windows) >= MAX_WINDOWS:  # cut off, so a sensitive window may be missing
+            raise CaptureError("capture_unavailable: too many windows are open to tell which are sensitive")
+        return windows
+
     for _ in range(SNAPSHOT_TRIES):
-        before = screen.windows()[:MAX_WINDOWS]
+        before = listed()
         target_window = None
         if window is not None:
             try:
@@ -347,7 +402,7 @@ def capture(screen: Screen, chooser: Chooser, *, max_pixels: int, monitor: int |
         if area.empty:
             raise CaptureError("capture_unavailable: the window is off screen")
         pixels = screen.pixels(area)
-        after = screen.windows()[:MAX_WINDOWS]
+        after = listed()
         if _snapshot_key(before, chooser) == _snapshot_key(after, chooser):
             break
     else:
@@ -401,17 +456,23 @@ class WholeScreen:
         self._seen: dict[tuple[int, Rect], float] = {}  # which sensitive window was where, and when last
         self._key: tuple | None = None
         self._changed = clock()
+        self._last: tuple[Sequence[Window], list[Rect]] = (), []  # the windows of the last picture, and what it shows
+        self.settled = False  # whether the last picture hid no more than it must: nothing had changed for a while
 
     def _hidden(self, windows: Sequence[Window]) -> list[Window]:
-        return [w for w in drawn(windows) if w.executable is None or self.chooser.sensitive(w)]
+        hidden = self.chooser.hidden(windows)
+        return [w for w in drawn(windows) if w.handle in hidden]
 
     def picture(self) -> Any:
         """The next picture, or None when the screen can't be shown now (locked, a UAC prompt)."""
         if not self.screen.session().get("usable"):
             return None
-        before = self.screen.windows()
-        pixels = self.screen.pixels(self.area)
-        after = self.screen.windows()
+        try:
+            before = self.screen.windows()
+            pixels = self.screen.pixels(self.area)
+            after = self.screen.windows()
+        except IncompleteList:
+            return None
         if max(len(before), len(after)) >= MAX_WINDOWS:  # cut off, so a sensitive window may be missing
             return None
         now = self.clock()
@@ -424,17 +485,68 @@ class WholeScreen:
         self._seen = {place: when for place, when in self._seen.items() if now - when <= self.LINGER_SECONDS}
 
         shown = visible_whole(after, self.chooser, self.area)
-        if now - self._changed <= self.LINGER_SECONDS:
+        self.settled = now - self._changed > self.LINGER_SECONDS
+        if not self.settled:
             for handle in {handle for handle, _ in self._seen}:
                 places = [outer for seen, outer in self._seen if seen == handle]
                 margin = self.MARGIN if len(places) > 1 else 0
                 way = Rect(min(r.left for r in places) - margin, min(r.top for r in places) - margin,
                            max(r.right for r in places) + margin, max(r.bottom for r in places) + margin)
                 shown = [part for rect in shown for part in subtract(rect, way)]
+        self._last = after, shown
         return compose(pixels, self.area, shown)
+
+    def shows(self, handle: int) -> bool:
+        """Whether the last picture leaves any of that window to be seen, rather than blanking all of it."""
+        windows, shown = self._last
+        found = next((w for w in drawn(windows) if w.handle == handle), None)
+        return (found is not None and handle not in self.chooser.hidden(windows)
+                and any(not found.frame.intersect(part).empty for part in shown))
+
+
+def from_settled(whole: WholeScreen) -> Callable[[], Any]:
+    """``whole``'s pictures, from the first one that hides no more than it must.
+
+    At the start nothing is known of the moment before, so a covered sensitive window would black out everything over it,
+    and that picture would be the first an AI gets. If windows never rest, pictures begin after ``START_SECONDS`` anyway."""
+    began: float | None = None
+    started = False
+
+    def picture() -> Any:
+        nonlocal began, started
+        image = whole.picture()
+        if started or image is None:
+            return image
+        began = whole.clock() if began is None else began
+        started = whole.settled or whole.clock() - began > START_SECONDS
+        return image if started else None
+
+    return picture
 
 
 # ------------------------------------------------------------------------------------------------- Windows
+
+class IncompleteList(CaptureError):
+    """Windows did not list all its windows, so one that must stay hidden may be missing."""
+
+    def __init__(self) -> None:
+        super().__init__("capture_unavailable: Windows did not list all its windows; try again")
+
+
+def _title(hwnd: Any, user32: Any, set_error: Callable[[int], Any], get_error: Callable[[], int]) -> tuple[str, bool]:
+    """A window's title, and whether it could be read. Windows gives 0 both for no title and for a failure; only the
+    error number, cleared first, tells them apart."""
+    import ctypes
+
+    set_error(0)
+    length = user32.GetWindowTextLengthW(hwnd)
+    if length <= 0:
+        return "", get_error() == 0
+    buffer = ctypes.create_unicode_buffer(length + 1)
+    if user32.GetWindowTextW(hwnd, buffer, len(buffer)) <= 0:
+        return "", False
+    return buffer.value, True
+
 
 def _windows_screen() -> Screen:  # pragma: no cover - exercised on Windows
     import ctypes
@@ -464,12 +576,19 @@ def _windows_screen() -> Screen:  # pragma: no cover - exercised on Windows
     gdi32.GetDIBits.argtypes = [HANDLE, HANDLE, wintypes.UINT, wintypes.UINT, ctypes.c_void_p, ctypes.c_void_p,
                                 wintypes.UINT]
     HWND = wintypes.HWND
-    user32.IsWindowVisible.argtypes = [HWND]
+    user32.IsWindowVisible.argtypes = user32.IsWindow.argtypes = [HWND]
+    titles = ctypes.WinDLL("user32", use_last_error=True)  # only this way does the error number survive the call
+    titles.GetWindowTextLengthW.argtypes = [HWND]
+    titles.GetWindowTextW.argtypes = [HWND, wintypes.LPWSTR, ctypes.c_int]
     user32.IsIconic.argtypes = [HWND]
     user32.GetWindowRect.argtypes = [HWND, ctypes.POINTER(wintypes.RECT)]
     user32.GetWindowThreadProcessId.argtypes = [HWND, ctypes.POINTER(wintypes.DWORD)]
     user32.GetWindowTextLengthW.argtypes = [HWND]
     user32.GetWindowTextW.argtypes = [HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetClassNameW.argtypes = [HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowLongW.argtypes = [HWND, ctypes.c_int]
+    user32.GetWindowLongW.restype = ctypes.c_long
+    user32.GetWindowDisplayAffinity.argtypes = [HWND, ctypes.POINTER(wintypes.DWORD)]
     kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     kernel32.OpenProcess.restype = HANDLE
     kernel32.CloseHandle.argtypes = [HANDLE]
@@ -480,6 +599,8 @@ def _windows_screen() -> Screen:  # pragma: no cover - exercised on Windows
     SRCCOPY, CAPTUREBLT = 0x00CC0020, 0x40000000
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_CLOAKED = 9, 14
+    WDA_EXCLUDEFROMCAPTURE = 0x11
+    GWL_EXSTYLE, WS_EX_TOOLWINDOW, WS_EX_APPWINDOW = -20, 0x80, 0x40000
 
     class BITMAPINFOHEADER(ctypes.Structure):
         _fields_ = [("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG), ("biHeight", wintypes.LONG),
@@ -520,7 +641,7 @@ def _windows_screen() -> Screen:  # pragma: no cover - exercised on Windows
                 return True
             outer = wintypes.RECT()
             if not user32.GetWindowRect(hwnd, ctypes.byref(outer)):
-                return True
+                return not user32.IsWindow(hwnd)  # closed just now; or somewhere, and where can't be told
             frame = wintypes.RECT()
             if dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(frame),
                                             ctypes.sizeof(frame)) != 0:
@@ -530,18 +651,23 @@ def _windows_screen() -> Screen:  # pragma: no cover - exercised on Windows
                 cloaked.value = 0
             pid = wintypes.DWORD()
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            length = min(user32.GetWindowTextLengthW(hwnd), 512)
-            title = ""
-            if length > 0:
-                buffer = ctypes.create_unicode_buffer(length + 1)
-                user32.GetWindowTextW(hwnd, buffer, len(buffer))
-                title = buffer.value
+            title, read = _title(hwnd, titles, ctypes.set_last_error, ctypes.get_last_error)
             handle = int(hwnd or 0)
+            kind = ctypes.create_unicode_buffer(257)  # the longest class name there is; empty if it can't be read
+            user32.GetClassNameW(hwnd, kind, len(kind))
+            style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            affinity = wintypes.DWORD()
+            if not user32.GetWindowDisplayAffinity(hwnd, ctypes.byref(affinity)):
+                affinity.value = 0
             found.append(Window(handle, rect(outer), rect(frame), executable(pid.value, cache), title,
-                                cloaked=bool(cloaked.value), minimized=bool(user32.IsIconic(hwnd))))
+                                cloaked=bool(cloaked.value), minimized=bool(user32.IsIconic(hwnd)), kind=kind.value,
+                                tool=bool(style & WS_EX_TOOLWINDOW) and not style & WS_EX_APPWINDOW,
+                                uncaptured=affinity.value == WDA_EXCLUDEFROMCAPTURE, unsure=not read))
             return True
 
-        user32.EnumWindows(callback, 0)
+        # False also when the callback ended it: at MAX_WINDOWS, which callers look for, at a failure or by an exception.
+        if not user32.EnumWindows(callback, 0) and len(found) < MAX_WINDOWS:
+            raise IncompleteList
         return found
 
     def monitors() -> list[Rect]:

@@ -84,6 +84,7 @@ SCOPE_LABELS = {
     "media:discover": ("Media", "See which cameras and microphones exist"),
     "browser:observe": ("Browser view", "Observe pages and tabs in a managed browser"),
     "browser:act": ("Browser act", "Navigate and interact in a managed browser"),
+    "ledger:read": ("Ledger", "Search the ledger a device offers"),
     "backup:read": ("Backups", "Check for and list disk backups"),
     "backup:create": ("Make backups", "Copy everything on approved disks, including files hidden from assistants"),
     "computer:duplicate_scan": ("Duplicate scans", "With Read, scan disks for duplicate files, which can take hours"),

@@ -807,7 +807,11 @@ def _live_view(engine: Any, offer: str, monitor: int = 0) -> dict[str, Any]:
     if not engine.policy.desktop.live.enabled or engine.live is None:
         raise PolicyViolation("the live view is disabled on this computer")
     access = _access(engine)
-    return engine.live.open(access, access.require("desktop"), offer, monitor)
+    try:
+        return engine.live.open(access, access.require("desktop"), offer, monitor)
+    except consent.Paused:
+        mark_started(level="desktop", monitor=monitor, paused=True)
+        return {"paused": True}  # an answer, not a refusal: the client is to wait
 
 
 @_handler(LIVE_ACT_TOOL)
