@@ -340,11 +340,13 @@ Install the extra packages on the device **and** on the gateway: `pip install co
 With `control: true` and the scopes `desktop:app_act`, `desktop:act` and `computer:execute` as well, an assistant can ask for `mode: control`. The prompt then says it will use the mouse and keyboard in any program, and the button reads **Allow control**. **This is as powerful as letting it run commands.**
 
 - **One complete action a call.** `live_act` clicks, moves, drags, scrolls, types text or presses a key combination, and returns the picture that follows. Nothing stays held down between calls.
-- **Tied to what it saw.** Each action names the picture it was decided on, and is refused if the screen has changed at that spot since.
+- **Tied to what it saw.** Each action names the picture it was decided on, and is refused if the screen has changed at that spot since, or, for keys, if another window is in front than in that picture: each picture carries which one it was.
+- **Only where it began.** Before every step that sends input, it must still reach the window the action began with, and one the assistant may see: if another window comes in between, or a password page opens there, nothing more is sent. The window must be in the assistant's picture, and what has the keyboard focus or holds the mouse must be allowed too. After Enter and Tab, which can open or reach something else, the rest of the text waits for the next check. An action also stops when the live view it came through ends, or within a few seconds when the gateway no longer gets its pictures. Windows can't check and send in one go, so a change in that very moment can still get one step: one mouse event, one key or up to 10 characters.
 - **You always go first.** The assistant's actions are refused while you use the computer's own mouse or keyboard, and for a second after; one that is running stops. The same goes for the owner's [remote desktop](#remote-desktop) with control.
-- **What it can't use.** Windows hidden from it, ContextBridge's own prompts and dashboard, programs running as administrator (Windows ignores the input), the lock screen and UAC prompts.
+- **Letting go.** Whatever stops an action, its keys and buttons are released, and a release that Windows refuses is tried again and reported. A drag that is stopped drops where the pointer is. If the agent itself crashes in the middle of an action, a key may stay down until someone presses it.
+- **What it can't use.** Windows hidden from it, the key combinations for Stop and Pause, ContextBridge's own prompts and dashboard, programs running as administrator (Windows ignores the input), the lock screen and UAC prompts.
 - **Outcomes.** `completed` comes with a picture. `refused` means nothing happened. `indeterminate` means it stopped part of the way.
-- **Audit.** The device's log records each action, the program it went to and how it ended, before and after. Typed text is only counted, and a single character key isn't named.
+- **Audit.** The device's log records each action, the program it went to and how it ended, before and after. Typed text is only counted, and a single character key isn't named. A call with wrong arguments is logged without them.
 - **It can make mistakes, and text on the screen can mislead it.** Stay near, and use Stop.
 
 ### Clipboard

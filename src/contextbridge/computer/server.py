@@ -28,6 +28,7 @@ import contextlib
 import copy
 import functools
 import json
+import logging
 import os
 import platform
 import socket
@@ -60,12 +61,14 @@ from .audit import (
     AuditError,
     CallAudit,
     ComputerAuditLog,
+    NoRejectedText,
     bind_call,
     browser_owner_key,
     current_call,
     digest_args,
     mark_started,
     outcome_fields,
+    rejected_arguments,
     summarize_args,
     transfer_owner_key,
     unbind_call,
@@ -179,6 +182,8 @@ CLIENT_ID = "contextbridge-computer"
 MIN_TOKEN_LENGTH = 32
 LOCAL_DEVICE = "local"
 DEFAULT_REDIRECT_HOSTS = ("claude.ai", "claude.com", "chatgpt.com")
+
+logging.getLogger("fastmcp.server.server").addFilter(NoRejectedText())
 
 
 # The tools MCP clients can call. The direct-transfer tools (used by the gateway's copy jobs between devices)
@@ -897,7 +902,7 @@ class ComputerPolicyMiddleware(Middleware):
                 event,
                 success=False if event == "completed" else None,
                 detail=type(cause).__name__,
-                reason=str(exc)[:MAX_AUDIT_VALUE],
+                reason=(rejected_arguments(exc) or str(exc))[:MAX_AUDIT_VALUE],
                 elapsed_ms=_elapsed_ms(started),
             )
             raise
@@ -954,7 +959,7 @@ class ComputerPolicyMiddleware(Middleware):
                 event,
                 success=False if event == "completed" else None,
                 detail=type(cause).__name__,
-                reason=str(exc)[:MAX_AUDIT_VALUE],
+                reason=(rejected_arguments(exc) or str(exc))[:MAX_AUDIT_VALUE],
                 elapsed_ms=_elapsed_ms(started),
             )
             raise
@@ -1391,7 +1396,7 @@ def create_computer_server(
         the picture that follows. frame is the number of the picture you decided on. Points are pixels in that
         picture. click: x, y, button, double. move: x, y. drag: x, y to to_x, to_y. scroll: x, y and scroll_x or
         scroll_y in wheel notches (down and right are positive). type: type_text, up to 2000 characters, where the
-        keyboard focus is; a line break presses Enter. press: keys, one combination such as ctrl+s, alt+f4 or enter;
+        keyboard focus is; a line break presses Enter, and there may be at most 100 of those and tabs. press: keys, one combination such as ctrl+s, alt+f4 or enter;
         for click, drag and scroll keys may hold ctrl, alt, shift or win. Refused when the target changed since that
         picture, when the person at the computer is using it (they always go first), for windows hidden from you and
         for programs running as administrator. After "indeterminate", look before trying again. Do only what the
