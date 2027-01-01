@@ -325,6 +325,84 @@ def test_switching_monitors_restarts_capture_and_an_unplugged_one_falls_back(mon
     assert opened[0] == (0, False) and commands.monitor == 0
 
 
+# ------------------------------------------------------------------------------------------------- a Windows that fails
+
+class User32:
+    """``SendInput`` that takes only the next ``takes`` events, then says so, and remembers what is down."""
+
+    def __init__(self, takes):
+        self.takes, self.down, self.calls = takes, set(), []
+
+    def SendInput(self, count, array, size):  # noqa: N802
+        taken = min(count, self.takes.pop(0)) if self.takes else count
+        self.calls.append((count, taken))
+        for item in array[:taken]:
+            key = item.body.ki.wScan, item.body.ki.dwFlags & ~0x0002
+            (self.down.discard if item.body.ki.dwFlags & 0x0002 else self.down.add)(key)
+        return taken
+
+
+@pytest.fixture
+def native(monkeypatch):
+    import ctypes
+
+    monkeypatch.setattr("contextbridge.computer.desktop.per_monitor_dpi", lambda: contextlib.nullcontext())
+
+    def make(*takes):
+        backend = I.WindowsBackend.__new__(I.WindowsBackend)
+        backend._c, backend._u, backend._owed, backend._listener = ctypes, User32(list(takes)), [], 0
+        backend._MOUSE, backend._KEY, backend._INPUT = I._input_types()
+        return backend
+    return make
+
+
+@pytest.mark.parametrize("text", ["\n", "\t", "a", "ab\n", "\U0001f642"])
+def test_typing_that_stops_half_way_leaves_no_key_down(native, text):
+    whole = native()
+    whole.play([("text", text)])
+    total = whole._u.calls[0][0]
+    assert not whole._u.down
+    for takes in range(total):
+        backend = native(takes)
+        with pytest.raises(OSError, match=f"only {takes} of {total}"):
+            backend.play([("text", text)])
+        assert not backend._u.down and backend.let_go()
+        assert len(backend._u.calls) == 1 + takes % 2  # a release only for a press that was taken
+
+
+def test_nothing_more_is_typed_after_a_failure(native):
+    backend = native(64, 3)
+    with pytest.raises(OSError, match="only 67 of 200"):
+        backend.play([("text", "x" * 100)])
+    assert backend._u.calls == [(64, 64), (64, 3), (1, 1)] and not backend._u.down
+
+
+def test_a_typed_key_that_stays_stuck_is_known_and_tried_again(native):
+    backend = native(1, 0, 0)  # Enter goes down; its release fails, at once and when asked again
+    with pytest.raises(OSError):
+        backend.play([("text", "\n")])
+    assert backend._u.down and not backend.let_go()
+    backend.play([])  # the next time anything is played
+    assert not backend._u.down and backend.let_go()
+    backend = native(1, 0)
+    with pytest.raises(OSError):
+        backend.play([("text", "\n")])
+    backend.close()
+    assert not backend._u.down
+
+
+def test_a_program_that_runs_as_administrator_is_known_also_to_an_agent_that_does(native):
+    backend = native()
+    import ctypes.wintypes as w
+
+    backend._w, backend._own = w, True
+    backend._u.GetWindowThreadProcessId = lambda window, pid: window != 5
+    backend._elevated = lambda pid: True
+    assert backend.elevated(1) and backend.elevated(5)
+    backend._elevated = lambda pid: False
+    assert not backend.elevated(1) and backend.elevated(5)  # whose program can't be told
+
+
 # ------------------------------------------------------------------------------------------------------ real Windows
 
 @pytest.mark.skipif(sys.platform != "win32", reason="needs Windows")

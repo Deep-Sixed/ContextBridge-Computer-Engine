@@ -341,6 +341,7 @@ With `control: true` and the scopes `desktop:app_act`, `desktop:act` and `comput
 
 - **One complete action a call.** `live_act` clicks, moves, drags, scrolls, types text or presses a key combination, and returns the picture that follows. Nothing stays held down between calls.
 - **Tied to what it saw.** Each action names the picture it was decided on, and is refused if the screen has changed at that spot since.
+- **Only where it began.** Before every step that sends input, it must still reach the window the action began with, and one the assistant may see: if another window comes in between, or a password page opens there, nothing more is sent. Windows can't check and send in one go, so a change in that very moment can still get one step: one mouse event, one key or up to 10 characters.
 - **You always go first.** The assistant's actions are refused while you use the computer's own mouse or keyboard, and for a second after; one that is running stops. The same goes for the owner's [remote desktop](#remote-desktop) with control.
 - **What it can't use.** Windows hidden from it, ContextBridge's own prompts and dashboard, programs running as administrator (Windows ignores the input), the lock screen and UAC prompts.
 - **Outcomes.** `completed` comes with a picture. `refused` means nothing happened. `indeterminate` means it stopped part of the way.
