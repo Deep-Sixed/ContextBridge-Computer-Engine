@@ -25,7 +25,7 @@ from contextbridge.computer.capture import (
     from_settled,
     visible_whole,
 )
-from contextbridge.computer.consent import ConsentRequired, bar_status
+from contextbridge.computer.consent import ConsentRequired, Prompt, bar_status
 from contextbridge.computer.dispatch import Engine, available_tools
 from contextbridge.computer.policy import PolicyError, PolicyViolation, load_policy
 from contextbridge.computer.scopes import ALL_SCOPES, LEGACY_SCOPES
@@ -179,6 +179,41 @@ def test_the_taskbar_and_previews_are_hidden_while_they_would_name_a_private_win
                   private, win(12, (600, 0, 800, 200), EXPLORER, kind="CabinetWClass"), shell(13, (0, 0, 1000, 1000), "Progman"))
     screen.shows()
     assert screen.shows((500, 980), (400, 900), (700, 100), (900, 500), after=2) == [not hides, not hides, True, True]
+
+
+CHROME, EDGE = r"C:\Program Files\Google\Chrome\Application\chrome.exe", r"C:\Edge\msedge.exe"
+
+
+@pytest.mark.parametrize("executable,title", [
+    (CHROME, "Google Password Manager - Google Chrome"), (CHROME, "Google Password Manager"),
+    (CHROME, "Password Manager - Google Chrome - Work"), (CHROME, "chrome://password-manager/passwords - Google Chrome"),
+    (CHROME, "passwords.google.com/?pli=1 - Google Chrome"), (CHROME, "Vaults | Bitwarden Web vault - Google Chrome"),
+    (EDGE, "Microsoft Password Manager - Personal - Microsoft\u200b Edge"), (EDGE, "Passwords - Microsoft Edge"),
+    (EDGE, "Passwords and 3 more pages - Profile 1 - Microsoft\u200b Edge"),
+    (r"C:\Firefox\firefox.exe", "Passwords \u2014 Mozilla Firefox"),
+    (r"C:\Apps\1Password.exe", "All items"), (r"C:\Apps\KeePass.exe", "Database.kdbx"), (r"C:\Apps\Bitwarden.exe", ""),
+])
+def test_password_managers_are_hidden_without_any_setting(executable, title):
+    manager, bar = win(1, (0, 0, 40, 40), executable, title=title), shell(11, (0, 95, 100, 100), "Shell_TrayWnd")
+    assert Chooser(frozenset()).hidden([manager, bar]) == {1, 11}  # the taskbar too: its previews would show it
+    assert not Chooser(frozenset({executable.lower()})).chosen(manager)  # nor as a chosen program
+
+
+@pytest.mark.parametrize("title", [
+    "ChatGPT - Google Password Manager not blacked out - Google Chrome", "Google Password Manager test - ChatGPT - Google Chrome",
+    "Password manager - Wikipedia - Google Chrome", "The best password managers of 2027 - Google Chrome",
+    "Passwords and how to keep them - Google Chrome", "Reset passwords - Google Chrome", "passwordstore/pass: README - Google Chrome",
+    "New Tab - Google Chrome", "",
+])
+def test_reading_about_passwords_stays_visible(title):
+    windows = [win(1, (0, 0, 40, 40), CHROME, title=title), shell(11, (0, 95, 100, 100), "Shell_TrayWnd")]
+    assert Chooser(frozenset()).hidden(windows) == frozenset()
+
+
+def test_the_prompt_promises_only_what_is_hidden():
+    for control in (False, True):
+        said = Prompt(client_name="x", applications=(), minutes=15, reason="", level="desktop", control=control).text
+        assert "common password managers" in said and "A password shown anywhere else is not" in said and "pause" in said
 
 
 def test_windows_own_lock_screen_does_not_hide_the_taskbar():

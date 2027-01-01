@@ -18,6 +18,7 @@ import base64
 import io
 import math
 import os
+import re
 import secrets
 import threading
 import time
@@ -49,6 +50,18 @@ BUILTIN_SENSITIVE_PROCESSES = frozenset({
 # shows until a page has loaded. Not the bare name: a chat or a repository about ContextBridge is none of them.
 BUILTIN_SENSITIVE_TITLES = ("· contextbridge", "contextbridge:", "contextbridge authorization", "contextbridge.",
                             ".contextbridge")
+# Password managers, as the consent prompt promises. The programs, by name:
+PASSWORD_PROGRAMS = frozenset({
+    "1password", "bitwarden", "dashlane", "enpass", "icloudpasswords", "keepass", "keepassxc", "keeperpasswordmanager",
+    "lastpass", "nordpass", "proton pass", "protonpass", "roboform",
+})
+# And the pages of the browsers' own, while they are the open tab: by the whole name of the page, which the browser's own
+# follows, so that an article or a chat about passwords stays visible. A page that is loading shows its address instead.
+PASSWORD_PAGE = re.compile(
+    r"(?:(?:(?:google|microsoft|edge) )?password manager|passwords|bitwarden web vault|[^|]+ \| bitwarden web vault)"
+    r"(?: and \d+ more pages?)?"
+    r"(?: [-\u2013\u2014] (?:(?:google chrome|chromium|brave|vivaldi|opera|mozilla firefox)\b.*|(?:.+ [-\u2013\u2014] )?microsoft edge.*))?"
+    r"|(?:\w+://)?(?:password-manager|wallet/passwords|passwords\.google\.com)(?:/.*| .*)?")
 # What Windows' own shell may show whoever is open: everything else of its (the taskbar, its previews, Alt+Tab, Task View,
 # whatever a later Windows calls them) names other programs' windows, or shows them.
 SHELL_PROGRAM = "explorer"
@@ -141,11 +154,13 @@ class Chooser:
         return path.lower() if self.case_insensitive else path
 
     def sensitive(self, window: Window) -> bool:
-        return _program(window) in self.sensitive_processes or self._private_title(window)
+        return _program(window) in self.sensitive_processes or self._private(window)
 
-    def _private_title(self, window: Window) -> bool:
-        title = window.title.lower()
-        return any(t in title for t in self.sensitive_titles)
+    def _private(self, window: Window) -> bool:
+        """Whether its title is one of the sensitive ones, or it is a password manager."""
+        title = window.title.lower().replace("\u200b", "").strip()  # Edge puts one in its own name
+        return (any(t in title for t in self.sensitive_titles) or _program(window) in PASSWORD_PROGRAMS
+                or PASSWORD_PAGE.fullmatch(title) is not None)
 
     def hidden(self, windows: Iterable[Window]) -> frozenset[int]:
         """The windows never shown: the sensitive ones, those whose program can't be told, and, while a sensitive one is
@@ -153,7 +168,7 @@ class Chooser:
 
         Windows' own prompts don't count for that: they name nothing of the owner's, and the lock screen is always there."""
         windows = list(windows)
-        named = any(not w.tool and (self._private_title(w) or _program(w) in self.sensitive_processes - BUILTIN_SENSITIVE_PROCESSES)
+        named = any(not w.tool and (self._private(w) or _program(w) in self.sensitive_processes - BUILTIN_SENSITIVE_PROCESSES)
                     for w in windows)
         return frozenset(w.handle for w in windows if w.executable is None or self.sensitive(w) or (
             named and _program(w) == SHELL_PROGRAM and w.kind.lower() not in SHELL_HARMLESS))
