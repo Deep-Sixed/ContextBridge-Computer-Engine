@@ -43,6 +43,13 @@ SETTLE_SECONDS, CALM_SECONDS = 1.5, 0.3  # after an action: how long to wait for
 REMEMBERED = 32  # pictures given out that an action may still refer to
 AROUND = 16  # quarter-size pixels around a target that must not have changed since
 RTP_CLOCK = 90_000
+# A page that changes all at once is some 400 packets. Sent in one go they overflow the gateway's receive buffer, which
+# Linux keeps to about 180 of them (net.core.rmem_max), and the picture stops until they have been sent again. So no more
+# than PACE_BURST bytes leave at once, and the rest at PACE_KBIT, or at three times the picture's bitrate if that is more.
+PACE_KBIT, PACE_BURST = 25_000, 64 * 1024
+# The packets the gateway can hold while it puts a picture together, a power of 2. aiortc's 512 are too few for a page
+# from a graphics card's encoder (up to 870 seen at 1080p and 4 Mbit/s): such a picture was thrown away every time.
+PICTURE_PACKETS = 4096
 _CANDIDATE = re.compile(r"a=candidate:(\S+) 1 udp \d+ (\S+) (\d+) typ host\b.*", re.IGNORECASE)
 
 
@@ -75,6 +82,63 @@ def _connection(stun: list[str]) -> Any:
 
     # An empty list, not None: aiortc would otherwise use a public STUN server.
     return RTCPeerConnection(RTCConfiguration(iceServers=[RTCIceServer(urls=stun)] if stun else []))
+
+
+class Pace:
+    """When each packet may leave: up to ``burst`` bytes at once, then at ``kbit``."""
+
+    def __init__(self, kbit: int, burst: int = PACE_BURST) -> None:
+        self._second = kbit * 1000 / 8  # bytes
+        self._ahead = burst / self._second
+        self._due = 0.0
+
+    def delay(self, size: int, now: float) -> float:
+        """How long a packet of ``size`` bytes has to wait. Those after it wait for it too."""
+        self._due = max(self._due, now - self._ahead) + size / self._second
+        return max(0.0, self._due - now)
+
+
+def pace(transport: Any, kbit: int) -> None:
+    """Spread out what leaves through aiortc's ``transport``, which sends every packet of a picture at once. Reports
+    about the connection (RTCP) don't wait."""
+    from aiortc.rtp import is_rtcp
+
+    send, paced = transport._send_rtp, Pace(max(PACE_KBIT, 3 * kbit))
+
+    async def send_paced(data: bytes) -> None:
+        if not is_rtcp(data) and (delay := paced.delay(len(data), time.monotonic())) > 0:
+            await asyncio.sleep(delay)
+        await send(data)
+
+    transport._send_rtp = send_paced
+
+
+def make_room(receiver: Any) -> None:
+    """Let aiortc's ``receiver`` put pictures of up to ``PICTURE_PACKETS`` together."""
+    from aiortc.jitterbuffer import JitterBuffer
+
+    class Room(JitterBuffer):
+        """aiortc goes through every packet it holds each time one arrives, which for a large picture takes longer than
+        the packets take to arrive. No picture is complete without its last packet, so there is no need before that."""
+
+        last: tuple[Any, ...] = ()  # the last packets of pictures, while they are held
+        adding: Any = None  # aiortc may look for pictures before it stores this one, when the sender starts again
+
+        def add(self, packet: Any, *args: Any, **kwargs: Any) -> Any:
+            if packet.marker:
+                self.last = (*self.last, packet)
+            self.adding = packet
+            return super().add(packet, *args, **kwargs)
+
+        def _remove_frames(self, keep: int) -> Any:
+            self.last = tuple(p for p in self.last
+                              if p is self.adding or self._packets[p.sequence_number % self._capacity] is p)
+            return super()._remove_frames(keep) if self.last else []
+
+    # A private name: were it another one in some aiortc, setting it would do nothing, and nobody would notice.
+    if not isinstance(getattr(receiver, "_RTCRtpReceiver__jitter_buffer", None), JitterBuffer):
+        raise RuntimeError("this version of aiortc keeps its packets elsewhere; the live view needs aiortc 1.18")
+    receiver._RTCRtpReceiver__jitter_buffer = Room(capacity=PICTURE_PACKETS, is_video=True)
 
 
 def _h264() -> list[Any]:
@@ -243,6 +307,7 @@ async def send(config: dict[str, Any], say: Callable[[dict[str, Any]], None], cl
         say({"answer": pc.localDescription.sdp, **place})
         if not await _connected(pc):
             return
+        pace(sender.transport, int(config["kbit"]))
         # Nothing is captured before someone is there to receive it.
         capturer.start()
         measured = (loop.time(), 0, 0)
@@ -365,7 +430,9 @@ async def receive(commands: asyncio.Queue[dict[str, Any] | None], say: Callable[
     replies: dict[int, asyncio.Future[dict[str, Any]]] = {}
     pc.on("track", lambda track: pulling.append(asyncio.ensure_future(pull(track))))
     try:
-        pc.addTransceiver("video", direction="recvonly").setCodecPreferences(_h264())
+        video = pc.addTransceiver("video", direction="recvonly")
+        video.setCodecPreferences(_h264())
+        make_room(video.receiver)
         channel = pc.createDataChannel("input")
 
         @channel.on("message")

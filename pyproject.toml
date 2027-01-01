@@ -27,13 +27,14 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=8", "av>=14", "aiortc>=1.18,<2"]
+test = ["pytest>=8", "av>=14", "aiortc>=1.18,<1.19"]
 docs = ["reportlab>=4.0"]
 browser = ["playwright>=1.50,<2"]
 # Captures and encodes the screen for the owner's remote desktop (Windows)
 remote-desktop = ["av>=14"]
-# Carries an AI's live view of a screen over WebRTC, on the device (Windows) and on the gateway
-live-view = ["aiortc>=1.18,<2", "av>=14"]
+# Carries an AI's live view of a screen over WebRTC, on the device (Windows) and on the gateway. One minor version of
+# aiortc, because live_worker.py changes private parts of it: try a newer one with the tests first.
+live-view = ["aiortc>=1.18,<1.19", "av>=14"]
 
 [project.scripts]
 contextbridge-computer = "contextbridge.computer.server:main"

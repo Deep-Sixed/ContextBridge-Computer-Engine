@@ -6,6 +6,7 @@ import asyncio
 import base64
 import io
 import json
+import random
 import time
 from dataclasses import replace
 
@@ -499,8 +500,10 @@ def test_through_a_gateway_and_an_agent(tmp_path, workspace, remote):
             for _ in range(2):
                 paused = await look(after_frame=frame, wait_seconds=0)
                 assert len(paused.content) == 1 and json.loads(paused.content[0].text)["paused"] is True
+                assert not env.agent.engine.live._worker.running  # so nothing of the pause exists to turn up later
             await asyncio.to_thread(remote.pause, False)
             frame = json.loads((await look()).content[1].text)["frame"]
+            assert env.agent.engine.live._worker.running
             assert [e["event"] for e in events(env.config.audit_path) if e["event"].startswith("desktop_access_")] == [
                 "desktop_access_decided", "desktop_access_paused", "desktop_access_resumed"]
 
@@ -601,3 +604,278 @@ def test_the_device_answers_a_request_for_a_keyframe(monkeypatch):
         await pc.close()
 
     asyncio.run(run())
+
+
+# ---- a large picture is not sent in one burst ----
+
+RTP, RTCP = bytes([0x80, 96]), bytes([0x80, 200])  # how each kind of packet begins
+PACKET = 1200
+
+
+class Line:
+    """Stands in for aiortc's transport, on a clock that only sleeping moves on: the tests depend on no real time."""
+
+    def __init__(self, monkeypatch) -> None:
+        self.now, self.left = 1000.0, []
+        monkeypatch.setattr(live_worker.time, "monotonic", lambda: self.now)
+        monkeypatch.setattr(live_worker.asyncio, "sleep", self.sleep)
+
+    async def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+    async def _send_rtp(self, data: bytes) -> None:
+        self.left.append((self.now, data))
+
+    def most(self, seconds: float) -> int:
+        """The most bytes that left within any ``seconds``."""
+        return max(sum(len(d) for t, d in self.left if start <= t <= start + seconds) for start, _ in self.left)
+
+
+@pytest.mark.parametrize("kbit, rate", [(4000, 25_000), (20_000, 60_000)])
+def test_a_large_picture_is_spread_out(monkeypatch, kbit, rate):
+    """Some 400 packets at once overflowed the gateway's receive buffer (213 KB asked for, about 180 packets), and the
+    picture stood still for up to 1.8 s."""
+    pytest.importorskip("aiortc")
+    line = Line(monkeypatch)
+    live_worker.pace(line, kbit)
+    picture = [RTP + number.to_bytes(2, "big") + bytes(PACKET - 4) for number in range(420)]
+
+    async def send():
+        for packet in picture:
+            await line._send_rtp(packet)
+
+    asyncio.run(send())
+    assert [d for _, d in line.left] == picture  # every one, in order
+    in_10_ms = rate * 1000 / 8 * 0.01
+    assert line.most(0.01) <= live_worker.PACE_BURST + in_10_ms + PACKET
+    assert line.most(0.01) < 180 * PACKET
+    size = 420 * PACKET
+    assert line.now - 1000 == pytest.approx((size - live_worker.PACE_BURST) / (rate * 125), rel=0.01)
+
+
+def test_ordinary_pictures_and_reports_do_not_wait(monkeypatch):
+    pytest.importorskip("aiortc")
+    line = Line(monkeypatch)
+    live_worker.pace(line, 4000)
+
+    async def send():
+        for _ in range(50):  # five pictures a second of 48 KB each, for 10 seconds
+            before = line.now
+            for _ in range(40):
+                await line._send_rtp(RTP + bytes(PACKET - 2))
+            assert line.now == before
+            line.now += 0.2
+        for _ in range(200):  # a large one, then a report about the connection
+            await line._send_rtp(RTP + bytes(PACKET - 2))
+        before = line.now
+        await line._send_rtp(RTCP + bytes(60))
+        assert line.now == before
+
+    asyncio.run(send())
+
+
+def test_time_without_pictures_does_not_allow_a_larger_burst():
+    pace = live_worker.Pace(8000, burst=10_000)  # a million bytes a second
+    assert pace.delay(10_000, 50.0) == pytest.approx(0)
+    assert pace.delay(1000, 50.0) == pytest.approx(0.001)
+    assert pace.delay(1000, 50.0) == pytest.approx(0.002)
+    assert pace.delay(10_000, 9000.0) == pytest.approx(0)
+    assert pace.delay(1000, 9000.0) == pytest.approx(0.001)
+
+
+def test_the_device_sends_its_pictures_spread_out(monkeypatch):
+    """The whole way through aiortc: what leaves for the gateway has gone through the pace."""
+    pytest.importorskip("aiortc")
+    from aiortc import RTCSessionDescription
+
+    sizes, delay = [], live_worker.Pace.delay
+    monkeypatch.setattr(live_worker.Pace, "delay", lambda self, size, now: (sizes.append(size), delay(self, size, now))[1])
+
+    async def run():
+        pc, answered, closed, tracks = live_worker._connection([]), asyncio.Queue(), asyncio.Event(), []
+        pc.on("track", tracks.append)
+        pc.addTransceiver("video", direction="recvonly").setCodecPreferences(live_worker._h264())
+        await pc.setLocalDescription(await pc.createOffer())
+        sending = asyncio.create_task(live_worker.send(
+            {"offer": pc.localDescription.sdp, "monitor": 0, "fps": 15, "kbit": 1000, "max_pixels": 1_000_000,
+             "source": "pattern"}, answered.put_nowait, closed))
+        await pc.setRemoteDescription(RTCSessionDescription((await answered.get())["answer"], "answer"))
+        await asyncio.wait_for(tracks[0].recv(), 20)
+        assert sizes  # the first picture was not sent before the pace was in place
+        closed.set()
+        await sending
+        await pc.close()
+
+    asyncio.run(run())
+
+
+def picture_of(packets: int) -> list:
+    from aiortc.rtp import RtpPacket
+
+    made = []
+    for number in range(packets):
+        packet = RtpPacket(payload_type=96, sequence_number=(65_000 + number) % 65_536, timestamp=1234)
+        packet.marker, packet._data = int(number == packets - 1), number.to_bytes(2, "big")
+        made.append(packet)
+    return made
+
+
+@pytest.mark.parametrize("packets", [100, 512, 870, 2000])
+def test_the_gateway_puts_a_large_picture_together(packets):
+    """aiortc's own limit is 512 packets: it threw every larger picture away, and asked for another as large."""
+    pytest.importorskip("aiortc")
+
+    async def run():
+        said, commands, closed = asyncio.Queue(), asyncio.Queue(), asyncio.Event()
+        made, connection = [], live_worker._connection
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(live_worker, "_connection", lambda stun: made.append(connection(stun)) or made[-1])
+            receiving = asyncio.create_task(live_worker.receive(commands, said.put_nowait, closed))
+            commands.put_nowait({"op": "offer"})
+            assert "offer" in await asyncio.wait_for(said.get(), 20)
+            [receiver] = made[0].getReceivers()
+            buffer, whole, asked = receiver._RTCRtpReceiver__jitter_buffer, [], False
+            for packet in picture_of(packets):
+                again, frames = buffer.add(packet)
+                whole += frames
+                asked = asked or again
+            commands.put_nowait(None)
+            await receiving
+        assert not asked
+        assert [f.data for f in whole] == [b"".join(n.to_bytes(2, "big") for n in range(packets))]
+
+    asyncio.run(run())
+
+
+def fresh_receiver():
+    from types import SimpleNamespace
+
+    from aiortc.jitterbuffer import JitterBuffer
+
+    receiver = SimpleNamespace(_RTCRtpReceiver__jitter_buffer=JitterBuffer(512, is_video=True))
+    live_worker.make_room(receiver)
+    return receiver._RTCRtpReceiver__jitter_buffer
+
+
+def video_packet(at: int, timestamp: int, last: bool):
+    from aiortc.rtp import RtpPacket
+
+    packet = RtpPacket(payload_type=96, sequence_number=at % 65_536, timestamp=timestamp)
+    packet.marker, packet._data = int(last), at.to_bytes(4, "big")
+    return packet
+
+
+def same_as_aiortc(arriving) -> int:
+    """Give (sent again, packet) pairs to our buffer and to aiortc's, and compare every answer."""
+    from aiortc.jitterbuffer import JitterBuffer
+
+    ours, theirs, given = fresh_receiver(), JitterBuffer(live_worker.PICTURE_PACKETS, is_video=True), 0
+    for again, packet in arriving:
+        (ask, frames), (their_ask, their_frames) = ours.add(packet, again), theirs.add(packet, again)
+        assert (ask, [(f.timestamp, f.data) for f in frames]) == (their_ask, [(f.timestamp, f.data) for f in their_frames])
+        given += len(frames)
+    return given
+
+
+@pytest.mark.parametrize("seed", range(24))
+def test_it_gives_the_same_pictures_as_aiortc(seed):
+    """Whatever is lost, late, sent again or never arrives, and when the sender starts again elsewhere."""
+    pytest.importorskip("aiortc")
+    rnd, arriving, at = random.Random(seed), [], 65_000
+    for picture in range(40):
+        if rnd.random() < 0.1:
+            at = rnd.randrange(65_536)
+        size = rnd.choice((1, 1, 3, 40, 200, 600) if seed % 4 == 0 else (1, 1, 3, 40))
+        for number in range(size):
+            packet = video_packet(at, picture * 18_000, number == size - 1)
+            if rnd.random() < 0.02:  # lost: sent again a little later, or never
+                if rnd.random() < 0.7:
+                    arriving.append((len(arriving) + rnd.randrange(400), True, packet))
+            else:
+                arriving.append((len(arriving) + rnd.choice((0, 0, 0, 3)), False, packet))
+            at += 1
+    assert same_as_aiortc([a[1:] for a in sorted(arriving, key=lambda a: a[0])]) > 10
+
+
+@pytest.mark.parametrize("jump", [-100, -5000, live_worker.PICTURE_PACKETS, 20_000])
+def test_a_picture_of_one_packet_after_a_jump_is_not_held_back(jump):
+    """aiortc looks for pictures before it stores the packet that jumped: found in the independent review."""
+    pytest.importorskip("aiortc")
+    first = [(False, video_packet(30_000 + n, 1, n == 2)) for n in range(3)]
+    assert same_as_aiortc([*first, (False, video_packet(30_003 + jump, 2, True))]) == 2
+
+
+def test_an_aiortc_that_keeps_its_packets_elsewhere_is_refused():
+    pytest.importorskip("aiortc")
+    from types import SimpleNamespace
+
+    with pytest.raises(RuntimeError, match="aiortc 1.18"):
+        live_worker.make_room(SimpleNamespace(_RTCRtpReceiver__packet_buffer=object()))
+
+
+def test_a_picture_of_over_512_packets_arrives_through_aiortc_itself():
+    """From a connection of aiortc's own to ours, so this also fails if aiortc stops using the buffer we give it."""
+    pytest.importorskip("aiortc")
+    import os
+    from fractions import Fraction
+
+    import av
+    from aiortc import MediaStreamTrack, RTCPeerConnection, RTCSessionDescription
+    from PIL import Image
+
+    encoder = av.CodecContext.create("libx264", "w")
+    encoder.width, encoder.height, encoder.pix_fmt = 1280, 720, "yuv420p"
+    encoder.framerate, encoder.time_base = Fraction(5), Fraction(1, 5)
+    encoder.options = {"preset": "ultrafast", "tune": "zerolatency", "qp": "18"}
+    noise = av.VideoFrame.from_image(Image.frombytes("RGB", (1280, 720), os.urandom(1280 * 720 * 3)))
+    [picture] = [bytes(p) for p in encoder.encode(noise.reformat(format="yuv420p"))]
+    assert 600 * 1200 < len(picture) < 3000 * 1200
+
+    class Again(MediaStreamTrack):
+        kind, sent = "video", 0
+
+        async def recv(self):
+            if self.sent:
+                await asyncio.sleep(0.8)
+            self.sent += 1
+            packet = av.Packet(picture)
+            packet.pts, packet.time_base = self.sent * 72_000, Fraction(1, 90_000)
+            return packet
+
+    async def run():
+        said, commands = asyncio.Queue(), asyncio.Queue()
+        receiving = asyncio.create_task(live_worker.receive(commands, said.put_nowait, asyncio.Event()))
+        pc = RTCPeerConnection()
+        try:
+            commands.put_nowait({"op": "offer"})
+            offer = (await asyncio.wait_for(said.get(), 20))["offer"]
+            await pc.setRemoteDescription(RTCSessionDescription(offer, "offer"))
+            sender = pc.addTrack(Again())
+            for transceiver in pc.getTransceivers():
+                transceiver.setCodecPreferences(live_worker._h264())
+            await pc.setLocalDescription(await pc.createAnswer())
+            live_worker.pace(sender.transport, 20_000)
+            commands.put_nowait({"op": "answer", "sdp": pc.localDescription.sdp})
+            assert (await asyncio.wait_for(said.get(), 30))["connected"]
+            commands.put_nowait({"op": "view", "grace": 20})
+            seen = await asyncio.wait_for(said.get(), 40)
+            assert (seen.get("width"), seen.get("height")) == (1280, 720), seen
+        finally:
+            commands.put_nowait(None)
+            await asyncio.wait_for(receiving, 20)
+            await pc.close()
+
+    asyncio.run(run())
+
+
+def test_a_large_picture_is_not_gone_through_for_every_packet(monkeypatch):
+    """That took longer than the packets took to arrive, so more of them were lost."""
+    pytest.importorskip("aiortc")
+    from aiortc.jitterbuffer import JitterBuffer
+
+    times, whole = [], JitterBuffer._remove_frames
+    monkeypatch.setattr(JitterBuffer, "_remove_frames", lambda self, keep: (times.append(1), whole(self, keep))[1])
+    ours = fresh_receiver()
+    released = [f for p in picture_of(870) for f in ours.add(p)[1]]
+    assert len(released) == 1
+    assert len(times) <= 2
