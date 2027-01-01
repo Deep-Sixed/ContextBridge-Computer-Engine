@@ -1,6 +1,6 @@
 # Security status
 
-Status: **design for review, revision 4. Nothing here is built.** Implementation, permission changes, agent upgrades and deployment each need separate approval. HOLD for architectural review. Checked against `main` at `c97a730`. What changed is [at the end](#changes-in-revision-4).
+Status: **design approved by the owner, revision 4. Nothing here is built.** Implementation, permission changes, agent upgrades and deployment each need separate approval. Checked against `main` at `c97a730`. What changed is [at the end](#changes-in-revision-4).
 
 **Goal:** let an assistant answer "which protections does this computer report, and which ways in are turned on?" without giving it a way to run commands.
 
