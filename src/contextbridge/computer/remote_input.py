@@ -295,6 +295,13 @@ class WindowsBackend:  # pragma: no cover - Windows
         INPUT = self._INPUT
         self._CURSOR = CURSORINFO
 
+        class GUITHREADINFO(ctypes.Structure):
+            _fields_ = [("cbSize", w.DWORD), ("flags", w.DWORD), ("hwndActive", w.HWND), ("hwndFocus", w.HWND),
+                        ("hwndCapture", w.HWND), ("hwndMenuOwner", w.HWND), ("hwndMoveSize", w.HWND),
+                        ("hwndCaret", w.HWND), ("rcCaret", w.RECT)]
+
+        self._GUI = GUITHREADINFO
+
         def sig(fn: Any, result: Any, *args: Any) -> None:
             fn.restype, fn.argtypes = result, list(args)
 
@@ -307,6 +314,7 @@ class WindowsBackend:  # pragma: no cover - Windows
         sig(u.GetCursorInfo, w.BOOL, ctypes.POINTER(CURSORINFO))
         sig(u.LoadCursorW, w.HANDLE, w.HINSTANCE, ctypes.c_void_p)
         sig(u.GetForegroundWindow, w.HWND)
+        sig(u.GetGUIThreadInfo, w.BOOL, w.DWORD, ctypes.POINTER(GUITHREADINFO))
         sig(u.GetAncestor, w.HWND, w.HWND, w.UINT)
         sig(u.WindowFromPoint, w.HWND, w.POINT)
         sig(u.GetWindowThreadProcessId, w.DWORD, w.HWND, ctypes.POINTER(w.DWORD))
@@ -415,6 +423,20 @@ class WindowsBackend:  # pragma: no cover - Windows
 
     def window_in_front(self) -> int:
         return self._top(self._u.GetForegroundWindow())
+
+    def _in_front(self) -> Any:
+        """What the program in front says of its focus and of the mouse it holds."""
+        info = self._GUI(cbSize=self._c.sizeof(self._GUI))
+        if not self._u.GetGUIThreadInfo(0, self._c.byref(info)):
+            raise OSError("Windows didn't say which window has the focus")
+        return info
+
+    def window_with_focus(self) -> int:
+        return self._top(self._in_front().hwndFocus)
+
+    def window_holding_mouse(self) -> int:
+        info = self._in_front()
+        return self._top(info.hwndCapture or info.hwndMoveSize)
 
     def elevated(self, window: int) -> bool:
         """Whether that window's program runs as administrator, or this can't be told. Asked even when this one does too:

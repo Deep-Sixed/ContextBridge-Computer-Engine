@@ -173,6 +173,7 @@ class Chooser:
     def hidden(self, windows: Iterable[Window]) -> frozenset[int]:
         """The windows never shown: the sensitive ones, those whose program can't be told, and, while a sensitive one is
         open, even minimized or on another desktop, the taskbar and whatever else of the shell would name or preview it.
+        One whose program can't be told doesn't count for that either: each one running as administrator is such.
 
         Windows' own prompts don't count for that: they name nothing of the owner's, and the lock screen is always there."""
         windows = list(windows)

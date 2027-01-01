@@ -425,6 +425,8 @@ def test_windows_plays_input_and_does_not_take_it_for_a_person():
                 user.GetCursorPos(ctypes.byref(point))
                 assert (point.x, point.y) == (x, y)
         assert backend.pointer()[:2] == (101, 77)
+        if front := backend.window_in_front():
+            assert backend.window_with_focus() in (0, front) and isinstance(backend.window_holding_mouse(), int)
         shift = I.KEYS["ShiftLeft"]
         backend.play([("key", *shift, True)])
         assert user.GetAsyncKeyState(0xA0) & 0x8000

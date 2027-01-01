@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import threading
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -31,7 +33,7 @@ CONTROL_SCOPES = {*LIVE_SCOPES, "desktop:app_act", "desktop:act", "computer:exec
 class FakeBackend:
     def __init__(self):
         self.played, self.person, self.front, self.admin, self.closed, self.on_play = [], False, 1, False, 0, None
-        self.stuck = False
+        self.stuck, self.focus, self.holder = False, 0, 0
 
     def play(self, found):
         self.played += found
@@ -46,6 +48,12 @@ class FakeBackend:
 
     def window_in_front(self):
         return self.front
+
+    def window_with_focus(self):
+        return self.focus
+
+    def window_holding_mouse(self):
+        return self.holder
 
     def elevated(self, window):
         return self.admin
@@ -341,6 +349,112 @@ def test_the_bar_lets_every_step_through_before_it_is_looked_under(desk, name):
     steps = "-".join(order).split("sent")
     assert order[0] == "bar" and all("bar" in step for step in steps[:-1])
     assert all(step.index("bar") < step.index("look") for step in steps[:-1] if "look" in step)
+
+
+def test_what_follows_enter_or_tab_waits_for_the_next_check(desk):
+    """Enter may open a prompt: nothing already on its way may reach it."""
+    for key in "\n\t":
+        desk.backend.played.clear()
+        desk.backend.front = 1
+        desk.backend.on_play = lambda: setattr(desk.backend, "front", 2) if desk.backend.played[-1][1][-1] in "\n\t" else None
+        result = desk.run(action="type", text=f"ab{key}cd")
+        assert [e[1] for e in desk.backend.played] == [f"ab{key}"]
+        assert result["outcome"] == "indeterminate" and result["characters_sent"] == 3
+    desk.backend.front, desk.backend.on_play = 1, None
+    desk.backend.played.clear()
+    text = "\n\n\tdef f():\n" + "x" * 25 + "\n"
+    assert desk.run(action="type", text=text)["outcome"] == "completed"
+    assert "".join(e[1] for e in desk.backend.played) == text
+    assert "line breaks" in desk.run(action="type", text="\n" * 101)["reason"]
+
+
+@pytest.mark.parametrize("name", ACTIONS)
+def test_a_window_looked_up_before_each_step_is_one_in_the_picture(desk, name):
+    shown = win(1, (0, 0, 1000, 500))
+    for other in (replace(shown, uncaptured=True), replace(shown, cloaked=True), replace(shown, minimized=True),
+                  win(1, (2000, 0, 2500, 500))):  # left out of captures, on another desktop or on another monitor
+        desk.input._windows = lambda: [other]  # noqa: B023
+        assert "isn't in your picture" in desk.input.run(ACTIONS[name])["reason"] and desk.backend.played == []
+        now = [shown]
+        desk.input._windows = lambda: list(now)  # noqa: B023
+        desk.backend.on_play = lambda: now.__setitem__(0, other)  # noqa: B023
+        assert desk.input.run(ACTIONS[name])["outcome"] == "indeterminate" and not desk.backend.held
+        desk.backend.on_play = None
+        desk.backend.played.clear()
+
+
+@pytest.mark.parametrize("name, who", [("type", "focus"), ("press", "focus"), ("click", "holder"), ("drag", "holder"),
+                                       ("scroll", "holder")])
+@pytest.mark.parametrize("other", [2, 77])  # the password manager, and a window that isn't in the list
+def test_the_window_windows_really_gives_the_input_to_counts_too(desk, name, who, other):
+    setattr(desk.backend, who, other)
+    assert "hidden from you" in desk.input.run(ACTIONS[name])["reason"] and desk.backend.played == []
+    setattr(desk.backend, who, 0)
+    desk.backend.on_play = lambda: setattr(desk.backend, who, other)
+    assert desk.input.run(ACTIONS[name])["outcome"] == "indeterminate" and not desk.backend.held
+
+
+def test_a_drag_stops_when_the_window_it_began_in_turns_private_wherever_the_pointer_is(desk):
+    began, under = win(1, (0, 0, 300, 500)), win(3, (300, 0, 1000, 500))
+    windows = [began, under]
+    desk.input._windows = lambda: list(windows)
+    desk.backend.window_at = lambda x, y: 1 if x < 300 else 3
+
+    def turns():
+        if desk.backend.played[-1][0] == "move" and desk.backend.played[-1][1] >= 300:
+            windows[0] = replace(began, title="Passwords \u2014 Mozilla Firefox")
+
+    desk.backend.on_play = turns
+    result = desk.input.run(ACTIONS["drag"])
+    moved = [e for e in desk.backend.played if e[0] == "move" and e[1] >= 300]
+    assert result["outcome"] == "indeterminate" and len(moved) == 1 and not desk.backend.held
+
+
+@pytest.mark.parametrize("keys", ["ctrl+alt+shift+s", "shift+alt+ctrl+p", "altgr+shift+s", "win+ctrl+alt+shift+p"])
+def test_stop_and_pause_are_for_the_person_only(desk, keys):
+    assert "person at the computer" in desk.run(action="press", keys=keys)["reason"] and desk.backend.played == []
+
+
+def test_a_wrong_key_name_is_not_repeated(desk):
+    assert "hunter2" not in str(desk.run(action="press", keys="hunter2")) + str(desk.log)
+
+
+def test_every_step_that_sends_is_looked_at_first(desk):
+    for name, action in ACTIONS.items():
+        order = []
+        for look in ("window_at", "window_in_front"):
+            def looked(*at, was=getattr(FakeBackend, look)):
+                order.append("look")  # noqa: B023
+                return was(desk.backend, *at)
+            setattr(desk.backend, look, looked)
+        desk.backend.on_play = lambda: order.append("sent")  # noqa: B023
+        assert desk.input.run(action)["outcome"] == "completed"
+        released = len([e for e in desk.backend.played if e[0] == "key" and e[-1] is False])  # always let go
+        desk.backend.played.clear()
+        unseen = sum(a == b == "sent" for a, b in zip(order, order[1:]))
+        assert unseen <= released + (name == "click"), name  # and a click's own release
+
+
+def test_an_action_ends_with_the_view_it_came_through(tmp_path, monkeypatch):
+    backend, log = FakeBackend(), []
+    worker = SimpleNamespace(running=True)
+    sender = live.LiveSender(SimpleNamespace(), Chooser(frozenset()))
+    monkeypatch.setattr(live.LiveSender, "backend", staticmethod(lambda: backend))
+    monkeypatch.setattr(live.LiveSender, "windows", staticmethod(lambda: [win(1, (0, 0, 1000, 500))]))
+    monkeypatch.setattr(live.LiveSender, "usable", staticmethod(lambda: True))
+    monkeypatch.setattr(live_input.time, "sleep", lambda s: None)
+    access = SimpleNamespace(still_live=lambda session: None, prompt_open=False)
+    session = SimpleNamespace(banner=None, actions=0)
+    place = {"origin": {"x": 0, "y": 0}, "screen_width": 1000, "screen_height": 500}
+    first, second = (sender._input(access, session, place, worker) for _ in range(2))
+    assert first._lock is second._lock  # one lets go of everything before the next begins
+    backend.on_play = lambda: setattr(worker, "running", False)  # the worker crashed, or the connection was lost
+    for name, action in ACTIONS.items():
+        worker.running = True
+        backend.played.clear()
+        result = first.run(action)
+        assert result["outcome"] == "indeterminate" and "live view ended" in result["reason"] and not backend.held, name
+        assert not log
 
 
 @pytest.mark.parametrize("step", range(14))
@@ -695,3 +809,36 @@ def test_a_change_of_colour_alone_counts_as_a_change():
     newest.take(frame(red))
     assert newest.number == 2 and "changed there" in newest.objection(1, CLICK)
     assert newest.objection(1, {**CLICK, "x": 0.05, "y": 0.05}) is None  # elsewhere nothing changed
+
+
+def test_rejected_text_reaches_no_log(tmp_path, workspace, desktop):
+    """The error about a wrong argument repeats it, and FastMCP logs that error too."""
+    seen = []
+
+    class Everything(logging.Handler):
+        def emit(self, record):
+            seen.append(logging.Formatter("%(message)s").format(record))
+
+    logger, handler = logging.getLogger("fastmcp.server.server"), Everything()
+    logger.addHandler(handler)
+
+    async def run():
+        async with (gateway(tmp_path) as gw,
+                    connected_agent(tmp_path, workspace, gw, host_scopes=ALL_SCOPES,
+                                    desktop={"live": {"enabled": True, "control": True}}) as env,
+                    mcp(gw) as client):
+            for tool, args in (("live_act", {"frame": 1, "action": "type", "type_text": ["hunter2"]}),
+                               ("live_act", {"frame": "hunter2", "action": "hunter2"}),
+                               ("live_act", {"frame": 1, "action": "type", "hunter2": "hunter2"}),
+                               ("write_file", {"path": "x", "content": ["hunter2"]})):
+                with pytest.raises(Exception, match="validation error"):
+                    await client.call_tool(tool, {"device": DEVICE, **args})
+            log = gw.audit_path.read_text()
+            assert "hunter2" not in log + env.config.audit_path.read_text() and "type_text (string_type)" in log
+            assert [e["event"] for e in events(gw.audit_path)].count("failed") == 4
+
+    try:
+        asyncio.run(run())
+    finally:
+        logger.removeHandler(handler)
+    assert len(seen) == 4 and "hunter2" not in "".join(seen)

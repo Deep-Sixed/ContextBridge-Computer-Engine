@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import sys
 import threading
 import time
@@ -27,6 +28,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TextIO
+
+from pydantic import ValidationError
 
 from ..hardening import open_private_log, prune_private_log
 
@@ -107,6 +110,39 @@ def summarize_args(arguments: dict[str, Any] | None) -> dict[str, Any]:
             fields[f"{key}_bytes"] = len(data)
             fields[f"{key}_sha256"] = hashlib.sha256(data).hexdigest()[:16]
     return fields
+
+
+def rejected_arguments(exc: BaseException | None) -> str | None:
+    """What was wrong with a call's arguments, if that is what ``exc`` is about, without the arguments themselves.
+
+    The text of such an error repeats what was rejected: a file's content, typed text, a password in the wrong place."""
+    seen = 0
+    while exc is not None and seen < 8:
+        if isinstance(exc, ValidationError):
+            return "invalid arguments: " + ", ".join(
+                f"{_named(e)} ({e['type']})" for e in exc.errors(include_url=False, include_context=False, include_input=False)[:8])
+        exc, seen = exc.__cause__ or exc.__context__, seen + 1
+    return None
+
+
+def _named(error: Any) -> str:
+    """An argument's name as the tool knows it; one the caller made up could be anything."""
+    name = error["loc"][0] if error["loc"] else ""
+    known = isinstance(name, str) and name.isidentifier() and error["type"] not in ("unexpected_keyword_argument", "extra_forbidden")
+    return name if known else "an argument"
+
+
+class NoRejectedText(logging.Filter):
+    """Keeps what :func:`rejected_arguments` leaves out from the server's own log too, where FastMCP writes it."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        about = rejected_arguments(record.exc_info[1]) if isinstance(record.exc_info, tuple) else None
+        if about is not None:
+            record.msg, record.args, record.exc_info, record.exc_text = f"{record.getMessage()}: {about}", (), None, None
+        elif isinstance(record.msg, str) and record.msg.startswith("Invalid arguments for tool"):
+            tool = record.args[0] if isinstance(record.args, tuple) and record.args else "?"
+            record.msg, record.args = f"Invalid arguments for tool {tool!r}; the audit log says which", ()
+        return True
 
 
 MAX_TARGET_CHARS = 256

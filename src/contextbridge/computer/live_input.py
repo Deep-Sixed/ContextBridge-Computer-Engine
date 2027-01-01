@@ -11,12 +11,13 @@ missed. What is typed is never logged, only counted.
 from __future__ import annotations
 
 import contextlib
+import re
 import threading
 import time
 from collections.abc import Callable, Sequence
 from typing import Any, Protocol
 
-from .capture import MAX_WINDOWS, Chooser, Window
+from .capture import MAX_WINDOWS, Chooser, Rect, Window
 from .remote_input import KEYS, MAX_TEXT, YIELD_SECONDS, Bounds, Event, InputState
 
 ACTIONS = ("click", "move", "drag", "scroll", "type", "press")
@@ -25,6 +26,8 @@ TYPED_AT_ONCE = 10  # characters between two checks
 MAX_NOTCHES = 20
 DRAG_STEPS = 12
 PAUSE = 0.02
+MAX_BREAKS = 100  # line breaks and tabs in one text: each may move the focus, so each is waited for
+BREAK_PAUSE = 0.1
 TYPING_PAUSE = 0.04  # about 250 characters a second: what a slow program hasn't shown yet can't be taken back
 LISTEN = 0.2  # before each action: is the person moving the mouse or typing?
 _MOUSE_BUTTONS = {"left": 0, "middle": 1, "right": 2}
@@ -41,6 +44,7 @@ _NAMES = {
 }
 _MODIFIERS = frozenset({"ControlLeft", "AltLeft", "AltRight", "ShiftLeft", "MetaLeft"})
 _COMMANDS = frozenset({"ControlLeft", "AltLeft", "MetaLeft"})
+_RESERVED = frozenset({"KeyS", "KeyP"})  # with ctrl, alt and shift: Stop and Pause, for the person at the computer
 _SILENT = frozenset(_MODIFIERS | {code for code in KEYS if code.startswith(("Arrow", "Page")) or code[1:].isdigit()} | {
     "Enter", "Escape", "Tab", "Backspace", "Delete", "Insert", "Home", "End", "ContextMenu", "PrintScreen", "CapsLock"})
 
@@ -60,6 +64,12 @@ class Backend(Protocol):
     def window_in_front(self) -> int:
         """The top-level window that would receive keys."""
 
+    def window_with_focus(self) -> int:
+        """The top-level window whose control has the keyboard focus; 0 if none has it."""
+
+    def window_holding_mouse(self) -> int:
+        """The top-level window that gets all mouse input now, wherever the pointer is; 0 if none does."""
+
     def elevated(self, window: int) -> bool:
         """Whether that window's program runs as administrator, or this can't be told."""
 
@@ -77,10 +87,14 @@ def key_codes(keys: Any) -> list[str]:
     for name in keys.lower().replace(" ", "").split("+"):
         code = _NAMES.get(name)
         if code is None or code not in KEYS:
-            raise ValueError(f"unknown key {name[:20]!r}; use names such as ctrl, alt, shift, win, enter, tab, f5, a or 1")
+            # Not repeated, since it is logged: it could be a password that was meant to be typed.
+            raise ValueError("unknown key; use names such as ctrl, alt, shift, win, enter, tab, f5, a or 1")
         codes.append(code)
     if len(set(codes)) != len(codes) or any(c not in _MODIFIERS for c in codes[:-1]):
         raise ValueError("keys must be modifiers followed by at most one other key")
+    held = {*codes, *(("ControlLeft", "AltLeft") if "AltRight" in codes else ())}  # AltGr is both
+    if held >= {"ControlLeft", "AltLeft", "ShiftLeft"} and held & _RESERVED:
+        raise ValueError("that combination is for the person at the computer")
     return codes
 
 
@@ -137,8 +151,12 @@ def plan(action: dict[str, Any]) -> tuple[list[tuple[float, float]], list[Messag
         text = action.get("text")
         if not isinstance(text, str) or not 0 < len(text) <= MAX_TYPED:
             raise ValueError(f"text must have 1 to {MAX_TYPED} characters")
+        if text.count("\n") + text.count("\t") > MAX_BREAKS:
+            raise ValueError(f"text may have at most {MAX_BREAKS} line breaks and tabs; type it in parts")
         size = min(TYPED_AT_ONCE, MAX_TEXT)
-        return [], [{"type": "text", "text": text[i:i + size]} for i in range(0, len(text), size)]
+        # Enter and Tab can move the focus, so what follows one waits for the next check.
+        parts = re.findall(rf"[^\n\t]{{0,{size - 1}}}[\n\t]|[^\n\t]{{1,{size}}}", text)
+        return [], [{"type": "text", "text": part} for part in parts]
     raise ValueError(f"action must be one of {', '.join(ACTIONS)}")
 
 
@@ -172,14 +190,17 @@ class LiveInput:
         pause: Callable[[float], None] = time.sleep,
         bar: Callable[[], Any] = lambda: None,
         acted: Callable[[], None] = lambda: None,
+        turn: threading.Lock | None = None,
     ) -> None:
         """``allowed`` raises when the permission is gone; ``occupied`` says who else has the computer now, if anyone;
         ``record`` writes the audit log and raises when it can't. ``bar`` is the one the person at the computer sees and
-        the AI doesn't, so its clicks go to what lies under it; ``acted`` hears of each action that sent something."""
+        the AI doesn't, so its clicks go to what lies under it; ``acted`` hears of each action that sent something. Those
+        that share ``turn`` run one at a time: one that is ending lets go of everything before the next begins."""
         self._bar, self._acted = bar, acted
         self._bounds, self._chooser, self._make, self._windows = bounds, chooser, backend, windows
         self._allowed, self._occupied, self._record, self._pause = allowed, occupied, record, pause
-        self._lock = threading.Lock()
+        self._area = Rect(bounds[0], bounds[1], bounds[0] + bounds[2], bounds[1] + bounds[3])
+        self._lock = turn or threading.Lock()
         self._stopped = False
 
     def stop(self) -> None:
@@ -223,7 +244,7 @@ class LiveInput:
                     backend.play(events)
                     owed = []
                     sent += len(step["text"]) if step["type"] == "text" else len(events)
-                    self._pause(TYPING_PAUSE if step["type"] == "text" else PAUSE)
+                    self._pause(PAUSE if step["type"] != "text" else BREAK_PAUSE if step["text"][-1] in "\n\t" else TYPING_PAUSE)
                 result: dict[str, Any] = {"outcome": "completed"}
             except Exception as exc:  # noqa: BLE001 -- refused above, the permission is gone, the log can't be written, ...
                 result = {"outcome": "indeterminate" if tried else "refused", "reason": str(exc) or type(exc).__name__}
@@ -288,6 +309,8 @@ class LiveInput:
         windows = self._listed()
         # The place is looked up after the list, so that as little as possible lies between that and the input.
         self._receiver(backend, place, windows, route.expected(place))
+        if route.held:  # it gets the rest of the drag, whatever lies under the pointer
+            self._permit(backend, route.target.handle, windows, route.target)
         if route.uses_front:
             # Modifiers go to the window in front even here, and so does the wheel on a computer set that way.
             self._receiver(backend, None, windows, route.expected_front())
@@ -316,16 +339,34 @@ class LiveInput:
             if expected is not None and not any(
                     handle == w.handle and window is not None and window.executable == w.executable for w in expected):
                 raise ActionRefused("another window came to the front" if place is None else "another window is there now")
-            if window is None or handle in self._chooser.hidden(windows.values()):  # the taskbar too, if it could name one
-                raise ActionRefused("that window is hidden from you, so you can't use it" if place is not None else
-                                    "the window in front is hidden from you, or there is none, so keys can't go to it")
-            if backend.elevated(handle):
-                raise ActionRefused("that program runs as administrator, so you can't control it; ask the person at the "
-                                    "computer")
+            # Windows gives keys to the control with the focus, and the mouse to a window that holds it.
+            other = backend.window_with_focus() if place is None else backend.window_holding_mouse()
         except ActionRefused:
             raise
         except Exception as exc:  # noqa: BLE001 -- not knowing counts as hidden
             raise ActionRefused(_UNSURE) from exc
+        found = self._permit(backend, handle, windows, keys=place is None)
+        if other and other != handle:
+            self._permit(backend, other, windows, keys=place is None)
+        return found
+
+    def _permit(self, backend: Backend, handle: int, windows: dict[int, Window], same: Window | None = None,
+                keys: bool = False) -> Window:
+        """That window, if the AI may use it and, with ``same``, it is still the same program's."""
+        window = windows.get(handle)
+        if window is None or handle in self._chooser.hidden(windows.values()):  # the taskbar too, if it could name one
+            raise ActionRefused("the window in front is hidden from you, or there is none, so keys can't go to it" if keys else
+                                "that window is hidden from you, so you can't use it")
+        if same is not None and window.executable != same.executable:
+            raise ActionRefused("another window is there now")
+        if window.uncaptured or window.cloaked or window.minimized or window.frame.intersect(self._area).empty:
+            raise ActionRefused("that window isn't in your picture, so you can't use it")
+        try:
+            elevated = backend.elevated(handle)
+        except Exception as exc:  # noqa: BLE001 -- not knowing counts as such
+            raise ActionRefused(_UNSURE) from exc
+        if elevated:
+            raise ActionRefused("that program runs as administrator, so you can't control it; ask the person at the computer")
         return window
 
 
@@ -347,6 +388,7 @@ class _Route:
         self.uses_front = bool(places) and any(step["type"] in ("key", "wheel") for step in steps)
         self.front: Window | None = None
         self._pressing = self._pressed = False
+        self.held = False  # whether the drag's button is down already
 
     @staticmethod
     def _place(step: Message) -> Place | None:
@@ -364,6 +406,7 @@ class _Route:
     def follow(self, step: Message) -> Place | None:
         """Where the pointer is for this step; None for keys alone."""
         self._at = self._place(step) or self._at
+        self.held = self.drag and (self.held or self._pressing)
         self._pressing = step["type"] == "button" and step["down"]
         return self._at
 

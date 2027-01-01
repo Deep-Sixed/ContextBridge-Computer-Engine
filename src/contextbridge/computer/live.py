@@ -159,6 +159,7 @@ class LiveSender:
         self.owner_in_control: Callable[[], bool] = lambda: False  # set by the agent: the owner's own remote desktop
         self._lock = threading.Lock()
         self._worker: Worker | None = None
+        self._turn = threading.Lock()  # for the mouse and keyboard, across one view and the next
 
     def open(self, access: Any, session: Any, offer: str, monitor: int) -> dict[str, Any]:
         if not isinstance(offer, str) or not 0 < len(offer) <= MAX_OFFER:
@@ -181,7 +182,7 @@ class LiveSender:
                  "max_pixels": self._policy.max_capture_pixels, "stun": list(live.stun_servers), "source": self.source,
                  "control": session.mode == "control", **self._sensitive}, ANSWER_SECONDS)
             if session.mode == "control":
-                actions = self._input(access, session, answer)
+                actions = self._input(access, session, answer, worker)
                 session.on_end.insert(0, actions.stop)
                 worker.answer_inputs(actions.run)
             access.still_live(session)  # ended before the worker was known to it
@@ -191,7 +192,7 @@ class LiveSender:
             raise
         return {**answer, "mode": session.mode}
 
-    def _input(self, access: Any, session: Any, place: dict[str, Any]) -> LiveInput:
+    def _input(self, access: Any, session: Any, place: dict[str, Any], worker: Worker) -> LiveInput:
         call = current_call()
 
         def record(event: str, **fields: Any) -> None:
@@ -206,13 +207,18 @@ class LiveSender:
                 return "owner"
             return None if self.usable() else "the screen is locked or showing a Windows permission prompt"
 
+        def allowed() -> None:
+            access.still_live(session)
+            if not worker.running:  # the connection is lost, or another view took its place: nobody is looking any more
+                raise LiveViewError("live_unavailable: the live view ended")
+
         def acted() -> None:
             session.actions += 1
 
         origin = place["origin"]
         return LiveInput((origin["x"], origin["y"], place["screen_width"], place["screen_height"]), self._chooser,
-                         self.backend, self.windows, allowed=lambda: access.still_live(session), occupied=occupied,
-                         record=record, bar=lambda: session.banner, acted=acted)
+                         self.backend, self.windows, allowed=allowed, occupied=occupied,
+                         record=record, bar=lambda: session.banner, acted=acted, turn=self._turn)
 
     # Windows itself, kept apart so that tests can stand in for it.
 
