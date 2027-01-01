@@ -22,7 +22,7 @@ import time
 import unicodedata
 from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Protocol
@@ -46,6 +46,10 @@ DISMISSED, TIMEOUT, CANCELLED, INTERRUPTED = "dismissed", "timeout", "cancelled"
 
 class ConsentRequired(PolicyViolation):
     """No live access session covers the call; the message starts with ``consent_required``."""
+
+
+class Paused(ConsentRequired):
+    """The person at the computer has paused the caller's session; the message starts with ``paused``."""
 
 
 class PromptLimited(PolicyViolation):
@@ -85,6 +89,8 @@ def normalize_mode(mode: Any) -> str:
 
 # Why an AI gives its access back, for the audit log. Anything else counts as unspecified: a word must never keep an
 # assistant from leaving.
+MAX_BAR_NAME = 32  # of a client's name on the bar
+PAUSED_HEADLINE = "Paused: the AI can\u2019t see this screen or use the mouse"
 END_REASONS = ("task_complete", "no_longer_needed", "sensitive_information", "cannot_continue_safely", "user_request")
 
 
@@ -142,7 +148,7 @@ class Prompt:
                 else "It can't use your mouse or keyboard."),
             f"The AI's reason (written by the AI): \u201c{self.reason}\u201d" if self.reason
             else "The AI gave no reason.",
-            f"You can stop it at any time {stop}.",
+            f"You can {'pause or ' if self.level == 'desktop' else ''}stop it at any time {stop}.",
         )
 
     @property
@@ -150,20 +156,44 @@ class Prompt:
         return "\n\n".join((self.heading, *self.paragraphs))
 
 
-def banner_text(client_name: str, applications: tuple[str, ...], seconds_left: float, level: str = "application",
-                control: bool = False) -> str:
+def banner_text(client_name: str, applications: tuple[str, ...], seconds_left: float) -> str:
     left = max(1, math.ceil(seconds_left / 60))
     labels = ", ".join(program_label(a) for a in applications)
-    seen = f"can view: {labels}" if level == "application" else (
-        "can watch EVERYTHING on your screen, live" + (", and USE YOUR MOUSE AND KEYBOARD" if control else ""))
-    return (f"An AI assistant (calls itself \u201c{client_name}\u201d) {seen}. "
+    return (f"An AI assistant (calls itself \u201c{client_name}\u201d) can view: {labels}. "
             f"{left} minute{'' if left == 1 else 's'} left.")
+
+
+@dataclass(frozen=True)
+class SessionStatus:
+    """What the bar on the computer says while someone sees the whole screen."""
+
+    headline: str  # who is doing what
+    figures: tuple[tuple[str, str], ...] = ()  # each with its label, as in the viewer
+    paused: bool = False  # by the person here
+
+
+def bar_status(client_name: str, seconds_left: float, figures: tuple[tuple[str, str], ...], control: bool = False) -> SessionStatus:
+    """The bar during an AI's session with the whole screen: the same as during the owner's remote desktop."""
+    name = client_name if len(client_name) <= MAX_BAR_NAME else client_name[:MAX_BAR_NAME - 1] + "\u2026"
+    return SessionStatus(
+        f"An AI calling itself \u201c{name}\u201d {'is controlling this computer' if control else 'is watching this screen'}",
+        (*figures, ("Time left", f"{max(1, math.ceil(seconds_left / 60))} min")))
 
 
 # ------------------------------------------------------------------------------------------------- the screen
 
 class Banner(Protocol):
     def close(self) -> None: ...
+
+
+class SessionBar(Banner, Protocol):
+    """A bar the viewer doesn't see, so its clicks must not land on it."""
+
+    def let_through(self) -> None:
+        """A remote click or move comes next: let it through to what lies under the bar, for a moment."""
+
+    def solid(self) -> None:
+        """The person at the computer is there: they can press Stop."""
 
 
 class ConsentUI(Protocol):
@@ -180,6 +210,12 @@ class ConsentUI(Protocol):
     def show_banner(self, text: Callable[[], str], on_stop: Callable[[str], None], *, title: str = ...) -> Banner:
         """Put the banner up (raising if it can't be shown). ``on_stop(reason)`` is called when the person
         stops the session, the session locks or changes, or the banner disappears for any other reason."""
+
+    def show_session_bar(self, status: Callable[[], SessionStatus], on_stop: Callable[[str], None], *,
+                         title: str, on_pause: Callable[[bool], None] | None = None) -> SessionBar:
+        """The same while someone sees the whole screen, the owner or an AI: a bar with the session's figures, left out of
+        what is captured. It keeps the labels ``status`` first gives. With ``on_pause`` it can also pause, however that is
+        pressed, and go on again, by a physical click only."""
 
 
 # ------------------------------------------------------------------------------------------------ prompt limits
@@ -274,6 +310,17 @@ class AccessSession:
     level: str = "application"
     mode: str = "view"
     on_end: list[Callable[[], None]] = field(default_factory=list)  # what stops with it, such as a live view
+    figures: Callable[[], dict[str, str]] = dict  # what the live view measures, for the bar
+    actions: int = 0  # of the AI's, with the mouse and keyboard
+    paused: bool = False  # by the person at the computer: nothing is captured and no action runs until they go on
+
+    def status(self, seconds_left: float) -> SessionStatus:
+        control, now = self.mode == "control", self.figures()
+        labels, paused = ("Connection", "Latency", "Bitrate", "FPS"), self.paused
+        found = bar_status(self.client_name, seconds_left, (
+            *((label, now.get(label, "Not looking" if label == "Connection" else "\u2013")) for label in labels),
+            *((("Actions", str(self.actions)),) if control else ())), control)
+        return replace(found, headline=PAUSED_HEADLINE, paused=True) if paused else found
 
 
 @dataclass
@@ -437,11 +484,15 @@ class DesktopAccess:
         # Audited before it takes effect: consent that can't be recorded isn't used.
         decided("granted", ALLOW, access_id=session.access_id)
         try:
-            banner = self.ui.show_banner(
-                lambda: banner_text(name, session.applications, session.deadline - self._monotonic(), level, mode == "control"),
-                lambda why: self._end(session, why),
-                **({"title": "ContextBridge: an AI can control your computer"} if mode == "control" else {}),
-            )
+            if level == "desktop":
+                banner = self.ui.show_session_bar(
+                    lambda: session.status(session.deadline - self._monotonic()), lambda why: self._end(session, why),
+                    title=f"ContextBridge: an AI can {'control your computer' if mode == 'control' else 'see your screen'}",
+                    on_pause=lambda paused: self._pause(session, paused))
+            else:
+                banner = self.ui.show_banner(
+                    lambda: banner_text(name, session.applications, session.deadline - self._monotonic()),
+                    lambda why: self._end(session, why))
         except Exception:
             self._end(session, "banner_failed")  # no banner, no access
             raise
@@ -467,6 +518,7 @@ class DesktopAccess:
             "applications": list(session.applications),
             "expires_at": datetime.fromtimestamp(session.expires_at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "expires_in_seconds": max(0, int(session.deadline - self._monotonic())),
+            **({"paused": True} if session.paused else {}),
         }
 
     @staticmethod
@@ -474,8 +526,8 @@ class DesktopAccess:
         if call is None:
             return None
         log, name, device = call.log, call.client, call.device
-        return lambda **fields: log.record("desktop_access_ended", client=name, client_key=client[:12],
-                                           **({"device": device} if device else {}), **fields)
+        return lambda event="desktop_access_ended", **fields: log.record(
+            event, client=name, client_key=client[:12], **({"device": device} if device else {}), **fields)
 
     # ------------------------------------------------------------------------------------------------- using
 
@@ -508,6 +560,9 @@ class DesktopAccess:
         with self._lock:
             if self._live() is not session:
                 raise ConsentRequired("consent_required: the desktop access ended")
+            if session.paused:
+                raise Paused("paused: the person at the computer paused this; wait, then try again. The access is still "
+                             "yours, so don't ask for it again")
 
     def _check_desktop(self, session: AccessSession) -> None:
         """End the session when its desktop is locked, disconnected or someone else's. A UAC prompt doesn't end it."""
@@ -536,6 +591,27 @@ class DesktopAccess:
         if mine:
             self._end(session, "client", why=why)
         return {"ended": mine, **({"access_id": session.access_id} if mine else {})}
+
+    def _pause(self, session: AccessSession, paused: bool) -> None:
+        """The person's Pause and Resume. Pausing stops the live view itself, so nothing is captured to be held back; the
+        AI's next look after Resume opens another. The time goes on running."""
+        with self._lock:
+            if session.ended is not None or session.paused == paused:
+                return
+            stops: list[Callable[[], None]] = []
+            if paused:
+                session.paused = True
+                stops, session.on_end = session.on_end, []
+        for stop in stops:
+            with contextlib.suppress(Exception):
+                stop()
+        if session.record is not None:
+            try:
+                session.record("desktop_access_paused" if paused else "desktop_access_resumed", access_id=session.access_id)
+            except Exception:  # noqa: BLE001
+                return  # like consent: going on again isn't used unless it can be recorded
+        if not paused:
+            session.paused = False
 
     def _end(self, session: AccessSession, reason: str, **details: Any) -> None:
         """End ``session`` once, whoever gets here first; safe before it is in force and from the banner's thread."""

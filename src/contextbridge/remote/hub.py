@@ -196,6 +196,7 @@ class AgentConnection:
 
     features: frozenset[str] = frozenset()  # what the agent declared in its capabilities
     address: str | None = None  # where it connects from, as the handshake limiter sees it
+    machine: str = ""  # the Tailscale machine it says it is, for display only
 
     @property
     def enforces_scopes(self) -> bool:

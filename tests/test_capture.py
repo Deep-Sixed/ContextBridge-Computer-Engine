@@ -6,6 +6,7 @@ import base64
 import io
 import json
 import os
+import re
 from dataclasses import replace
 from pathlib import Path
 
@@ -15,7 +16,7 @@ from fastmcp import Client
 from fastmcp.exceptions import ToolError
 from PIL import Image
 
-from contextbridge.computer import capture
+from contextbridge.computer import capture, consent, remote_desktop
 from contextbridge.computer.audit import ComputerAuditLog
 from contextbridge.computer.authz import (
     HostScopeDenied,
@@ -35,6 +36,7 @@ from contextbridge.computer.capture import (
     subtract,
     visible_chosen,
 )
+from contextbridge.computer.consent_windows import BANNER_TITLE
 from contextbridge.computer.dispatch import Engine, available_tools, chooser
 from contextbridge.computer.policy import PolicyError, PolicyViolation, load_policy
 from contextbridge.computer.scopes import (
@@ -51,6 +53,7 @@ from contextbridge.computer.server import (
     create_computer_server,
     tool_scopes,
 )
+from contextbridge.oauth.provider import _page
 
 REAL_WRITABLE_LOCATION = capture.writable_location
 EXCEL = r"C:\Program Files\Office\EXCEL.EXE"
@@ -127,8 +130,20 @@ def test_sensitive_windows_hide_even_when_chosen():
 
 
 def test_builtin_sensitive_list_covers_contextbridge_pages():
-    page = win(1, (0, 0, 200, 100), title="ContextBridge - Approve access - Excel")
-    assert CHOOSER.sensitive(page) and not CHOOSER.chosen(page)
+    pages = ["ContextBridge authorization - Google Chrome", "Endpoints · ContextBridge and 3 more pages - Work - Microsoft\u200b Edge",
+             "mcp.contextbridge.app/consent?request=abc - Google Chrome", "contextbridge.example.com/devices — Mozilla Firefox",
+             BANNER_TITLE, remote_desktop.BANNER_TITLE, remote_desktop.CONTROL_BANNER_TITLE]
+    viewer = (Path(capture.__file__).parent / "static" / "viewer.html").read_text(encoding="utf-8")
+    pages.append(re.search("<title>(.*)</title>", viewer)[1])
+    pages.append(re.search("<title>(.*?)</title>", _page("x").body.decode())[1])
+    pages += [found for module in (consent, remote_desktop)
+              for found in re.findall('"(ContextBridge: [^"]+)"', Path(module.__file__).read_text(encoding="utf-8"))]
+    assert len(pages) >= 12
+    for title in pages:
+        page = win(1, (0, 0, 200, 100), title=title)
+        assert CHOOSER.sensitive(page) and not CHOOSER.chosen(page), title
+    for title in ("ContextBridge auth - Google Chrome", "ContextBridge-Computer-Engine: README - Google Chrome", "Claude"):
+        assert not CHOOSER.sensitive(win(1, (0, 0, 200, 100), title=title)), title
     assert CHOOSER.sensitive(win(2, (0, 0, 1, 1), exe=r"C:\Windows\System32\consent.exe"))
     assert CHOOSER.sensitive(win(3, (0, 0, 1, 1), exe=r"C:\Windows\System32\LogonUI.EXE"))
 
@@ -353,7 +368,7 @@ def test_capture_policy_loads_and_normalizes():
     assert policy.desktop.max_capture_pixels == 1_000_000
     built = chooser(policy)
     assert "keepassxc" in built.sensitive_processes and "consent" in built.sensitive_processes
-    assert "contextbridge" in built.sensitive_titles and "online banking" in built.sensitive_titles
+    assert set(capture.BUILTIN_SENSITIVE_TITLES) < set(built.sensitive_titles) and "online banking" in built.sensitive_titles
 
 
 @pytest.mark.parametrize("program", [
@@ -592,6 +607,7 @@ def test_real_windows_screen_primitives():
         assert monitors and all(not m.empty for m in monitors)
         windows = real.windows()
         assert all(isinstance(w.handle, int) for w in windows)
+        assert all(w.kind for w in windows) and not any(w.kind == "Shell_TrayWnd" and w.executable is None for w in windows)
         corner = Rect(monitors[0].left, monitors[0].top, monitors[0].left + 16, monitors[0].top + 16)
         assert len(real.pixels(corner)) == 16 * 16 * 4
 

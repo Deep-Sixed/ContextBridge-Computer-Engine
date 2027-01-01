@@ -116,6 +116,14 @@ class FakeUI:
         self.text, self.stop, self.banner = text, on_stop, FakeBanner()
         return self.banner
 
+    def show_session_bar(self, status, on_stop, *, title, on_pause=None):
+        self.status, self.title, self.pause = status, title, on_pause
+        self.show_banner(lambda: status().headline, on_stop)
+        self.banner.told = []
+        self.banner.let_through = lambda: self.banner.told.append("let_through")
+        self.banner.solid = lambda: self.banner.told.append("solid")
+        return self.banner
+
 
 class Clock:
     def __init__(self):
@@ -928,3 +936,94 @@ def test_real_windows_banner_shows_and_closes():
     banner.close()
     banner._thread.join(5)
     assert not banner._thread.is_alive() and stopped == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows prompt and banner")
+def test_real_windows_session_bar_is_there_for_the_person_only():
+    import ctypes
+    from ctypes import wintypes
+
+    from contextbridge.computer.consent import SessionStatus
+    from contextbridge.computer.consent_windows import WindowsConsentUI
+    from contextbridge.computer.desktop import per_monitor_dpi
+
+    ui = WindowsConsentUI()
+    if not ui.session().get("usable"):
+        pytest.skip("no usable desktop")
+    user32, stopped = ctypes.WinDLL("user32"), []
+    user32.WindowFromPoint.restype = user32.GetAncestor.restype = ctypes.c_void_p
+    user32.WindowFromPoint.argtypes = [wintypes.POINT]
+    user32.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+    user32.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.RECT)]
+    with per_monitor_dpi():
+        bar = ui.show_session_bar(lambda: SessionStatus("p70 is watching this screen", (("FPS", "30"),)), stopped.append,
+                                  title="ContextBridge: automated test, closes by itself")
+        try:
+            rect = wintypes.RECT()
+            user32.GetWindowRect(bar._hwnd, ctypes.byref(rect))
+            on_stop = wintypes.POINT(rect.right - 60, (rect.top + rect.bottom) // 2)
+
+            def takes_clicks():
+                return user32.GetAncestor(user32.WindowFromPoint(on_stop), 2) == bar._hwnd
+
+            if not bar._hidden:
+                pytest.skip("this Windows can't leave a window out of captures")
+            assert [w.uncaptured for w in capture._windows_screen().windows() if w.handle == bar._hwnd] == [True]
+            assert takes_clicks()
+            bar.let_through()
+            assert not takes_clicks()
+            bar.solid()
+            assert takes_clicks()
+            bar.let_through()
+            time.sleep(1)
+            assert takes_clicks()  # by itself, should the remote input have died
+        finally:
+            bar.close()
+    time.sleep(0.3)
+    assert stopped == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows prompt and banner")
+def test_real_windows_bar_pauses_for_anyone_but_goes_on_only_for_a_physical_click():
+    import ctypes
+    from ctypes import wintypes
+
+    from contextbridge.computer.consent import PAUSED_HEADLINE, SessionStatus
+    from contextbridge.computer.consent_windows import WindowsConsentUI
+    from contextbridge.computer.desktop import per_monitor_dpi
+
+    ui = WindowsConsentUI()
+    if not ui.session().get("usable"):
+        pytest.skip("no usable desktop")
+    user32, asked, stopped = ctypes.WinDLL("user32"), [], []
+    user32.FindWindowExW.restype = ctypes.c_void_p
+    user32.FindWindowExW.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
+
+    def status():
+        paused = bool(asked and asked[-1])
+        return SessionStatus(PAUSED_HEADLINE if paused else "An AI is watching this screen", (("FPS", "5"),), paused)
+
+    with per_monitor_dpi():
+        bar = ui.show_session_bar(status, stopped.append, title="ContextBridge: automated test, closes by itself",
+                                  on_pause=asked.append)
+        try:
+            def button(label):
+                return user32.FindWindowExW(bar._hwnd, None, "BUTTON", label)
+
+            def press(label):  # as a program would
+                user32.PostMessageW(button(label), 0x00F5, 0, 0)  # BM_CLICK
+                time.sleep(0.5)
+
+            assert button("Pause") and button("Stop") and not button("Resume")
+            press("Pause")
+            assert asked == [True] and button("Resume")
+            press("Resume")
+            assert asked == [True] and button("Resume")  # a program can't show the screen again
+            user32.PostMessageW(bar._hwnd, 0x0312, 2, 0)  # the pause keys: they only ever pause
+            time.sleep(0.5)
+            assert asked == [True] and stopped == []
+        finally:
+            bar.close()
+    time.sleep(0.3)
+    assert stopped == []

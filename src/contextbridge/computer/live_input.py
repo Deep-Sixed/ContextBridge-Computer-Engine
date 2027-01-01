@@ -165,9 +165,13 @@ class LiveInput:
         occupied: Callable[[], str | None],
         record: Callable[..., None],
         pause: Callable[[float], None] = time.sleep,
+        bar: Callable[[], Any] = lambda: None,
+        acted: Callable[[], None] = lambda: None,
     ) -> None:
         """``allowed`` raises when the permission is gone; ``occupied`` says who else has the computer now, if anyone;
-        ``record`` writes the audit log and raises when it can't."""
+        ``record`` writes the audit log and raises when it can't. ``bar`` is the one the person at the computer sees and
+        the AI doesn't, so its clicks go to what lies under it; ``acted`` hears of each action that sent something."""
+        self._bar, self._acted = bar, acted
         self._bounds, self._chooser, self._make, self._windows = bounds, chooser, backend, windows
         self._allowed, self._occupied, self._record, self._pause = allowed, occupied, record, pause
         self._lock = threading.Lock()
@@ -193,6 +197,8 @@ class LiveInput:
                 backend = self._make()
                 self._pause(LISTEN)
                 self._check(backend)
+                if points:
+                    self._tell_bar("let_through")
                 target = self._target(backend, points)
                 described["program"] = target.executable
                 self._record("live_input_started", **described)  # audited before it takes effect
@@ -200,6 +206,8 @@ class LiveInput:
                     self._check(backend)
                     if action["action"] == "type" and backend.window_in_front() != target.handle:
                         raise ActionRefused("another window came to the front")
+                    if points:
+                        self._tell_bar("let_through")
                     events = state.events(step, self._bounds)
                     backend.play(events)
                     sent += len(step["text"]) if step["type"] == "text" else len(events)
@@ -207,16 +215,21 @@ class LiveInput:
                 result: dict[str, Any] = {"outcome": "completed"}
             except Exception as exc:  # noqa: BLE001 -- refused above, the permission is gone, the log can't be written, ...
                 result = {"outcome": "indeterminate" if sent else "refused", "reason": str(exc) or type(exc).__name__}
+                self._tell_bar("solid")  # perhaps the person here wants to press Stop
                 if sent and action["action"] == "type":
                     result["characters_sent"] = sent
             finally:
                 if backend is not None:
-                    for end in (lambda: backend.play(state.release()), backend.close):
+                    for end in (lambda: backend.play(state.release()), backend.close, *((self._acted,) if sent else ())):
                         with contextlib.suppress(Exception):
                             end()
             with contextlib.suppress(Exception):
                 self._record("live_input_ended", **described, **{**result, "reason": result.get("reason", "")[:200] or None})
             return result
+
+    def _tell_bar(self, what: str) -> None:
+        with contextlib.suppress(Exception):  # it turns solid by itself
+            getattr(self._bar(), what, lambda: None)()
 
     def _check(self, backend: Backend | None) -> None:
         if self._stopped:
@@ -235,10 +248,11 @@ class LiveInput:
         left, top, width, height = self._bounds
         handles = [backend.window_at(left + min(width - 1, int(x * width)), top + min(height - 1, int(y * height)))
                    for x, y in points] or [backend.window_in_front()]
-        found = {w.handle: w for w in self._windows()}
+        windows = self._windows()
+        found, hidden = {w.handle: w for w in windows}, self._chooser.hidden(windows)
         for handle in handles:
             window = found.get(handle)
-            if window is None or window.executable is None or self._chooser.sensitive(window):
+            if window is None or handle in hidden:
                 raise ActionRefused("that window is hidden from you, so you can't use it" if points else
                                     "the window in front is hidden from you, or there is none, so keys can't go to it")
             if backend.elevated(handle):

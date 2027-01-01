@@ -8,13 +8,24 @@ import io
 import json
 import random
 import time
+from dataclasses import replace
 
 import pytest
 
 from contextbridge.computer import capture, live, live_worker
 from contextbridge.computer.authz import HostScopeDenied, host_authorize, required_scopes
-from contextbridge.computer.capture import FILL, Chooser, Rect, Screen, WholeScreen, Window, visible_whole
-from contextbridge.computer.consent import ConsentRequired
+from contextbridge.computer.capture import (
+    FILL,
+    START_SECONDS,
+    Chooser,
+    Rect,
+    Screen,
+    WholeScreen,
+    Window,
+    from_settled,
+    visible_whole,
+)
+from contextbridge.computer.consent import ConsentRequired, bar_status
 from contextbridge.computer.dispatch import Engine, available_tools
 from contextbridge.computer.policy import PolicyError, PolicyViolation, load_policy
 from contextbridge.computer.scopes import ALL_SCOPES, LEGACY_SCOPES
@@ -122,6 +133,68 @@ def test_a_covered_sensitive_window_is_hidden_in_full_while_anything_changes():
     assert screen.shows((100, 100)) == [False] and screen.shows((100, 100), after=2) == [True]
 
 
+def test_the_first_picture_hides_no_more_than_it_must():
+    screen = Fake(win(2, (0, 0, 1000, 1000)), bank(0, 0, 1000, 1000))  # a maximized window over a maximized private one
+    picture = from_settled(screen.whole)
+    given = []
+    for _ in range(5):
+        given.append(picture())
+        screen.now += 0.2
+    assert given[:3] == [None] * 3 and given[-1].getpixel((500, 500)) != FILL
+    screen.windows.insert(0, win(3, (900, 900, 950, 950)))  # later on, hiding more while something changes is right
+    assert picture().getpixel((500, 500)) == FILL
+
+
+def test_a_screen_that_never_rests_is_shown_anyway_with_everything_hidden():
+    screen = Fake(win(2, (0, 0, 1000, 1000)), bank(0, 0, 400, 400))
+    picture, began = from_settled(screen.whole), screen.now
+    for step in range(100):
+        screen.windows[0] = win(2, (step, 0, 1000, 1000))
+        image = picture()
+        if image is not None:
+            break
+        screen.now += 0.2
+    assert START_SECONDS < screen.now - began < START_SECONDS + 0.5
+    assert image.getpixel((200, 200)) == FILL and image.getpixel((800, 800)) != FILL
+
+
+EXPLORER = r"C:\Windows\explorer.exe"
+
+
+def shell(handle, rect, kind):
+    return win(handle, rect, EXPLORER, kind=kind, tool=True)
+
+
+@pytest.mark.parametrize("private, hides", [
+    (bank(0, 0, 200, 200), True),
+    (win(1, (-32000, -32000, -31840, -31972), title="Online Banking", minimized=True), True),
+    (win(1, (0, 0, 200, 200), title="Online Banking", cloaked=True), True),  # on another virtual desktop
+    (win(1, (0, 0, 200, 200), r"C:\apps\KeePassXC.exe", minimized=True), True),
+    (win(1, (0, 0, 200, 200), title="Online Banking", tool=True), False),  # no button there, like the access banner
+    (win(1, (0, 0, 200, 200), title="News"), False),
+    (win(1, (0, 0, 200, 200), None), False),  # always some: a program running as administrator
+])
+def test_the_taskbar_and_previews_are_hidden_while_they_would_name_a_private_window(private, hides):
+    screen = Fake(shell(10, (300, 800, 500, 950), "XamlExplorerHostIslandWindow_WASDK"), shell(11, (0, 950, 1000, 1000), "Shell_TrayWnd"),
+                  private, win(12, (600, 0, 800, 200), EXPLORER, kind="CabinetWClass"), shell(13, (0, 0, 1000, 1000), "Progman"))
+    screen.shows()
+    assert screen.shows((500, 980), (400, 900), (700, 100), (900, 500), after=2) == [not hides, not hides, True, True]
+
+
+def test_windows_own_lock_screen_does_not_hide_the_taskbar():
+    lock = win(1, (0, 0, 1000, 1000), r"C:\Windows\SystemApps\LockApp.exe", cloaked=True)
+    chooser = Chooser(frozenset(), capture.BUILTIN_SENSITIVE_PROCESSES | {"keepassxc"}, ("online banking",))
+    assert chooser.hidden([lock, shell(11, (0, 950, 1000, 1000), "Shell_TrayWnd")]) == {1}
+
+
+def test_the_taskbar_stays_hidden_for_a_moment_after_the_private_window_closes():
+    bar = shell(11, (0, 950, 1000, 1000), "Shell_TrayWnd")
+    screen = Fake(bar, bank(0, 0, 200, 200))
+    screen.shows()
+    screen.windows = [bar]
+    assert screen.shows((500, 980)) == [False] and screen.shows((500, 980), after=2) == [True]
+
+
 def test_no_picture_while_locked_or_when_the_window_list_is_cut_off():
     screen = Fake(win(1, (0, 0, 40, 40)))
     screen.usable = False
@@ -185,7 +258,11 @@ def test_taking_a_permission_away_ends_a_running_view(tmp_path, lost):
 
 class FakeWorker:
     def __init__(self, role):
-        self.stopped = 0
+        self.stopped, self.figures = 0, {}
+
+    @property
+    def running(self):
+        return not self.stopped
 
     def ask(self, message, timeout):
         self.message = message
@@ -214,9 +291,82 @@ def test_watching_needs_permission_for_the_whole_screen(engine):
     assert engine.workers == [] and engine.ui.prompts == []
     granted = engine.execute("request_desktop_access", {"reason": "x", "level": "desktop"})
     assert granted["level"] == "desktop" and granted["applications"] == []
-    assert "EVERYTHING on your screen, live" in engine.ui.prompts[0].text and "EVERYTHING" in engine.ui.text()
+    assert "EVERYTHING on your screen, live" in engine.ui.prompts[0].text and "is watching this screen" in engine.ui.text()
     assert engine.execute("live_view", {"offer": "x"})["answer"] == "sdp"
-    assert "contextbridge" in engine.workers[0].message["sensitive_titles"]
+    assert set(capture.BUILTIN_SENSITIVE_TITLES) <= set(engine.workers[0].message["sensitive_titles"])
+
+
+def test_the_bar_says_who_is_watching_and_how_it_goes(engine):
+    engine.execute("request_desktop_access", {"reason": "x", "level": "desktop"})
+    status = engine.ui.status()
+    assert status.headline == "An AI calling itself \u201clocal\u201d is watching this screen" and "see your screen" in engine.ui.title
+    assert dict(status.figures) == {"Connection": "Not looking", "Latency": "\u2013", "Bitrate": "\u2013", "FPS": "\u2013",
+                                    "Time left": "15 min"}
+    engine.execute("live_view", {"offer": "x"})
+    worker = engine.workers[0]
+    worker.figures = {"Connection": "Direct", "Latency": "21 ms", "Bitrate": "0.4 Mbit/s", "FPS": "5"}
+    after = engine.ui.status()
+    assert dict(after.figures) == {**worker.figures, "Time left": "15 min"}
+    assert [label for label, _ in after.figures] == [label for label, _ in status.figures]  # the bar can't add any later
+    worker.stop()  # nobody has looked for a minute
+    assert dict(engine.ui.status().figures)["Connection"] == "Not looking"
+
+
+def test_the_person_can_pause_and_go_on(engine, tmp_path):
+    granted = engine.execute("request_desktop_access", {"reason": "x", "level": "desktop"})
+    engine.execute("live_view", {"offer": "x"})
+    first = engine.workers[0]
+    engine.ui.pause(True)
+    assert first.stopped == 1  # nothing is captured, rather than captured and held back
+    assert engine.ui.status().headline.startswith("Paused") and engine.ui.status().paused
+    assert engine.execute("live_view", {"offer": "x"}) == {"paused": True} and len(engine.workers) == 1
+    again = engine.execute("request_desktop_access", {"reason": "x", "level": "desktop"})
+    assert again["access_id"] == granted["access_id"] and again["paused"] and len(engine.ui.prompts) == 1
+    engine.ui.pause(False)
+    assert engine.execute("live_view", {"offer": "x"})["answer"] == "sdp" and not engine.ui.status().paused
+    assert engine.workers[1].stopped == 0
+    engine.ui.stop("stop_button")
+    engine.ui.pause(False)  # too late: it has ended
+    with pytest.raises(ConsentRequired):
+        engine.execute("live_view", {"offer": "x"})
+
+
+def test_a_pause_while_connecting_leaves_nothing_running(engine):
+    engine.execute("request_desktop_access", {"reason": "x", "level": "desktop"})
+
+    class PausedMeanwhile(FakeWorker):
+        def ask(self, message, timeout):
+            engine.ui.pause(True)
+            return {"answer": "sdp"}
+
+    engine.live._start = lambda role: engine.workers.append(PausedMeanwhile(role)) or engine.workers[-1]
+    assert engine.execute("live_view", {"offer": "x"}) == {"paused": True} and engine.workers[-1].stopped
+
+
+def test_going_on_needs_the_audit_log(engine):
+    engine.execute("request_desktop_access", {"reason": "x", "level": "desktop"})
+    session = engine.access._session
+
+    def broken(*_args, **_fields):
+        raise OSError("disk full")
+
+    session.record = broken
+    engine.ui.pause(True)
+    engine.ui.pause(False)
+    assert session.paused
+
+
+def test_a_long_name_does_not_stretch_the_bar():
+    assert "\u201c" + "x" * 31 + "\u2026\u201d" in bar_status("x" * 80, 60, ()).headline
+
+
+def test_a_window_left_out_of_captures_hides_nothing():
+    bar = win(1, (0, 0, 1000, 50), title="ContextBridge: an AI can see your screen", tool=True, uncaptured=True)
+    chooser = Chooser(frozenset(), sensitive_titles=(*capture.BUILTIN_SENSITIVE_TITLES, "online banking"))
+    under = win(2, (0, 0, 200, 200), title="Online Banking")
+    shown = covered(visible_whole([bar, under], chooser, Fake.AREA))
+    assert (500, 10) in shown and (100, 10) not in shown  # but what lies under it is still looked at
+    assert (500, 10) not in covered(visible_whole([replace(bar, uncaptured=False)], chooser, Fake.AREA))
 
 
 def test_permission_for_chosen_applications_is_not_enough(tmp_path, monkeypatch):
@@ -337,6 +487,17 @@ def test_through_a_gateway_and_an_agent(tmp_path, workspace, remote):
             opened = [e for e in events(env.config.audit_path) if e["event"] == "started" and e.get("tool") == "live_view"]
             assert len(opened) == 1 and opened[0]["level"] == "desktop"
 
+            # Pause, on the computer: an answer without a picture, until the person goes on.
+            await asyncio.to_thread(remote.pause, True)
+            await asyncio.sleep(live_worker.FRESH_SECONDS + 0.5)
+            for _ in range(2):
+                paused = await look(after_frame=frame, wait_seconds=0)
+                assert len(paused.content) == 1 and json.loads(paused.content[0].text)["paused"] is True
+            await asyncio.to_thread(remote.pause, False)
+            frame = json.loads((await look()).content[1].text)["frame"]
+            assert [e["event"] for e in events(env.config.audit_path) if e["event"].startswith("desktop_access_")] == [
+                "desktop_access_decided", "desktop_access_paused", "desktop_access_resumed"]
+
             # Stop, on the computer: within about a second nothing more is given out.
             await asyncio.to_thread(remote.stop, "stop_button")
             await asyncio.sleep(live_worker.FRESH_SECONDS + 0.5)
@@ -378,6 +539,12 @@ def test_only_new_pictures_are_given_out():
         assert first["changed"]
         same = receiver.ask({"op": "view", "after": first["frame"], "wait": 1}, 20)
         assert same["frame"] == first["frame"] and not same["changed"] and "image" in same  # nothing moved
+        deadline = time.monotonic() + 15
+        while sender.figures.get("Latency", "\u2013") == "\u2013" and time.monotonic() < deadline:
+            time.sleep(0.1)
+        figures = sender.figures
+        assert figures["Connection"] == "Direct" and 5 <= int(figures["FPS"]) <= 20, figures
+        assert figures["Latency"].endswith(" ms") and figures["Bitrate"].endswith(" Mbit/s"), figures
         sender.stop()
         time.sleep(live_worker.FRESH_SECONDS + 0.5)  # and what was already on its way
         assert "image" not in receiver.ask({"op": "view"}, 20)

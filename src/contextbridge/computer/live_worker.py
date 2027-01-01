@@ -164,6 +164,7 @@ class Capturer:
         self._picture, self._fps, self._kbit, self._ready, self._ended = picture, fps, kbit, ready, ended
         self.key = True
         self.stop = False
+        self.pictures = self.bytes = 0  # so far, for the bar on the computer
         self._thread = threading.Thread(target=self._run, name="live-capture", daemon=True)
 
     def start(self) -> None:
@@ -191,7 +192,9 @@ class Capturer:
                     key, self.key = self.key, False
                     stamp = int(shown * RTP_CLOCK)
                     for _, data in encoder.encode(av.VideoFrame.from_image(image), key=key, kbit=self._kbit):
+                        self.bytes += len(data)
                         self._ready(data, stamp)
+                    self.pictures += 1
                 elif time.monotonic() - shown > STALLED_SECONDS:
                     why = "the screen could not be shown"
                     break
@@ -221,13 +224,13 @@ def screen_source(config: dict[str, Any]) -> tuple[Callable[[], Any], dict[str, 
     if not 0 <= index < len(monitors):
         raise ValueError(f"monitor {index} does not exist; this computer has {len(monitors)}")
     area = monitors[index]
-    whole = capture.WholeScreen(screen, chooser, area)
+    next_picture = capture.from_settled(capture.WholeScreen(screen, chooser, area))
     size = fitted(area.width, area.height, max_pixels)
 
     def picture() -> Any:
         if screen.monitors() != monitors:
             raise RuntimeError("the monitors changed")
-        image = whole.picture()
+        image = next_picture()
         return image if image is None or image.size == size else image.resize(size)
 
     return picture, {"monitor": index, "monitors": len(monitors), "origin": {"x": area.left, "y": area.top},
@@ -307,12 +310,19 @@ async def send(config: dict[str, Any], say: Callable[[dict[str, Any]], None], cl
         pace(sender.transport, int(config["kbit"]))
         # Nothing is captured before someone is there to receive it.
         capturer.start()
+        measured = (loop.time(), 0, 0)
         while pc.connectionState == "connected" and not closed.is_set():
             # aiortc doesn't pass a request for a keyframe on when it is given finished frames, so look for it here:
             # without one, a lost packet would spoil the picture for good.
             if getattr(sender, "_RTCRtpSender__force_keyframe", False):
                 sender._RTCRtpSender__force_keyframe = False
                 capturer.key = True
+            if loop.time() - measured[0] >= 1:
+                since, measured = measured, (loop.time(), capturer.pictures, capturer.bytes)
+                seconds = measured[0] - since[0]
+                say({"figures": {"Connection": "Direct", "Latency": await _latency(sender),
+                                 "Bitrate": f"{(measured[2] - since[2]) * 8 / seconds / 1e6:.1f} Mbit/s",
+                                 "FPS": str(round((measured[1] - since[1]) / seconds))}})
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(closed.wait(), 0.05)
     finally:
@@ -320,6 +330,12 @@ async def send(config: dict[str, Any], say: Callable[[dict[str, Any]], None], cl
         if answering is not None:
             answering.cancel()
         await pc.close()
+
+
+async def _latency(sender: Any) -> str:
+    """The round trip to the gateway, as it reported it back; a dash until it has."""
+    times = [getattr(entry, "roundTripTime", None) for entry in (await sender.getStats()).values()]
+    return next((f"{round(t * 1000)} ms" for t in times if t is not None), "\u2013")
 
 
 def _hand_over(raw: Any, say: Callable[[dict[str, Any]], None]) -> None:

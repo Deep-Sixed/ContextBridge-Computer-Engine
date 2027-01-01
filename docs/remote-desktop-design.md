@@ -228,6 +228,7 @@ This is where a person's remote session and phase 2 meet, and it needs explicit 
 
 - **One computer can have several Tailscale names.** The owner's P70 connected once as `lenovop70` and once as `p70-wsl`. A trusted computer therefore keeps a list of machines, by Tailscale's own machine ID. A machine joins the list only when it connects within the 15 minutes of a full sign-in on that browser; otherwise the device refuses it and the owner is asked to sign in once more.
 - **An older device keeps asking for the code.** Skipping it relies on the device refusing other machines, so the gateway does that only for devices that say they do (`remote_desktop_trust_v1`).
+- **The page knows which computer it is on.** Each device with remote desktop tells the gateway its own Tailscale machine ID (`remote_desktop_machine_v1`), and the trust record has the machines that browser connected from. Where they match, the page says **This computer** and leaves out **Connect**. This is for display only: a device that names another machine hides its own button and gains nothing, and what a trusted computer may open doesn't change. A device asked to show itself anyway refuses and says why.
 - **Stop pressed through the viewer is a disconnect.** It used to count as a refusal by the person there and locked the owner out for 5 minutes. Pressed at the device it still does.
 
 ### What protects it, without a click
@@ -237,7 +238,7 @@ This is where a person's remote session and phase 2 meet, and it needs explicit 
 | **The trust works only from that computer** | On first use the device reports which Tailscale machine connected, and the trust is tied to it. The device refuses a session opened with that trust from any other machine, so a copied cookie is useless elsewhere |
 | **Only the owner's Tailscale user** | As in R1: another user, a tagged machine and Funnel are refused |
 | **Each device decides** | `mode: control` and `unattended: true` are set in the device's own config. Without `unattended`, someone there still has to click Allow. The gateway cannot change either |
-| **Visible and stoppable** | The red banner stays for the whole session, naming the viewing computer. Stop and the hotkey work, and block new sessions for 5 minutes |
+| **Visible and stoppable** | A bar stays for the whole session, naming the viewing computer. Stop and the hotkey work, and block new sessions for 5 minutes |
 | **It is recorded** | Every session is in the audit log, and the dashboard shows the latest ones |
 
 ### What this gives up
@@ -257,6 +258,7 @@ As described in [Mouse and keyboard](#mouse-and-keyboard): positions as fraction
 - **The device checks each message itself** and drops all input with `mode: view`.
 - **The pointer is drawn by the browser,** so it doesn't lag behind the hand.
 - **The person at the computer wins:** their own mouse or keyboard pauses remote input until a second after they stop. Windows raw input tells a real device from input a program sent; if it can't be read, control doesn't start.
+- **The bar on the device is only for the person there.** Windows leaves it out of every capture (`WDA_EXCLUDEFROMCAPTURE`), so it doesn't cover part of the viewer's picture. An invisible Stop button would then be a trap, so clicks from the viewer pass through the bar. It takes clicks again as soon as someone uses the device's own mouse or keyboard, and otherwise 0.4 to 0.6 seconds after the last remote click or move. Before Windows 10 2004 the viewer sees the bar and can press Stop, as before. The banner of an AI's access is unchanged.
 - **An AI's consent prompt still can't be allowed remotely.** ContextBridge refuses to send input while one is open.
 
 ### Your own computers, and someone else's

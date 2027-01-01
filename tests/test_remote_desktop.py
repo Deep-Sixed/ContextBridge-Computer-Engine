@@ -49,7 +49,7 @@ USABLE = {"usable": True, "interactive": True, "state": "active", "locked": Fals
 def tailscale(**peer):
     return {
         "BackendState": "Running",
-        "Self": {"DNSName": "thanatos.tail1234.ts.net.", "UserID": 7, "TailscaleIPs": ["100.64.0.1"]},
+        "Self": {"ID": "nThanatos", "DNSName": "thanatos.tail1234.ts.net.", "UserID": 7, "TailscaleIPs": ["100.64.0.1"]},
         "User": {"7": {"LoginName": LOGIN}, "8": {"LoginName": "eve@example.com"}},
         "Peer": {
             "a": {"ID": "nP70", "DNSName": "p70.tail1234.ts.net.", "UserID": 7, "TailscaleIPs": [VIEWER_IP], "Relay": "nyc",
@@ -83,9 +83,11 @@ class FakeUI:
             time.sleep(0.02)
         return self.answer
 
-    def show_banner(self, text, on_stop, *, title):
-        self.text, self.stop = text, on_stop
-        banner = SimpleNamespace(closed=False, title=title)
+    def show_session_bar(self, status, on_stop, *, title):
+        self.status, self.stop = status, on_stop
+        self.text = lambda: status().headline
+        banner = SimpleNamespace(closed=False, title=title, told=[])
+        banner.let_through, banner.solid = lambda: banner.told.append("let_through"), lambda: banner.told.append("solid")
         banner.close = lambda: setattr(banner, "closed", True)
         self.banners.append(banner)
         return banner
@@ -205,6 +207,9 @@ def test_the_owner_watches_the_screen_and_disconnects(tmp_path, workspace, monke
             got = await frames(ws, 45)
             assert got[0][0] == R.KEY and got[0][1].startswith(b"\0\0\0\1") and {k for k, _ in got[1:]} == {R.DELTA}
             assert "p70" in s.ui.text() and s.ui.banners[0].title == R.BANNER_TITLE
+            figures = dict(s.ui.status().figures)
+            assert list(figures) == ["Connection", "Latency", "Bitrate", "FPS", "Time left"]
+            assert figures["Connection"] == "Direct" and figures["Time left"].endswith(" min")
             prompt = s.ui.prompts[0]
             assert "person" in prompt.heading and "not an AI" in prompt.paragraphs[0]
 
@@ -653,6 +658,22 @@ def test_doctor_says_what_is_missing():
 
 
 # ------------------------------------------------------------------------------------------------- flow control
+
+def test_the_bar_shows_what_the_viewer_shows():
+    now = [1000.0]
+    service = R.RemoteDesktop(RemoteDesktopPolicy("control"), FakeUI(), device="d", report=None, clock=lambda: now[0])
+    session = R.Session("a" * 32, b"", 240, 0, True)
+    session.deadline, session.viewer = 1000 + 90 * 60, T.Viewer("p70", "derp", "nyc")
+    assert service._bar_status(session) == R.SessionStatus("p70 is controlling this computer", (
+        ("Connection", "DERP"), ("Latency", "\u2013"), ("Bitrate", "\u2013"), ("FPS", "\u2013"), ("Time left", "90 min")))
+    session.measured += [(998.0, 1_000_000, 10), (1000.0, 3_000_000, 68)]
+    service._flow.ages.append((999.9, 0.0134))
+    assert dict(service._bar_status(session).figures) == {
+        "Connection": "DERP", "Latency": "13 ms", "Bitrate": "8.0 Mbit/s", "FPS": "29", "Time left": "90 min"}
+    session.control, session.viewer = False, None
+    status = service._bar_status(session)
+    assert status.headline == "The owner is watching this screen" and status.figures[0][1] == "Finding a route"
+
 
 def test_the_window_and_bitrate_follow_the_viewer():
     flow = R.Flow(30, 12_000)
