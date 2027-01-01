@@ -593,6 +593,25 @@ def federated_listing(name: str, offers: list[tuple[str, FederatedTool]]) -> Too
     return _FederatedListing(name=name, description=description, parameters=schema, annotations=annotations)
 
 
+def device_parameters(tool: str) -> tuple[str, ...]:
+    """The arguments in which a call of built-in ``tool`` names the devices it runs on."""
+    if tool in ("copy_file", "sync_folders"):
+        return ("source_device", "destination_device")
+    return () if tool in GATEWAY_TOOLS else ("device",)
+
+
+def requiring_devices(tool: Tool) -> Tool:
+    """``tool`` as listed to a caller that has no ``local`` device to default to: it must name its devices."""
+    names = device_parameters(tool.name)
+    if not names:
+        return tool
+    schema = copy.deepcopy(tool.parameters)
+    for name in names:
+        schema["properties"][name].pop("default", None)
+    schema["required"] = list(dict.fromkeys((*(schema.get("required") or []), *names)))
+    return tool.model_copy(update={"parameters": schema})
+
+
 class ComputerPolicyMiddleware(Middleware):
     """Authorize and audit every call at execution time; hide tools the caller cannot use."""
 
@@ -627,6 +646,12 @@ class ComputerPolicyMiddleware(Middleware):
             raise AuthorizationError(f"Tool '{name}' is not available.")
         # Base scopes only: the authorizer's own lookup (authorize(tool)); argument scopes: pass them all.
         client = self._authorize(name) if needs == tool_scopes(name) else self._authorize(name, needs)
+        unnamed = [p for p in device_parameters(name) if not (arguments or {}).get(p)]
+        if unnamed and not self._has_local():
+            # Never another device in its place, even the only one: a write or command could run on the wrong computer.
+            why = ("This gateway has no local device" if self._router.local is None
+                   else "This client is not authorized for device 'local'")
+            raise AuthorizationError(f"{why}; choose one from list_devices for {' and '.join(unnamed)}.")
         if name not in GATEWAY_TOOLS:
             target = device or LOCAL_DEVICE
             self._check_grant(target, name, needs)
@@ -648,6 +673,11 @@ class ComputerPolicyMiddleware(Middleware):
                 f"This client is not authorized for '{tool}' on device '{device}' "
                 f"(needs {', '.join(missing)} there)."
             )
+
+    def _has_local(self) -> bool:
+        """Whether ``local`` exists and the caller's grant reaches it, so a call may leave its device out."""
+        granted = self._devices()
+        return self._router.local is not None and (granted is None or LOCAL_DEVICE in granted)
 
     def _devices_holding(self, scopes: tuple[str, ...]) -> frozenset[str] | None:
         """The devices where the caller holds every one of ``scopes`` (None: every device)."""
@@ -798,6 +828,8 @@ class ComputerPolicyMiddleware(Middleware):
             except AuthorizationError:
                 continue
             visible.append(tool)
+        if not self._has_local():
+            visible = [requiring_devices(tool) for tool in visible]
         for name, offers in sorted(self._offers().items()):
             visible.append(federated_listing(name, offers))
         return visible
@@ -946,7 +978,8 @@ class ComputerPolicyMiddleware(Middleware):
 
 
 def _instructions(policy: ComputerPolicy | None, remote: bool) -> str:
-    parts = ["Policy-controlled access to computers. Every tool takes a 'device' argument (default 'local')."]
+    default = "default 'local'" if policy is not None else "required"
+    parts = [f"Policy-controlled access to computers. Every tool takes a 'device' argument ({default})."]
     if policy is not None:
         roots = ", ".join(str(p) for p in policy.roots)
         writable = ", ".join(str(p) for p in policy.writable_roots) or "none (read-only)"
