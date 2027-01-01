@@ -120,13 +120,14 @@ def rejected_arguments(exc: BaseException | None) -> str | None:
     seen = 0
     while exc is not None and seen < 8:
         if isinstance(exc, ValidationError):
-            return _what_was_wrong(exc.errors(include_url=False, include_context=False, include_input=False))
+            errors = exc.errors(include_url=False, include_context=False, include_input=False)
+            return _what_was_wrong(errors, exc.title.startswith("call["))  # then the names are the tool's own
         exc, seen = exc.__cause__ or exc.__context__, seen + 1
     return None
 
 
-def _what_was_wrong(errors: list[Any]) -> str:
-    return "invalid arguments: " + ", ".join(f"{_named(e)} ({e['type']})" for e in errors[:8])
+def _what_was_wrong(errors: list[Any], names: bool = False) -> str:
+    return "invalid arguments: " + ", ".join(f"{_named(e) if names else 'an argument'} ({e['type']})" for e in errors[:8])
 
 
 def _named(error: Any) -> str:

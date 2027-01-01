@@ -25,7 +25,7 @@ from typing import Any
 
 from .audit import current_call, mark_started
 from .capture import CaptureError, Chooser, Window, capture_supported
-from .live_input import FrontWatch, LiveInput, describe, plan
+from .live_input import LiveInput, describe, plan
 from .policy import DesktopPolicy, PolicyViolation
 from .proctree import ProcessTree
 
@@ -64,6 +64,25 @@ def live_supported() -> bool:
     return capture_supported() and live_installed()
 
 
+class Lease:
+    """How long an action may go on without word that the gateway still waits for it. Once it has ended, it stays so."""
+
+    def __init__(self) -> None:
+        self._ended, self._heard = False, time.monotonic()
+
+    @property
+    def valid(self) -> bool:
+        self._ended = self._ended or time.monotonic() - self._heard > UNHEARD_SECONDS
+        return not self._ended
+
+    def renew(self) -> None:
+        if self.valid:
+            self._heard = time.monotonic()
+
+    def cancel(self) -> None:
+        self._ended = True
+
+
 class Worker:
     """One :mod:`.live_worker` process. Calls block, so use them off the event loop."""
 
@@ -81,7 +100,7 @@ class Worker:
         self._stopped = False
         self._stopping = threading.Lock()
         self.figures: dict[str, str] = {}  # what the sender last measured
-        self.heard = 0.0  # when the gateway last said that it waits for an action
+        self._leases: dict[int, Lease] = {}  # of the actions handed over and not finished
         threading.Thread(target=self._read, name="live-view-replies", daemon=True).start()
 
     def _read(self) -> None:
@@ -91,16 +110,19 @@ class Worker:
                 if "figures" in message:
                     self.figures = message["figures"]
                     continue
-                if "beat" in message or "input" in message:
-                    self.heard = time.monotonic()
-                if "beat" in message:
+                if "beat" in message or "cancel" in message:
+                    lease = self._leases.get(message.get("beat", message.get("cancel")))
+                    if lease is not None:
+                        lease.renew() if "beat" in message else lease.cancel()
                     continue
                 if "input" not in message:
                     self._replies.put(message)
                     continue
                 try:
+                    self._leases[message["input"]] = Lease()
                     self._inputs.put_nowait(message)
                 except queue.Full:
+                    self._leases.pop(message["input"], None)
                     self.tell({"op": "acted", "id": message["input"],
                                "result": {"outcome": "refused", "reason": "too many actions at once"}})
         self._replies.put(None)
@@ -112,7 +134,7 @@ class Worker:
             self._tree.proc.stdin.write(json.dumps(message).encode() + b"\n")
             self._tree.proc.stdin.flush()
 
-    def answer_inputs(self, run: Callable[[dict[str, Any], Any], dict[str, Any]]) -> None:
+    def answer_inputs(self, run: Callable[[dict[str, Any], Any, Callable[[], bool]], dict[str, Any]]) -> None:
         """Run the actions the worker hands over, one after another, and tell it how each went."""
         def serve() -> None:
             while self.running:
@@ -120,7 +142,10 @@ class Worker:
                     message = self._inputs.get(timeout=1)
                     if message is None:
                         return
-                    self.tell({"op": "acted", "id": message["input"], "result": run(message["action"], message.get("age"))})
+                    lease = self._leases[message["input"]]
+                    result = run(message["action"], message.get("front"), lambda: lease.valid)  # noqa: B023 -- used at once
+                    self._leases.pop(message["input"], None)
+                    self.tell({"op": "acted", "id": message["input"], "result": result})
 
         threading.Thread(target=serve, name="live-input", daemon=True).start()
 
@@ -216,18 +241,16 @@ class LiveSender:
 
         def allowed() -> None:
             access.still_live(session)
-            # The connection is lost, another view took its place, or the gateway gave up: nobody is looking any more.
-            if not worker.running or time.monotonic() - worker.heard > UNHEARD_SECONDS:
+            if not worker.running:  # the connection is lost, or another view took its place: nobody is looking any more
                 raise LiveViewError("live_unavailable: the live view ended")
 
         def acted() -> None:
             session.actions += 1
 
         origin = place["origin"]
-        front = FrontWatch(self.front, lambda: worker.running)
         return LiveInput((origin["x"], origin["y"], place["screen_width"], place["screen_height"]), self._chooser,
                          self.backend, self.windows, allowed=allowed, occupied=occupied,
-                         record=record, bar=lambda: session.banner, acted=acted, turn=self._turn, front=front.changed_since)
+                         record=record, bar=lambda: session.banner, acted=acted, turn=self._turn)
 
     # Windows itself, kept apart so that tests can stand in for it.
 
@@ -236,12 +259,6 @@ class LiveSender:
         from .remote_input import WindowsBackend
 
         return WindowsBackend()
-
-    @staticmethod
-    def front() -> int:  # pragma: no cover - Windows
-        from .remote_input import window_in_front
-
-        return window_in_front()
 
     @staticmethod
     def windows() -> Sequence[Window]:  # pragma: no cover - Windows

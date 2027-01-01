@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import logging
+import queue
 import threading
 import time
 from dataclasses import replace
@@ -15,7 +17,7 @@ from test_desktop_consent import FakeUI
 from test_live_view import LIVE_SCOPES, like_windows, policy, remote, win  # noqa: F401
 from test_remote import DEVICE, connected_agent, events, gateway, mcp
 
-from contextbridge.computer import live, live_input
+from contextbridge.computer import live, live_input, live_worker
 from contextbridge.computer.authz import HostScopeDenied, host_authorize, required_scopes
 from contextbridge.computer.capture import Chooser
 from contextbridge.computer.consent import ConsentRequired
@@ -90,7 +92,11 @@ class Desk:
         self.log.append((event, fields))
 
     def run(self, **action):
-        return self.input.run(action)
+        return self.act(action)
+
+    def act(self, action, **how):
+        """Decided on a picture with the window in front that is there now."""
+        return self.input.run(action, **{"front": self.backend.front, **how})
 
 
 @pytest.fixture
@@ -135,7 +141,7 @@ def test_text_arrives_whole_in_any_script(desk):
     {"action": "scroll", "x": 0, "y": 0, "scroll_y": 21}, {"action": "drag", "x": 0, "y": 0},
 ])
 def test_malformed_actions_are_refused_and_play_nothing(desk, action):
-    assert desk.input.run(action)["outcome"] == "refused" and desk.backend.played == []
+    assert desk.act(action)["outcome"] == "refused" and desk.backend.played == []
 
 
 def test_key_names():
@@ -155,7 +161,7 @@ def test_key_names():
 def test_nothing_moves_when_it_must_not(desk, change, why):
     change(desk)
     for action in (CLICK, {"action": "type", "text": "x"}):
-        result = desk.input.run(action)
+        result = desk.act(action)
         assert result["outcome"] == "refused" and why in result["reason"]
     assert desk.backend.played == []
 
@@ -163,7 +169,7 @@ def test_nothing_moves_when_it_must_not(desk, change, why):
 def test_a_hidden_window_gets_no_click_and_no_keys(desk):
     for action in ({"action": "click", "x": 0.95, "y": 0.5}, {"action": "drag", "x": 0.1, "y": 0.1, "to_x": 0.95, "to_y": 0.5},
                    {"action": "scroll", "x": 0.95, "y": 0.5, "scroll_y": 1}):
-        assert "hidden from you" in desk.input.run(action)["reason"]
+        assert "hidden from you" in desk.act(action)["reason"]
     for front in (2, 77):  # the password manager, and a window that isn't in the list
         desk.backend.front = front
         assert "hidden from you" in desk.run(action="press", keys="enter")["reason"]
@@ -174,21 +180,21 @@ def test_the_taskbar_gets_no_click_while_it_would_name_a_private_window(desk):
     bar = win(1, (0, 0, 900, 500), r"C:\Windows\explorer.exe", kind="Shell_TrayWnd", tool=True)
     secret = win(2, (900, 0, 1000, 500), r"C:\apps\KeePassXC.exe", minimized=True)
     desk.input._windows = lambda: [bar, secret]
-    assert "hidden from you" in desk.input.run(CLICK)["reason"] and desk.backend.played == []
+    assert "hidden from you" in desk.act(CLICK)["reason"] and desk.backend.played == []
     desk.input._windows = lambda: [bar]
-    assert desk.input.run(CLICK)["outcome"] != "refused"
+    assert desk.act(CLICK)["outcome"] != "refused"
 
 
 def test_clicks_pass_through_the_bar_the_ai_does_not_see(desk):
     told, acted = [], []
     bar = SimpleNamespace(let_through=lambda: told.append(len(desk.backend.played)), solid=lambda: told.append("solid"))
     desk.input._bar, desk.input._acted = lambda: bar, lambda: acted.append(1)
-    assert desk.input.run(CLICK)["outcome"] == "completed" and told[0] == 0 and "solid" not in told and acted == [1]
+    assert desk.act(CLICK)["outcome"] == "completed" and told[0] == 0 and "solid" not in told and acted == [1]
     told.clear()
     desk.run(action="press", keys="enter")
     assert told == [] and acted == [1, 1]  # keys go to the window in front, wherever the bar is
     desk.backend.person = True  # who may be reaching for Stop
-    desk.input.run(CLICK)
+    desk.act(CLICK)
     assert told[-1] == "solid" and acted == [1, 1]
 
 
@@ -197,7 +203,7 @@ def test_an_action_that_cannot_be_recorded_does_not_run(desk):
         raise OSError("disk full")
 
     desk.input._record = full
-    assert desk.input.run(CLICK)["outcome"] == "refused" and desk.backend.played == []
+    assert desk.act(CLICK)["outcome"] == "refused" and desk.backend.played == []
 
 
 # --------------------------------------------------------------------------------------------------- part of the way
@@ -315,11 +321,11 @@ def test_nothing_more_is_sent_once_a_password_page_is_open_there(desk, name, exe
     windows = [before]
     desk.input._windows = lambda: list(windows)
     desk.backend.on_play = lambda: windows.__setitem__(0, win(1, (0, 0, 1000, 500), executable, title=title))
-    assert desk.input.run(ACTIONS[name])["outcome"] == "indeterminate" and desk.backend.played and not desk.backend.held
+    assert desk.act(ACTIONS[name])["outcome"] == "indeterminate" and desk.backend.played and not desk.backend.held
     after_it_opened = [e for e in desk.backend.played[1:] if e[0] in ("button", "wheel", "text", "key") and e[-1] is not False]
     assert not after_it_opened
     desk.backend.played.clear()
-    assert desk.input.run(ACTIONS[name])["outcome"] == "refused" and desk.backend.played == []
+    assert desk.act(ACTIONS[name])["outcome"] == "refused" and desk.backend.played == []
 
 
 @pytest.mark.parametrize("name", ["click", "drag", "scroll"])
@@ -328,7 +334,7 @@ def test_the_taskbar_gets_nothing_more_once_it_would_name_a_private_window(desk,
     windows = [bar]
     desk.input._windows = lambda: list(windows)
     desk.backend.on_play = lambda: windows.append(win(3, (0, 0, 9, 9), r"C:\apps\KeePassXC.exe", minimized=True))
-    result = desk.input.run(ACTIONS[name])
+    result = desk.act(ACTIONS[name])
     assert result["outcome"] == "indeterminate" and not desk.backend.held
     assert not [e for e in desk.backend.played if e[0] in ("button", "wheel") and e[-1] is not False]
 
@@ -345,7 +351,7 @@ def test_the_bar_lets_every_step_through_before_it_is_looked_under(desk, name):
     look = desk.backend.window_at
     desk.backend.window_at = lambda x, y: order.append("look") or look(x, y)
     desk.backend.on_play = lambda: order.append("sent")
-    assert desk.input.run(ACTIONS[name])["outcome"] == "completed"
+    assert desk.act(ACTIONS[name])["outcome"] == "completed"
     steps = "-".join(order).split("sent")
     assert order[0] == "bar" and all("bar" in step for step in steps[:-1])
     assert all(step.index("bar") < step.index("look") for step in steps[:-1] if "look" in step)
@@ -374,11 +380,11 @@ def test_a_window_looked_up_before_each_step_is_one_in_the_picture(desk, name):
     for other in (replace(shown, uncaptured=True), replace(shown, cloaked=True), replace(shown, minimized=True),
                   win(1, (2000, 0, 2500, 500))):  # left out of captures, on another desktop or on another monitor
         desk.input._windows = lambda: [other]  # noqa: B023
-        assert "isn't in your picture" in desk.input.run(ACTIONS[name])["reason"] and desk.backend.played == []
+        assert "isn't in your picture" in desk.act(ACTIONS[name])["reason"] and desk.backend.played == []
         now = [shown]
         desk.input._windows = lambda: list(now)  # noqa: B023
         desk.backend.on_play = lambda: now.__setitem__(0, other)  # noqa: B023
-        assert desk.input.run(ACTIONS[name])["outcome"] == "indeterminate" and not desk.backend.held
+        assert desk.act(ACTIONS[name])["outcome"] == "indeterminate" and not desk.backend.held
         desk.backend.on_play = None
         desk.backend.played.clear()
 
@@ -388,10 +394,10 @@ def test_a_window_looked_up_before_each_step_is_one_in_the_picture(desk, name):
 @pytest.mark.parametrize("other", [2, 77])  # the password manager, and a window that isn't in the list
 def test_the_window_windows_really_gives_the_input_to_counts_too(desk, name, who, other):
     setattr(desk.backend, who, other)
-    assert "hidden from you" in desk.input.run(ACTIONS[name])["reason"] and desk.backend.played == []
+    assert "hidden from you" in desk.act(ACTIONS[name])["reason"] and desk.backend.played == []
     setattr(desk.backend, who, 0)
     desk.backend.on_play = lambda: setattr(desk.backend, who, other)
-    assert desk.input.run(ACTIONS[name])["outcome"] == "indeterminate" and not desk.backend.held
+    assert desk.act(ACTIONS[name])["outcome"] == "indeterminate" and not desk.backend.held
 
 
 def test_a_drag_stops_when_the_window_it_began_in_turns_private_wherever_the_pointer_is(desk):
@@ -405,7 +411,7 @@ def test_a_drag_stops_when_the_window_it_began_in_turns_private_wherever_the_poi
             windows[0] = replace(began, title="Passwords \u2014 Mozilla Firefox")
 
     desk.backend.on_play = turns
-    result = desk.input.run(ACTIONS["drag"])
+    result = desk.act(ACTIONS["drag"])
     moved = [e for e in desk.backend.played if e[0] == "move" and e[1] >= 300]
     assert result["outcome"] == "indeterminate" and len(moved) == 1 and not desk.backend.held
 
@@ -428,7 +434,7 @@ def test_every_step_that_sends_is_looked_at_first(desk):
                 return was(desk.backend, *at)
             setattr(desk.backend, look, looked)
         desk.backend.on_play = lambda: order.append("sent")  # noqa: B023
-        assert desk.input.run(action)["outcome"] == "completed"
+        assert desk.act(action)["outcome"] == "completed"
         released = len([e for e in desk.backend.played if e[0] == "key" and e[-1] is False])  # always let go
         desk.backend.played.clear()
         unseen = sum(a == b == "sent" for a, b in zip(order, order[1:]))
@@ -437,8 +443,7 @@ def test_every_step_that_sends_is_looked_at_first(desk):
 
 def test_an_action_ends_with_the_view_it_came_through(tmp_path, monkeypatch):
     backend, log = FakeBackend(), []
-    worker = SimpleNamespace(running=True, heard=time.monotonic())
-    monkeypatch.setattr(live.LiveSender, "front", staticmethod(lambda: 1))
+    worker = SimpleNamespace(running=True)
     sender = live.LiveSender(SimpleNamespace(), Chooser(frozenset()))
     monkeypatch.setattr(live.LiveSender, "backend", staticmethod(lambda: backend))
     monkeypatch.setattr(live.LiveSender, "windows", staticmethod(lambda: [win(1, (0, 0, 1000, 500))]))
@@ -447,56 +452,66 @@ def test_an_action_ends_with_the_view_it_came_through(tmp_path, monkeypatch):
     session = SimpleNamespace(banner=None, actions=0)
     place = {"origin": {"x": 0, "y": 0}, "screen_width": 1000, "screen_height": 500}
     first, second = (sender._input(access, session, place, worker) for _ in range(2))
-    first._pause, first._front_changed = (lambda s: None), (lambda when: False)
+    first._pause = lambda s: None
     assert first._lock is second._lock  # one lets go of everything before the next begins
     backend.on_play = lambda: setattr(worker, "running", False)  # the worker crashed, or the connection was lost
     for name, action in ACTIONS.items():
         worker.running = True
         backend.played.clear()
-        result = first.run(action)
+        result = first.run(action, 1)
         assert result["outcome"] == "indeterminate" and "live view ended" in result["reason"] and not backend.held, name
-        worker.running, backend.on_play = True, lambda: setattr(worker, "heard", time.monotonic() - 3)  # the gateway gave up
+        worker.running, lease = True, live.Lease()
         backend.played.clear()
-        worker.heard = time.monotonic()
-        assert "live view ended" in first.run(action)["reason"] and backend.played and not backend.held, name
-        worker.heard, backend.on_play = time.monotonic(), lambda: setattr(worker, "running", False)
+        backend.on_play = lease.cancel  # the gateway gave up
+        assert "nobody waits" in first.run(action, 1, lambda: lease.valid)["reason"] and backend.played, name  # noqa: B023
+        assert not backend.held
+        backend.on_play = lambda: setattr(worker, "running", False)
         assert not log
 
 
+KEYS_TOO = ["type", "press", "scroll", "click"]  # the last with ctrl
+
+
 def test_keys_go_only_to_the_window_that_was_in_front_in_the_picture(desk):
-    front = [1]
-    watch = live_input.FrontWatch(lambda: front[0], lambda: False)
-    watch.note()
-    watch._now = 1, time.monotonic() - 10  # for ten seconds already
-    desk.input._front_changed = watch.changed_since
-    keys = [ACTIONS["type"], ACTIONS["press"], ACTIONS["scroll"], ACTIONS["click"]]  # the last with ctrl
-    for action in keys:
-        assert desk.input.run(action, 2.0)["outcome"] == "completed"
-        assert "since that picture" in desk.input.run(action, 9.9)["reason"]  # it may just have missed the change
-    desk.backend.played.clear()
-    front[0] = desk.backend.front = 3  # another program, which the AI may use but has not seen there
     desk.input._windows = lambda: [win(1, (0, 0, 900, 500)), win(3, (0, 0, 900, 500))]
-    for action in keys:
-        assert "since that picture" in desk.input.run(action, 2.0)["reason"]
-        for unknown in (None, "1", True, -1, float("nan"), float("inf")):
-            assert "since that picture" in desk.input.run(action, unknown)["reason"]
-    assert desk.backend.played == [] and desk.input.run(CLICK, None)["outcome"] == "completed"  # its place was compared
-
-    def broken():
-        raise OSError
-
-    assert live_input.FrontWatch(broken, lambda: False).changed_since(time.monotonic() - 1)
+    for name in KEYS_TOO:
+        assert desk.act(ACTIONS[name])["outcome"] == "completed"
+        desk.backend.played.clear()
+        for other in (3, 0, None, "1", True, 1.0):  # another window, and what a picture without a note would give
+            assert "than in that picture" in desk.act(ACTIONS[name], front=other)["reason"] and desk.backend.played == []
+    assert desk.act(CLICK, front=None)["outcome"] == "completed"  # its place was compared
 
 
-@pytest.mark.parametrize("name, who", [("type", "focus"), ("click", "holder"), ("drag", "holder")])
-def test_only_the_same_program_may_take_the_input_instead(desk, name, who):
-    windows = [win(1, (0, 0, 900, 500)), win(3, (0, 0, 900, 500)), win(4, (0, 0, 900, 500), r"C:\apps\chat.exe")]
+def test_only_the_same_window_or_the_owner_of_a_menu_takes_the_input(desk):
+    windows = [win(1, (0, 0, 900, 500)), win(3, (0, 0, 900, 500)), win(4, (0, 0, 900, 500), r"C:\\apps\\chat.exe")]
     desk.input._windows = lambda: windows
-    setattr(desk.backend, who, 3)  # a menu of the same program
-    assert desk.input.run(ACTIONS[name])["outcome"] == "completed"
-    desk.backend.played.clear()
-    setattr(desk.backend, who, 4)
-    assert "another program" in desk.input.run(ACTIONS[name])["reason"] and desk.backend.played == []
+    for name, who in (("type", "focus"), ("press", "focus"), ("click", "holder"), ("scroll", "holder"), ("drag", "holder")):
+        for other in (3, 4):  # of the same program, perhaps covered, or of another
+            setattr(desk.backend, who, other)
+            assert "another window takes" in desk.act(ACTIONS[name])["reason"] and desk.backend.played == []
+        setattr(desk.backend, who, 0)
+    menu = {"action": "click", "x": 0.5, "y": 0.5}
+    desk.backend.front = desk.backend.holder = 3  # its menu is open, and window 1 is that menu
+    assert desk.act(menu)["outcome"] == "completed"
+    desk.backend.front = desk.backend.holder = 4
+    assert "another window takes" in desk.act(menu)["reason"]
+
+
+def test_during_a_drag_only_the_window_it_began_in_may_hold_the_mouse(desk):
+    desk.input._windows = lambda: [win(1, (0, 0, 300, 500)), win(3, (300, 0, 1000, 500))]
+    desk.backend.window_at = lambda x, y: 1 if x < 300 else 3
+
+    def hold(by):
+        def later():
+            pressed = ("button", "left", True) in desk.backend.played
+            desk.backend.holder = by if pressed and desk.backend.held else 0
+        desk.backend.played.clear()
+        desk.backend.holder, desk.backend.on_play = 0, later
+        return desk.act(ACTIONS["drag"])
+
+    assert hold(1)["outcome"] == "completed"
+    refused = hold(3)
+    assert refused["outcome"] == "indeterminate" and "another window takes" in refused["reason"] and not desk.backend.held
 
 
 def test_a_mere_move_is_checked_too(desk):
@@ -585,7 +600,7 @@ def test_what_typing_left_down_is_said(desk):
 def test_a_window_list_that_was_cut_off_is_not_trusted(desk):
     desk.input._windows = lambda: [win(1, (0, 0, 900, 500))] * live_input.MAX_WINDOWS
     for action in ACTIONS.values():
-        assert "couldn't tell" in desk.input.run(action)["reason"]
+        assert "couldn't tell" in desk.act(action)["reason"]
     assert desk.backend.played == []
 
 
@@ -733,8 +748,6 @@ def desktop(remote, monkeypatch):  # noqa: F811
     monkeypatch.setattr(live.LiveSender, "backend", staticmethod(lambda: remote.backend))
     monkeypatch.setattr(live.LiveSender, "windows", staticmethod(lambda: [win(1, (0, 0, 640, 360))]))
     monkeypatch.setattr(live.LiveSender, "usable", staticmethod(lambda: True))
-    remote.front = 1
-    monkeypatch.setattr(live.LiveSender, "front", staticmethod(lambda: remote.front))
     return remote
 
 
@@ -771,10 +784,9 @@ def test_through_a_gateway_and_an_agent(tmp_path, workspace, desktop):
             await call("live_act", frame=after["frame"], action="type", type_text="hunter2")
             assert desktop.backend.played[-1] == ("text", "hunter2")
 
-            desktop.front = desktop.backend.front = 1
-            desktop.front = 5  # something came to the front after that picture
-            await refused("since that picture", frame=after["frame"], action="type", type_text="x")
-            desktop.front = 1
+            desktop.backend.front = 5  # not the one that the picture says was in front
+            await refused("in front", frame=after["frame"], action="type", type_text="x")
+            desktop.backend.front = 1
 
             await refused("given recently", frame=999, **click)
             await refused("outside the picture", frame=after["frame"], action="click", x=640, y=0)
@@ -858,9 +870,9 @@ def test_a_change_of_colour_alone_counts_as_a_change():
     newest.take(frame(blue))
     newest.give()
     newest.take(frame(blue, noise=10))  # the encoder's own noise is no change
-    assert newest.number == 1 and newest.objection(1, CLICK) is None
+    assert newest.change == 1 and newest.objection(1, CLICK) is None
     newest.take(frame(red))
-    assert newest.number == 2 and "changed there" in newest.objection(1, CLICK)
+    assert newest.change == 2 and "changed there" in newest.objection(1, CLICK)
     assert newest.objection(1, {**CLICK, "x": 0.05, "y": 0.05}) is None  # elsewhere nothing changed
 
 
@@ -898,12 +910,10 @@ def test_rejected_text_reaches_no_log(tmp_path, workspace, desktop):
 
 
 def test_the_device_hears_while_an_action_is_waited_for(monkeypatch):
-    """The gateway's side says so every half second, and the device's passes it on, with the picture's age."""
-    from contextbridge.computer import live_worker
-
+    """The gateway's side says so every half second, and that it gave up; the device's side passes it on."""
     monkeypatch.setattr(live_worker, "ACT_SECONDS", 1.3)
     newest = live_worker.Newest()
-    newest._given[4] = None, time.monotonic() - 7
+    newest._given[4] = live_worker.Given(None, 1, 77)
     newest.frame, newest.received = object(), time.monotonic() + 60
     newest.objection = lambda number, action: None
     sent, said = [], []
@@ -913,4 +923,48 @@ def test_the_device_hears_while_an_action_is_waited_for(monkeypatch):
     assert result["result"]["outcome"] == "indeterminate"
     for raw in sent:
         live_worker._hand_over(raw, said.append)
-    assert said[0]["input"] == 9 and 7 <= said[0]["age"] < 8 and said[1:] == [{"beat": True}] * 2
+    assert said == [{"input": 9, "action": command["action"], "front": 77}, {"beat": 9}, {"beat": 9}, {"cancel": 9}]
+
+
+def test_word_about_one_action_does_not_keep_another_going(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(live.time, "monotonic", lambda: now[0])
+    first, second = live.Lease(), live.Lease()
+    now[0] += 2
+    second.renew()
+    now[0] += 1
+    assert not first.valid and second.valid
+    first.renew()  # too late
+    assert not first.valid
+
+
+def test_each_action_has_its_own_lease():
+    """Through a worker's messages: what the gateway says about the second doesn't renew the first."""
+    worker = live.Worker.__new__(live.Worker)
+    worker._replies, worker._inputs, worker._leases, worker.figures = queue.Queue(), queue.Queue(8), {}, {}
+    lines = [{"input": 1, "action": {}, "front": 1}, {"input": 2, "action": {}, "front": 1}, {"beat": 2}, {"cancel": 1},
+             {"beat": 1}, {"beat": 99}]
+    worker._tree = SimpleNamespace(proc=SimpleNamespace(stdout=io.BytesIO(b"".join(json.dumps(m).encode() + b"\n" for m in lines))))
+    worker._read()
+    assert not worker._leases[1].valid and worker._leases[2].valid
+
+
+def test_a_picture_brings_the_window_that_was_in_front_with_it():
+    """Through the encoder, the packets of the connection and the decoder, whatever it shows."""
+    import av
+    from aiortc.codecs.h264 import H264Decoder, H264Encoder, h264_depayload
+    from aiortc.jitterbuffer import JitterFrame
+    from PIL import Image
+
+    from contextbridge.computer.stream_worker import Encoder
+
+    encoder, decoder, newest = Encoder(320, 180, 5, 400), H264Decoder(), live_worker.Newest()
+    for n, front in enumerate((1, 0, 2**40 + 3, 65536, 65536)):
+        for _, data in encoder.encode(av.VideoFrame.from_image(Image.new("RGB", (320, 180), (90, 9, 9))), key=n == 3, kbit=400):
+            packets = H264Encoder._packetize(H264Encoder._split_bitstream(live_worker.with_front(data, front)), max_payload_size=1100)
+            frame, = decoder.decode(JitterFrame(data=b"".join(h264_depayload(p) for p in packets), timestamp=n * 3000))
+            newest.take(frame)
+            assert newest.front == front
+            number = newest.give()
+            assert number == min(n + 1, 4) and newest.given(number).front == front and newest.change == 1  # though it looks the same
+    assert live_worker.front_of(SimpleNamespace(side_data={})) == 0 and live_worker.with_front(b"no slice", 5) == b"no slice"

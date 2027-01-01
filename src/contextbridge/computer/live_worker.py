@@ -23,8 +23,9 @@ import re
 import sys
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable
+from dataclasses import dataclass
 from fractions import Fraction
 from typing import Any
 
@@ -177,6 +178,7 @@ class Capturer:
         from .stream_worker import Encoder
 
         encoder: Encoder | None = None
+        fronts: deque[int] = deque()  # of the pictures the encoder still has, as it may keep one back
         shown = time.monotonic()
         due = shown
         why = "the capture stopped"
@@ -192,7 +194,9 @@ class Capturer:
                         break
                     key, self.key = self.key, False
                     stamp = int(shown * RTP_CLOCK)
+                    fronts.append(image.info.get("front", 0))
                     for _, data in encoder.encode(av.VideoFrame.from_image(image), key=key, kbit=self._kbit):
+                        data = with_front(data, fronts.popleft() if fronts else 0)
                         self.bytes += len(data)
                         self._ready(data, stamp)
                     self.pictures += 1
@@ -214,6 +218,7 @@ def screen_source(config: dict[str, Any]) -> tuple[Callable[[], Any], dict[str, 
         return _pattern(float(every or 0)), {"monitor": int(config["monitor"]), "monitors": 1, "origin": {"x": 0, "y": 0},
                                   "screen_width": 640, "screen_height": 360}
     from . import capture
+    from .remote_input import window_in_front
 
     screen = capture._windows_screen()
     chooser = capture.Chooser(
@@ -231,8 +236,12 @@ def screen_source(config: dict[str, Any]) -> tuple[Callable[[], Any], dict[str, 
     def picture() -> Any:
         if screen.monitors() != monitors:
             raise RuntimeError("the monitors changed")
+        front = window_in_front()
         image = next_picture()
-        return image if image is None or image.size == size else image.resize(size)
+        if image is not None:
+            image = image if image.size == size else image.resize(size)
+            image.info["front"] = front if window_in_front() == front else 0
+        return image
 
     return picture, {"monitor": index, "monitors": len(monitors), "origin": {"x": area.left, "y": area.top},
                      "screen_width": area.width, "screen_height": area.height}
@@ -252,7 +261,9 @@ def _pattern(every: float) -> Callable[[], Any]:
 
     def picture() -> Any:
         step = int((time.monotonic() - began) / every) if every else 0
-        return Image.new("RGB", (640, 360), colours[step % len(colours)])
+        image = Image.new("RGB", (640, 360), colours[step % len(colours)])
+        image.info["front"] = 1
+        return image
 
     return picture
 
@@ -347,10 +358,12 @@ def _hand_over(raw: Any, say: Callable[[dict[str, Any]], None]) -> None:
         message = json.loads(raw)
         if not isinstance(message, dict):
             return
-        if "beat" in message:
-            say({"beat": True})
-        elif isinstance(message.get("id"), int) and isinstance(message.get("action"), dict):
-            say({"input": message["id"], "action": message["action"], "age": message.get("age")})
+        for what in ("beat", "cancel"):
+            if isinstance(message.get(what), int):
+                say({what: message[what]})
+                return
+        if isinstance(message.get("id"), int) and isinstance(message.get("action"), dict):
+            say({"input": message["id"], "action": message["action"], "front": message.get("front")})
 
 
 # ------------------------------------------------------------------------------------------------------ the gateway
@@ -366,46 +379,86 @@ def changed_pixels(one: Any, other: Any) -> Any:
                               brightness.point(lambda v: 255 if v > VISIBLE_CHANGE else 0))
 
 
+_FRONT = bytes.fromhex("5f2c1b0e6d1a4e599a770c5b7f0e2d31")  # marks the note as this program's
+
+
+def with_front(data: bytes, window: int) -> bytes:
+    """An encoded picture with a note of the window that was in front when it was taken; 0 if that isn't known.
+
+    It is an H.264 SEI message, before the picture's first slice, so it arrives with this very picture or not at all."""
+    note = _FRONT + str(int(window)).encode()  # digits only, so nothing in it can look like a start code
+    for found in re.finditer(rb"\x00\x00\x00?\x01", data):
+        if found.end() < len(data) and data[found.end()] & 31 in (1, 5):
+            at = found.start()
+            return data[:at] + b"\x00\x00\x00\x01\x06\x05" + bytes([len(note)]) + note + b"\x80" + data[at:]
+    return data
+
+
+def front_of(frame: Any) -> int:
+    """The window :func:`with_front` noted in a picture; 0 if there is none."""
+    from av.sidedata.sidedata import Type
+
+    with contextlib.suppress(Exception):
+        note = bytes(frame.side_data[Type.SEI_UNREGISTERED])
+        if note.startswith(_FRONT):
+            return int(note[len(_FRONT):])
+    return 0
+
+
+@dataclass(frozen=True)
+class Given:
+    """A picture the assistant was given."""
+
+    small: Any
+    change: int  # which of the visible changes it showed
+    front: int
+
+
 class Newest:
-    """The newest picture, numbered: the number goes up only when the picture visibly changes."""
+    """The newest picture. ``change`` goes up only when it visibly changes. The number one is given out under goes up
+    then too, and also when it looks the same but another window is in front. What a number stands for never changes."""
 
     def __init__(self) -> None:
         self.frame: Any = None
-        self.number = 0
+        self.change = self._numbers = self.front = 0
         self.received = 0.0
         self.small: Any = None
         self._seen: Any = None
-        self._given: OrderedDict[int, tuple[Any, float]] = OrderedDict()
+        self._given: OrderedDict[int, Given] = OrderedDict()
 
     def take(self, frame: Any) -> None:
         size = max(1, frame.width // 4), max(1, frame.height // 4)
         small = frame.reformat(width=size[0], height=size[1], format="rgb24").to_image()
         if (self._seen is None or self._seen.size != small.size
                 or changed_pixels(small, self._seen).getbbox() is not None):
-            self.number += 1
+            self.change += 1
             self._seen = small
-        self.small, self.frame, self.received = small, frame, time.monotonic()
+        self.small, self.frame, self.received, self.front = small, frame, time.monotonic(), front_of(frame)
 
     @property
     def fresh(self) -> bool:
         return self.frame is not None and time.monotonic() - self.received <= FRESH_SECONDS
 
-    def give(self) -> None:
-        """Remember the picture the assistant is given now, for the action it may decide on."""
-        self._given[self.number] = self.small, self.received
-        self._given.move_to_end(self.number)
+    def give(self) -> int:
+        """Remember the picture the assistant is given now, for the action it may decide on, and number it."""
+        last = self._given.get(self._numbers)
+        if last is not None and (last.change, last.front) == (self.change, self.front):
+            return self._numbers  # the same, in all that an action depends on
+        self._numbers += 1
+        self._given[self._numbers] = Given(self.small, self.change, self.front)
         while len(self._given) > REMEMBERED:
             self._given.popitem(last=False)
+        return self._numbers
 
-    def age(self, number: int) -> float:
-        """How long ago the picture given under that number arrived."""
-        return time.monotonic() - self._given[number][1]
+    def given(self, number: Any) -> Given | None:
+        return self._given.get(number) if isinstance(number, int) else None
 
     def objection(self, number: Any, action: dict[str, Any]) -> str | None:
         """Why ``action``, decided on picture ``number``, must not run now; None when it may."""
-        then, _ = self._given.get(number, (None, 0)) if isinstance(number, int) else (None, 0)
-        if then is None:
+        given = self.given(number)
+        if given is None:
             return "frame must be the number of a picture you were given recently; look with live_view first"
+        then = given.small
         if then.size != self.small.size:
             return "the screen changed size since; look again"
         width, height = then.size
@@ -476,19 +529,20 @@ async def receive(commands: asyncio.Queue[dict[str, Any] | None], say: Callable[
 
 
 async def _view(pc: Any, newest: Newest, command: dict[str, Any]) -> dict[str, Any]:
-    """The newest picture, waiting up to ``wait`` seconds for one that differs from frame ``after``."""
-    after = command.get("after")
+    """The newest picture, waiting up to ``wait`` seconds for one that differs from frame ``after``, or from ``change``."""
+    seen = command.get("change")
+    if seen is None and (after := newest.given(command.get("after"))) is not None:
+        seen = after.change
     deadline = time.monotonic() + float(command.get("wait") or 0)
     grace = time.monotonic() + float(command.get("grace") or 0)  # for the first picture, or a gap on the way
     while True:
         now = time.monotonic()
         if pc.connectionState != "connected":
             return {"closed": True}
-        if newest.fresh and (after is None or newest.number != after or now >= deadline):
-            frame, number, age = newest.frame, newest.number, now - newest.received
-            newest.give()
+        if newest.fresh and (seen is None or newest.change != seen or now >= deadline):
+            frame, change, age, number = newest.frame, newest.change, now - newest.received, newest.give()
             data = await asyncio.to_thread(_jpeg, frame)
-            return {"frame": number, "changed": after is None or number != after, "age_ms": round(age * 1000),
+            return {"frame": number, "changed": seen is None or change != seen, "age_ms": round(age * 1000),
                     "width": frame.width, "height": frame.height,
                     "image": {"mime_type": "image/jpeg", "data": base64.b64encode(data).decode("ascii")}}
         if not newest.fresh and now >= max(deadline, grace):
@@ -507,14 +561,16 @@ async def _act(pc: Any, newest: Newest, channel: Any, replies: dict[int, asyncio
         return {"result": {"outcome": "refused", "reason": objection}}
     number = int(command["id"])
     replies[number] = future = asyncio.get_running_loop().create_future()
-    before = newest.number
-    channel.send(json.dumps({"id": number, "action": action, "age": newest.age(command["frame"])}))
+    before, decided = newest.change, newest.given(command["frame"])
+    channel.send(json.dumps({"id": number, "action": action, "front": decided.front if decided else 0}))
     beat = time.monotonic()
     deadline = beat + ACT_SECONDS
     while not future.done():
         now = time.monotonic()
         if pc.connectionState != "connected" or now > deadline or now - newest.received > LOST_SECONDS:
             replies.pop(number, None)
+            with contextlib.suppress(Exception):
+                channel.send(json.dumps({"cancel": number}))  # and if it doesn't arrive, neither do the beats
             return {"result": {"outcome": "indeterminate", "reason": "the connection was lost, so it may have run or not"}}
         if now - beat >= BEAT_SECONDS:  # without these the device stops: nobody would see what it does
             beat = now
@@ -527,12 +583,12 @@ async def _act(pc: Any, newest: Newest, channel: Any, replies: dict[int, asyncio
         return {"result": result}
     settled, last, since = time.monotonic() + SETTLE_SECONDS, before, time.monotonic()
     while time.monotonic() < settled:
-        if newest.number != last:
-            last, since = newest.number, time.monotonic()
+        if newest.change != last:
+            last, since = newest.change, time.monotonic()
         elif last != before and time.monotonic() - since >= CALM_SECONDS:
             break
         await asyncio.sleep(0.02)
-    return {"result": result, **await _view(pc, newest, {"after": before, "grace": 2})}
+    return {"result": result, **await _view(pc, newest, {"change": before, "grace": 2})}
 
 
 def _jpeg(frame: Any) -> bytes:

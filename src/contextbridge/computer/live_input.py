@@ -28,7 +28,6 @@ DRAG_STEPS = 12
 PAUSE = 0.02
 MAX_BREAKS = 100  # line breaks and tabs in one text: each may move the focus, so each is waited for
 BREAK_PAUSE = 0.1
-UNDER_WAY = 0.25  # how long before it arrived a picture may have been taken
 TYPING_PAUSE = 0.04  # about 250 characters a second: what a slow program hasn't shown yet can't be taken back
 LISTEN = 0.2  # before each action: is the person moving the mouse or typing?
 _MOUSE_BUTTONS = {"left": 0, "middle": 1, "right": 2}
@@ -175,32 +174,6 @@ def describe(action: dict[str, Any]) -> dict[str, Any]:
     return found
 
 
-class FrontWatch:
-    """Notes when another window comes to the front, so that keys go only to the one the AI saw there."""
-
-    def __init__(self, look: Callable[[], int], while_: Callable[[], bool], pause: float = 0.05) -> None:
-        self._look, self._while, self._pause = look, while_, pause
-        self._now = -1, time.monotonic()  # the window, and since when
-        threading.Thread(target=self._run, name="live-input-front", daemon=True).start()
-
-    def _run(self) -> None:
-        while self._while():
-            self.note()
-            time.sleep(self._pause)
-
-    def note(self) -> None:
-        try:
-            window = self._look()
-        except Exception:  # noqa: BLE001 -- not knowing counts as a change
-            window = -1
-        if window != self._now[0] or window == -1:
-            self._now = window, time.monotonic()
-
-    def changed_since(self, when: float) -> bool:
-        self.note()
-        return self._now[1] > when
-
-
 class LiveInput:
     """Runs one client's actions, one at a time, while its access session lives."""
 
@@ -218,14 +191,13 @@ class LiveInput:
         bar: Callable[[], Any] = lambda: None,
         acted: Callable[[], None] = lambda: None,
         turn: threading.Lock | None = None,
-        front: Callable[[float], bool] = lambda when: False,
     ) -> None:
         """``allowed`` raises when the permission is gone; ``occupied`` says who else has the computer now, if anyone;
         ``record`` writes the audit log and raises when it can't. ``bar`` is the one the person at the computer sees and
         the AI doesn't, so its clicks go to what lies under it; ``acted`` hears of each action that sent something. Those
-        that share ``turn`` run one at a time: one that is ending lets go of everything before the next begins. ``front`` says whether
-        another window came to the front since a time."""
-        self._bar, self._acted, self._front_changed = bar, acted, front
+        that share ``turn`` run one at a time: one that is ending lets go of everything before the next begins."""
+        self._bar, self._acted = bar, acted
+        self._wanted: Callable[[], bool] = lambda: True
         self._bounds, self._chooser, self._make, self._windows = bounds, chooser, backend, windows
         self._allowed, self._occupied, self._record, self._pause = allowed, occupied, record, pause
         self._area = Rect(bounds[0], bounds[1], bounds[0] + bounds[2], bounds[1] + bounds[3])
@@ -236,10 +208,10 @@ class LiveInput:
         """End it, whatever is running: an action lets go of everything at its next step, within a moment."""
         self._stopped = True
 
-    def run(self, action: Any, age: Any = 0.0) -> dict[str, Any]:
-        """Carry out ``action``, decided on a picture that arrived ``age`` seconds ago; ``outcome`` is completed, refused (nothing was sent) or indeterminate (part was)."""
-        asked = time.monotonic()
+    def run(self, action: Any, front: Any = None, wanted: Callable[[], bool] = lambda: True) -> dict[str, Any]:
+        """Carry out ``action``, decided on a picture with the window ``front`` in front, while it is ``wanted``; ``outcome`` is completed, refused (nothing was sent) or indeterminate (part was)."""
         with self._lock:
+            self._wanted = wanted
             state, sent, tried, backend = InputState(), 0, False, None
             described: dict[str, Any] = {}
             owed: list[Event] = []  # what the step under way lets go of, until it has
@@ -261,11 +233,10 @@ class LiveInput:
                 route.found = {place: self._receiver(backend, place, windows) for place in route.places}
                 if route.uses_front:
                     route.front = self._receiver(backend, None, windows)
-                if route.uses_front or not route.pointer:
-                    # Keys have no place in the picture to compare, so the window in front must have been there then.
-                    known = isinstance(age, (int, float)) and not isinstance(age, bool) and 0 <= age < 86400
-                    if not known or self._front_changed(asked - age - UNDER_WAY):
-                        raise ActionRefused("another window came to the front since that picture; look again")
+                keys_to = route.front or (None if route.pointer else route.target)
+                if keys_to is not None and (not isinstance(front, int) or isinstance(front, bool) or front != keys_to.handle):
+                    # Keys have no place in the picture to compare, so it carries which window was in front.
+                    raise ActionRefused("another window is in front than in that picture; look again")
                 described["program"] = route.target.executable
                 self._record("live_input_started", **described)  # audited before it takes effect
                 for step in steps:
@@ -312,6 +283,8 @@ class LiveInput:
         if self._stopped:
             raise ActionRefused("consent_required: the desktop access ended")
         self._allowed()
+        if not self._wanted():
+            raise ActionRefused("nobody waits for this action any more")
         who = self._occupied()
         if who == "owner":
             raise ActionRefused("the owner is controlling this computer through remote desktop; wait until they finish")
@@ -344,7 +317,7 @@ class LiveInput:
             return  # always allowed: a key left down would be worse. What a drag drops is still looked at, to say so
         windows = self._listed()
         # The place is looked up after the list, so that as little as possible lies between that and the input.
-        self._receiver(backend, place, windows, route.expected(place))
+        self._receiver(backend, place, windows, route.expected(place), route.target.handle if route.held else 0)
         if route.held:  # it gets the rest of the drag, whatever lies under the pointer
             self._permit(backend, route.target.handle, windows, route.target)
         if route.uses_front:
@@ -361,9 +334,9 @@ class LiveInput:
         return {w.handle: w for w in windows}
 
     def _receiver(self, backend: Backend, place: Place | None, windows: dict[int, Window],
-                  expected: Sequence[Window] | None = None) -> Window:
+                  expected: Sequence[Window] | None = None, dragged: int = 0) -> Window:
         """The window that would receive input now, at ``place`` or, for keys, in front; refused unless the AI may use it
-        and, if any are ``expected``, it is one of those."""
+        and, if any are ``expected``, it is one of those. ``dragged`` may hold the mouse."""
         try:
             if place is None:
                 handle = backend.window_in_front()
@@ -376,17 +349,18 @@ class LiveInput:
                     handle == w.handle and window is not None and window.executable == w.executable for w in expected):
                 raise ActionRefused("another window came to the front" if place is None else "another window is there now")
             # Windows gives keys to the control with the focus, and the mouse to a window that holds it.
-            others = backend.windows_with_focus() if place is None else backend.windows_holding_mouse()
+            others = {*(backend.windows_with_focus() if place is None else backend.windows_holding_mouse())} - {0, handle}
+            front = backend.window_in_front() if others and place is not None else 0
         except ActionRefused:
             raise
         except Exception as exc:  # noqa: BLE001 -- not knowing counts as hidden
             raise ActionRefused(_UNSURE) from exc
         found = self._permit(backend, handle, windows, keys=place is None)
         for other in others:
-            # A menu or a tool window of the same program is usual; any other is not where the AI meant it to go.
-            if other and other != handle and self._permit(backend, other, windows, keys=place is None).executable not in {
-                    w.executable for w in (found, *(expected or ()))}:
-                raise ActionRefused("another program's window takes that input now; look again")
+            holder = self._permit(backend, other, windows, keys=place is None)
+            # The window a drag began in holds the mouse, and one with an open menu does, over that menu.
+            if other != dragged and not (other == front and holder.executable == found.executable):
+                raise ActionRefused("another window takes that input now; look again")
         return found
 
     def _permit(self, backend: Backend, handle: int, windows: dict[int, Window], same: Window | None = None,
