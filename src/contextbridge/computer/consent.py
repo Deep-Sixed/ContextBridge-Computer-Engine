@@ -141,8 +141,9 @@ class Prompt:
             "This is an AI system, not a person, connected through ContextBridge on behalf of this device's owner. "
             f"The client calls itself \u201c{self.client_name}\u201d.",
             f"It will be able to: see only {self.labels}, for {self.minutes} minutes." if self.level == "application" else
-            f"It will be able to: watch EVERYTHING on your screen, live, for {self.minutes} minutes. Password managers "
-            "and similar windows are hidden, but close anything else you want to keep private. " + (
+            f"It will be able to: watch EVERYTHING on your screen, live, for {self.minutes} minutes. The common "
+            "password managers and Windows sign-in prompts are hidden. A password shown anywhere else is not: close it, or "
+            "pause first. " + (
                 "It will also USE YOUR MOUSE AND KEYBOARD, in any program: it can open, change, send and delete things as "
                 "you could. Your own mouse and keyboard always take over." if self.control
                 else "It can't use your mouse or keyboard."),
