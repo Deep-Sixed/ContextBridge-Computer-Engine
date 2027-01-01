@@ -62,6 +62,10 @@ PASSWORD_PAGE = re.compile(
     r"(?: and \d+ more pages?)?"
     r"(?: [-\u2013\u2014] (?:(?:google chrome|chromium|brave|vivaldi|opera|mozilla firefox)\b.*|(?:.+ [-\u2013\u2014] )?microsoft edge.*))?"
     r"|(?:\w+://)?(?:password-manager|wallet/passwords|passwords\.google\.com)(?:/.*| .*)?")
+# Edge shows its passwords, and the cards it keeps, within its settings, which are called the same on every page of them.
+EDGE_PROGRAM = "msedge"
+EDGE_SETTINGS = re.compile(r"settings(?: and \d+ more pages?)?(?: [-\u2013\u2014] (?:.+ [-\u2013\u2014] )?microsoft edge.*)?"
+                           r"|edge://settings\b.*")
 # What Windows' own shell may show whoever is open: everything else of its (the taskbar, its previews, Alt+Tab, Task View,
 # whatever a later Windows calls them) names other programs' windows, or shows them.
 SHELL_PROGRAM = "explorer"
@@ -160,7 +164,8 @@ class Chooser:
         """Whether its title is one of the sensitive ones, or it is a password manager."""
         title = window.title.lower().replace("\u200b", "").strip()  # Edge puts one in its own name
         return (any(t in title for t in self.sensitive_titles) or _program(window) in PASSWORD_PROGRAMS
-                or PASSWORD_PAGE.fullmatch(title) is not None)
+                or PASSWORD_PAGE.fullmatch(title) is not None
+                or _program(window) == EDGE_PROGRAM and EDGE_SETTINGS.fullmatch(title) is not None)
 
     def hidden(self, windows: Iterable[Window]) -> frozenset[int]:
         """The windows never shown: the sensitive ones, those whose program can't be told, and, while a sensitive one is
