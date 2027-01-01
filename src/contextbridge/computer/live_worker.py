@@ -36,6 +36,7 @@ JPEG_QUALITY = 85
 VISIBLE_CHANGE = 24  # of 255 in brightness, on a quarter-size picture: more than encoding noise, less than a letter
 COLOUR_CHANGE = 48  # of 255 in any one colour: red and blue can be equally bright, and colour is encoded more coarsely
 MAX_LINE = 1024 * 1024
+BEAT_SECONDS = 0.5  # how often the device hears that someone still waits for an action
 MAX_ACTION = 16 * 1024  # bytes of one action's JSON
 ACT_SECONDS = 30.0
 LOST_SECONDS = 2.0  # without a picture for this long, the device is gone or someone pressed Stop
@@ -344,8 +345,12 @@ def _hand_over(raw: Any, say: Callable[[dict[str, Any]], None]) -> None:
         return
     with contextlib.suppress(ValueError):
         message = json.loads(raw)
-        if isinstance(message, dict) and isinstance(message.get("id"), int) and isinstance(message.get("action"), dict):
-            say({"input": message["id"], "action": message["action"]})
+        if not isinstance(message, dict):
+            return
+        if "beat" in message:
+            say({"beat": True})
+        elif isinstance(message.get("id"), int) and isinstance(message.get("action"), dict):
+            say({"input": message["id"], "action": message["action"], "age": message.get("age")})
 
 
 # ------------------------------------------------------------------------------------------------------ the gateway
@@ -370,7 +375,7 @@ class Newest:
         self.received = 0.0
         self.small: Any = None
         self._seen: Any = None
-        self._given: OrderedDict[int, Any] = OrderedDict()
+        self._given: OrderedDict[int, tuple[Any, float]] = OrderedDict()
 
     def take(self, frame: Any) -> None:
         size = max(1, frame.width // 4), max(1, frame.height // 4)
@@ -387,14 +392,18 @@ class Newest:
 
     def give(self) -> None:
         """Remember the picture the assistant is given now, for the action it may decide on."""
-        self._given[self.number] = self.small
+        self._given[self.number] = self.small, self.received
         self._given.move_to_end(self.number)
         while len(self._given) > REMEMBERED:
             self._given.popitem(last=False)
 
+    def age(self, number: int) -> float:
+        """How long ago the picture given under that number arrived."""
+        return time.monotonic() - self._given[number][1]
+
     def objection(self, number: Any, action: dict[str, Any]) -> str | None:
         """Why ``action``, decided on picture ``number``, must not run now; None when it may."""
-        then = self._given.get(number) if isinstance(number, int) else None
+        then, _ = self._given.get(number, (None, 0)) if isinstance(number, int) else (None, 0)
         if then is None:
             return "frame must be the number of a picture you were given recently; look with live_view first"
         if then.size != self.small.size:
@@ -499,13 +508,18 @@ async def _act(pc: Any, newest: Newest, channel: Any, replies: dict[int, asyncio
     number = int(command["id"])
     replies[number] = future = asyncio.get_running_loop().create_future()
     before = newest.number
-    channel.send(json.dumps({"id": number, "action": action}))
-    deadline = time.monotonic() + ACT_SECONDS
+    channel.send(json.dumps({"id": number, "action": action, "age": newest.age(command["frame"])}))
+    beat = time.monotonic()
+    deadline = beat + ACT_SECONDS
     while not future.done():
         now = time.monotonic()
         if pc.connectionState != "connected" or now > deadline or now - newest.received > LOST_SECONDS:
             replies.pop(number, None)
             return {"result": {"outcome": "indeterminate", "reason": "the connection was lost, so it may have run or not"}}
+        if now - beat >= BEAT_SECONDS:  # without these the device stops: nobody would see what it does
+            beat = now
+            with contextlib.suppress(Exception):
+                channel.send(json.dumps({"beat": number}))
         with contextlib.suppress(asyncio.TimeoutError):
             await asyncio.wait_for(asyncio.shield(future), 0.1)
     result = future.result()

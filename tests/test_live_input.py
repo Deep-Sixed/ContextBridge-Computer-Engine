@@ -49,11 +49,11 @@ class FakeBackend:
     def window_in_front(self):
         return self.front
 
-    def window_with_focus(self):
-        return self.focus
+    def windows_with_focus(self):
+        return [self.focus]
 
-    def window_holding_mouse(self):
-        return self.holder
+    def windows_holding_mouse(self):
+        return [self.holder]
 
     def elevated(self, window):
         return self.admin
@@ -437,16 +437,17 @@ def test_every_step_that_sends_is_looked_at_first(desk):
 
 def test_an_action_ends_with_the_view_it_came_through(tmp_path, monkeypatch):
     backend, log = FakeBackend(), []
-    worker = SimpleNamespace(running=True)
+    worker = SimpleNamespace(running=True, heard=time.monotonic())
+    monkeypatch.setattr(live.LiveSender, "front", staticmethod(lambda: 1))
     sender = live.LiveSender(SimpleNamespace(), Chooser(frozenset()))
     monkeypatch.setattr(live.LiveSender, "backend", staticmethod(lambda: backend))
     monkeypatch.setattr(live.LiveSender, "windows", staticmethod(lambda: [win(1, (0, 0, 1000, 500))]))
     monkeypatch.setattr(live.LiveSender, "usable", staticmethod(lambda: True))
-    monkeypatch.setattr(live_input.time, "sleep", lambda s: None)
     access = SimpleNamespace(still_live=lambda session: None, prompt_open=False)
     session = SimpleNamespace(banner=None, actions=0)
     place = {"origin": {"x": 0, "y": 0}, "screen_width": 1000, "screen_height": 500}
     first, second = (sender._input(access, session, place, worker) for _ in range(2))
+    first._pause, first._front_changed = (lambda s: None), (lambda when: False)
     assert first._lock is second._lock  # one lets go of everything before the next begins
     backend.on_play = lambda: setattr(worker, "running", False)  # the worker crashed, or the connection was lost
     for name, action in ACTIONS.items():
@@ -454,7 +455,52 @@ def test_an_action_ends_with_the_view_it_came_through(tmp_path, monkeypatch):
         backend.played.clear()
         result = first.run(action)
         assert result["outcome"] == "indeterminate" and "live view ended" in result["reason"] and not backend.held, name
+        worker.running, backend.on_play = True, lambda: setattr(worker, "heard", time.monotonic() - 3)  # the gateway gave up
+        backend.played.clear()
+        worker.heard = time.monotonic()
+        assert "live view ended" in first.run(action)["reason"] and backend.played and not backend.held, name
+        worker.heard, backend.on_play = time.monotonic(), lambda: setattr(worker, "running", False)
         assert not log
+
+
+def test_keys_go_only_to_the_window_that_was_in_front_in_the_picture(desk):
+    front = [1]
+    watch = live_input.FrontWatch(lambda: front[0], lambda: False)
+    watch.note()
+    watch._now = 1, time.monotonic() - 10  # for ten seconds already
+    desk.input._front_changed = watch.changed_since
+    keys = [ACTIONS["type"], ACTIONS["press"], ACTIONS["scroll"], ACTIONS["click"]]  # the last with ctrl
+    for action in keys:
+        assert desk.input.run(action, 2.0)["outcome"] == "completed"
+        assert "since that picture" in desk.input.run(action, 9.9)["reason"]  # it may just have missed the change
+    desk.backend.played.clear()
+    front[0] = desk.backend.front = 3  # another program, which the AI may use but has not seen there
+    desk.input._windows = lambda: [win(1, (0, 0, 900, 500)), win(3, (0, 0, 900, 500))]
+    for action in keys:
+        assert "since that picture" in desk.input.run(action, 2.0)["reason"]
+        for unknown in (None, "1", True, -1, float("nan"), float("inf")):
+            assert "since that picture" in desk.input.run(action, unknown)["reason"]
+    assert desk.backend.played == [] and desk.input.run(CLICK, None)["outcome"] == "completed"  # its place was compared
+
+    def broken():
+        raise OSError
+
+    assert live_input.FrontWatch(broken, lambda: False).changed_since(time.monotonic() - 1)
+
+
+@pytest.mark.parametrize("name, who", [("type", "focus"), ("click", "holder"), ("drag", "holder")])
+def test_only_the_same_program_may_take_the_input_instead(desk, name, who):
+    windows = [win(1, (0, 0, 900, 500)), win(3, (0, 0, 900, 500)), win(4, (0, 0, 900, 500), r"C:\apps\chat.exe")]
+    desk.input._windows = lambda: windows
+    setattr(desk.backend, who, 3)  # a menu of the same program
+    assert desk.input.run(ACTIONS[name])["outcome"] == "completed"
+    desk.backend.played.clear()
+    setattr(desk.backend, who, 4)
+    assert "another program" in desk.input.run(ACTIONS[name])["reason"] and desk.backend.played == []
+
+
+def test_a_mere_move_is_checked_too(desk):
+    assert "hidden from you" in desk.run(action="move", x=0.95, y=0.5)["reason"] and desk.backend.played == []
 
 
 @pytest.mark.parametrize("step", range(14))
@@ -687,6 +733,8 @@ def desktop(remote, monkeypatch):  # noqa: F811
     monkeypatch.setattr(live.LiveSender, "backend", staticmethod(lambda: remote.backend))
     monkeypatch.setattr(live.LiveSender, "windows", staticmethod(lambda: [win(1, (0, 0, 640, 360))]))
     monkeypatch.setattr(live.LiveSender, "usable", staticmethod(lambda: True))
+    remote.front = 1
+    monkeypatch.setattr(live.LiveSender, "front", staticmethod(lambda: remote.front))
     return remote
 
 
@@ -722,6 +770,11 @@ def test_through_a_gateway_and_an_agent(tmp_path, workspace, desktop):
             assert ("button", "left", True) in desktop.backend.played and not desktop.backend.held
             await call("live_act", frame=after["frame"], action="type", type_text="hunter2")
             assert desktop.backend.played[-1] == ("text", "hunter2")
+
+            desktop.front = desktop.backend.front = 1
+            desktop.front = 5  # something came to the front after that picture
+            await refused("since that picture", frame=after["frame"], action="type", type_text="x")
+            desktop.front = 1
 
             await refused("given recently", frame=999, **click)
             await refused("outside the picture", frame=after["frame"], action="click", x=640, y=0)
@@ -842,3 +895,22 @@ def test_rejected_text_reaches_no_log(tmp_path, workspace, desktop):
     finally:
         logger.removeHandler(handler)
     assert len(seen) == 4 and "hunter2" not in "".join(seen)
+
+
+def test_the_device_hears_while_an_action_is_waited_for(monkeypatch):
+    """The gateway's side says so every half second, and the device's passes it on, with the picture's age."""
+    from contextbridge.computer import live_worker
+
+    monkeypatch.setattr(live_worker, "ACT_SECONDS", 1.3)
+    newest = live_worker.Newest()
+    newest._given[4] = None, time.monotonic() - 7
+    newest.frame, newest.received = object(), time.monotonic() + 60
+    newest.objection = lambda number, action: None
+    sent, said = [], []
+    channel = SimpleNamespace(readyState="open", send=sent.append)
+    command = {"id": 9, "frame": 4, "action": {"action": "press", "keys": "a"}}
+    result = asyncio.run(live_worker._act(SimpleNamespace(connectionState="connected"), newest, channel, {}, command))
+    assert result["result"]["outcome"] == "indeterminate"
+    for raw in sent:
+        live_worker._hand_over(raw, said.append)
+    assert said[0]["input"] == 9 and 7 <= said[0]["age"] < 8 and said[1:] == [{"beat": True}] * 2

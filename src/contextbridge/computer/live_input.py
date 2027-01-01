@@ -28,6 +28,7 @@ DRAG_STEPS = 12
 PAUSE = 0.02
 MAX_BREAKS = 100  # line breaks and tabs in one text: each may move the focus, so each is waited for
 BREAK_PAUSE = 0.1
+UNDER_WAY = 0.25  # how long before it arrived a picture may have been taken
 TYPING_PAUSE = 0.04  # about 250 characters a second: what a slow program hasn't shown yet can't be taken back
 LISTEN = 0.2  # before each action: is the person moving the mouse or typing?
 _MOUSE_BUTTONS = {"left": 0, "middle": 1, "right": 2}
@@ -64,11 +65,11 @@ class Backend(Protocol):
     def window_in_front(self) -> int:
         """The top-level window that would receive keys."""
 
-    def window_with_focus(self) -> int:
-        """The top-level window whose control has the keyboard focus; 0 if none has it."""
+    def windows_with_focus(self) -> list[int]:
+        """The top-level windows that the program in front gives keys to: of its control with the focus, of its menu."""
 
-    def window_holding_mouse(self) -> int:
-        """The top-level window that gets all mouse input now, wherever the pointer is; 0 if none does."""
+    def windows_holding_mouse(self) -> list[int]:
+        """The top-level windows that get all mouse input now, wherever the pointer is; usually none."""
 
     def elevated(self, window: int) -> bool:
         """Whether that window's program runs as administrator, or this can't be told."""
@@ -174,6 +175,32 @@ def describe(action: dict[str, Any]) -> dict[str, Any]:
     return found
 
 
+class FrontWatch:
+    """Notes when another window comes to the front, so that keys go only to the one the AI saw there."""
+
+    def __init__(self, look: Callable[[], int], while_: Callable[[], bool], pause: float = 0.05) -> None:
+        self._look, self._while, self._pause = look, while_, pause
+        self._now = -1, time.monotonic()  # the window, and since when
+        threading.Thread(target=self._run, name="live-input-front", daemon=True).start()
+
+    def _run(self) -> None:
+        while self._while():
+            self.note()
+            time.sleep(self._pause)
+
+    def note(self) -> None:
+        try:
+            window = self._look()
+        except Exception:  # noqa: BLE001 -- not knowing counts as a change
+            window = -1
+        if window != self._now[0] or window == -1:
+            self._now = window, time.monotonic()
+
+    def changed_since(self, when: float) -> bool:
+        self.note()
+        return self._now[1] > when
+
+
 class LiveInput:
     """Runs one client's actions, one at a time, while its access session lives."""
 
@@ -191,12 +218,14 @@ class LiveInput:
         bar: Callable[[], Any] = lambda: None,
         acted: Callable[[], None] = lambda: None,
         turn: threading.Lock | None = None,
+        front: Callable[[float], bool] = lambda when: False,
     ) -> None:
         """``allowed`` raises when the permission is gone; ``occupied`` says who else has the computer now, if anyone;
         ``record`` writes the audit log and raises when it can't. ``bar`` is the one the person at the computer sees and
         the AI doesn't, so its clicks go to what lies under it; ``acted`` hears of each action that sent something. Those
-        that share ``turn`` run one at a time: one that is ending lets go of everything before the next begins."""
-        self._bar, self._acted = bar, acted
+        that share ``turn`` run one at a time: one that is ending lets go of everything before the next begins. ``front`` says whether
+        another window came to the front since a time."""
+        self._bar, self._acted, self._front_changed = bar, acted, front
         self._bounds, self._chooser, self._make, self._windows = bounds, chooser, backend, windows
         self._allowed, self._occupied, self._record, self._pause = allowed, occupied, record, pause
         self._area = Rect(bounds[0], bounds[1], bounds[0] + bounds[2], bounds[1] + bounds[3])
@@ -207,8 +236,9 @@ class LiveInput:
         """End it, whatever is running: an action lets go of everything at its next step, within a moment."""
         self._stopped = True
 
-    def run(self, action: Any) -> dict[str, Any]:
-        """Carry out ``action``; ``outcome`` is completed, refused (nothing was sent) or indeterminate (part was)."""
+    def run(self, action: Any, age: Any = 0.0) -> dict[str, Any]:
+        """Carry out ``action``, decided on a picture that arrived ``age`` seconds ago; ``outcome`` is completed, refused (nothing was sent) or indeterminate (part was)."""
+        asked = time.monotonic()
         with self._lock:
             state, sent, tried, backend = InputState(), 0, False, None
             described: dict[str, Any] = {}
@@ -231,6 +261,11 @@ class LiveInput:
                 route.found = {place: self._receiver(backend, place, windows) for place in route.places}
                 if route.uses_front:
                     route.front = self._receiver(backend, None, windows)
+                if route.uses_front or not route.pointer:
+                    # Keys have no place in the picture to compare, so the window in front must have been there then.
+                    known = isinstance(age, (int, float)) and not isinstance(age, bool) and 0 <= age < 86400
+                    if not known or self._front_changed(asked - age - UNDER_WAY):
+                        raise ActionRefused("another window came to the front since that picture; look again")
                 described["program"] = route.target.executable
                 self._record("live_input_started", **described)  # audited before it takes effect
                 for step in steps:
@@ -244,7 +279,8 @@ class LiveInput:
                     backend.play(events)
                     owed = []
                     sent += len(step["text"]) if step["type"] == "text" else len(events)
-                    self._pause(PAUSE if step["type"] != "text" else BREAK_PAUSE if step["text"][-1] in "\n\t" else TYPING_PAUSE)
+                    self._pause(PAUSE if step["type"] != "text" else
+                                BREAK_PAUSE if step["text"][-1] in "\n\t" else TYPING_PAUSE)
                 result: dict[str, Any] = {"outcome": "completed"}
             except Exception as exc:  # noqa: BLE001 -- refused above, the permission is gone, the log can't be written, ...
                 result = {"outcome": "indeterminate" if tried else "refused", "reason": str(exc) or type(exc).__name__}
@@ -340,14 +376,17 @@ class LiveInput:
                     handle == w.handle and window is not None and window.executable == w.executable for w in expected):
                 raise ActionRefused("another window came to the front" if place is None else "another window is there now")
             # Windows gives keys to the control with the focus, and the mouse to a window that holds it.
-            other = backend.window_with_focus() if place is None else backend.window_holding_mouse()
+            others = backend.windows_with_focus() if place is None else backend.windows_holding_mouse()
         except ActionRefused:
             raise
         except Exception as exc:  # noqa: BLE001 -- not knowing counts as hidden
             raise ActionRefused(_UNSURE) from exc
         found = self._permit(backend, handle, windows, keys=place is None)
-        if other and other != handle:
-            self._permit(backend, other, windows, keys=place is None)
+        for other in others:
+            # A menu or a tool window of the same program is usual; any other is not where the AI meant it to go.
+            if other and other != handle and self._permit(backend, other, windows, keys=place is None).executable not in {
+                    w.executable for w in (found, *(expected or ()))}:
+                raise ActionRefused("another program's window takes that input now; look again")
         return found
 
     def _permit(self, backend: Backend, handle: int, windows: dict[int, Window], same: Window | None = None,

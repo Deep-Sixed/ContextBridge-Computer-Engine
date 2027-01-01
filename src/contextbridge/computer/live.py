@@ -17,6 +17,7 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -24,7 +25,7 @@ from typing import Any
 
 from .audit import current_call, mark_started
 from .capture import CaptureError, Chooser, Window, capture_supported
-from .live_input import LiveInput, describe, plan
+from .live_input import FrontWatch, LiveInput, describe, plan
 from .policy import DesktopPolicy, PolicyViolation
 from .proctree import ProcessTree
 
@@ -36,6 +37,7 @@ MAX_WAIT_SECONDS = 20.0
 FIRST_PICTURE_SECONDS = 10.0
 GAP_SECONDS = 3.0
 ACT_TIMEOUT_SECONDS = 45.0
+UNHEARD_SECONDS = 2.5  # an action stops when the gateway has not said for this long that it still waits for it
 MAX_WAITING = 4  # actions a device holds while one runs
 
 
@@ -79,6 +81,7 @@ class Worker:
         self._stopped = False
         self._stopping = threading.Lock()
         self.figures: dict[str, str] = {}  # what the sender last measured
+        self.heard = 0.0  # when the gateway last said that it waits for an action
         threading.Thread(target=self._read, name="live-view-replies", daemon=True).start()
 
     def _read(self) -> None:
@@ -87,6 +90,10 @@ class Worker:
                 message = json.loads(line)
                 if "figures" in message:
                     self.figures = message["figures"]
+                    continue
+                if "beat" in message or "input" in message:
+                    self.heard = time.monotonic()
+                if "beat" in message:
                     continue
                 if "input" not in message:
                     self._replies.put(message)
@@ -105,7 +112,7 @@ class Worker:
             self._tree.proc.stdin.write(json.dumps(message).encode() + b"\n")
             self._tree.proc.stdin.flush()
 
-    def answer_inputs(self, run: Callable[[dict[str, Any]], dict[str, Any]]) -> None:
+    def answer_inputs(self, run: Callable[[dict[str, Any], Any], dict[str, Any]]) -> None:
         """Run the actions the worker hands over, one after another, and tell it how each went."""
         def serve() -> None:
             while self.running:
@@ -113,7 +120,7 @@ class Worker:
                     message = self._inputs.get(timeout=1)
                     if message is None:
                         return
-                    self.tell({"op": "acted", "id": message["input"], "result": run(message["action"])})
+                    self.tell({"op": "acted", "id": message["input"], "result": run(message["action"], message.get("age"))})
 
         threading.Thread(target=serve, name="live-input", daemon=True).start()
 
@@ -209,16 +216,18 @@ class LiveSender:
 
         def allowed() -> None:
             access.still_live(session)
-            if not worker.running:  # the connection is lost, or another view took its place: nobody is looking any more
+            # The connection is lost, another view took its place, or the gateway gave up: nobody is looking any more.
+            if not worker.running or time.monotonic() - worker.heard > UNHEARD_SECONDS:
                 raise LiveViewError("live_unavailable: the live view ended")
 
         def acted() -> None:
             session.actions += 1
 
         origin = place["origin"]
+        front = FrontWatch(self.front, lambda: worker.running)
         return LiveInput((origin["x"], origin["y"], place["screen_width"], place["screen_height"]), self._chooser,
                          self.backend, self.windows, allowed=allowed, occupied=occupied,
-                         record=record, bar=lambda: session.banner, acted=acted, turn=self._turn)
+                         record=record, bar=lambda: session.banner, acted=acted, turn=self._turn, front=front.changed_since)
 
     # Windows itself, kept apart so that tests can stand in for it.
 
@@ -227,6 +236,12 @@ class LiveSender:
         from .remote_input import WindowsBackend
 
         return WindowsBackend()
+
+    @staticmethod
+    def front() -> int:  # pragma: no cover - Windows
+        from .remote_input import window_in_front
+
+        return window_in_front()
 
     @staticmethod
     def windows() -> Sequence[Window]:  # pragma: no cover - Windows

@@ -426,7 +426,8 @@ def test_windows_plays_input_and_does_not_take_it_for_a_person():
                 assert (point.x, point.y) == (x, y)
         assert backend.pointer()[:2] == (101, 77)
         if front := backend.window_in_front():
-            assert backend.window_with_focus() in (0, front) and isinstance(backend.window_holding_mouse(), int)
+            assert I.window_in_front() == front and set(backend.windows_with_focus()) <= {front}
+            assert isinstance(backend.windows_holding_mouse(), list)
         shift = I.KEYS["ShiftLeft"]
         backend.play([("key", *shift, True)])
         assert user.GetAsyncKeyState(0xA0) & 0x8000

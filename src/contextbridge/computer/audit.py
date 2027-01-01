@@ -17,6 +17,7 @@ raised, and an operation whose ``requested`` or ``started`` event fails never ru
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -119,10 +120,13 @@ def rejected_arguments(exc: BaseException | None) -> str | None:
     seen = 0
     while exc is not None and seen < 8:
         if isinstance(exc, ValidationError):
-            return "invalid arguments: " + ", ".join(
-                f"{_named(e)} ({e['type']})" for e in exc.errors(include_url=False, include_context=False, include_input=False)[:8])
+            return _what_was_wrong(exc.errors(include_url=False, include_context=False, include_input=False))
         exc, seen = exc.__cause__ or exc.__context__, seen + 1
     return None
+
+
+def _what_was_wrong(errors: list[Any]) -> str:
+    return "invalid arguments: " + ", ".join(f"{_named(e)} ({e['type']})" for e in errors[:8])
 
 
 def _named(error: Any) -> str:
@@ -140,8 +144,11 @@ class NoRejectedText(logging.Filter):
         if about is not None:
             record.msg, record.args, record.exc_info, record.exc_text = f"{record.getMessage()}: {about}", (), None, None
         elif isinstance(record.msg, str) and record.msg.startswith("Invalid arguments for tool"):
-            tool = record.args[0] if isinstance(record.args, tuple) and record.args else "?"
-            record.msg, record.args = f"Invalid arguments for tool {tool!r}; the audit log says which", ()
+            tool, errors = (*record.args, None, None)[:2] if isinstance(record.args, tuple) else (None, None)
+            detail = "details left out"
+            with contextlib.suppress(Exception):
+                detail = _what_was_wrong(errors)
+            record.msg, record.args = f"Invalid arguments for tool {tool!r}: {detail}", ()
         return True
 
 

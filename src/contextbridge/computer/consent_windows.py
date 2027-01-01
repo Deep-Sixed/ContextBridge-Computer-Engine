@@ -711,6 +711,8 @@ class WindowsSessionBar(WindowsBanner):  # pragma: no cover - Windows
                 if message.message in (WM_LBUTTONDOWN, WM_LBUTTONDBLCLK):
                     down = int(message.hWnd or 0) if api.from_hardware() else 0
                 pressed = message.message == WM_LBUTTONUP and down == int(message.hWnd or 0) != 0 and api.from_hardware()
+                if message.message == WM_LBUTTONUP:
+                    down = 0  # one press counts for one click
                 u.TranslateMessage(api.ctypes.byref(message))
                 u.DispatchMessageW(api.ctypes.byref(message))
                 pressed = False

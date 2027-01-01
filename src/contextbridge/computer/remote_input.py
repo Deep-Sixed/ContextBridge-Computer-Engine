@@ -276,6 +276,18 @@ def _input_types() -> tuple[Any, Any, Any]:
     return MOUSEINPUT, KEYBDINPUT, INPUT
 
 
+def window_in_front() -> int:  # pragma: no cover - Windows
+    """The top-level window in front, without opening a backend."""
+    import ctypes
+    from ctypes import wintypes as w
+
+    user = ctypes.WinDLL("user32")
+    user.GetForegroundWindow.restype, user.GetForegroundWindow.argtypes = w.HWND, []
+    user.GetAncestor.restype, user.GetAncestor.argtypes = w.HWND, [w.HWND, w.UINT]
+    window = user.GetForegroundWindow()
+    return int(user.GetAncestor(window, 2) or window or 0) if window else 0
+
+
 class WindowsBackend:  # pragma: no cover - Windows
     """``SendInput``, from this process's own rights: Windows drops it silently for programs with more of them."""
 
@@ -425,18 +437,19 @@ class WindowsBackend:  # pragma: no cover - Windows
         return self._top(self._u.GetForegroundWindow())
 
     def _in_front(self) -> Any:
-        """What the program in front says of its focus and of the mouse it holds."""
+        """What the program in front says of its focus, its menu and the mouse it holds."""
         info = self._GUI(cbSize=self._c.sizeof(self._GUI))
         if not self._u.GetGUIThreadInfo(0, self._c.byref(info)):
             raise OSError("Windows didn't say which window has the focus")
         return info
 
-    def window_with_focus(self) -> int:
-        return self._top(self._in_front().hwndFocus)
-
-    def window_holding_mouse(self) -> int:
+    def windows_with_focus(self) -> list[int]:
         info = self._in_front()
-        return self._top(info.hwndCapture or info.hwndMoveSize)
+        return [self._top(window) for window in (info.hwndFocus, info.hwndMenuOwner) if window]
+
+    def windows_holding_mouse(self) -> list[int]:
+        info = self._in_front()
+        return [self._top(window) for window in (info.hwndCapture, info.hwndMoveSize, info.hwndMenuOwner) if window]
 
     def elevated(self, window: int) -> bool:
         """Whether that window's program runs as administrator, or this can't be told. Asked even when this one does too:
