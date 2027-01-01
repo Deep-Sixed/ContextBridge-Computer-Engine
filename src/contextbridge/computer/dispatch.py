@@ -425,6 +425,8 @@ class Engine:
         browser workers were stopped."""
         for approvals in self._approvals:
             approvals.end_all("gateway_disconnected")
+        if self.clipboard is not None:
+            self.clipboard.advance(None)
         if self.browser is not None:
             return self.browser.on_gateway_disconnected()
         return 0

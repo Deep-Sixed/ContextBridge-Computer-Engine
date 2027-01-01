@@ -43,6 +43,10 @@ SENSITIVE_MARKERS = {
 # Numbers, where 0 means "not in the clipboard history" and "not to other devices":
 HISTORY_MARKER, UPLOAD_MARKER = "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"
 
+# Every mark as private_marks names it
+KNOWN_MARKS = (*SENSITIVE_MARKERS.values(), *(name + how for name in (HISTORY_MARKER, UPLOAD_MARKER)
+                                            for how in ("", " (unreadable)", " (invalid)")))
+
 MAX_SOURCE_BYTES = 300 * 1024 * 1024
 MAX_SOURCE_PIXELS = 2 * 7680 * 4320
 MAX_TEXT = 100_000  # characters a client gets
@@ -80,7 +84,8 @@ class Reader(Protocol):
 class Clipboard:
     """What the platform layer provides."""
 
-    open: Callable[[], AbstractContextManager[Reader]]
+    # Given a function, it calls that before each try to open the clipboard; what it raises ends the wait.
+    open: Callable[..., AbstractContextManager[Reader]]
     session: Callable[[], dict[str, Any]]
     sequence: Callable[[], int] = lambda: 0  # Windows' change number; 0 when it can't be told
 
@@ -205,10 +210,12 @@ class TextLook:
     sequence: int = 0
 
 
-def look_at_text(clipboard: Clipboard) -> TextLook:
+def look_at_text(clipboard: Clipboard, ready: Callable[[], None] = lambda: None) -> TextLook:
     """Marks, text and change number from a single opening, so they belong together. The text of marked content is
-    not fetched."""
-    with clipboard.open() as reader:
+    not fetched. ``ready`` raises when it may not be read: it is asked before each try to open the clipboard, which can
+    mean waiting for another program, and again once it is open, before anything on it is looked at."""
+    with clipboard.open(ready) as reader:
+        ready()
         formats = reader.formats(strict=True)
         if marks := private_marks(reader, formats, strict=True):
             return TextLook("clipboard_sensitive", tuple(marks))
@@ -313,6 +320,16 @@ def list_formats(following: Callable[[int], tuple[int, int]], name_of: Callable[
         found.append((number, name))
 
 
+def wait_to_open(try_open: Callable[[], bool], ready: Callable[[], None]) -> None:
+    """Try until the clipboard opens, asking ``ready`` before each try: much can change while another program has it."""
+    for _ in range(OPEN_TRIES):
+        ready()
+        if try_open():
+            return
+        time.sleep(OPEN_WAIT_SECONDS)
+    raise ClipboardError("clipboard_unavailable: another program is using the clipboard; try again")
+
+
 def _windows_clipboard() -> Clipboard:  # pragma: no cover - exercised on Windows
     import ctypes
     from ctypes import wintypes
@@ -366,14 +383,9 @@ def _windows_clipboard() -> Clipboard:  # pragma: no cover - exercised on Window
                 kernel32.GlobalUnlock(handle)
 
     @contextmanager
-    def opened() -> Iterator[Reader]:
+    def opened(ready: Callable[[], None] = lambda: None) -> Iterator[Reader]:
         with _OPEN:
-            for _ in range(OPEN_TRIES):
-                if user32.OpenClipboard(None):
-                    break
-                time.sleep(OPEN_WAIT_SECONDS)
-            else:
-                raise ClipboardError("clipboard_unavailable: another program is using the clipboard; try again")
+            wait_to_open(lambda: bool(user32.OpenClipboard(None)), ready)
             try:
                 yield WindowsReader()
             finally:

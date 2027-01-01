@@ -125,6 +125,7 @@ def test_revoke_cancels_pending_enrollment(registry):
 def test_changes_by_another_process_are_detected(registry, tmp_path):
     code, _ = registry.create_enrollment("thanatos", ALL)
     record = registry.redeem(code, public_key(Ed25519PrivateKey.generate()))
+    registry.refresh()  # it reads its own write back
     other = DeviceRegistry(registry.path)  # e.g. the admin CLI
     other.revoke("thanatos")
     assert registry.get(record.device_id).active  # cached until refreshed

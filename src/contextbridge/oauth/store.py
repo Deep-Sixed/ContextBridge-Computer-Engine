@@ -256,8 +256,8 @@ class OAuthStore:
             with contextlib.suppress(OSError):
                 os.unlink(tmp)
             raise
-        self._state = state
-        self._stamp = self._file_stamp()
+        # Read back at the next look: a stamp taken now could be that of somebody's later edit.
+        self._state = self._stamp = None
 
     @contextlib.contextmanager
     def update(self) -> Iterator[dict[str, Any]]:

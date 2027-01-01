@@ -64,12 +64,18 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 from typing import Any
 
 PROTOCOL_VERSION = 1
 MAX_MESSAGE_BYTES = 16 * 1024 * 1024
 HANDSHAKE_TIMEOUT_SECONDS = 10.0
 AUTH_CONTEXT = b"contextbridge-agent-auth-v1"
+
+# The connection's own log. At DEBUG the library writes every frame into it, which can hold files and copied text, so it
+# doesn't follow a program that turns DEBUG on for everything.
+TRANSPORT_LOG = logging.getLogger("contextbridge.transport")
+TRANSPORT_LOG.setLevel(logging.INFO)
 
 # Error codes after which an agent must stop reconnecting. Any other code (such as
 # "already_connected", "replaced", or "timeout" for a handshake that took too long) is
@@ -90,7 +96,8 @@ FEATURE_REMOTE_DESKTOP = "remote_desktop_v1"
 # The agent refuses viewers other than the ``machines`` an open message names, so a trusted computer may connect without
 # a fresh code. The gateway never skips the code for an agent without it.
 FEATURE_DESKTOP_TRUST = "remote_desktop_trust_v1"
-# Ends what was allowed for reading copied text (``end_clipboard_access``), sent when the device registry changes.
+# Ends what was allowed for reading copied text (``end_clipboard_access``), sent when the device registry changes. Each call and
+# this message carry an ``epoch``, a number that goes up with every change, so their order on the way doesn't matter.
 FEATURE_CLIPBOARD_END = "clipboard_end_v1"
 # The gateway takes the Tailscale machine ID of an agent with remote desktop, to show the owner which one they are at.
 FEATURE_DESKTOP_MACHINE = "remote_desktop_machine_v1"

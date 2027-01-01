@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from .audit import AuditError, CallAudit, current_call, mark_started
-from .clipboard import Clipboard, ClipboardError, TextLook, length_word, look_at_text
+from .clipboard import KNOWN_MARKS, Clipboard, ClipboardError, TextLook, length_word, look_at_text
 from .consent import (
     ALLOW,
     CANCELLED,
@@ -45,6 +45,7 @@ from .consent import (
     _os_identity,
     clean_text,
 )
+from .secret_shapes import SHAPES
 from .policy import ClipboardPolicy, DesktopConsentPolicy, PolicyViolation
 
 ALLOW_PERIOD = "allow_period"
@@ -101,6 +102,26 @@ class TextPrompt:
         )
 
 
+def clean_answer(result: Any) -> dict[str, Any] | None:
+    """A device's answer, as the gateway passes it on: text only where it was released, and otherwise nothing but words
+    known here. None for anything else."""
+    if not isinstance(result, dict):
+        return None
+    decision = result.get("decision")
+    if decision == "released":
+        if not isinstance(result.get("text"), str) or not isinstance(result.get("truncated"), bool):
+            return None
+        return {"decision": decision, "text": result["text"], "truncated": result["truncated"], "note": UNTRUSTED}
+    if not isinstance(decision, str) or decision not in MESSAGES or "text" in result:
+        return None
+    found: dict[str, Any] = {"decision": decision, "message": MESSAGES[decision]}
+    if isinstance(marks := result.get("private_marks"), list):
+        found["private_marks"] = [m for m in marks if m in KNOWN_MARKS]
+    if result.get("looks_like") in SHAPES:
+        found["looks_like"] = result["looks_like"]
+    return found
+
+
 SESSION_PROBLEMS = {
     "locked": "the session is locked", "disconnected": "the session is not connected",
     "session_unknown": "it can't be told whether this computer is unlocked and who is signed in",
@@ -150,6 +171,15 @@ class _Pending:
     cancelled: threading.Event = field(default_factory=threading.Event)
 
 
+@dataclass(frozen=True)
+class _Turn:
+    """What one read was let in under. It is refused as soon as any of it is no longer so."""
+
+    owner: str
+    epoch: int | None  # the gateway's number for the permissions it authorized the call under
+    ends: int  # how often everything had been ended when the read began
+
+
 class ClipboardAccess:
     """The device's approvals for reading copied text. They live in memory only, so a restart ends them."""
 
@@ -182,6 +212,8 @@ class ClipboardAccess:
         self._pending: _Pending | None = None
         self._fenced: OrderedDict[str, None] = OrderedDict()
         self._closed = False
+        self._epoch: int | None = None  # the newest the gateway has named; None without one
+        self._ends = 0
 
     # ----------------------------------------------------------------------------------------------- reading
 
@@ -198,48 +230,56 @@ class ClipboardAccess:
             raise PolicyViolation(f"reason must be at most {MAX_REASON} characters")
         call = current_call()
         owner, client, name = _identity(call)
+        with self._lock:
+            turn = _Turn(owner, call.clipboard_epoch if call is not None else None, self._ends)
+        self._still(turn, None)
         desktop = self._desktop()
         period = self._own_period(owner)
         if period is None:
             self._may_ask(client)
         clipboard = self._clipboard()
-        # Again, right before the clipboard is opened: a session that is no longer as it was ends the read here.
-        self._desktop(desktop)
-        self._still(owner, period)
-        look = look_at_text(clipboard)
+
+        def ready() -> None:
+            self._desktop(desktop)
+            self._still(turn, period)
+
+        look = look_at_text(clipboard, ready)
         if look.refused is not None:
             return self._refusal(look.refused, **({"private_marks": list(look.marks)} if look.marks else {}))
         if look.shape is not None and self.policy.suspected_secrets != "ask":
             return self._refusal("clipboard_suspected_secret", looks_like=look.shape)
         if period is None or look.shape is not None:
-            decision, period = self._ask(call, owner, client, name, clean_text(reason, MAX_REASON), desktop, look)
+            decision, period = self._ask(call, turn, client, name, clean_text(reason, MAX_REASON), desktop, look)
             if decision is not None:
                 return self._refusal(decision)
         else:
             mark_started(approval="period", length=length_word(len(look.text or "")))
-        return self._release(clipboard, look, owner, desktop, period)
+        return self._release(clipboard, look, turn, desktop, period)
 
     @staticmethod
     def _refusal(decision: str, **extra: Any) -> dict[str, Any]:
         return {"decision": decision, "message": MESSAGES[decision], **extra}
 
-    def _release(self, clipboard: Clipboard, look: TextLook, owner: str, desktop: dict[str, Any],
+    def _release(self, clipboard: Clipboard, look: TextLook, turn: _Turn, desktop: dict[str, Any],
                  period: _Period | None) -> dict[str, Any]:
         """Everything the approval rests on, checked again; then the text of that one look."""
         self._desktop(desktop)
         if clipboard.sequence() != look.sequence:
             return self._refusal("clipboard_changed")
-        with self._lock:
-            self._still(owner, period)
+        with self._lock:  # also taken by whatever ends an approval, so one of the two comes first
+            self._still(turn, period)
             if period is not None:
                 period.reads += 1
                 period.last_read = time.strftime("%H:%M", time.localtime(self._now()))
         return {"decision": "released", "text": look.text, "truncated": look.truncated, "note": UNTRUSTED}
 
-    def _still(self, owner: str, period: _Period | None) -> None:
-        """Raise unless the caller isn't revoked and the period it reads under, if any, is still the live one."""
+    def _still(self, turn: _Turn, period: _Period | None) -> None:
+        """Raise unless nothing the read rests on has ended: the caller's grant, the permissions it was let in under,
+        and the period it reads under, if any."""
         with self._lock:
-            self._check_owner(owner)
+            self._check_owner(turn.owner)
+            if turn.epoch != self._epoch or turn.ends != self._ends:
+                raise PolicyViolation("consent_required: permission to read copied text changed during the call; ask again")
             if period is not None and self._live() is not period:
                 raise PolicyViolation("consent_required: the approval to read copied text ended; ask again")
 
@@ -280,16 +320,16 @@ class ClipboardAccess:
                 raise PromptLimited("prompt_limited: a prompt is already open on this device")
         self.limits.check(client)
 
-    def _ask(self, call: CallAudit | None, owner: str, client: str, name: str, reason: str, desktop: dict[str, Any],
+    def _ask(self, call: CallAudit | None, turn: _Turn, client: str, name: str, reason: str, desktop: dict[str, Any],
              look: TextLook) -> tuple[str | None, _Period | None]:
         """(why not, or None; the period the answer began, if it did)."""
         self._may_ask(client)
         if not self._gate.acquire(blocking=False):
             raise PromptLimited("prompt_limited: a prompt is already open on this device")
-        pending = _Pending(owner)
+        pending = _Pending(turn.owner)
         try:
             with self._lock:
-                self._check_owner(owner)
+                self._still(turn, None)  # with this, whatever ends it from here on finds the prompt
                 self._pending = pending
                 # One banner at a time: while another client's is up, this one can be allowed once.
                 offer = look.shape is None and self._live() is None
@@ -327,14 +367,14 @@ class ClipboardAccess:
             # Recorded before it takes effect: an approval that can't be recorded isn't used.
             decided("allowed", answer)
             if answer == ALLOW_PERIOD:
-                return None, self._begin(call, pending, client, name, _os_identity(desktop))
+                return None, self._begin(call, turn, pending, client, name, _os_identity(desktop))
             return None, None  # this one text, whether or not a period is running
         finally:
             with self._lock:
                 self._pending = None
             self._gate.release()
 
-    def _begin(self, call: CallAudit | None, pending: _Pending, client: str, name: str,
+    def _begin(self, call: CallAudit | None, turn: _Turn, pending: _Pending, client: str, name: str,
                os_session: tuple[Any, Any]) -> _Period:
         period = _Period(pending.owner, client, name, os_session, self._monotonic() + PERIOD_MINUTES * 60)
         if call is not None:
@@ -351,7 +391,8 @@ class ClipboardAccess:
             raise
         with self._lock:
             period.banner = banner
-            if pending.cancelled.is_set() or self._closed or pending.owner in self._fenced:
+            if pending.cancelled.is_set() or self._closed or pending.owner in self._fenced \
+                    or turn.epoch != self._epoch or turn.ends != self._ends:
                 self._end(period, "withdrawn")
             if period.ended is None:
                 self._period = period
@@ -410,12 +451,23 @@ class ClipboardAccess:
     def end_all(self, why: str) -> bool:
         """End the period and withdraw any open prompt (gateway gone, agent stopping)."""
         with self._lock:
+            self._ends += 1  # also for a read that has neither: one already answered, or not asked about yet
             period, pending = self._period, self._pending
             if pending is not None:
                 pending.cancelled.set()
         if period is not None:
             self._end(period, why)
         return period is not None or pending is not None
+
+    def advance(self, epoch: int | None) -> None:
+        """The gateway's number for the device's permissions, from a call or from its message that they changed, in
+        whichever order those arrive. Another number ends what was allowed under the earlier one; an older one counts
+        for nothing. None: the gateway is gone."""
+        with self._lock:
+            if epoch == self._epoch or (epoch is not None and self._epoch is not None and epoch < self._epoch):
+                return
+            self._epoch = epoch
+            self.end_all("gateway_disconnected" if epoch is None else "registry_changed")
 
     def fence(self, owner: str) -> bool:
         """Permanently refuse ``owner`` (a revoked grant), ending what it has. Returns whether it had anything."""

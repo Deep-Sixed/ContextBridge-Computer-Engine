@@ -92,7 +92,8 @@ class Board:
     @property
     def clipboard(self) -> Clipboard:
         @contextmanager
-        def opened():
+        def opened(ready=lambda: None):
+            ready()
             self.opened += 1
             try:
                 yield self

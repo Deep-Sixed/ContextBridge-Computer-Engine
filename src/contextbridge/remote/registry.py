@@ -137,6 +137,25 @@ def _windows_change_time(path: Path) -> int | None:  # pragma: no cover - Window
         kernel32.CloseHandle(handle)
 
 
+def _records_changes(folder: Path) -> bool:
+    try:
+        fd, name = tempfile.mkstemp(dir=folder, prefix=".change-test.")
+        os.close(fd)
+        path = Path(name)
+        try:
+            path.write_bytes(b"same")
+            first = path.stat()
+            before = _changed_at(path, first)
+            time.sleep(0.05)  # several steps of the clock that files are stamped by
+            path.write_bytes(b"same")
+            os.utime(path, ns=(first.st_atime_ns, first.st_mtime_ns))
+            return 0 < before < _changed_at(path, path.stat())
+        finally:
+            path.unlink()
+    except OSError:
+        return False
+
+
 def _revision(state: dict[str, Any]) -> int:
     value = state.get("revision")
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
@@ -147,6 +166,8 @@ class DeviceRegistry:
         self.path = Path(path)
         self._state: dict[str, Any] | None = None
         self._stamp: tuple[int, ...] | None = None
+        self._digest = ""
+        self._tells: bool | None = None
 
     # -------------------------------------------------------------- storage
 
@@ -183,8 +204,8 @@ class DeviceRegistry:
             with contextlib.suppress(OSError):
                 os.unlink(tmp)
             raise
-        self._state = state
-        self._stamp = self._file_stamp()
+        # Read back at the next look, like any change: a stamp taken now could be that of somebody's later edit.
+        self._state = self._stamp = None
 
     def _file_stamp(self) -> tuple[int, ...] | None:
         """Identity of the file on disk; every atomic write replaces the inode."""
@@ -210,17 +231,20 @@ class DeviceRegistry:
                 if fcntl is not None:
                     fcntl.flock(lock, fcntl.LOCK_UN)
 
-    def refresh(self) -> bool:
-        """Reload if the file changed on disk. Returns True when it did."""
+    def refresh(self, *, reread: bool = False) -> bool:
+        """Reload if the file changed on disk, or in any case with ``reread``. Returns True when it did reload.
+
+        The stamp is taken before the contents, so these are never older than it says."""
         stamp = self._file_stamp()
-        if self._state is not None and stamp == self._stamp:
-            return False
         if stamp is None:
             with self._locked():
                 pass  # creates the file with a fresh gateway_id
-            return True
-        self._state = self._read()
-        self._stamp = stamp
+            stamp = self._file_stamp()
+        elif self._state is not None and stamp == self._stamp and not reread:
+            return False
+        state = self._read()
+        self._state, self._stamp = state, stamp
+        self._digest = hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()
         return True
 
     @property
@@ -235,11 +259,19 @@ class DeviceRegistry:
         return self.state["gateway_id"]
 
     @property
-    def generation(self) -> tuple[int, tuple[int, ...] | None]:
+    def generation(self) -> tuple[int, tuple[int, ...] | None, str]:
         """Which version of the registry this is. Every change makes another one, for good: a change that is undone
         does not bring the earlier one back. ``revision`` counts the changes made here; the file's own identity also
-        tells of one made by hand, seen or not."""
-        return _revision(self.state), self._stamp
+        tells of one made by hand, seen or not, where :meth:`tells_changes`."""
+        state = self.state
+        return _revision(state), self._stamp, self._digest
+
+    def tells_changes(self) -> bool:
+        """Whether the disk the registry is on records a change that leaves the same contents and the same time of the
+        last write. Tried once, with a file of its own beside the registry; a failure to try counts as no."""
+        if self._tells is None:
+            self._tells = _records_changes(self.path.parent)
+        return self._tells
 
     # ------------------------------------------------------------- queries
 

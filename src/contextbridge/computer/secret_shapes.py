@@ -13,6 +13,7 @@ from collections import Counter
 
 PRIVATE_KEY, TOKEN, WEB_TOKEN = "private key", "access token", "JSON web token"
 ASSIGNMENT, URL_LOGIN, CODE, PASSWORD = "password assignment", "address with a password", "sign-in code", "password"
+SHAPES = (PRIVATE_KEY, TOKEN, WEB_TOKEN, ASSIGNMENT, URL_LOGIN, CODE, PASSWORD)
 
 _PRIVATE_KEY = re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY[A-Z ]{0,10}-----|PuTTY-User-Key-File-\d")
 _WEB_TOKEN = re.compile(r"\beyJ[A-Za-z0-9_-]{8,2000}\.eyJ[A-Za-z0-9_-]{8,8000}\.[A-Za-z0-9_-]{8,}")

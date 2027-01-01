@@ -1093,6 +1093,9 @@ def create_computer_server(
     what a client calls itself, shown in the consent prompt (its id otherwise). ``still_granted`` tells from the
     stored grant, not the token's claims, whether a call may still hand over copied text.
     """
+    for name_of_log in ("sse_starlette.sse", "mcp.server.sse"):
+        # At DEBUG these write whole answers, which can hold files and copied text.
+        logging.getLogger(name_of_log).setLevel(logging.INFO)
     if router is None:
         router = build_router(policy, audit=audit, hub=hub)
     policy = router.local.policy if router.local is not None else None

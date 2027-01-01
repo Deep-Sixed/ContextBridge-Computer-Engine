@@ -60,6 +60,7 @@ from ..computer.authz import (
 )
 from ..computer.dispatch import (
     BROWSER_TOOLS,
+    CLIPBOARD_TEXT_TOOL,
     PROMPTING_TOOLS,
     OWNED_TOOLS,
     Engine,
@@ -74,6 +75,7 @@ from ..hardening import protect_process_secrets
 from ..net import is_loopback
 from .protocol import (
     AGENT_FEATURES,
+    TRANSPORT_LOG,
     FATAL_ERRORS,
     FEATURE_BROWSER_REVOKE,
     FEATURE_DESKTOP_CONSENT,
@@ -306,6 +308,7 @@ async def _open(config: AgentConfig) -> ClientConnection:
         ping_interval=20,
         ping_timeout=20,
         close_timeout=5,
+        logger=TRANSPORT_LOG,
     )
     if config.tls and config.fingerprint:
         try:
@@ -437,6 +440,10 @@ def _activation_reply(response: Any) -> dict[str, Any]:
 # ---------------------------------------------------------------------- agent
 
 
+def _epoch(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
 def _caller(tool: str, caller: Any) -> dict[str, Any]:
     """The client a desktop access call names; anything malformed is left out (the prompt says "Unnamed client",
     and limits count by the owner key instead), and so is a prompt limit out of range (the device's own applies)."""
@@ -450,6 +457,8 @@ def _caller(tool: str, caller: Any) -> dict[str, Any]:
         found["caller_name"] = name[:200]
     if valid_prompt_limit(caller.get("prompts_per_hour")):
         found["prompt_limit"] = caller["prompts_per_hour"]
+    if tool == CLIPBOARD_TEXT_TOOL and (epoch := _epoch(caller.get("clipboard_epoch"))) is not None:
+        found["clipboard_epoch"] = epoch
     return found
 
 
@@ -614,9 +623,7 @@ class Agent:
                     elif msg["type"] == "revoke_owner":
                         self._accept_revoke_owner(msg)
                     elif msg["type"] == "end_clipboard_access":
-                        # On the loop, so a call that arrives after this can't use what it ends.
-                        if self.engine.clipboard is not None:
-                            self.engine.clipboard.end_all("registry_changed")
+                        self._clipboard_epoch(msg.get("epoch"))
                     elif msg["type"] == "remote_desktop" and self.remote_desktop is not None:
                         self.remote_desktop.handle(msg)
                     elif msg["type"] == "error":
@@ -750,6 +757,11 @@ class Agent:
 
         self._spawn(tear_down())
 
+    def _clipboard_epoch(self, value: Any) -> None:
+        """Take in the gateway's number for the permissions, here on the loop: before any work that was queued earlier."""
+        if self.engine.clipboard is not None and (epoch := _epoch(value)) is not None:
+            self.engine.clipboard.advance(epoch)
+
     def _accept_call(self, msg: dict[str, Any], session: ClientConnection) -> None:
         request_id = msg.get("request_id")
         seq = msg.get("seq")
@@ -765,6 +777,9 @@ class Agent:
             self._seen[request_id] = None
             if len(self._seen) > SEEN_REQUEST_IDS:
                 self._seen.popitem(last=False)
+            if msg.get("tool") == CLIPBOARD_TEXT_TOOL:
+                caller = msg.get("caller")
+                self._clipboard_epoch(caller.get("clipboard_epoch") if isinstance(caller, dict) else None)
             self._spawn(self._run_call(request_id, msg.get("tool"), msg.get("args"), session, msg.get("scopes"), msg.get("transfer_owner"),
                                        msg.get("caller")))
             return
@@ -822,6 +837,12 @@ class Agent:
                 return
             if tool in PROMPTING_TOOLS and FEATURE_DESKTOP_CONSENT not in self._gateway_features:
                 reason = "This gateway does not support asking the person at the computer; upgrade the gateway."
+                with contextlib.suppress(AuditError):
+                    self.audit.record("denied", request_id=request_id, tool=tool, client=client, reason=reason)
+                await self._reply(request_id, session, ok=False, kind="denied", message=reason, started=False)
+                return
+            if tool == CLIPBOARD_TEXT_TOOL and "clipboard_epoch" not in _caller(tool, caller):
+                reason = "This gateway doesn't say which permissions it read; upgrade the gateway."
                 with contextlib.suppress(AuditError):
                     self.audit.record("denied", request_id=request_id, tool=tool, client=client, reason=reason)
                 await self._reply(request_id, session, ok=False, kind="denied", message=reason, started=False)
