@@ -70,6 +70,9 @@ class Backend(Protocol):
     def windows_holding_mouse(self) -> list[int]:
         """The top-level windows that get all mouse input now, wherever the pointer is; usually none."""
 
+    def window_with_menu(self) -> int:
+        """The top-level window whose menu is open; 0 if none is."""
+
     def elevated(self, window: int) -> bool:
         """Whether that window's program runs as administrator, or this can't be told."""
 
@@ -244,6 +247,8 @@ class LiveInput:
                     if route.pointer:
                         self._tell_bar("let_through")
                     self._aim(backend, route, step)
+                    if self._stopped or not self._wanted():  # looking took a moment
+                        raise ActionRefused("nobody waits for this action any more")
                     events = state.events(step, self._bounds)
                     tried = True  # it may have been sent even if this fails
                     owed = [e for e in events if e[0] in ("button", "key") and e[-1] is False]
@@ -349,17 +354,18 @@ class LiveInput:
                     handle == w.handle and window is not None and window.executable == w.executable for w in expected):
                 raise ActionRefused("another window came to the front" if place is None else "another window is there now")
             # Windows gives keys to the control with the focus, and the mouse to a window that holds it.
-            others = {*(backend.windows_with_focus() if place is None else backend.windows_holding_mouse())} - {0, handle}
-            front = backend.window_in_front() if others and place is not None else 0
+            takers = {*(backend.windows_with_focus() if place is None else backend.windows_holding_mouse())} - {0}
+            menu = backend.window_with_menu() if place is not None else 0
         except ActionRefused:
             raise
         except Exception as exc:  # noqa: BLE001 -- not knowing counts as hidden
             raise ActionRefused(_UNSURE) from exc
         found = self._permit(backend, handle, windows, keys=place is None)
-        for other in others:
-            holder = self._permit(backend, other, windows, keys=place is None)
-            # The window a drag began in holds the mouse, and one with an open menu does, over that menu.
-            if other != dragged and not (other == front and holder.executable == found.executable):
+        for taker in takers:
+            if taker == (dragged or handle):  # during a drag, the window it began in, wherever the pointer is
+                continue
+            # Otherwise only a window with an open menu, over that menu.
+            if dragged or taker != menu or self._permit(backend, taker, windows).executable != found.executable:
                 raise ActionRefused("another window takes that input now; look again")
         return found
 

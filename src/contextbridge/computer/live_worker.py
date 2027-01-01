@@ -23,9 +23,9 @@ import re
 import sys
 import threading
 import time
-from collections import OrderedDict, deque
+from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from typing import Any
 
@@ -178,7 +178,7 @@ class Capturer:
         from .stream_worker import Encoder
 
         encoder: Encoder | None = None
-        fronts: deque[int] = deque()  # of the pictures the encoder still has, as it may keep one back
+        waiting = 0  # pictures the encoder still has, as it may keep one back
         shown = time.monotonic()
         due = shown
         why = "the capture stopped"
@@ -194,9 +194,16 @@ class Capturer:
                         break
                     key, self.key = self.key, False
                     stamp = int(shown * RTP_CLOCK)
-                    fronts.append(image.info.get("front", 0))
-                    for _, data in encoder.encode(av.VideoFrame.from_image(image), key=key, kbit=self._kbit):
-                        data = with_front(data, fronts.popleft() if fronts else 0)
+                    front, used = image.info.get("front", 0), encoder.name
+                    packets = encoder.encode(av.VideoFrame.from_image(image), key=key, kbit=self._kbit)
+                    if encoder.name != used:
+                        waiting = 0  # another encoder took over, and what the first still had is lost
+                    # Only with nothing kept back is it certain that what comes out is what went in.
+                    certain = waiting == 0 and len(packets) == 1
+                    waiting = max(0, waiting + 1 - len(packets))
+                    for _, data in packets:
+                        if front and certain:
+                            data = with_front(data, front)
                         self.bytes += len(data)
                         self._ready(data, stamp)
                     self.pictures += 1
@@ -215,7 +222,7 @@ def screen_source(config: dict[str, Any]) -> tuple[Callable[[], Any], dict[str, 
     max_pixels = int(config["max_pixels"])
     source, _, every = str(config["source"]).partition(":")
     if source == "pattern":  # a generated picture, for tests; "pattern:0.5" changes every half second
-        return _pattern(float(every or 0)), {"monitor": int(config["monitor"]), "monitors": 1, "origin": {"x": 0, "y": 0},
+        return _pattern(float(every or 0), int(config.get("control") is True)), {"monitor": int(config["monitor"]), "monitors": 1, "origin": {"x": 0, "y": 0},
                                   "screen_width": 640, "screen_height": 360}
     from . import capture
     from .remote_input import window_in_front
@@ -230,17 +237,19 @@ def screen_source(config: dict[str, Any]) -> tuple[Callable[[], Any], dict[str, 
     if not 0 <= index < len(monitors):
         raise ValueError(f"monitor {index} does not exist; this computer has {len(monitors)}")
     area = monitors[index]
-    next_picture = capture.from_settled(capture.WholeScreen(screen, chooser, area))
+    whole = capture.WholeScreen(screen, chooser, area)
+    next_picture = capture.from_settled(whole)
+    notes = config.get("control") is True  # only an AI that may use the keyboard needs to be held to it
     size = fitted(area.width, area.height, max_pixels)
 
     def picture() -> Any:
         if screen.monitors() != monitors:
             raise RuntimeError("the monitors changed")
-        front = window_in_front()
+        front = window_in_front() if notes else 0
         image = next_picture()
         if image is not None:
             image = image if image.size == size else image.resize(size)
-            image.info["front"] = front if window_in_front() == front else 0
+            image.info["front"] = front if front and window_in_front() == front and whole.shows(front) else 0
         return image
 
     return picture, {"monitor": index, "monitors": len(monitors), "origin": {"x": area.left, "y": area.top},
@@ -253,7 +262,7 @@ def fitted(width: int, height: int, max_pixels: int) -> tuple[int, int]:
     return max(2, int(width * scale) & ~1), max(2, int(height * scale) & ~1)
 
 
-def _pattern(every: float) -> Callable[[], Any]:
+def _pattern(every: float, front: int = 0) -> Callable[[], Any]:
     from PIL import Image
 
     colours = [(200, 40, 40), (40, 200, 40), (40, 40, 200)]
@@ -262,7 +271,7 @@ def _pattern(every: float) -> Callable[[], Any]:
     def picture() -> Any:
         step = int((time.monotonic() - began) / every) if every else 0
         image = Image.new("RGB", (640, 360), colours[step % len(colours)])
-        image.info["front"] = 1
+        image.info["front"] = front
         return image
 
     return picture
@@ -406,51 +415,63 @@ def front_of(frame: Any) -> int:
 
 
 @dataclass(frozen=True)
-class Given:
-    """A picture the assistant was given."""
+class Picture:
+    """One that arrived, with all that is known of it: never changed, so nothing of two can mix."""
 
+    frame: Any
     small: Any
-    change: int  # which of the visible changes it showed
+    change: int  # goes up only when it visibly changes
     front: int
+    received: float
 
 
 class Newest:
-    """The newest picture. ``change`` goes up only when it visibly changes. The number one is given out under goes up
-    then too, and also when it looks the same but another window is in front. What a number stands for never changes."""
+    """The newest picture. The number one is given out under goes up when it visibly changed, and also when it looks the
+    same but another window is in front. What a number stands for never changes."""
 
     def __init__(self) -> None:
-        self.frame: Any = None
-        self.change = self._numbers = self.front = 0
-        self.received = 0.0
-        self.small: Any = None
-        self._seen: Any = None
-        self._given: OrderedDict[int, Given] = OrderedDict()
+        self.now: Picture | None = None  # replaced as a whole, by the thread that takes them
+        self._numbers = 0
+        self._given: OrderedDict[int, Picture] = OrderedDict()
 
     def take(self, frame: Any) -> None:
         size = max(1, frame.width // 4), max(1, frame.height // 4)
         small = frame.reformat(width=size[0], height=size[1], format="rgb24").to_image()
         if (self._seen is None or self._seen.size != small.size
                 or changed_pixels(small, self._seen).getbbox() is not None):
-            self.change += 1
-            self._seen = small
-        self.small, self.frame, self.received, self.front = small, frame, time.monotonic(), front_of(frame)
+            self._seen, self._change = small, self._change + 1
+        self.now = Picture(frame, small, self._change, front_of(frame), time.monotonic())
+
+    _seen: Any = None
+    _change = 0
 
     @property
-    def fresh(self) -> bool:
-        return self.frame is not None and time.monotonic() - self.received <= FRESH_SECONDS
+    def received(self) -> float:
+        now = self.now
+        return now.received if now is not None else 0.0
 
-    def give(self) -> int:
+    @property
+    def change(self) -> int:
+        now = self.now
+        return now.change if now is not None else 0
+
+    @property
+    def fresh(self) -> Picture | None:
+        now = self.now
+        return now if now is not None and time.monotonic() - now.received <= FRESH_SECONDS else None
+
+    def give(self, picture: Picture) -> int:
         """Remember the picture the assistant is given now, for the action it may decide on, and number it."""
         last = self._given.get(self._numbers)
-        if last is not None and (last.change, last.front) == (self.change, self.front):
+        if last is not None and (last.change, last.front) == (picture.change, picture.front):
             return self._numbers  # the same, in all that an action depends on
         self._numbers += 1
-        self._given[self._numbers] = Given(self.small, self.change, self.front)
+        self._given[self._numbers] = replace(picture, frame=None)
         while len(self._given) > REMEMBERED:
             self._given.popitem(last=False)
         return self._numbers
 
-    def given(self, number: Any) -> Given | None:
+    def given(self, number: Any) -> Picture | None:
         return self._given.get(number) if isinstance(number, int) else None
 
     def objection(self, number: Any, action: dict[str, Any]) -> str | None:
@@ -458,15 +479,18 @@ class Newest:
         given = self.given(number)
         if given is None:
             return "frame must be the number of a picture you were given recently; look with live_view first"
+        now = self.now
+        if now is None:
+            return "there is no picture now; look with live_view first"
         then = given.small
-        if then.size != self.small.size:
+        if then.size != now.small.size:
             return "the screen changed size since; look again"
         width, height = then.size
         for x, y in (("x", "y"), ("to_x", "to_y")):
             if x in action:
                 at = int(action[x] * width), int(action[y] * height)
                 box = (max(0, at[0] - AROUND), max(0, at[1] - AROUND), min(width, at[0] + AROUND), min(height, at[1] + AROUND))
-                counts = changed_pixels(then.crop(box), self.small.crop(box)).histogram()
+                counts = changed_pixels(then.crop(box), now.small.crop(box)).histogram()
                 if counts[255] * 4 > sum(counts):  # over a quarter: not a caret or a highlight
                     return "the screen has changed there since that picture; look again"
         return None
@@ -539,13 +563,14 @@ async def _view(pc: Any, newest: Newest, command: dict[str, Any]) -> dict[str, A
         now = time.monotonic()
         if pc.connectionState != "connected":
             return {"closed": True}
-        if newest.fresh and (seen is None or newest.change != seen or now >= deadline):
-            frame, change, age, number = newest.frame, newest.change, now - newest.received, newest.give()
+        picture = newest.fresh
+        if picture is not None and (seen is None or picture.change != seen or now >= deadline):
+            frame, change, age, number = picture.frame, picture.change, now - picture.received, newest.give(picture)
             data = await asyncio.to_thread(_jpeg, frame)
             return {"frame": number, "changed": seen is None or change != seen, "age_ms": round(age * 1000),
                     "width": frame.width, "height": frame.height,
                     "image": {"mime_type": "image/jpeg", "data": base64.b64encode(data).decode("ascii")}}
-        if not newest.fresh and now >= max(deadline, grace):
+        if picture is None and now >= max(deadline, grace):
             return {"stalled": True}
         await asyncio.sleep(0.02)
 

@@ -456,6 +456,7 @@ class WholeScreen:
         self._seen: dict[tuple[int, Rect], float] = {}  # which sensitive window was where, and when last
         self._key: tuple | None = None
         self._changed = clock()
+        self._last: tuple[Sequence[Window], list[Rect]] = (), []  # the windows of the last picture, and what it shows
         self.settled = False  # whether the last picture hid no more than it must: nothing had changed for a while
 
     def _hidden(self, windows: Sequence[Window]) -> list[Window]:
@@ -492,7 +493,15 @@ class WholeScreen:
                 way = Rect(min(r.left for r in places) - margin, min(r.top for r in places) - margin,
                            max(r.right for r in places) + margin, max(r.bottom for r in places) + margin)
                 shown = [part for rect in shown for part in subtract(rect, way)]
+        self._last = after, shown
         return compose(pixels, self.area, shown)
+
+    def shows(self, handle: int) -> bool:
+        """Whether the last picture leaves any of that window to be seen, rather than blanking all of it."""
+        windows, shown = self._last
+        found = next((w for w in drawn(windows) if w.handle == handle), None)
+        return (found is not None and handle not in self.chooser.hidden(windows)
+                and any(not found.frame.intersect(part).empty for part in shown))
 
 
 def from_settled(whole: WholeScreen) -> Callable[[], Any]:

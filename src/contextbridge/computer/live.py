@@ -68,19 +68,27 @@ class Lease:
     """How long an action may go on without word that the gateway still waits for it. Once it has ended, it stays so."""
 
     def __init__(self) -> None:
-        self._ended, self._heard = False, time.monotonic()
+        self._lock = threading.Lock()  # the worker's messages and the action come from different threads
+        self._until: float | None = time.monotonic() + UNHEARD_SECONDS  # None once it has ended
+
+    def _check(self) -> bool:
+        if self._until is not None and time.monotonic() > self._until:
+            self._until = None
+        return self._until is not None
 
     @property
     def valid(self) -> bool:
-        self._ended = self._ended or time.monotonic() - self._heard > UNHEARD_SECONDS
-        return not self._ended
+        with self._lock:
+            return self._check()
 
     def renew(self) -> None:
-        if self.valid:
-            self._heard = time.monotonic()
+        with self._lock:
+            if self._check():
+                self._until = time.monotonic() + UNHEARD_SECONDS
 
     def cancel(self) -> None:
-        self._ended = True
+        with self._lock:
+            self._until = None
 
 
 class Worker:
@@ -371,6 +379,10 @@ class LiveViews:
             try:
                 reply = await asyncio.to_thread(
                     view.worker.ask, {"op": "act", "id": self._actions, "frame": frame, "action": action}, ACT_TIMEOUT_SECONDS)
+            except asyncio.CancelledError:
+                # Nobody waits for it any more. Without this view the device hears that, and stops.
+                asyncio.get_running_loop().run_in_executor(None, view.worker.stop)
+                raise
             except LiveViewError:
                 await self._drop(key)
                 raise LiveViewError("indeterminate: the live view was lost, so the action may have run or not; look before "

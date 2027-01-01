@@ -449,7 +449,10 @@ class WindowsBackend:  # pragma: no cover - Windows
 
     def windows_holding_mouse(self) -> list[int]:
         info = self._in_front()
-        return [self._top(window) for window in (info.hwndCapture, info.hwndMoveSize, info.hwndMenuOwner) if window]
+        return [self._top(window) for window in (info.hwndCapture, info.hwndMoveSize) if window]
+
+    def window_with_menu(self) -> int:
+        return self._top(self._in_front().hwndMenuOwner)
 
     def elevated(self, window: int) -> bool:
         """Whether that window's program runs as administrator, or this can't be told. Asked even when this one does too:

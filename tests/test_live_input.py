@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import io
 import json
 import logging
@@ -14,7 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 from test_desktop_consent import FakeUI
-from test_live_view import LIVE_SCOPES, like_windows, policy, remote, win  # noqa: F401
+from test_live_view import LIVE_SCOPES, Fake, like_windows, policy, remote, win  # noqa: F401
 from test_remote import DEVICE, connected_agent, events, gateway, mcp
 
 from contextbridge.computer import live, live_input, live_worker
@@ -35,7 +36,7 @@ CONTROL_SCOPES = {*LIVE_SCOPES, "desktop:app_act", "desktop:act", "computer:exec
 class FakeBackend:
     def __init__(self):
         self.played, self.person, self.front, self.admin, self.closed, self.on_play = [], False, 1, False, 0, None
-        self.stuck, self.focus, self.holder = False, 0, 0
+        self.stuck, self.focus, self.holder, self.menu = False, 0, 0, 0
 
     def play(self, found):
         self.played += found
@@ -56,6 +57,9 @@ class FakeBackend:
 
     def windows_holding_mouse(self):
         return [self.holder]
+
+    def window_with_menu(self):
+        return self.menu
 
     def elevated(self, window):
         return self.admin
@@ -394,7 +398,7 @@ def test_a_window_looked_up_before_each_step_is_one_in_the_picture(desk, name):
 @pytest.mark.parametrize("other", [2, 77])  # the password manager, and a window that isn't in the list
 def test_the_window_windows_really_gives_the_input_to_counts_too(desk, name, who, other):
     setattr(desk.backend, who, other)
-    assert "hidden from you" in desk.act(ACTIONS[name])["reason"] and desk.backend.played == []
+    assert "another window takes" in desk.act(ACTIONS[name])["reason"] and desk.backend.played == []
     setattr(desk.backend, who, 0)
     desk.backend.on_play = lambda: setattr(desk.backend, who, other)
     assert desk.act(ACTIONS[name])["outcome"] == "indeterminate" and not desk.backend.held
@@ -490,11 +494,12 @@ def test_only_the_same_window_or_the_owner_of_a_menu_takes_the_input(desk):
             setattr(desk.backend, who, other)
             assert "another window takes" in desk.act(ACTIONS[name])["reason"] and desk.backend.played == []
         setattr(desk.backend, who, 0)
-    menu = {"action": "click", "x": 0.5, "y": 0.5}
-    desk.backend.front = desk.backend.holder = 3  # its menu is open, and window 1 is that menu
-    assert desk.act(menu)["outcome"] == "completed"
-    desk.backend.front = desk.backend.holder = 4
-    assert "another window takes" in desk.act(menu)["reason"]
+    desk.backend.holder = 3
+    assert "another window takes" in desk.act(CLICK)["reason"]
+    desk.backend.menu = 3  # its menu is open, and window 1 is that menu
+    assert desk.act(CLICK)["outcome"] == "completed"
+    desk.backend.holder = desk.backend.menu = 4
+    assert "another window takes" in desk.act(CLICK)["reason"]
 
 
 def test_during_a_drag_only_the_window_it_began_in_may_hold_the_mouse(desk):
@@ -510,8 +515,11 @@ def test_during_a_drag_only_the_window_it_began_in_may_hold_the_mouse(desk):
         return desk.act(ACTIONS["drag"])
 
     assert hold(1)["outcome"] == "completed"
-    refused = hold(3)
-    assert refused["outcome"] == "indeterminate" and "another window takes" in refused["reason"] and not desk.backend.held
+    for menu in (0, 3):
+        desk.backend.menu = menu
+        refused = hold(3)  # also while the pointer is over that one
+        moved = [e for e in desk.backend.played if e[0] == "move" and e[1] >= 300]
+        assert refused["outcome"] == "indeterminate" and "another window takes" in refused["reason"] and not moved
 
 
 def test_a_mere_move_is_checked_too(desk):
@@ -868,7 +876,7 @@ def test_a_change_of_colour_alone_counts_as_a_change():
     blue, red = (0x4A, 0xA3, 0xFF), (0xFF, 0x4A, 0x4A)
     newest = Newest()
     newest.take(frame(blue))
-    newest.give()
+    newest.give(newest.now)
     newest.take(frame(blue, noise=10))  # the encoder's own noise is no change
     assert newest.change == 1 and newest.objection(1, CLICK) is None
     newest.take(frame(red))
@@ -913,8 +921,8 @@ def test_the_device_hears_while_an_action_is_waited_for(monkeypatch):
     """The gateway's side says so every half second, and that it gave up; the device's side passes it on."""
     monkeypatch.setattr(live_worker, "ACT_SECONDS", 1.3)
     newest = live_worker.Newest()
-    newest._given[4] = live_worker.Given(None, 1, 77)
-    newest.frame, newest.received = object(), time.monotonic() + 60
+    newest._given[4] = live_worker.Picture(None, None, 1, 77, 0)
+    newest.now = live_worker.Picture(object(), None, 1, 77, time.monotonic() + 60)
     newest.objection = lambda number, action: None
     sent, said = [], []
     channel = SimpleNamespace(readyState="open", send=sent.append)
@@ -964,7 +972,119 @@ def test_a_picture_brings_the_window_that_was_in_front_with_it():
             packets = H264Encoder._packetize(H264Encoder._split_bitstream(live_worker.with_front(data, front)), max_payload_size=1100)
             frame, = decoder.decode(JitterFrame(data=b"".join(h264_depayload(p) for p in packets), timestamp=n * 3000))
             newest.take(frame)
-            assert newest.front == front
-            number = newest.give()
+            assert newest.now.front == front
+            number = newest.give(newest.now)
             assert number == min(n + 1, 4) and newest.given(number).front == front and newest.change == 1  # though it looks the same
     assert live_worker.front_of(SimpleNamespace(side_data={})) == 0 and live_worker.with_front(b"no slice", 5) == b"no slice"
+
+
+def test_a_picture_and_its_number_cannot_come_apart(monkeypatch):
+    """Another picture arrives while one is being given out."""
+    newest = live_worker.Newest()
+    one, other = (live_worker.Picture(name, name, n, n, time.monotonic()) for n, name in ((1, "one"), (2, "other")))
+    newest.now = one
+    give = newest.give
+    newest.give = lambda picture: setattr(newest, "now", other) or give(picture)
+    monkeypatch.setattr(live_worker, "_jpeg", lambda frame: newest.now and str(frame).encode())
+    connected = SimpleNamespace(connectionState="connected")
+    for picture in (one, other):
+        object.__setattr__(picture, "frame", type("F", (str,), {"width": 9, "height": 9})(picture.small))
+    got = asyncio.run(live_worker._view(connected, newest, {}))
+    assert base64.b64decode(got["image"]["data"]) == b"one" and newest.given(got["frame"]).front == 1
+    after = asyncio.run(live_worker._view(connected, newest, {"after": got["frame"], "wait": 5}))
+    assert after["changed"] and base64.b64decode(after["image"]["data"]) == b"other"  # at once
+
+
+def test_a_cancelled_lease_stays_so_whatever_else_looks_at_it(monkeypatch):
+    lease, looking, go_on = live.Lease(), threading.Event(), threading.Event()
+    was = time.monotonic
+
+    def slow():
+        if threading.current_thread() is thread:
+            looking.set()
+            go_on.wait(5)
+        return was()
+
+    thread = threading.Thread(target=lambda: lease.valid)
+    monkeypatch.setattr(live.time, "monotonic", slow)
+    thread.start()
+    looking.wait(5)
+    cancelling = threading.Thread(target=lease.cancel)
+    cancelling.start()
+    go_on.set()
+    thread.join()
+    cancelling.join()
+    lease.renew()
+    assert not lease.valid
+
+
+def test_an_action_whose_caller_is_gone_ends_its_view():
+    stopped, asked = threading.Event(), threading.Event()
+    worker = SimpleNamespace(running=True, ask=lambda *a: asked.set() or stopped.wait(5), stop=stopped.set)
+    views = live.LiveViews(SimpleNamespace())
+    views._connection = lambda device: None
+    views._views["me", "pc"] = live._View(worker, 0, {"mode": "control"}, None, {"width": 9, "height": 9})
+
+    async def run():
+        calling = asyncio.create_task(views.act("pc", 1, {"action": "press", "keys": "a"}))
+        await asyncio.to_thread(asked.wait, 5)
+        calling.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await calling
+        assert await asyncio.to_thread(stopped.wait, 5)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(live, "current_call", lambda: SimpleNamespace(transfer_owner="me"))
+        patch.setattr(live, "mark_started", lambda **fields: None)
+        asyncio.run(run())
+
+
+@pytest.mark.parametrize("script, noted", [
+    ([1, 1, 1], [1, 2, 3]),
+    ([0, 2, 1], [0, 0, 3]),  # one kept back: what comes out next is not surely the newest
+    ([0, "other", 1], [2, 3]),  # the encoder failed with the first kept back; another took over with the second
+    ([0, 1, 1], [0, 0]),  # always one behind: never certain
+])
+def test_a_note_goes_only_with_the_picture_it_was_taken_with(monkeypatch, script, noted):
+    from PIL import Image
+
+    from contextbridge.computer import stream_worker
+
+    class Slow:
+        size, name = (64, 64), "first"
+
+        def __init__(self, *args):
+            pass
+
+        def encode(self, frame, key, kbit):
+            step = script.pop(0)
+            if step == "other":
+                self.name, step = "second", 1
+            return [(False, b"\x00\x00\x01\x65picture")] * step
+
+    monkeypatch.setattr(stream_worker, "Encoder", Slow)
+    fronts, sent, ended = iter(range(1, 9)), [], threading.Event()
+
+    def picture():
+        if not script:
+            raise EOFError
+        image = Image.new("RGB", (64, 64))
+        image.info["front"] = next(fronts)
+        return image
+
+    capturer = live_worker.Capturer(picture, 1000, 400, lambda data, stamp: sent.append(data), lambda why: ended.set())
+    capturer.start()
+    assert ended.wait(5)
+    found = [int(data.split(live_worker._FRONT)[1].split(b"\x80")[0]) if live_worker._FRONT in data else 0 for data in sent]
+    assert found == noted
+
+
+def test_a_blanked_window_is_not_noted_as_seen():
+    bar = win(2, (0, 0, 40, 40), r"C:\apps\KeePassXC.exe")
+    screen = Fake(win(1, (0, 0, 40, 40)), bar)
+    chooser = Chooser(frozenset(), frozenset({"keepassxc"}))
+    whole = screen.whole
+    whole.chooser = chooser
+    assert whole.picture() is not None and not whole.shows(1)  # just opened: blanked in full, with what lies over it
+    screen.shows(after=2)
+    assert whole.shows(1) and not whole.shows(2) and not whole.shows(77)
