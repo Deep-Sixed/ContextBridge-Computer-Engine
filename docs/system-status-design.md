@@ -84,7 +84,8 @@ When more than one could apply, the first of these decides, and nothing later in
 | `defender_definitions_age_days` | Whole days | Windows: `SignaturesLastUpdated` | Low |
 | `secure_boot` | `enabled`, `disabled` | Windows: `UEFISecureBootEnabled`. Linux: the `SecureBoot` EFI variable | Low |
 | `tpm` | `none`, `1.2`, `2.0` | Windows: `Tbsi_GetDeviceInfo`. Linux: `tpm_version_major` in sysfs | Version only. No key is opened |
-| `code_integrity` | `enabled` and `test_signing`, each true or false; `memory_integrity`: `on`, `audit_only`, `off` | Windows: `NtQuerySystemInformation`, code integrity class | Low. [One number holds more than this](#what-a-source-gives-beyond-the-table) |
+| `code_integrity` | `enabled` and `test_signing`, each true or false | Windows: `NtQuerySystemInformation`, code integrity class | Low. [One number holds more than this](#what-a-source-gives-beyond-the-table) |
+| `memory_integrity` | `on`, `audit_only`, `off` | Windows: the same answer | Low |
 | `smart_app_control` | `off`, `on`, `evaluation` | Windows: `VerifiedAndReputablePolicyState` | Low |
 | `kernel_lockdown` | `none`, `integrity`, `confidentiality` | Linux: `/sys/kernel/security/lockdown` | Low |
 | `rdp_setting` | `allowed`, `denied` | Windows: `fDenyTSConnections` | **High:** a way in |
@@ -100,7 +101,7 @@ The tool and field descriptions must say this.
 
 - **`antivirus` and `firewall` are Security Center's opinion.** When that service is stopped, the call returns `S_FALSE` together with a health of "poor". **Only `S_OK` is accepted;** `S_FALSE` is `unknown`, `source_unavailable`. Microsoft lists no supported Windows Server version for the call, so it is not made there and both fields are `unknown`, `source_unavailable`.
 - **`firewall_service` says that a service is active, not that traffic is filtered.** An active `nftables` can have no rules, and reading rules needs root. `not_active` means that at least one of the three is installed and none is active. Rules can still be loaded another way. With none installed the field is `unknown`, `source_unavailable`. One active service is enough for `active`; `not_active` needs the state of all three, so if any can't be read the field is `unknown`.
-- **`memory_integrity` in audit mode blocks nothing**, so it is `audit_only`, never `on`.
+- **`memory_integrity` is `unknown`, `ambiguous` when Windows reports both enforcement and audit mode.** Microsoft documents that the audit flag can be set whether or not enforcement is on, but not what the two mean together. `audit_only` means that the audit flag is set and the enforcement flag is not.
 - **`defender_definitions_age_days` covers Microsoft Defender only**, and means little when another antivirus is active. A date in the future is `ambiguous`.
 - **`rdp_setting` and `rdp_nla_setting` are configuration.** They don't show whether the port can be reached. Group Policy overrides the local setting, so its value is read first. The local value is used **only when the policy value is confirmed absent**. A policy value that is denied, malformed or timed out makes the field `unknown`; it never falls back to a local value that may be overruled.
 - **`ssh_service` and `xrdp_service` are service states**, not proof that anyone can or can't connect. Only a service that is fully up is `running`, and only one that is stopped or failed is `not_running`. One that is starting, stopping or reloading is `unknown`, `ambiguous`.
@@ -134,13 +135,20 @@ None of these is asked for. But some interfaces answer with more than one fact a
 - **Where a narrower read exists, it must be used.**
 - **Where none exists, the collector keeps only the approved values and discards the rest at once**, before anything is stored, compared, logged, returned or put in an error.
 
-The case known today is `code_integrity`. Windows returns one number whose bits include whether a kernel debugger is attached, which is an excluded check. The collector keeps exactly these bits by mask, and the unmasked number never leaves it:
+The case known today is the source of `code_integrity` and `memory_integrity`. Windows returns one number whose bits include whether a kernel debugger is attached, which is an excluded check. The collector keeps exactly these bits by mask, and the unmasked number never leaves it:
 
 | Bit | Used for |
 |---|---|
 | `0x01` | `enabled` |
 | `0x02` | `test_signing` |
-| `0x400`, `0x800` | `memory_integrity`: `audit_only` if `0x800` is set, otherwise `on` if `0x400` is set, otherwise `off` |
+| `0x400` (enforcement), `0x800` (audit mode) | `memory_integrity`, below |
+
+| `0x400` | `0x800` | `memory_integrity` |
+|---|---|---|
+| Clear | Clear | `off` |
+| Set | Clear | `on` |
+| Clear | Set | `audit_only` |
+| Set | Set | `unknown`, `ambiguous` |
 
 Any other source found to do this is added here before it is used.
 
@@ -235,7 +243,7 @@ The procedure must show, on an isolated copy and for each client before it is ch
 - **Programs are ended with their children** at the deadline. Only `systemctl` and `systemd-detect-virt` are run, at fixed paths with fixed arguments and no shell.
 - One collection runs at a time on a device. A second call waits within its own ten seconds.
 - **A native read that hangs can't be ended**, only abandoned on its own worker thread. The service tools do that today, but start a new worker for every call, so this needs more:
-  - Each source has **one worker slot** on each device. A source is one system interface, whatever number of fields it fills: `antivirus` and `firewall` share one.
+  - Each source has **one worker slot** on each device. A source is one system interface, whatever number of fields it fills: `antivirus` and `firewall` share one, and so do `code_integrity` and `memory_integrity`.
   - The slot stays taken until the read really returns. Meanwhile that source's fields are `unknown`, `busy` at once, and no second read starts.
   - A late result is thrown away and never used for a later call. After that the source works again.
   - Other sources are not affected, and a stuck worker doesn't stop the agent from closing.
@@ -287,7 +295,7 @@ Automated, on Windows and Linux CI:
 4. **`get_system_info` is frozen.** With fixed inputs its whole result, including `policy`, is the same with the setting off and on, and for the same callers.
 5. **Exact fields.** Every field is present, with an allowed combination of status, value and reason. Anything else fails the test.
 6. **Service setting off.** The three fields are `policy_disabled`, and a fake service manager records that it was never asked. Turning it on asks only about the listed names. On Windows, the Linux fields are `not_applicable` whatever the setting.
-7. **Nothing excluded.** The fake registry fails the test if any value outside the list is opened, `AutoAdminLogon` among them, or if a key is listed. Marked user names, serials and passwords in every fake source appear nowhere in results. With every code integrity bit set, only the approved ones have any effect, and the unmasked number is found nowhere.
+7. **Nothing excluded.** The fake registry fails the test if any value outside the list is opened, `AutoAdminLogon` among them, or if a key is listed. Marked user names, serials and passwords in every fake source appear nowhere in results. Setting any other code integrity bit changes nothing in the result, and the unmasked number is found nowhere. All four combinations of `0x400` and `0x800` give the stated `memory_integrity`.
 8. **No leaks through errors.** Each source, the code around the collectors and a malformed call each raise an error holding marked text. The mark appears in no reply, audit log, gateway or agent log, or stderr.
 9. **Audit failures.** Each record in the table is made to fail alone, for a remote and a local device, with the stated result. That includes the remote read that goes ahead.
 10. **Security Center.** `S_FALSE` with "poor" gives `source_unavailable`. Other return codes and unlisted health values are `unknown`. On Windows Server the call is never made.
@@ -342,7 +350,7 @@ The independent reviewer of revision 3 answered its three questions, and the des
 - **Audit:** a remote read goes ahead when the gateway can't record its start. Revision 3 said that it was refused.
 - **Other gateways:** offering the tool through one is no longer part of S1. Relinking could widen a client's access, so it is ruled out until a procedure is shown not to.
 - **SSH and xRDP:** `started_on_demand` is now `activation_configured`, because a configured trigger doesn't prove that it works.
-- **Code integrity:** the source also reports an excluded fact, so the design now says which bits are kept and that the rest are discarded at once. Audit mode is a value of its own.
+- **Code integrity:** the source also reports an excluded fact, so the design now says which bits are kept and that the rest are discarded at once. `memory_integrity` is a field of its own, and `unknown` when enforcement and audit mode are both reported.
 - The permission table includes the gateway's limits on remote scopes and devices.
 - Going back takes the permission off clients before the tool is turned off.
 - Listed: every registry value that is read.
