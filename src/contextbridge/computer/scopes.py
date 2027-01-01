@@ -40,6 +40,8 @@ SCOPE_DUPLICATE_SCAN = "computer:duplicate_scan"
 # a client that may see screenshots gets no text with them.
 SCOPE_CLIPBOARD_OBSERVE = "clipboard:observe"
 SCOPE_CLIPBOARD_READ_IMAGE = "clipboard:read_image"
+# Copied text, after the person at the computer allows it (docs/clipboard-c2-plan.md).
+SCOPE_CLIPBOARD_READ_TEXT = "clipboard:read_text"
 # Searching a ledger a device offers through one of its own MCP servers. No built-in tool uses it: the device's
 # owner names it as that server's `scope`, so reading files never implies reading the ledger.
 SCOPE_LEDGER_READ = "ledger:read"
@@ -48,7 +50,7 @@ ALL_SCOPES = (
     SCOPE_ADMIN_WRITE, SCOPE_LOGS_READ, SCOPE_LOGS_SECURITY, SCOPE_REGISTRY_READ, SCOPE_DIAGNOSTICS_CRASH,
     SCOPE_DESKTOP_LOCK, SCOPE_DESKTOP_APP_CAPTURE, SCOPE_DESKTOP_CONSENT_REQUEST, SCOPE_BROWSER_OBSERVE,
     SCOPE_BROWSER_ACT, SCOPE_BACKUP_READ, SCOPE_BACKUP_CREATE, SCOPE_DUPLICATE_SCAN,
-    SCOPE_CLIPBOARD_OBSERVE, SCOPE_CLIPBOARD_READ_IMAGE, SCOPE_DESKTOP_CAPTURE, SCOPE_DESKTOP_LIVE,
+    SCOPE_CLIPBOARD_OBSERVE, SCOPE_CLIPBOARD_READ_IMAGE, SCOPE_CLIPBOARD_READ_TEXT, SCOPE_DESKTOP_CAPTURE, SCOPE_DESKTOP_LIVE,
     SCOPE_DESKTOP_APP_ACT, SCOPE_DESKTOP_ACT, SCOPE_LEDGER_READ,
 )
 

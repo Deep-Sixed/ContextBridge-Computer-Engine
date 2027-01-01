@@ -9,6 +9,7 @@ so an agent never trusts the shape of what the gateway sends.
 from __future__ import annotations
 
 import importlib.util
+import threading
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -22,6 +23,7 @@ from . import (
     browser,
     capture,
     clipboard,
+    clipboard_access,
     commands,
     consent,
     crash,
@@ -46,6 +48,7 @@ from .commands import ExitCallback, SessionManager
 from .federation import MAX_ARGUMENT_BYTES, FederatedTool, Federation, McpServerConfig
 from .policy import ComputerPolicy, PolicyError, PolicyViolation
 from .scopes import (
+    SCOPE_CLIPBOARD_READ_TEXT,
     SCOPE_DESKTOP_ACT,
     SCOPE_DESKTOP_APP_ACT,
     SCOPE_DESKTOP_APP_CAPTURE,
@@ -81,6 +84,10 @@ ACCESS_REQUEST_TOOL = "request_desktop_access"
 ACCESS_END_TOOL = "end_desktop_access"
 # Tools tied to one client's access session, offered together.
 ACCESS_TOOLS = frozenset({CAPTURE_TOOL, LIVE_TOOL, LIVE_ACT_TOOL, ACCESS_REQUEST_TOOL, ACCESS_END_TOOL})
+# Copied text, handed over once the person at the computer allows it (clipboard_access.py).
+CLIPBOARD_TEXT_TOOL = "read_clipboard_text"
+# Tools that put a prompt on the computer's screen: their calls name the client, and its grant owns what is allowed.
+PROMPTING_TOOLS = ACCESS_TOOLS | {CLIPBOARD_TEXT_TOOL}
 # Scopes no federated tool may use where capture is on: their use depends on that session.
 CONSENT_SCOPES = frozenset({SCOPE_DESKTOP_APP_CAPTURE, SCOPE_DESKTOP_CONSENT_REQUEST, SCOPE_DESKTOP_CAPTURE,
                             SCOPE_DESKTOP_LIVE, SCOPE_DESKTOP_APP_ACT, SCOPE_DESKTOP_ACT})
@@ -89,7 +96,7 @@ CONSENT_SCOPES = frozenset({SCOPE_DESKTOP_APP_CAPTURE, SCOPE_DESKTOP_CONSENT_REQ
 WAKE_RELAY_TOOL = wake.RELAY_TOOL
 # Device tools only the gateway calls; never offered to, or callable by, MCP clients.
 INTERNAL_TOOLS = DIRECT_TOOLS | {WAKE_RELAY_TOOL}
-OWNED_TOOLS = TRANSFER_WRITE_TOOLS | DIRECT_WRITE_TOOLS | BROWSER_TOOLS | ACCESS_TOOLS
+OWNED_TOOLS = TRANSFER_WRITE_TOOLS | DIRECT_WRITE_TOOLS | BROWSER_TOOLS | PROMPTING_TOOLS
 READ_TOOLS = frozenset(
     {"list_directory", "read_file", "get_file_info", "search_files", "search_code", "get_system_info"}
 ) | TRANSFER_READ_TOOLS
@@ -143,7 +150,7 @@ DUPLICATE_SAVE_TOOL = "save_duplicate_report"
 # The clipboard (clipboard.py): offered only where the device's policy turns each on.
 CLIPBOARD_INFO_TOOL = "get_clipboard_info"
 CLIPBOARD_IMAGE_TOOL = "read_clipboard_image"
-CLIPBOARD_TOOLS = frozenset({CLIPBOARD_INFO_TOOL, CLIPBOARD_IMAGE_TOOL})
+CLIPBOARD_TOOLS = frozenset({CLIPBOARD_INFO_TOOL, CLIPBOARD_IMAGE_TOOL, CLIPBOARD_TEXT_TOOL})
 ENGINE_TOOLS = (
     READ_TOOLS | WRITE_TOOLS | COMMAND_TOOLS | DESKTOP_TOOLS | ACCESS_TOOLS | MEDIA_TOOLS
     | HARDWARE_READ_TOOLS | HARDWARE_CONTROL_TOOLS | DOCUMENT_READ_TOOLS | DOCUMENT_WRITE_TOOLS
@@ -166,7 +173,13 @@ def browser_available() -> bool:
 
 
 def check_federation(servers: tuple[McpServerConfig, ...], policy: ComputerPolicy) -> None:
-    """Refuse a federated tool that would show the screen without the access session capture_screen needs."""
+    """Refuse a federated tool that would show the screen, or copied text, without the consent the built-in tools need."""
+    if policy.clipboard.read_text:
+        for server in servers:
+            if SCOPE_CLIPBOARD_READ_TEXT in {server.scope, *server.tool_scopes.values()}:
+                raise PolicyError(f"mcp_servers.{server.name}: {SCOPE_CLIPBOARD_READ_TEXT} needs the consent of the person "
+                                  "at the computer, which a federated tool can't ask for; use another scope or turn "
+                                  "clipboard.read_text off")
     if policy.desktop.capture == "off" and not policy.desktop.live.enabled:
         return
     for server in servers:
@@ -196,6 +209,8 @@ def call_succeeded(tool: str, result: Any) -> bool:
         return result.get("exit_code") == 0 and not result.get("timed_out")
     if tool == ACCESS_REQUEST_TOOL and isinstance(result, dict):
         return result.get("decision") == "granted"
+    if tool == CLIPBOARD_TEXT_TOOL and isinstance(result, dict):
+        return result.get("decision") == "released"
     if tool in TASK_WRITE_TOOLS | {REGISTRY_WRITE_TOOL} and isinstance(result, dict):
         return result.get("outcome") == "completed"
     if tool in SERVICE_CONTROL_TOOLS | {SERVICE_CONFIGURE_TOOL} and isinstance(result, dict):
@@ -274,6 +289,8 @@ def available_tools(policy: ComputerPolicy) -> frozenset[str]:
             names.add(CLIPBOARD_INFO_TOOL)
         if policy.clipboard.read_image:
             names.add(CLIPBOARD_IMAGE_TOOL)
+        if policy.clipboard.read_text:
+            names.add(CLIPBOARD_TEXT_TOOL)
     return frozenset(names)
 
 
@@ -326,14 +343,21 @@ class Engine:
         self.tools = tools
         self.access: consent.DesktopAccess | None = None
         self.live: live.LiveSender | None = None
-        if ACCESS_REQUEST_TOOL in tools:
-            if consent_ui is None:
-                from .consent_windows import WindowsConsentUI
+        self.clipboard: clipboard_access.ClipboardAccess | None = None
+        if consent_ui is None and tools & {ACCESS_REQUEST_TOOL, CLIPBOARD_TEXT_TOOL}:
+            from .consent_windows import WindowsConsentUI
 
-                consent_ui = WindowsConsentUI()
+            consent_ui = WindowsConsentUI()
+        gate = threading.Lock()  # screen access and copied text never show two prompts at once
+        if CLIPBOARD_TEXT_TOOL in tools:
+            assert consent_ui is not None
+            self.clipboard = clipboard_access.ClipboardAccess(
+                self.policy.clipboard, clipboard.platform_clipboard, consent_ui, state=state, gate=gate)
+        if ACCESS_REQUEST_TOOL in tools:
+            assert consent_ui is not None
             self.access = consent.DesktopAccess(
                 self.policy.desktop.consent, self.policy.desktop.applications, consent_ui, state=state,
-                application=CAPTURE_TOOL in tools, live=LIVE_TOOL in tools, control=LIVE_ACT_TOOL in tools)
+                application=CAPTURE_TOOL in tools, live=LIVE_TOOL in tools, control=LIVE_ACT_TOOL in tools, gate=gate)
             if LIVE_TOOL in tools:
                 shown = chooser(self.policy)
                 self.live = live.LiveSender(self.policy.desktop, shown)
@@ -371,17 +395,27 @@ class Engine:
         mark_started(mcp_server=self.federation.server_for(tool), **digest)
         return self.federation.call(tool, arguments)
 
+    @property
+    def _approvals(self) -> list[consent.DesktopAccess | clipboard_access.ClipboardAccess]:
+        """What the person at the computer can have allowed: seeing the screen, reading copied text."""
+        return [a for a in (self.access, self.clipboard) if a is not None]
+
+    @property
+    def prompt_open(self) -> bool:
+        """Whether an AI's request is on the screen now; input from elsewhere is held back meanwhile."""
+        return any(a.prompt_open for a in self._approvals)
+
     def fence_owner(self, owner_key: str) -> None:
         """Non-blocking fence preventing new or in-flight browser workers for ``owner_key``."""
         if self.browser is not None:
             self.browser.fence_owner(owner_key)
-        if self.access is not None:
-            self.access.fence(owner_key)
+        for approvals in self._approvals:
+            approvals.fence(owner_key)
 
     def revoke_owner(self, owner_key: str) -> bool:
         """Immediately fence and terminate browser state and desktop access owned by ``owner_key``."""
-        if self.access is not None:
-            self.access.fence(owner_key)
+        for approvals in self._approvals:
+            approvals.fence(owner_key)
         if self.browser is not None:
             return self.browser.revoke_owner(owner_key)
         return False
@@ -389,16 +423,18 @@ class Engine:
     def on_gateway_disconnected(self) -> int:
         """Stop managed browser workers and end desktop access when the gateway disconnects; returns how many
         browser workers were stopped."""
-        if self.access is not None:
-            self.access.end_all("gateway_disconnected")
+        for approvals in self._approvals:
+            approvals.end_all("gateway_disconnected")
+        if self.clipboard is not None:
+            self.clipboard.advance(None)
         if self.browser is not None:
             return self.browser.on_gateway_disconnected()
         return 0
 
     def shutdown(self) -> None:
         self.duplicates.shutdown()
-        if self.access is not None:
-            self.access.shutdown()
+        for approvals in self._approvals:
+            approvals.shutdown()
         if self.live is not None:
             self.live.shutdown()
         if self.browser is not None:
@@ -820,6 +856,13 @@ def _read_clipboard_image(engine: Any) -> dict[str, Any]:
     if not engine.policy.clipboard.read_image:
         raise PolicyViolation("reading images from the clipboard is disabled on this computer")
     return clipboard.read_clipboard_image(max_pixels=engine.policy.clipboard.max_image_pixels)
+
+
+@_handler(CLIPBOARD_TEXT_TOOL)
+def _read_clipboard_text(engine: Any, reason: str = "") -> dict[str, Any]:
+    if not engine.policy.clipboard.read_text or engine.clipboard is None:
+        raise PolicyViolation("reading copied text is disabled on this computer")
+    return engine.clipboard.read(reason)
 
 
 @_handler("list_hardware")

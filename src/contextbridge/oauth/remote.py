@@ -9,6 +9,7 @@ against ``remote.allow_scopes`` / ``remote.allow_devices`` on every call.
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -89,6 +90,25 @@ def remote_devices(settings: RemoteSettings) -> DeviceGrant:
         return frozenset(d for d in reachable if scope in (per_device.get(d) or ()))
 
     return devices
+
+
+def grant_still_allows(settings: RemoteSettings, store: OAuthStore) -> Callable[[Any, str, tuple[str, ...]], bool]:
+    """Whether the grant behind a token, as stored now, is the one the token was read from (not revoked, expired or
+    narrowed since) and still gives all the scopes on the device."""
+
+    def allows(token: Any, device: str, scopes: tuple[str, ...]) -> bool:
+        claims = getattr(token, "claims", None) or {}
+        grant = store.state["grants"].get(claims.get("grant"))
+        if grant is None or grant.get("revoked_at") is not None or grant["refresh_expires_at"] <= time.time():
+            return False
+        held = store.device_scopes(grant).get(device, ())
+        return (
+            store.grant_revision(grant) == claims.get("grant_rev")
+            and settings.device_allowed(device)
+            and all(s in token.scopes and s in grant["scopes"] and s in held and s in settings.allow_scopes for s in scopes)
+        )
+
+    return allows
 
 
 def _remote_builder(settings: RemoteSettings) -> Any:
@@ -185,7 +205,8 @@ def create_remote_server(
     store.add_revoke_listener(_on_grants_revoked)
     if router.hub is not None:
         router.hub.watch_oauth_store(store, _on_grants_revoked)
-    elif router.local is not None and (router.local.browser is not None or router.local.access is not None):
+    elif router.local is not None and (router.local.browser is not None or router.local.access is not None
+                                       or router.local.clipboard is not None):
         # Without a hub monitor, the local browser's own housekeeping thread, and the thread that watches a
         # desktop access session, look for grants revoked by the command line. Each reads through its own store,
         # since this one belongs to the server's thread.
@@ -193,6 +214,8 @@ def create_remote_server(
             router.local.browser.on_reap.append(GrantWatcher(OAuthStore(store.path), _on_grants_revoked).poll)
         if router.local.access is not None:
             router.local.access.on_watch.append(GrantWatcher(OAuthStore(store.path), _on_grants_revoked).poll)
+        if router.local.clipboard is not None:
+            router.local.clipboard.on_watch.append(GrantWatcher(OAuthStore(store.path), _on_grants_revoked).poll)
 
     provider = ContextBridgeOAuthProvider(
         settings,
@@ -209,6 +232,7 @@ def create_remote_server(
         listener="remote",
         name=name,
         caller=remote_caller(settings, provider),
+        still_granted=grant_still_allows(settings, store),
         client_name=lambda client_id: (store.get_client(client_id) or {}).get("client_name"),
     )
     pages = None

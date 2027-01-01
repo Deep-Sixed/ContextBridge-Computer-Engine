@@ -144,6 +144,9 @@ desktop:
 clipboard:
   observe: false
   read_image: false
+  # Copied text (read_clipboard_text, scope clipboard:read_text). Someone at the computer must allow it, once or for
+  # 15 minutes, and what a program marked as private is never read. See "Copied text" in the README.
+  read_text: false
 
 # Phase 3: inventory only; recording and playback are not supported.
 media:

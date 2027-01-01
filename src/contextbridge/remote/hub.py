@@ -36,17 +36,27 @@ from ..computer.authz import (
     needs_explicit_authorization,
     required_scopes,
 )
-from ..computer.dispatch import ACCESS_TOOLS, BROWSER_TOOLS, ENGINE_TOOLS, OWNED_TOOLS, RESERVED_TOOL_NAMES
+from ..computer.dispatch import (
+    BROWSER_TOOLS,
+    CLIPBOARD_TEXT_TOOL,
+    ENGINE_TOOLS,
+    OWNED_TOOLS,
+    PROMPTING_TOOLS,
+    RESERVED_TOOL_NAMES,
+)
+from ..computer.clipboard_access import clean_answer, clean_problem
 from ..computer.federation import FederatedTool, tools_from_wire
 from ..computer.policy import PolicyViolation
 from ..oauth.store import GrantWatcher
 from .protocol import (
     FEATURE_BROWSER_REVOKE,
+    FEATURE_CLIPBOARD_END,
     FEATURE_DESKTOP_CONSENT,
     FEATURE_HOST_SCOPES,
     FEATURE_REMOTE_DESKTOP,
     FEATURE_TRANSFER_OWNER,
     GATEWAY_FEATURES,
+    TRANSPORT_LOG,
     HANDSHAKE_TIMEOUT_SECONDS,
     MAX_MESSAGE_BYTES,
     PROTOCOL_VERSION,
@@ -63,6 +73,7 @@ from .registry import DeviceRecord, DeviceRegistry, EnrollmentRejected, Registry
 from .tailnet import TailnetAdmissionDenied, verify_local_tailnet_peer
 
 MONITOR_INTERVAL_SECONDS = 0.5
+CLIPBOARD_END_SECONDS = 5.0
 FAILED_ENROLL_DELAY_SECONDS = 1.0
 # Well inside the agent's wait for "welcome" (HANDSHAKE_TIMEOUT_SECONDS).
 TAKEOVER_PROBE_SECONDS = 5.0
@@ -191,6 +202,9 @@ class AgentConnection:
     last_seen: float = field(default_factory=time.monotonic)
     pending: dict[str, _Pending] = field(default_factory=dict)
     dropped: bool = False
+    # The version of the registry under which this device may have approvals for copied text. Another version ends them.
+    clipboard_generation: Any = None
+    clipboard_epoch: int = 0  # the number of that version, for the agent: another one ends what it holds from before
     _seq: itertools.count = field(default_factory=lambda: itertools.count(1))
     _send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -250,6 +264,7 @@ class AgentHub:
         self._last_seen_saved = time.monotonic()
         self._server: Server | None = None
         self._monitor_task: asyncio.Task[None] | None = None
+        self._epochs = itertools.count(time.time_ns())  # never one that an earlier run of this gateway used
         self._background: set[asyncio.Task[None]] = set()
         # Called when the tools a device offers change: it connects, disconnects, or reports new MCP tools.
         self._tools_listeners: list[Callable[[], None]] = []
@@ -291,6 +306,7 @@ class AgentHub:
             open_timeout=HANDSHAKE_TIMEOUT_SECONDS,
             ping_interval=20,
             ping_timeout=20,
+            logger=TRANSPORT_LOG,
         )
         self.port = self._server.sockets[0].getsockname()[1]
         self._monitor_task = asyncio.create_task(self._monitor())
@@ -397,12 +413,17 @@ class AgentHub:
             raise RemoteDenied(
                 f"Device '{name}' runs an agent that does not support browser grant-revocation teardown; upgrade it."
             )
-        if tool in ACCESS_TOOLS and FEATURE_DESKTOP_CONSENT not in conn.features:
+        if tool in PROMPTING_TOOLS and FEATURE_DESKTOP_CONSENT not in conn.features:
             # An older agent would capture without asking the person at the computer.
             raise RemoteDenied(
                 f"Device '{name}' runs an agent that does not ask the person at the computer first; upgrade it to "
                 f"use '{tool}'."
             )
+        if tool == CLIPBOARD_TEXT_TOOL:
+            if FEATURE_CLIPBOARD_END not in conn.features:
+                raise RemoteDenied(f"Device '{name}' runs an agent that can't end access to copied text; upgrade it.")
+            self._recheck_clipboard(conn, needs)
+        epoch = conn.clipboard_epoch  # with nothing awaited since the check, so it is the one the check was made under
         request_id = call.request_id if call is not None else uuid.uuid4().hex[:16]
         future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         conn.pending[request_id] = _Pending(future, call)
@@ -412,8 +433,9 @@ class AgentHub:
                 {"type": "call", "request_id": request_id, "tool": tool, "args": args, "scopes": list(scopes),
                  **({"transfer_owner": call.transfer_owner} if tool in OWNED_TOOLS else {}),
                  **({"caller": {"key": call.caller_key, "name": call.caller_name,
-                                "prompts_per_hour": self.registry.prompt_limit(conn.device.device_id)}}
-                    if tool in ACCESS_TOOLS else {})}
+                                "prompts_per_hour": self.registry.prompt_limit(conn.device.device_id),
+                                **({"clipboard_epoch": epoch} if tool == CLIPBOARD_TEXT_TOOL else {})}}
+                    if tool in PROMPTING_TOOLS else {})}
             )
             reply = await asyncio.wait_for(future, self.call_timeout_seconds)
         except TimeoutError:
@@ -425,6 +447,21 @@ class AgentHub:
             raise DeviceUnavailable(f"Device '{name}' disconnected.") from None
         finally:
             conn.pending.pop(request_id, None)
+        if tool == CLIPBOARD_TEXT_TOOL:
+            # The person may have taken a while to answer, and the device hears of a loss later than this gateway.
+            self._recheck_clipboard(conn, needs)
+            if conn.clipboard_epoch != epoch:
+                raise RemoteDenied(f"The device registry changed during the call to '{tool}'; ask again.")
+            if reply.get("ok") is True:
+                answer = clean_answer(reply.get("result"))
+                if answer is None:
+                    raise RemoteFailed(f"Device '{name}' gave an unexpected answer.", started=True, answered=True)
+                return answer
+            problem = reply.get("error") if isinstance(reply.get("error"), dict) else {}
+            message = f"Device '{name}': {clean_problem(problem.get('message'))}"  # never the device's own words
+            if problem.get("kind") == "denied":
+                raise RemoteDenied(message)
+            raise RemoteFailed(message, started=bool(reply.get("started")) or bool(call and call.started), answered=True)
         if reply.get("ok") is True and isinstance(reply.get("result"), dict):
             return reply["result"]
         problem = reply.get("error") if isinstance(reply.get("error"), dict) else {}
@@ -432,6 +469,57 @@ class AgentHub:
         if problem.get("kind") == "denied":
             raise RemoteDenied(message)
         raise RemoteFailed(message, started=bool(reply.get("started")) or bool(call and call.started), answered=True)
+
+    def _recheck_clipboard(self, conn: AgentConnection, needs: tuple[str, ...]) -> None:
+        """Raise unless the registry, read again now, still lets this device hand over copied text."""
+        try:
+            self.registry.refresh(reread=True)
+            tells = self.registry.tells_changes()
+        except (RegistryError, OSError):
+            self._end_clipboard(conn, None)
+            raise RemoteDenied("The device registry can't be read, so copied text is not handed over.") from None
+        if not tells:
+            raise RemoteDenied("The gateway's disk doesn't record when the device registry changes, so copied text is "
+                               "not handed over.")
+        record = self.registry.get(conn.device.device_id)
+        if record is None or not record.active or conn.dropped:
+            raise RemoteDenied(f"Device '{conn.device.name}' has been revoked.")
+        self._note_scopes(conn, record)
+        if missing := [s for s in needs if s not in record.scopes]:
+            raise RemoteDenied(f"Device '{record.name}' is not authorized for {', '.join(missing)}.")
+
+    def _note_scopes(self, conn: AgentConnection, record: DeviceRecord) -> None:
+        """Record a change of a connected device's scopes and tell clients to list tools again. Calls already follow
+        the registry.
+
+        What someone allowed for copied text ends with any change to the registry. Looking for the scope alone would
+        miss one that was taken away and given back between two looks."""
+        self._end_clipboard(conn, self.registry.generation)
+        if record.scopes != conn.device.scopes:
+            self._log("device_scopes_changed", device=record.name, device_id=record.device_id,
+                      before=conn.device.scopes, after=record.scopes)
+            conn.device = record
+            self._tools_changed()
+
+    def _end_clipboard(self, conn: AgentConnection, generation: Any) -> None:
+        """End what the device holds from before, if ``generation`` of the registry is another one than it was given
+        under. None: the registry can't be read, and nobody can say that what was allowed still is."""
+        if conn.clipboard_generation == generation:
+            return
+        conn.clipboard_generation = generation
+        conn.clipboard_epoch = next(self._epochs)
+        if CLIPBOARD_TEXT_TOOL in conn.tools:
+            task = asyncio.create_task(self._send_clipboard_end(conn, conn.clipboard_epoch))
+            self._background.add(task)
+            task.add_done_callback(self._background.discard)
+
+    async def _send_clipboard_end(self, conn: AgentConnection, epoch: int) -> None:
+        try:
+            await asyncio.wait_for(conn.send({"type": "end_clipboard_access", "epoch": epoch}), CLIPBOARD_END_SECONDS)
+        except (TimeoutError, ConnectionClosed, OSError):
+            # Without the message the device would keep an approval that has ended. Losing the gateway ends it too.
+            if not conn.dropped:
+                self._disconnect(conn, "clipboard", "could not tell the device that access to copied text ended")
 
     # ------------------------------------------------------------ handshake
 
@@ -563,6 +651,7 @@ class AgentHub:
         self, ws: ServerConnection, msg: dict[str, Any], peer: str | None
     ) -> AgentConnection | None:
         self.registry.refresh()
+        generation = self.registry.generation
         device_id = msg.get("device_id")
         device = self.registry.get(device_id) if isinstance(device_id, str) else None
         if device is None or not device.active:
@@ -594,13 +683,17 @@ class AgentHub:
             # Only tools this gateway knows: anything else fails closed (not listed, every call denied).
             tools=frozenset(t for t in reported if t in ENGINE_TOOLS and
                             (t not in OWNED_TOOLS or FEATURE_TRANSFER_OWNER in features_from_wire(caps.get("features")))
-                            and (t not in ACCESS_TOOLS
-                                 or FEATURE_DESKTOP_CONSENT in features_from_wire(caps.get("features")))),
+                            and (t not in PROMPTING_TOOLS
+                                 or FEATURE_DESKTOP_CONSENT in features_from_wire(caps.get("features")))
+                            and (t != CLIPBOARD_TEXT_TOOL
+                                 or FEATURE_CLIPBOARD_END in features_from_wire(caps.get("features")))),
             info=_clean_info(caps.get("info")),
             policy=caps.get("policy") if isinstance(caps.get("policy"), dict) else {},
             federated=tools_from_wire(caps.get("federated"), reserved=RESERVED_TOOL_NAMES, unknown_scope=unknown_scope),
             features=features_from_wire(caps.get("features")),
             address=peer,
+            clipboard_generation=generation,
+            clipboard_epoch=next(self._epochs),
         )
         # One admission per device at a time, so two newcomers cannot both get past a live connection.
         async with self._admitting.setdefault(device.device_id, asyncio.Lock()):
@@ -865,14 +958,10 @@ class AgentHub:
             elif now - conn.last_seen > self.heartbeat_seconds * 3:
                 self._log("device_heartbeat_lost", device=conn.device.name, device_id=conn.device.device_id)
                 self._disconnect(conn, "heartbeat", "no heartbeat received")
-            elif record.scopes != conn.device.scopes:
-                # Calls already follow the registry; this records the change and tells clients to list tools again.
-                self._log(
-                    "device_scopes_changed", device=record.name, device_id=record.device_id,
-                    before=conn.device.scopes, after=record.scopes,
-                )
-                conn.device = record
-                self._tools_changed()
+            elif readable:
+                self._note_scopes(conn, record)
+            else:
+                self._end_clipboard(conn, None)
         if not readable:
             raise RegistryError(f"device registry unreadable: {unreadable}")
 

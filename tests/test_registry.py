@@ -107,6 +107,29 @@ def test_add_scopes_needs_an_active_device(registry):
     assert registry.get(record.device_id).scopes == ["computer:read"]
 
 
+def test_remove_scopes_keeps_the_pairing_and_counts(registry):
+    for name in ("thanatos", "friday"):
+        code, _ = registry.create_enrollment(name, ["computer:read", "backup:read"])
+        registry.redeem(code, public_key(Ed25519PrivateKey.generate()))
+    registry.refresh()
+    first, before = registry.by_name("thanatos"), registry.generation
+    other = DeviceRegistry(registry.path)  # the admin CLI
+    device, removed = other.remove_scopes("thanatos", ["backup:read", "logs:read"])
+    assert removed == ["backup:read"] and device.scopes == ["computer:read"]
+    assert other.add_scopes("thanatos", ["backup:read"])[0].scopes == first.scopes
+    registry.refresh()
+    assert registry.by_name("thanatos") == first and registry.generation[0] == before[0] + 2
+    assert registry.by_name("friday").scopes == first.scopes
+    with pytest.raises(RegistryError, match="at least one"):
+        other.remove_scopes("thanatos", [])
+    with pytest.raises(RegistryError, match="revoke it instead"):
+        other.remove_scopes("thanatos", first.scopes)
+    with pytest.raises(RegistryError, match="no active device"):
+        other.remove_scopes("p70", ["backup:read"])
+    registry.refresh()
+    assert registry.by_name("thanatos") == first
+
+
 def test_add_scopes_leaves_other_devices_alone(registry):
     for name in ("thanatos", "friday"):
         code, _ = registry.create_enrollment(name, ["computer:read"])
@@ -125,6 +148,7 @@ def test_revoke_cancels_pending_enrollment(registry):
 def test_changes_by_another_process_are_detected(registry, tmp_path):
     code, _ = registry.create_enrollment("thanatos", ALL)
     record = registry.redeem(code, public_key(Ed25519PrivateKey.generate()))
+    registry.refresh()  # it reads its own write back
     other = DeviceRegistry(registry.path)  # e.g. the admin CLI
     other.revoke("thanatos")
     assert registry.get(record.device_id).active  # cached until refreshed

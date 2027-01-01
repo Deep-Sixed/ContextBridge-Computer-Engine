@@ -300,6 +300,10 @@ class CallAudit:
     prompt_limit: int | None = None
     """On a device, how many consent prompts an hour the owner chose for it on the gateway's dashboard."""
 
+    clipboard_epoch: tuple[int, int] | None = None
+    """On a device, what a read of copied text was authorized under: this connection to the gateway, and the gateway's
+    number for the permissions."""
+
     listener: str | None = None
     """On the gateway, the listener ``client`` signed in to; client IDs mean something only within one."""
 

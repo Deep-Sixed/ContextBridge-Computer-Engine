@@ -1,6 +1,6 @@
 # Clipboard C2: copied text, both ways
 
-**Status: revision 3, accepted by the independent review once its four edits (M1 to M4) are in, which they are. Nothing here is built. Development and merging are on hold until the owner approves this plan.** C1 (content types and images) is qualified and stays in use; see [`clipboard-design.md`](clipboard-design.md).
+**Status: revision 3, approved by the owner on 2026-12-31. C2a (reading) is implemented and awaits independent review and qualification. C2b (writing) is not started.** C1 (content types and images) is qualified and stays in use; see [`clipboard-design.md`](clipboard-design.md).
 
 **Goal:** say "fix the code I just copied and put it back on my clipboard", under rules the computer enforces and the person controls.
 
@@ -112,7 +112,7 @@ What ContextBridge can't control: the assistant's own provider keeps the convers
 
 ## A change to C1
 
-`get_clipboard_info` gives the exact size of unmarked text today, which for an unmarked password is its length. In C2a it becomes `short`, `medium` or `long`. C1 stays exactly as it is until then, and is qualified again with C2a (Q8).
+`get_clipboard_info` gave the exact size of unmarked text, which for an unmarked password is its length. In C2a it becomes `short`, `medium` or `long`. C1 stays exactly as it is until then, and is qualified again with C2a (Q8).
 
 ## Decisions for the owner
 
@@ -125,6 +125,26 @@ What ContextBridge can't control: the assistant's own provider keeps the convers
 | **D5** | Does writing need approval? | **Yes, each write on its own.** No period | accepted, as changed in revision 3 (M1) |
 | **D6** | Who, and where first? | Claude and ChatGPT, on `thanatos-desktop`, then `p70` | accepted |
 | **D7** | `computer:execute` for these assistants? | Keep it, **accepting the remaining risk** described at the top | accepted |
+
+## As built (C2a)
+
+- **Refusals come back as a `decision`** (`clipboard_sensitive`, `clipboard_changed`, `denied` and so on) instead of an error, because OmniLink replaces error texts with a fixed one and the assistant would not know why. The text is in the answer only when `decision` is `released`.
+- **One prompt at a time** for screen access and copied text together, and one 15-minute period for each device: while one assistant has it, another is offered **Allow once** only.
+- **The clipboard banner sits at the bottom of the screen**, so it never covers the one for screen access. It has **Stop**, but not the stop key combination, which belongs to screen access.
+- **The prompt waits 45 seconds**, less than the 60 after which OmniLink and many clients stop waiting.
+- **Reading long text:** the first 100,000 characters are handed over, and all of the text is checked for secrets. Text over 800,000 bytes (about 400,000 characters) can't be checked whole, so it is refused with `text_too_long`, without a prompt.
+- **Line ends:** Windows line ends (CR LF) are handed over as LF. Nothing else in the text is changed.
+- **An incomplete list of formats is a refusal.** If Windows reports an error while listing them, a registered format's name can't be found, or there are more than 1,024, a private mark could be missing, so the text is not fetched. A history or upload mark with a value other than 0 or 1 counts as private. The image tools (C1) read these cases as before.
+- **An unknown or unusable session is a refusal.** Reading text needs Windows to say that the session is active and unlocked, who is signed in, and that the desktop is usable. One function judges this for reads, prompts and the banner's watch. It is asked before anything else, right before the clipboard is opened, after an answer, and before the text is handed over. The first failure ends the read, so nothing is opened after it, and ends the 15 minutes. That includes the secure desktop: a UAC prompt or Ctrl+Alt+Del ends them too. This is stricter than the `usable` flag that C1 goes by.
+- **Permission is checked again before the text leaves the gateway.** The gateway reads the stored grant and the device registry's file again after the device answers, and drops the text if either no longer allows it, can't be read, or changed meanwhile, even if it was changed back. So a revocation counts from the moment it is made, not from when the device hears of it.
+- **Any change to the device registry ends the 15 minutes**, any open clipboard prompt and any read under way, on every device. An approval belongs to one version of the registry: a revision number saved in it, which only goes up, its contents, and the file's own identity, which also tells of an edit by hand, even one that is undone to the byte and puts the time of the last write back. So a scope that is taken away and given back ends the approval even if nothing looked in between. The price: enrolling or revoking another device, or changing a prompt limit, also ends the 15 minutes, and the person is asked again.
+- **Every read carries the number of the version it was let in under** (`clipboard_epoch`). The device pairs it with a number for its current connection, so a read left from an earlier connection never fits. It takes in the newest number it hears of, from a call or from the gateway's message that the registry changed, in whichever order those arrive, and ends what it holds from before. It refuses a read with another number before the clipboard is opened, once it is open, when the prompt opens and when it would hand the text over, so a read that waited somewhere can't use or give a newer approval. The gateway compares the number again when the answer comes. An agent or gateway that doesn't know these numbers can't read copied text.
+- **Permissions are changed with commands** (`add-scopes`, `remove-scopes`, `revoke`, pairing and the dashboard). Each one raises the revision, so none can be missed. Editing the registry file by hand is not a supported way to change them. It is still noticed, by the time of the file's last change of any kind, with one limit: that time moves in steps of up to some 16 ms and follows the computer's clock, so an edit that is undone to the byte could only be missed if both it and the version before it got exactly the same time. An approval takes at least three seconds to give, so that needs the clock to be set back. Where the disk doesn't record such times at all, which the gateway tries once, copied text is not handed over.
+- **If the device can't be told** that an approval ended within 5 seconds, the gateway drops the connection, which ends it too. The same happens to approvals when the registry can't be read.
+- **The session is checked again while waiting.** Another program can keep the clipboard open for up to a second. The session and the approval are checked before each try to open it, once it is open, before anything on it is looked at, and right before the text is fetched. Between that last check and the fetch, Windows gives no way to rule out a lock; the check before the text is handed over comes after both, and withholds it.
+- **The gateway passes on only answers it knows:** text with `released`, otherwise its own words for the decision or the problem, never the device's. Debug logging of the connections can't be turned on, because it would write whole answers.
+- **The banner counts the reads** ("Read 3 times, last at 14:05"), so two within one minute both show.
+- **The two logging fixes** under "Nothing is kept" concern text sent *to* a tool. Reading has none, so they come with C2b.
 
 ## Sequence
 

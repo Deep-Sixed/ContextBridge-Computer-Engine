@@ -163,6 +163,11 @@ def test_admin_add_scopes(tmp_path, capsys):
     assert "already had" in capsys.readouterr().out
     with pytest.raises(SystemExit, match="no active device"):
         admin.main(["--config", str(config), "add-scopes", "desktop", "backup:read"])
+    capsys.readouterr()
+    admin.main(["--config", str(config), "remove-scopes", "laptop", "backup:read"])
+    assert "Removed: backup:read" in capsys.readouterr().out
+    with pytest.raises(SystemExit, match="unknown scope"):
+        admin.main(["--config", str(config), "remove-scopes", "laptop", "nope"])
 
 
 def test_oauth_client_registration_defaults_to_the_legacy_set(tmp_path, monkeypatch):

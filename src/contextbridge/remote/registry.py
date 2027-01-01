@@ -1,7 +1,7 @@
 """Device registry: who may connect as an agent, with what key, and with what scopes.
 
 Stored as one JSON file on the gateway host (mode 0600). The admin CLI creates
-one-time enrollment codes, adds scopes to devices and revokes them; the gateway
+one-time enrollment codes, adds scopes to devices, removes them, and revokes devices; the gateway
 redeems codes and re-reads the file whenever it changes, so an added scope or a
 revocation takes effect on a running gateway within about a second.
 
@@ -14,6 +14,7 @@ import base64
 import contextlib
 import hashlib
 import hmac
+import itertools
 import json
 import os
 import re
@@ -99,11 +100,74 @@ class DeviceRecord:
         return True
 
 
+_never_twice = itertools.count(1)
+
+
+def _changed_at(path: Path, st: os.stat_result) -> int:
+    """When the file last changed in any way. Unlike the time of its last write, a program can't simply put it back.
+    Where it can't be told, a number that is never the same: each look then counts as another version."""
+    if os.name != "nt":
+        return st.st_ctime_ns
+    changed = _windows_change_time(path)  # st_ctime is when the file was made there
+    return changed if changed else -next(_never_twice)
+
+
+def _windows_change_time(path: Path) -> int | None:  # pragma: no cover - Windows
+    import ctypes
+    from ctypes import wintypes as w
+
+    class BASIC(ctypes.Structure):  # FILE_BASIC_INFO
+        _fields_ = [("created", ctypes.c_longlong), ("accessed", ctypes.c_longlong), ("written", ctypes.c_longlong),
+                    ("changed", ctypes.c_longlong), ("attributes", w.DWORD)]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE]
+    kernel32.CreateFileW.restype = w.HANDLE
+    kernel32.GetFileInformationByHandleEx.argtypes = [w.HANDLE, ctypes.c_int, w.LPVOID, w.DWORD]
+    kernel32.CloseHandle.argtypes = [w.HANDLE]
+    # Its attributes only, sharing everything, so that it is never in the way of a write or a replacement.
+    handle = kernel32.CreateFileW(str(path), 0x80, 0x7, None, 3, 0, None)
+    if handle in (None, w.HANDLE(-1).value):
+        return None
+    try:
+        info = BASIC()
+        found = kernel32.GetFileInformationByHandleEx(handle, 0, ctypes.byref(info), ctypes.sizeof(info))
+        return info.changed if found else None
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _records_changes(folder: Path) -> bool:
+    try:
+        fd, name = tempfile.mkstemp(dir=folder, prefix=".change-test.")
+        os.close(fd)
+        path = Path(name)
+        try:
+            path.write_bytes(b"same")
+            first = path.stat()
+            before = _changed_at(path, first)
+            time.sleep(0.05)  # several steps of the clock that files are stamped by
+            path.write_bytes(b"same")
+            os.utime(path, ns=(first.st_atime_ns, first.st_mtime_ns))
+            return 0 < before < _changed_at(path, path.stat())
+        finally:
+            path.unlink()
+    except OSError:
+        return False
+
+
+def _revision(state: dict[str, Any]) -> int:
+    value = state.get("revision")
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+
 class DeviceRegistry:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self._state: dict[str, Any] | None = None
-        self._stamp: tuple[int, int, int] | None = None
+        self._stamp: tuple[int, ...] | None = None
+        self._digest = ""
+        self._tells: bool | None = None
 
     # -------------------------------------------------------------- storage
 
@@ -127,6 +191,7 @@ class DeviceRegistry:
         return state
 
     def _write(self, state: dict[str, Any]) -> None:
+        state["revision"] = _revision(state) + 1  # beside the devices, where an older gateway ignores it
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=f".{self.path.name}.", suffix=".tmp")
         try:
@@ -139,16 +204,16 @@ class DeviceRegistry:
             with contextlib.suppress(OSError):
                 os.unlink(tmp)
             raise
-        self._state = state
-        self._stamp = self._file_stamp()
+        # Read back at the next look, like any change: a stamp taken now could be that of somebody's later edit.
+        self._state = self._stamp = None
 
-    def _file_stamp(self) -> tuple[int, int, int] | None:
+    def _file_stamp(self) -> tuple[int, ...] | None:
         """Identity of the file on disk; every atomic write replaces the inode."""
         try:
             st = self.path.stat()
         except FileNotFoundError:
             return None
-        return (st.st_ino, st.st_mtime_ns, st.st_size)
+        return (st.st_ino, st.st_mtime_ns, st.st_size, _changed_at(self.path, st))
 
     @contextlib.contextmanager
     def _locked(self) -> Iterator[dict[str, Any]]:
@@ -166,17 +231,20 @@ class DeviceRegistry:
                 if fcntl is not None:
                     fcntl.flock(lock, fcntl.LOCK_UN)
 
-    def refresh(self) -> bool:
-        """Reload if the file changed on disk. Returns True when it did."""
+    def refresh(self, *, reread: bool = False) -> bool:
+        """Reload if the file changed on disk, or in any case with ``reread``. Returns True when it did reload.
+
+        The stamp is taken before the contents, so these are never older than it says."""
         stamp = self._file_stamp()
-        if self._state is not None and stamp == self._stamp:
-            return False
         if stamp is None:
             with self._locked():
                 pass  # creates the file with a fresh gateway_id
-            return True
-        self._state = self._read()
-        self._stamp = stamp
+            stamp = self._file_stamp()
+        elif self._state is not None and stamp == self._stamp and not reread:
+            return False
+        state = self._read()
+        self._state, self._stamp = state, stamp
+        self._digest = hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()
         return True
 
     @property
@@ -189,6 +257,21 @@ class DeviceRegistry:
     @property
     def gateway_id(self) -> str:
         return self.state["gateway_id"]
+
+    @property
+    def generation(self) -> tuple[int, tuple[int, ...] | None, str]:
+        """Which version of the registry this is. Every change makes another one, for good: a change that is undone
+        does not bring the earlier one back. ``revision`` counts the changes made here; the file's own identity also
+        tells of one made by hand, seen or not, where :meth:`tells_changes`."""
+        state = self.state
+        return _revision(state), self._stamp, self._digest
+
+    def tells_changes(self) -> bool:
+        """Whether the disk the registry is on records a change that leaves the same contents and the same time of the
+        last write. Tried once, with a file of its own beside the registry; a failure to try counts as no."""
+        if self._tells is None:
+            self._tells = _records_changes(self.path.parent)
+        return self._tells
 
     # ------------------------------------------------------------- queries
 
@@ -294,6 +377,20 @@ class DeviceRegistry:
                     added = [s for s in dict.fromkeys(scopes) if s not in raw["scopes"]]
                     raw["scopes"] = [*raw["scopes"], *added]
                     return DeviceRecord(**raw), added
+        raise RegistryError(f"no active device named {name!r}")
+
+    def remove_scopes(self, name: str, scopes: list[str]) -> tuple[DeviceRecord, list[str]]:
+        """Take ``scopes`` from an active device, which keeps its key and id. Returns it and the scopes it lost."""
+        if not scopes:
+            raise RegistryError("name at least one scope to remove")
+        with self._locked() as state:
+            for raw in state["devices"].values():
+                if raw["revoked_at"] is None and raw["name"] == name:
+                    removed = [s for s in raw["scopes"] if s in scopes]
+                    if len(removed) == len(raw["scopes"]):
+                        raise RegistryError(f"{name!r} would have no scopes left; revoke it instead")
+                    raw["scopes"] = [s for s in raw["scopes"] if s not in scopes]
+                    return DeviceRecord(**raw), removed
         raise RegistryError(f"no active device named {name!r}")
 
     def revoke(self, name_or_id: str) -> str:

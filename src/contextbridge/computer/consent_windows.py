@@ -37,9 +37,12 @@ from .consent import (
 from .desktop import DesktopUnavailable, per_monitor_dpi
 
 if TYPE_CHECKING:
+    from .clipboard_access import TextPrompt
     from .remote_desktop import OwnerPrompt
 
 GUARD_SECONDS = 1.0  # clicks and keys already on their way when the prompt appears are ignored
+REFUSALS = (("Deny", DENY, 110), ("Don't ask again today", DENY_TODAY, 190))  # (label, answer, width)
+BUTTON_GAP = 12
 ALLOW_DELAY_SECONDS = 3  # the Allow button is off this long, so a click meant for something else can't grant access
 IMO_HARDWARE = 1
 NEEDS_HARDWARE_TEXT = ("It was not allowed. \u201c{}\u201d only works with this computer's own mouse or "
@@ -309,14 +312,16 @@ class _Window:  # pragma: no cover - Windows
         self.api.user32.SendMessageW(hwnd, WM_SETFONT, font or 0, 1)
         return hwnd
 
-    def place(self, client_width: int, client_height: int, *, top: bool) -> None:
-        """Size the window for its content and show it on top: centered, or centered at the top edge."""
+    def place(self, client_width: int, client_height: int, *, top: bool, bottom: bool = False) -> None:
+        """Size the window for its content and show it on top: centered, or centered at the top or bottom edge."""
         api = self.api
         rect = api.w.RECT(0, 0, client_width, client_height)
         api.user32.AdjustWindowRectEx(api.ctypes.byref(rect), self.style, False, self.ex_style)
         width, height = rect.right - rect.left, rect.bottom - rect.top
         x = self.work.left + max(0, (self.work.right - self.work.left - width) // 2)
         y = self.work.top if top else self.work.top + max(0, (self.work.bottom - self.work.top - height) // 2)
+        if bottom:
+            y = max(self.work.top, self.work.bottom - height)
         api.user32.SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE)
         api.user32.ShowWindow(self.hwnd, 4 if self.ex_style & WS_EX_NOACTIVATE else 5)
 
@@ -340,10 +345,12 @@ class _Window:  # pragma: no cover - Windows
         self.api.user32.UnregisterClassW(self.class_name, self.instance)  # which also deletes its brush
 
 
-def _ask(api: _Api, prompt: Prompt | OwnerPrompt, timeout: float, cancelled: Callable[[], bool]) -> str:  # pragma: no cover - Windows
+def _ask(api: _Api, prompt: Prompt | OwnerPrompt | TextPrompt, timeout: float, cancelled: Callable[[], bool]) -> str:  # pragma: no cover - Windows
     u = api.user32
     outcome: list[str] = []
     allow_label = getattr(prompt, "allow_label", "Allow viewing")
+    # (label, answer, width) of each button that allows something; they wait and need hardware alike.
+    allow_buttons = getattr(prompt, "allow_buttons", ((allow_label, ALLOW, 150),))
     needs_hardware = NEEDS_HARDWARE_TEXT.format(allow_label)
     opened = time.monotonic()  # set again once the prompt is on the screen
     waiting = ALLOW_DELAY_SECONDS  # the seconds the Allow button shows; it is enabled at 0
@@ -358,9 +365,10 @@ def _ask(api: _Api, prompt: Prompt | OwnerPrompt, timeout: float, cancelled: Cal
         wait = allow_wait(time.monotonic() - opened)
         if wait != waiting:
             waiting = wait
-            u.SetWindowTextW(allow, with_countdown(allow_label, wait))
-            if not wait:
-                u.EnableWindow(allow, True)
+            for button, (label, _, _) in zip(allows, allow_buttons, strict=True):
+                u.SetWindowTextW(button, with_countdown(label, wait))
+                if not wait:
+                    u.EnableWindow(button, True)
 
     def on_message(message: int, wparam: int, _lparam: int) -> int | None:
         if message == WM_TIMER:
@@ -383,7 +391,7 @@ def _ask(api: _Api, prompt: Prompt | OwnerPrompt, timeout: float, cancelled: Cal
     window = _Window(api, prompt.title, style=WS_POPUP | WS_CAPTION | WS_SYSMENU, ex_style=WS_EX_TOPMOST,
                      on_message=on_message)
     try:
-        margin, width, gap = window.px(24), window.px(520), window.px(12)
+        margin, width, gap = window.px(24), window.px(getattr(prompt, "width", 520)), window.px(BUTTON_GAP)
         y = margin
         for text, font in ((prompt.heading, window.font(14, bold=True)),
                            *((p, window.font(10.5)) for p in prompt.paragraphs)):
@@ -396,16 +404,17 @@ def _ask(api: _Api, prompt: Prompt | OwnerPrompt, timeout: float, cancelled: Cal
         font, button_height = window.font(10.5), window.px(34)
         buttons: list[tuple[Any, str]] = []
         x = margin
-        for label, answer, w in (("Deny", DENY, 110), ("Don't ask again today", DENY_TODAY, 190),
-                                 (with_countdown(allow_label, waiting), ALLOW, 150)):
-            if answer == ALLOW:
-                x = margin + width - window.px(w)
+        for index, (label, answer, w) in enumerate((*REFUSALS, *((with_countdown(text, waiting), answer, w)
+                                                                 for text, answer, w in allow_buttons))):
+            if index == len(REFUSALS):  # the Allow buttons go to the right edge
+                x = margin + width - sum(window.px(w) for *_, w in allow_buttons) - gap * (len(allow_buttons) - 1)
             buttons.append((window.child("BUTTON", label, font, x, y, window.px(w), button_height, WS_TABSTOP), answer))
             x += window.px(w) + gap
         answers = dict(buttons)
         order = [hwnd for hwnd, _ in buttons]
-        allow = order[-1]
-        u.EnableWindow(allow, False)
+        allows = order[-len(allow_buttons):]
+        for button in allows:
+            u.EnableWindow(button, False)
         if not api.wtsapi32.WTSRegisterSessionNotification(window.hwnd, 0):
             raise DesktopUnavailable("cannot watch for the session being locked")
         if not u.SetTimer(window.hwnd, 1, 200, None):
@@ -428,7 +437,7 @@ def _ask(api: _Api, prompt: Prompt | OwnerPrompt, timeout: float, cancelled: Cal
                     finish(DISMISSED)
                     continue
                 target = message.hWnd if message.hWnd in answers else None
-                if target == allow and waiting:
+                if target in allows and waiting:
                     target = None  # a press that starts now doesn't count, even if it ends after the wait
                 pressed = presses.feed(kind, target, message.wParam, hardware=hardware,
                                        inside=target is not None and window.inside(target, message.lParam))
@@ -443,7 +452,7 @@ def _ask(api: _Api, prompt: Prompt | OwnerPrompt, timeout: float, cancelled: Cal
                 if kind == WM_KEYDOWN and (message.wParam == VK_TAB or VK_LEFT <= message.wParam <= VK_DOWN):
                     focus = u.GetFocus()
                     back = message.wParam in (VK_LEFT, VK_UP) or (message.wParam == VK_TAB and u.GetKeyState(VK_SHIFT) < 0)
-                    usable = order[:-1] if waiting else order
+                    usable = order[:-len(allows)] if waiting else order
                     index = usable.index(focus) if focus in usable else (0 if back else -1)
                     u.SetFocus(usable[(index + (-1 if back else 1)) % len(usable)])
                     continue
@@ -461,8 +470,9 @@ class WindowsBanner:  # pragma: no cover - Windows
     """The banner that stays up while an AI can see the screen. It can be dragged, but not covered or hidden."""
 
     def __init__(self, api: _Api, text: Callable[[], str], on_stop: Callable[[str], None],
-                 title: str = BANNER_TITLE) -> None:
+                 title: str = BANNER_TITLE, bottom: bool = False) -> None:
         self._api, self._text, self._on_stop, self._title = api, text, on_stop, title
+        self._bottom = bottom  # a second banner, below the one for screen access, which keeps the stop hotkey
         self._hwnd: Any = None
         self._ready = threading.Event()
         self._error: Exception | None = None
@@ -536,10 +546,11 @@ class WindowsBanner:  # pragma: no cover - Windows
                          window.px(44))
             if not api.wtsapi32.WTSRegisterSessionNotification(window.hwnd, 0):
                 raise DesktopUnavailable("cannot watch for the session being locked")
-            u.RegisterHotKey(window.hwnd, HOTKEY_ID, MOD_ALT_CTRL_SHIFT_NOREPEAT, ord("S"))
+            if not self._bottom:
+                u.RegisterHotKey(window.hwnd, HOTKEY_ID, MOD_ALT_CTRL_SHIFT_NOREPEAT, ord("S"))
             if not u.SetTimer(window.hwnd, 1, 1000, None):
                 raise DesktopUnavailable("cannot update the banner")
-            window.place(pad + width + pad + button_width + pad, height + 2 * pad, top=True)
+            window.place(pad + width + pad + button_width + pad, height + 2 * pad, top=True, bottom=self._bottom)
             self._hwnd = window.hwnd
             self._ready.set()
 
@@ -750,7 +761,7 @@ class WindowsConsentUI:  # pragma: no cover - Windows
         self.api.user32.UnregisterHotKey(None, HOTKEY_ID)
         return True
 
-    def ask(self, prompt: Prompt | OwnerPrompt, timeout: float, cancelled: Callable[[], bool]) -> str:
+    def ask(self, prompt: Prompt | OwnerPrompt | TextPrompt, timeout: float, cancelled: Callable[[], bool]) -> str:
         """Runs on a thread of its own: the calling worker thread may already own other windows or messages."""
         result: list[Any] = []
 
@@ -771,8 +782,8 @@ class WindowsConsentUI:  # pragma: no cover - Windows
         return result[0]
 
     def show_banner(self, text: Callable[[], str], on_stop: Callable[[str], None], *,
-                    title: str = BANNER_TITLE) -> WindowsBanner:
-        return WindowsBanner(self.api, text, on_stop, title)
+                    title: str = BANNER_TITLE, bottom: bool = False) -> WindowsBanner:
+        return WindowsBanner(self.api, text, on_stop, title, bottom)
 
     def show_session_bar(self, status: Callable[[], SessionStatus], on_stop: Callable[[str], None], *,
                          title: str, on_pause: Callable[[bool], None] | None = None) -> WindowsSessionBar:
