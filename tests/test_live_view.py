@@ -257,7 +257,11 @@ def test_taking_a_permission_away_ends_a_running_view(tmp_path, lost):
 
 class FakeWorker:
     def __init__(self, role):
-        self.stopped = 0
+        self.stopped, self.figures = 0, {}
+
+    @property
+    def running(self):
+        return not self.stopped
 
     def ask(self, message, timeout):
         self.message = message
@@ -299,12 +303,56 @@ def test_the_bar_says_who_is_watching_and_how_it_goes(engine):
                                     "Time left": "15 min"}
     engine.execute("live_view", {"offer": "x"})
     worker = engine.workers[0]
-    worker.running, worker.figures = True, {"Connection": "Direct", "Latency": "21 ms", "Bitrate": "0.4 Mbit/s", "FPS": "5"}
+    worker.figures = {"Connection": "Direct", "Latency": "21 ms", "Bitrate": "0.4 Mbit/s", "FPS": "5"}
     after = engine.ui.status()
     assert dict(after.figures) == {**worker.figures, "Time left": "15 min"}
     assert [label for label, _ in after.figures] == [label for label, _ in status.figures]  # the bar can't add any later
-    worker.running = False  # nobody has looked for a minute
+    worker.stop()  # nobody has looked for a minute
     assert dict(engine.ui.status().figures)["Connection"] == "Not looking"
+
+
+def test_the_person_can_pause_and_go_on(engine, tmp_path):
+    granted = engine.execute("request_desktop_access", {"reason": "x", "level": "desktop"})
+    engine.execute("live_view", {"offer": "x"})
+    first = engine.workers[0]
+    engine.ui.pause(True)
+    assert first.stopped == 1  # nothing is captured, rather than captured and held back
+    assert engine.ui.status().headline.startswith("Paused") and engine.ui.status().paused
+    assert engine.execute("live_view", {"offer": "x"}) == {"paused": True} and len(engine.workers) == 1
+    again = engine.execute("request_desktop_access", {"reason": "x", "level": "desktop"})
+    assert again["access_id"] == granted["access_id"] and again["paused"] and len(engine.ui.prompts) == 1
+    engine.ui.pause(False)
+    assert engine.execute("live_view", {"offer": "x"})["answer"] == "sdp" and not engine.ui.status().paused
+    assert engine.workers[1].stopped == 0
+    engine.ui.stop("stop_button")
+    engine.ui.pause(False)  # too late: it has ended
+    with pytest.raises(ConsentRequired):
+        engine.execute("live_view", {"offer": "x"})
+
+
+def test_a_pause_while_connecting_leaves_nothing_running(engine):
+    engine.execute("request_desktop_access", {"reason": "x", "level": "desktop"})
+
+    class PausedMeanwhile(FakeWorker):
+        def ask(self, message, timeout):
+            engine.ui.pause(True)
+            return {"answer": "sdp"}
+
+    engine.live._start = lambda role: engine.workers.append(PausedMeanwhile(role)) or engine.workers[-1]
+    assert engine.execute("live_view", {"offer": "x"}) == {"paused": True} and engine.workers[-1].stopped
+
+
+def test_going_on_needs_the_audit_log(engine):
+    engine.execute("request_desktop_access", {"reason": "x", "level": "desktop"})
+    session = engine.access._session
+
+    def broken(*_args, **_fields):
+        raise OSError("disk full")
+
+    session.record = broken
+    engine.ui.pause(True)
+    engine.ui.pause(False)
+    assert session.paused
 
 
 def test_a_long_name_does_not_stretch_the_bar():
@@ -437,6 +485,17 @@ def test_through_a_gateway_and_an_agent(tmp_path, workspace, remote):
             assert len(set(seen)) == 3
             opened = [e for e in events(env.config.audit_path) if e["event"] == "started" and e.get("tool") == "live_view"]
             assert len(opened) == 1 and opened[0]["level"] == "desktop"
+
+            # Pause, on the computer: an answer without a picture, until the person goes on.
+            await asyncio.to_thread(remote.pause, True)
+            await asyncio.sleep(live_worker.FRESH_SECONDS + 0.5)
+            for _ in range(2):
+                paused = await look(after_frame=frame, wait_seconds=0)
+                assert len(paused.content) == 1 and json.loads(paused.content[0].text)["paused"] is True
+            await asyncio.to_thread(remote.pause, False)
+            frame = json.loads((await look()).content[1].text)["frame"]
+            assert [e["event"] for e in events(env.config.audit_path) if e["event"].startswith("desktop_access_")] == [
+                "desktop_access_decided", "desktop_access_paused", "desktop_access_resumed"]
 
             # Stop, on the computer: within about a second nothing more is given out.
             await asyncio.to_thread(remote.stop, "stop_button")

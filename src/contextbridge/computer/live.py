@@ -39,6 +39,15 @@ ACT_TIMEOUT_SECONDS = 45.0
 MAX_WAITING = 4  # actions a device holds while one runs
 
 
+PAUSED = {"paused": True, "message": "The person at the computer paused this, perhaps for something private. You get no "
+          "picture until they go on. Wait, half a minute say, then look again. Your access is still there, so don't ask for "
+          "it again."}
+
+
+class _Paused(Exception):
+    """The device answered that the person there has paused the session."""
+
+
 class LiveViewError(CaptureError):
     """A live view that could not be shown; the message starts with ``live_unavailable``."""
 
@@ -163,9 +172,10 @@ class LiveSender:
             worker = self._start("send")
             # From here on the end of the session stops the worker, whoever ends it.
             self._worker = worker
-            session.on_end.append(worker.stop)
+            session.on_end.append(worker.stop)  # and a pause
             session.figures = lambda: worker.figures if worker.running else {}
         try:
+            access.still_live(session)
             answer = worker.ask(
                 {"offer": offer, "monitor": monitor, "fps": live.max_fps, "kbit": live.max_bitrate_mbit * 1000,
                  "max_pixels": self._policy.max_capture_pixels, "stun": list(live.stun_servers), "source": self.source,
@@ -177,6 +187,7 @@ class LiveSender:
             access.still_live(session)  # ended before the worker was known to it
         except Exception:
             worker.stop()
+            access.still_live(session)  # says so if a pause or the end is why
             raise
         return {**answer, "mode": session.mode}
 
@@ -279,7 +290,10 @@ class LiveViews:
                     mark_started(level="desktop", monitor=monitor)
                     return self._result(view, picture)
                 # The device stopped sending. Asking it again gives the reason, such as consent_required.
-            view = await self._open(key, device, monitor)
+            try:
+                view = await self._open(key, device, monitor)
+            except _Paused:
+                return dict(PAUSED)
             picture = await self._ask(key, view, None, 0, FIRST_PICTURE_SECONDS)
             if picture is None:
                 raise LiveViewError("live_unavailable: the device sent no picture; its screen may be locked or showing a "
@@ -342,6 +356,8 @@ class LiveViews:
         try:
             offer = await asyncio.to_thread(worker.ask, {"op": "offer"}, ANSWER_SECONDS)
             place = await self._router.call(device, "live_view", {"offer": offer["offer"], "monitor": monitor})
+            if place.get("paused") is True:
+                raise _Paused
             answer = place.pop("answer", None)
             if not isinstance(answer, str) or len(answer) > MAX_OFFER:
                 raise LiveViewError("live_unavailable: the device sent no answer")
