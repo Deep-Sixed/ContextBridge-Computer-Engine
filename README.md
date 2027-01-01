@@ -97,7 +97,7 @@ Each search runs in its own worker process (`src/contextbridge/filesystem/search
 
 ## Computer route
 
-The computer route serves files, search, commands, processes, and documents on the gateway's own machine and on enrolled remote devices. Every tool takes a `device` argument: `local` (the gateway's own machine, the default) or the name of an enrolled remote device (see [Remote devices](#remote-devices)). `list_devices` shows what is reachable. A tool is offered only when some device's policy enables it:
+The computer route serves files, search, commands, processes, and documents on the gateway's own machine and on enrolled remote devices. Every tool takes a `device` argument: `local` (the gateway's own machine, the default) or the name of an enrolled remote device (see [Remote devices](#remote-devices)). Where the gateway has no local device, or the client's grant leaves it out, there is no default: the tools list `device` (or a copy's `source_device` and `destination_device`) as required. `list_devices` shows what is reachable. A tool is offered only when some device's policy enables it:
 
 | Tool | Enabled on a device when |
 |---|---|
