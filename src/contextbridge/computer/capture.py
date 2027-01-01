@@ -125,6 +125,7 @@ class Window:
     minimized: bool = False
     kind: str = ""  # the window class
     tool: bool = False  # a tool window: the taskbar and Alt+Tab leave it out
+    uncaptured: bool = False  # Windows leaves it out of every capture, and copies what lies under it
 
 
 @dataclass(frozen=True)
@@ -169,7 +170,7 @@ def _program(window: Window) -> str:
 
 
 def drawn(windows: Iterable[Window]) -> list[Window]:
-    return [w for w in windows if not w.cloaked and not w.minimized]
+    return [w for w in windows if not w.cloaked and not w.minimized and not w.uncaptured]
 
 
 def visible_chosen(windows_top_down: Sequence[Window], chooser: Chooser, area: Rect) -> list[Rect]:
@@ -326,7 +327,7 @@ class Screen:
 
 
 def _snapshot_key(windows: Sequence[Window], chooser: Chooser) -> tuple:
-    return tuple((w.handle, w.outer, w.frame, w.executable, w.cloaked, w.minimized, chooser.sensitive(w))
+    return tuple((w.handle, w.outer, w.frame, w.executable, w.cloaked, w.minimized, w.uncaptured, chooser.sensitive(w))
                  for w in windows)
 
 
@@ -520,6 +521,7 @@ def _windows_screen() -> Screen:  # pragma: no cover - exercised on Windows
     user32.GetClassNameW.argtypes = [HWND, wintypes.LPWSTR, ctypes.c_int]
     user32.GetWindowLongW.argtypes = [HWND, ctypes.c_int]
     user32.GetWindowLongW.restype = ctypes.c_long
+    user32.GetWindowDisplayAffinity.argtypes = [HWND, ctypes.POINTER(wintypes.DWORD)]
     kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     kernel32.OpenProcess.restype = HANDLE
     kernel32.CloseHandle.argtypes = [HANDLE]
@@ -530,6 +532,7 @@ def _windows_screen() -> Screen:  # pragma: no cover - exercised on Windows
     SRCCOPY, CAPTUREBLT = 0x00CC0020, 0x40000000
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_CLOAKED = 9, 14
+    WDA_EXCLUDEFROMCAPTURE = 0x11
     GWL_EXSTYLE, WS_EX_TOOLWINDOW, WS_EX_APPWINDOW = -20, 0x80, 0x40000
 
     class BITMAPINFOHEADER(ctypes.Structure):
@@ -591,9 +594,13 @@ def _windows_screen() -> Screen:  # pragma: no cover - exercised on Windows
             kind = ctypes.create_unicode_buffer(257)  # the longest class name there is; empty if it can't be read
             user32.GetClassNameW(hwnd, kind, len(kind))
             style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            affinity = wintypes.DWORD()
+            if not user32.GetWindowDisplayAffinity(hwnd, ctypes.byref(affinity)):
+                affinity.value = 0
             found.append(Window(handle, rect(outer), rect(frame), executable(pid.value, cache), title,
                                 cloaked=bool(cloaked.value), minimized=bool(user32.IsIconic(hwnd)), kind=kind.value,
-                                tool=bool(style & WS_EX_TOOLWINDOW) and not style & WS_EX_APPWINDOW))
+                                tool=bool(style & WS_EX_TOOLWINDOW) and not style & WS_EX_APPWINDOW,
+                                uncaptured=affinity.value == WDA_EXCLUDEFROMCAPTURE))
             return True
 
         user32.EnumWindows(callback, 0)
