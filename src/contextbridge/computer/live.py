@@ -69,12 +69,16 @@ class Worker:
         self._writing = threading.Lock()
         self._stopped = False
         self._stopping = threading.Lock()
+        self.figures: dict[str, str] = {}  # what the sender last measured
         threading.Thread(target=self._read, name="live-view-replies", daemon=True).start()
 
     def _read(self) -> None:
         with contextlib.suppress(OSError, ValueError):  # closed underneath, or not JSON: the worker is of no more use
             while line := self._tree.proc.stdout.readline(MAX_LINE):
                 message = json.loads(line)
+                if "figures" in message:
+                    self.figures = message["figures"]
+                    continue
                 if "input" not in message:
                     self._replies.put(message)
                     continue
@@ -160,6 +164,7 @@ class LiveSender:
             # From here on the end of the session stops the worker, whoever ends it.
             self._worker = worker
             session.on_end.append(worker.stop)
+            session.figures = lambda: worker.figures if worker.running else {}
         try:
             answer = worker.ask(
                 {"offer": offer, "monitor": monitor, "fps": live.max_fps, "kbit": live.max_bitrate_mbit * 1000,
@@ -190,10 +195,13 @@ class LiveSender:
                 return "owner"
             return None if self.usable() else "the screen is locked or showing a Windows permission prompt"
 
+        def acted() -> None:
+            session.actions += 1
+
         origin = place["origin"]
         return LiveInput((origin["x"], origin["y"], place["screen_width"], place["screen_height"]), self._chooser,
                          self.backend, self.windows, allowed=lambda: access.still_live(session), occupied=occupied,
-                         record=record)
+                         record=record, bar=lambda: session.banner, acted=acted)
 
     # Windows itself, kept apart so that tests can stand in for it.
 

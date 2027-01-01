@@ -85,6 +85,7 @@ def normalize_mode(mode: Any) -> str:
 
 # Why an AI gives its access back, for the audit log. Anything else counts as unspecified: a word must never keep an
 # assistant from leaving.
+MAX_BAR_NAME = 32  # of a client's name on the bar
 END_REASONS = ("task_complete", "no_longer_needed", "sensitive_information", "cannot_continue_safely", "user_request")
 
 
@@ -150,28 +151,33 @@ class Prompt:
         return "\n\n".join((self.heading, *self.paragraphs))
 
 
-def banner_text(client_name: str, applications: tuple[str, ...], seconds_left: float, level: str = "application",
-                control: bool = False) -> str:
+def banner_text(client_name: str, applications: tuple[str, ...], seconds_left: float) -> str:
     left = max(1, math.ceil(seconds_left / 60))
     labels = ", ".join(program_label(a) for a in applications)
-    seen = f"can view: {labels}" if level == "application" else (
-        "can watch EVERYTHING on your screen, live" + (", and USE YOUR MOUSE AND KEYBOARD" if control else ""))
-    return (f"An AI assistant (calls itself \u201c{client_name}\u201d) {seen}. "
+    return (f"An AI assistant (calls itself \u201c{client_name}\u201d) can view: {labels}. "
             f"{left} minute{'' if left == 1 else 's'} left.")
+
+
+@dataclass(frozen=True)
+class SessionStatus:
+    """What the bar on the computer says while someone sees the whole screen."""
+
+    headline: str  # who is doing what
+    figures: tuple[tuple[str, str], ...] = ()  # each with its label, as in the viewer
+
+
+def bar_status(client_name: str, seconds_left: float, figures: tuple[tuple[str, str], ...], control: bool = False) -> SessionStatus:
+    """The bar during an AI's session with the whole screen: the same as during the owner's remote desktop."""
+    name = client_name if len(client_name) <= MAX_BAR_NAME else client_name[:MAX_BAR_NAME - 1] + "\u2026"
+    return SessionStatus(
+        f"An AI calling itself \u201c{name}\u201d {'is controlling this computer' if control else 'is watching this screen'}",
+        (*figures, ("Time left", f"{max(1, math.ceil(seconds_left / 60))} min")))
 
 
 # ------------------------------------------------------------------------------------------------- the screen
 
 class Banner(Protocol):
     def close(self) -> None: ...
-
-
-@dataclass(frozen=True)
-class SessionStatus:
-    """What the bar on the computer says during the owner's remote desktop."""
-
-    headline: str  # who is doing what
-    figures: tuple[tuple[str, str], ...] = ()  # each with its label, as in the viewer
 
 
 class SessionBar(Banner, Protocol):
@@ -201,7 +207,8 @@ class ConsentUI(Protocol):
 
     def show_session_bar(self, status: Callable[[], SessionStatus], on_stop: Callable[[str], None], *,
                          title: str) -> SessionBar:
-        """The same for the owner's remote desktop: a bar with the session's figures, left out of what is captured."""
+        """The same while someone sees the whole screen, the owner or an AI: a bar with the session's figures, left out of
+        what is captured. It keeps the labels ``status`` first gives."""
 
 
 # ------------------------------------------------------------------------------------------------ prompt limits
@@ -296,6 +303,15 @@ class AccessSession:
     level: str = "application"
     mode: str = "view"
     on_end: list[Callable[[], None]] = field(default_factory=list)  # what stops with it, such as a live view
+    figures: Callable[[], dict[str, str]] = dict  # what the live view measures, for the bar
+    actions: int = 0  # of the AI's, with the mouse and keyboard
+
+    def status(self, seconds_left: float) -> SessionStatus:
+        control, now = self.mode == "control", self.figures()
+        labels = ("Connection", "Latency", "Bitrate", "FPS")
+        return bar_status(self.client_name, seconds_left, (
+            *((label, now.get(label, "Not looking" if label == "Connection" else "\u2013")) for label in labels),
+            *((("Actions", str(self.actions)),) if control else ())), control)
 
 
 @dataclass
@@ -459,11 +475,14 @@ class DesktopAccess:
         # Audited before it takes effect: consent that can't be recorded isn't used.
         decided("granted", ALLOW, access_id=session.access_id)
         try:
-            banner = self.ui.show_banner(
-                lambda: banner_text(name, session.applications, session.deadline - self._monotonic(), level, mode == "control"),
-                lambda why: self._end(session, why),
-                **({"title": "ContextBridge: an AI can control your computer"} if mode == "control" else {}),
-            )
+            if level == "desktop":
+                banner = self.ui.show_session_bar(
+                    lambda: session.status(session.deadline - self._monotonic()), lambda why: self._end(session, why),
+                    title=f"ContextBridge: an AI can {'control your computer' if mode == 'control' else 'see your screen'}")
+            else:
+                banner = self.ui.show_banner(
+                    lambda: banner_text(name, session.applications, session.deadline - self._monotonic()),
+                    lambda why: self._end(session, why))
         except Exception:
             self._end(session, "banner_failed")  # no banner, no access
             raise

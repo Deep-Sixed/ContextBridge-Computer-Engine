@@ -116,6 +116,14 @@ class FakeUI:
         self.text, self.stop, self.banner = text, on_stop, FakeBanner()
         return self.banner
 
+    def show_session_bar(self, status, on_stop, *, title):
+        self.status, self.title = status, title
+        self.show_banner(lambda: status().headline, on_stop)
+        self.banner.told = []
+        self.banner.let_through = lambda: self.banner.told.append("let_through")
+        self.banner.solid = lambda: self.banner.told.append("solid")
+        return self.banner
+
 
 class Clock:
     def __init__(self):
@@ -960,6 +968,7 @@ def test_real_windows_session_bar_is_there_for_the_person_only():
 
             if not bar._hidden:
                 pytest.skip("this Windows can't leave a window out of captures")
+            assert [w.uncaptured for w in capture._windows_screen().windows() if w.handle == bar._hwnd] == [True]
             assert takes_clicks()
             bar.let_through()
             assert not takes_clicks()

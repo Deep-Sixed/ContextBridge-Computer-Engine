@@ -6,6 +6,7 @@ import asyncio
 import json
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 from test_desktop_consent import FakeUI
@@ -166,6 +167,19 @@ def test_the_taskbar_gets_no_click_while_it_would_name_a_private_window(desk):
     assert desk.input.run(CLICK)["outcome"] != "refused"
 
 
+def test_clicks_pass_through_the_bar_the_ai_does_not_see(desk):
+    told, acted = [], []
+    bar = SimpleNamespace(let_through=lambda: told.append(len(desk.backend.played)), solid=lambda: told.append("solid"))
+    desk.input._bar, desk.input._acted = lambda: bar, lambda: acted.append(1)
+    assert desk.input.run(CLICK)["outcome"] == "completed" and told[0] == 0 and "solid" not in told and acted == [1]
+    told.clear()
+    desk.run(action="press", keys="enter")
+    assert told == [] and acted == [1, 1]  # keys go to the window in front, wherever the bar is
+    desk.backend.person = True  # who may be reaching for Stop
+    desk.input.run(CLICK)
+    assert told[-1] == "solid" and acted == [1, 1]
+
+
 def test_an_action_that_cannot_be_recorded_does_not_run(desk):
     def full(event, **fields):
         raise OSError("disk full")
@@ -272,7 +286,7 @@ def test_the_person_is_told_that_it_is_about_control(tmp_path):
     granted = engine.execute("request_desktop_access", {"reason": "x", "mode": "control", "level": "desktop"})
     prompt = ui.prompts[0]
     assert granted["mode"] == "control" and prompt.allow_label == "Allow control" and "control" in prompt.title
-    assert "USE YOUR MOUSE AND KEYBOARD" in prompt.text and "USE YOUR MOUSE AND KEYBOARD" in ui.text()
+    assert "USE YOUR MOUSE AND KEYBOARD" in prompt.text and "is controlling this computer" in ui.text()
     with pytest.raises(PolicyViolation, match="mode: control"):  # neither widens nor narrows without a new prompt
         engine.execute("request_desktop_access", {"reason": "x", "level": "desktop"})
     with pytest.raises(PolicyViolation, match="own connection"):  # not as an ordinary call to the device

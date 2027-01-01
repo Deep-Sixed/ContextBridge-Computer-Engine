@@ -9,8 +9,9 @@ program of the same user can interfere with this process in other ways.
 
 All windows' titles begin with "ContextBridge:", which is on the built-in sensitive list, so an AI's captures blank them.
 
-The bar of the owner's remote desktop is also left out of every capture by Windows itself: it is for the person at the
-computer, and only covered part of the picture for the viewer. Since the viewer can't see it, remote clicks pass through.
+The bar shown while someone sees the whole screen, the owner or an AI, is also left out of every capture by Windows itself:
+it is for the person at the computer, and only covered part of the picture for the viewer. Since the viewer can't see it,
+remote clicks pass through.
 """
 
 from __future__ import annotations
@@ -554,11 +555,12 @@ class WindowsBanner:  # pragma: no cover - Windows
 
 
 class WindowsSessionBar(WindowsBanner):  # pragma: no cover - Windows
-    """The bar on the computer during the owner's remote desktop, like the one in the viewer. The viewer doesn't see it."""
+    """The bar on the computer while the owner's remote desktop or an AI has the whole screen, like the one in the viewer.
+    Whoever is watching doesn't see it."""
 
     # The widest each figure gets, so that the bar doesn't jump about as they change.
     _WIDEST = {"Connection": "Finding a route", "Latency": "8888 ms", "Bitrate": "88.8 Mbit/s", "FPS": "888",
-               "Time left": "888 min"}
+               "Time left": "888 min", "Actions": "8888"}
 
     def __init__(self, api: _Api, status: Callable[[], SessionStatus], on_stop: Callable[[str], None], title: str) -> None:
         self._status = status
