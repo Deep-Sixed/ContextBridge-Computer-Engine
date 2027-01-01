@@ -493,8 +493,10 @@ def test_through_a_gateway_and_an_agent(tmp_path, workspace, remote):
             for _ in range(2):
                 paused = await look(after_frame=frame, wait_seconds=0)
                 assert len(paused.content) == 1 and json.loads(paused.content[0].text)["paused"] is True
+                assert not env.agent.engine.live._worker.running  # so nothing of the pause exists to turn up later
             await asyncio.to_thread(remote.pause, False)
             frame = json.loads((await look()).content[1].text)["frame"]
+            assert env.agent.engine.live._worker.running
             assert [e["event"] for e in events(env.config.audit_path) if e["event"].startswith("desktop_access_")] == [
                 "desktop_access_decided", "desktop_access_paused", "desktop_access_resumed"]
 
