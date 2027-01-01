@@ -7,7 +7,7 @@ UI Automation's ``Invoke`` (which sends ``BM_CLICK``) can't allow anything. Remo
 ``SendInput`` too, so they can refuse but not allow, and the prompt says so. This still isn't a security boundary: another
 program of the same user can interfere with this process in other ways.
 
-All windows' titles contain "ContextBridge", which is on the built-in sensitive list, so an AI's captures blank them.
+All windows' titles begin with "ContextBridge:", which is on the built-in sensitive list, so an AI's captures blank them.
 
 The bar of the owner's remote desktop is also left out of every capture by Windows itself: it is for the person at the
 computer, and only covered part of the picture for the viewer. Since the viewer can't see it, remote clicks pass through.

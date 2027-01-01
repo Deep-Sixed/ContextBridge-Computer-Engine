@@ -235,10 +235,11 @@ class LiveInput:
         left, top, width, height = self._bounds
         handles = [backend.window_at(left + min(width - 1, int(x * width)), top + min(height - 1, int(y * height)))
                    for x, y in points] or [backend.window_in_front()]
-        found = {w.handle: w for w in self._windows()}
+        windows = self._windows()
+        found, hidden = {w.handle: w for w in windows}, self._chooser.hidden(windows)
         for handle in handles:
             window = found.get(handle)
-            if window is None or window.executable is None or self._chooser.sensitive(window):
+            if window is None or handle in hidden:
                 raise ActionRefused("that window is hidden from you, so you can't use it" if points else
                                     "the window in front is hidden from you, or there is none, so keys can't go to it")
             if backend.elevated(handle):

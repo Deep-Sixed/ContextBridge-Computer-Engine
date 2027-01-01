@@ -157,13 +157,13 @@ def screen_source(config: dict[str, Any]) -> tuple[Callable[[], Any], dict[str, 
     if not 0 <= index < len(monitors):
         raise ValueError(f"monitor {index} does not exist; this computer has {len(monitors)}")
     area = monitors[index]
-    whole = capture.WholeScreen(screen, chooser, area)
+    next_picture = capture.from_settled(capture.WholeScreen(screen, chooser, area))
     size = fitted(area.width, area.height, max_pixels)
 
     def picture() -> Any:
         if screen.monitors() != monitors:
             raise RuntimeError("the monitors changed")
-        image = whole.picture()
+        image = next_picture()
         return image if image is None or image.size == size else image.resize(size)
 
     return picture, {"monitor": index, "monitors": len(monitors), "origin": {"x": area.left, "y": area.top},

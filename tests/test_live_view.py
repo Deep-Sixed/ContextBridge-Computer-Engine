@@ -12,7 +12,17 @@ import pytest
 
 from contextbridge.computer import capture, live, live_worker
 from contextbridge.computer.authz import HostScopeDenied, host_authorize, required_scopes
-from contextbridge.computer.capture import FILL, Chooser, Rect, Screen, WholeScreen, Window, visible_whole
+from contextbridge.computer.capture import (
+    FILL,
+    START_SECONDS,
+    Chooser,
+    Rect,
+    Screen,
+    WholeScreen,
+    Window,
+    from_settled,
+    visible_whole,
+)
 from contextbridge.computer.consent import ConsentRequired
 from contextbridge.computer.dispatch import Engine, available_tools
 from contextbridge.computer.policy import PolicyError, PolicyViolation, load_policy
@@ -121,6 +131,68 @@ def test_a_covered_sensitive_window_is_hidden_in_full_while_anything_changes():
     assert screen.shows((100, 100)) == [False] and screen.shows((100, 100), after=2) == [True]
 
 
+def test_the_first_picture_hides_no_more_than_it_must():
+    screen = Fake(win(2, (0, 0, 1000, 1000)), bank(0, 0, 1000, 1000))  # a maximized window over a maximized private one
+    picture = from_settled(screen.whole)
+    given = []
+    for _ in range(5):
+        given.append(picture())
+        screen.now += 0.2
+    assert given[:3] == [None] * 3 and given[-1].getpixel((500, 500)) != FILL
+    screen.windows.insert(0, win(3, (900, 900, 950, 950)))  # later on, hiding more while something changes is right
+    assert picture().getpixel((500, 500)) == FILL
+
+
+def test_a_screen_that_never_rests_is_shown_anyway_with_everything_hidden():
+    screen = Fake(win(2, (0, 0, 1000, 1000)), bank(0, 0, 400, 400))
+    picture, began = from_settled(screen.whole), screen.now
+    for step in range(100):
+        screen.windows[0] = win(2, (step, 0, 1000, 1000))
+        image = picture()
+        if image is not None:
+            break
+        screen.now += 0.2
+    assert START_SECONDS < screen.now - began < START_SECONDS + 0.5
+    assert image.getpixel((200, 200)) == FILL and image.getpixel((800, 800)) != FILL
+
+
+EXPLORER = r"C:\Windows\explorer.exe"
+
+
+def shell(handle, rect, kind):
+    return win(handle, rect, EXPLORER, kind=kind, tool=True)
+
+
+@pytest.mark.parametrize("private, hides", [
+    (bank(0, 0, 200, 200), True),
+    (win(1, (-32000, -32000, -31840, -31972), title="Online Banking", minimized=True), True),
+    (win(1, (0, 0, 200, 200), title="Online Banking", cloaked=True), True),  # on another virtual desktop
+    (win(1, (0, 0, 200, 200), r"C:\apps\KeePassXC.exe", minimized=True), True),
+    (win(1, (0, 0, 200, 200), title="Online Banking", tool=True), False),  # no button there, like the access banner
+    (win(1, (0, 0, 200, 200), title="News"), False),
+    (win(1, (0, 0, 200, 200), None), False),  # always some: a program running as administrator
+])
+def test_the_taskbar_and_previews_are_hidden_while_they_would_name_a_private_window(private, hides):
+    screen = Fake(shell(10, (300, 800, 500, 950), "XamlExplorerHostIslandWindow_WASDK"), shell(11, (0, 950, 1000, 1000), "Shell_TrayWnd"),
+                  private, win(12, (600, 0, 800, 200), EXPLORER, kind="CabinetWClass"), shell(13, (0, 0, 1000, 1000), "Progman"))
+    screen.shows()
+    assert screen.shows((500, 980), (400, 900), (700, 100), (900, 500), after=2) == [not hides, not hides, True, True]
+
+
+def test_windows_own_lock_screen_does_not_hide_the_taskbar():
+    lock = win(1, (0, 0, 1000, 1000), r"C:\Windows\SystemApps\LockApp.exe", cloaked=True)
+    chooser = Chooser(frozenset(), capture.BUILTIN_SENSITIVE_PROCESSES | {"keepassxc"}, ("online banking",))
+    assert chooser.hidden([lock, shell(11, (0, 950, 1000, 1000), "Shell_TrayWnd")]) == {1}
+
+
+def test_the_taskbar_stays_hidden_for_a_moment_after_the_private_window_closes():
+    bar = shell(11, (0, 950, 1000, 1000), "Shell_TrayWnd")
+    screen = Fake(bar, bank(0, 0, 200, 200))
+    screen.shows()
+    screen.windows = [bar]
+    assert screen.shows((500, 980)) == [False] and screen.shows((500, 980), after=2) == [True]
+
+
 def test_no_picture_while_locked_or_when_the_window_list_is_cut_off():
     screen = Fake(win(1, (0, 0, 40, 40)))
     screen.usable = False
@@ -215,7 +287,7 @@ def test_watching_needs_permission_for_the_whole_screen(engine):
     assert granted["level"] == "desktop" and granted["applications"] == []
     assert "EVERYTHING on your screen, live" in engine.ui.prompts[0].text and "EVERYTHING" in engine.ui.text()
     assert engine.execute("live_view", {"offer": "x"})["answer"] == "sdp"
-    assert "contextbridge" in engine.workers[0].message["sensitive_titles"]
+    assert set(capture.BUILTIN_SENSITIVE_TITLES) <= set(engine.workers[0].message["sensitive_titles"])
 
 
 def test_permission_for_chosen_applications_is_not_enough(tmp_path, monkeypatch):

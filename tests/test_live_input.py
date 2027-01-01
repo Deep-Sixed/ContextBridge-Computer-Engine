@@ -157,6 +157,15 @@ def test_a_hidden_window_gets_no_click_and_no_keys(desk):
     assert desk.backend.played == []
 
 
+def test_the_taskbar_gets_no_click_while_it_would_name_a_private_window(desk):
+    bar = win(1, (0, 0, 900, 500), r"C:\Windows\explorer.exe", kind="Shell_TrayWnd", tool=True)
+    secret = win(2, (900, 0, 1000, 500), r"C:\apps\KeePassXC.exe", minimized=True)
+    desk.input._windows = lambda: [bar, secret]
+    assert "hidden from you" in desk.input.run(CLICK)["reason"] and desk.backend.played == []
+    desk.input._windows = lambda: [bar]
+    assert desk.input.run(CLICK)["outcome"] != "refused"
+
+
 def test_an_action_that_cannot_be_recorded_does_not_run(desk):
     def full(event, **fields):
         raise OSError("disk full")

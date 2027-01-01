@@ -35,6 +35,7 @@ CAPTURE_TTL_SECONDS = 30.0
 MAX_CAPTURES = 64
 MAX_WINDOWS = 1024
 SNAPSHOT_TRIES = 3
+START_SECONDS = 2.0  # how long a live view waits for windows to rest before its first picture
 
 # Never shown, at any level, whatever the config says (add-only: desktop.sensitive_windows adds to these).
 # Process names are compared without ".exe", case-insensitively; titles by case-insensitive substring.
@@ -44,7 +45,14 @@ BUILTIN_SENSITIVE_PROCESSES = frozenset({
     "logonui",  # sign-in screen
     "lockapp",  # lock screen
 })
-BUILTIN_SENSITIVE_TITLES = ("contextbridge",)  # the dashboard and consent pages, in any browser
+# ContextBridge's own pages, in any browser, and its own windows: the titles they have, and their address, which a browser
+# shows until a page has loaded. Not the bare name: a chat or a repository about ContextBridge is none of them.
+BUILTIN_SENSITIVE_TITLES = ("· contextbridge", "contextbridge:", "contextbridge authorization", "contextbridge.",
+                            ".contextbridge")
+# What Windows' own shell may show whoever is open: everything else of its (the taskbar, its previews, Alt+Tab, Task View,
+# whatever a later Windows calls them) names other programs' windows, or shows them.
+SHELL_PROGRAM = "explorer"
+SHELL_HARMLESS = frozenset({"progman", "workerw", "cabinetwclass", "explorewclass", "#32770"})  # desktop, folders, dialogs
 
 
 class CaptureError(DesktopUnavailable):
@@ -115,6 +123,8 @@ class Window:
     title: str = ""
     cloaked: bool = False  # DWM does not draw it (another virtual desktop, a suspended app)
     minimized: bool = False
+    kind: str = ""  # the window class
+    tool: bool = False  # a tool window: the taskbar and Alt+Tab leave it out
 
 
 @dataclass(frozen=True)
@@ -130,18 +140,32 @@ class Chooser:
         return path.lower() if self.case_insensitive else path
 
     def sensitive(self, window: Window) -> bool:
-        if window.executable:
-            stem = os.path.basename(window.executable.replace("\\", "/"))
-            if stem.lower().endswith(".exe"):
-                stem = stem[:-4]
-            if stem.lower() in self.sensitive_processes:
-                return True
+        return _program(window) in self.sensitive_processes or self._private_title(window)
+
+    def _private_title(self, window: Window) -> bool:
         title = window.title.lower()
         return any(t in title for t in self.sensitive_titles)
+
+    def hidden(self, windows: Iterable[Window]) -> frozenset[int]:
+        """The windows never shown: the sensitive ones, those whose program can't be told, and, while a sensitive one is
+        open, even minimized or on another desktop, the taskbar and whatever else of the shell would name or preview it.
+
+        Windows' own prompts don't count for that: they name nothing of the owner's, and the lock screen is always there."""
+        windows = list(windows)
+        named = any(not w.tool and (self._private_title(w) or _program(w) in self.sensitive_processes - BUILTIN_SENSITIVE_PROCESSES)
+                    for w in windows)
+        return frozenset(w.handle for w in windows if w.executable is None or self.sensitive(w) or (
+            named and _program(w) == SHELL_PROGRAM and w.kind.lower() not in SHELL_HARMLESS))
 
     def chosen(self, window: Window) -> bool:
         return (window.executable is not None and self._norm(window.executable) in self.applications
                 and not self.sensitive(window))
+
+
+def _program(window: Window) -> str:
+    """The name of the window's program, lower case and without .exe; empty when it can't be told."""
+    name = os.path.basename((window.executable or "").replace("\\", "/")).lower()
+    return name.removesuffix(".exe")
 
 
 def drawn(windows: Iterable[Window]) -> list[Window]:
@@ -181,13 +205,13 @@ def count_hidden(windows_top_down: Sequence[Window], chooser: Chooser, area: Rec
 
 
 def visible_whole(windows_top_down: Sequence[Window], chooser: Chooser, area: Rect) -> list[Rect]:
-    """All of ``area`` except sensitive windows, for whole-desktop viewing: disjoint rectangles.
+    """All of ``area`` except what :meth:`Chooser.hidden` names, for whole-desktop viewing: disjoint rectangles.
 
-    Painted bottom to top like :func:`visible_chosen`. A window lying over a sensitive one shows normally. A window
-    whose program can't be told is hidden too, since it can't be checked against the list."""
+    Painted bottom to top like :func:`visible_chosen`. A window lying over a hidden one shows normally."""
     shown = [area]
+    hidden = chooser.hidden(windows_top_down)
     for window in reversed(drawn(windows_top_down)):
-        hide = window.executable is None or chooser.sensitive(window)
+        hide = window.handle in hidden
         cover = (window.outer if hide else window.frame.intersect(window.outer)).intersect(area)
         if cover.empty:
             continue
@@ -401,9 +425,11 @@ class WholeScreen:
         self._seen: dict[tuple[int, Rect], float] = {}  # which sensitive window was where, and when last
         self._key: tuple | None = None
         self._changed = clock()
+        self.settled = False  # whether the last picture hid no more than it must: nothing had changed for a while
 
     def _hidden(self, windows: Sequence[Window]) -> list[Window]:
-        return [w for w in drawn(windows) if w.executable is None or self.chooser.sensitive(w)]
+        hidden = self.chooser.hidden(windows)
+        return [w for w in drawn(windows) if w.handle in hidden]
 
     def picture(self) -> Any:
         """The next picture, or None when the screen can't be shown now (locked, a UAC prompt)."""
@@ -424,7 +450,8 @@ class WholeScreen:
         self._seen = {place: when for place, when in self._seen.items() if now - when <= self.LINGER_SECONDS}
 
         shown = visible_whole(after, self.chooser, self.area)
-        if now - self._changed <= self.LINGER_SECONDS:
+        self.settled = now - self._changed > self.LINGER_SECONDS
+        if not self.settled:
             for handle in {handle for handle, _ in self._seen}:
                 places = [outer for seen, outer in self._seen if seen == handle]
                 margin = self.MARGIN if len(places) > 1 else 0
@@ -432,6 +459,26 @@ class WholeScreen:
                            max(r.right for r in places) + margin, max(r.bottom for r in places) + margin)
                 shown = [part for rect in shown for part in subtract(rect, way)]
         return compose(pixels, self.area, shown)
+
+
+def from_settled(whole: WholeScreen) -> Callable[[], Any]:
+    """``whole``'s pictures, from the first one that hides no more than it must.
+
+    At the start nothing is known of the moment before, so a covered sensitive window would black out everything over it,
+    and that picture would be the first an AI gets. If windows never rest, pictures begin after ``START_SECONDS`` anyway."""
+    began: float | None = None
+    started = False
+
+    def picture() -> Any:
+        nonlocal began, started
+        image = whole.picture()
+        if started or image is None:
+            return image
+        began = whole.clock() if began is None else began
+        started = whole.settled or whole.clock() - began > START_SECONDS
+        return image if started else None
+
+    return picture
 
 
 # ------------------------------------------------------------------------------------------------- Windows
@@ -470,6 +517,9 @@ def _windows_screen() -> Screen:  # pragma: no cover - exercised on Windows
     user32.GetWindowThreadProcessId.argtypes = [HWND, ctypes.POINTER(wintypes.DWORD)]
     user32.GetWindowTextLengthW.argtypes = [HWND]
     user32.GetWindowTextW.argtypes = [HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetClassNameW.argtypes = [HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowLongW.argtypes = [HWND, ctypes.c_int]
+    user32.GetWindowLongW.restype = ctypes.c_long
     kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     kernel32.OpenProcess.restype = HANDLE
     kernel32.CloseHandle.argtypes = [HANDLE]
@@ -480,6 +530,7 @@ def _windows_screen() -> Screen:  # pragma: no cover - exercised on Windows
     SRCCOPY, CAPTUREBLT = 0x00CC0020, 0x40000000
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_CLOAKED = 9, 14
+    GWL_EXSTYLE, WS_EX_TOOLWINDOW, WS_EX_APPWINDOW = -20, 0x80, 0x40000
 
     class BITMAPINFOHEADER(ctypes.Structure):
         _fields_ = [("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG), ("biHeight", wintypes.LONG),
@@ -537,8 +588,12 @@ def _windows_screen() -> Screen:  # pragma: no cover - exercised on Windows
                 user32.GetWindowTextW(hwnd, buffer, len(buffer))
                 title = buffer.value
             handle = int(hwnd or 0)
+            kind = ctypes.create_unicode_buffer(257)  # the longest class name there is; empty if it can't be read
+            user32.GetClassNameW(hwnd, kind, len(kind))
+            style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
             found.append(Window(handle, rect(outer), rect(frame), executable(pid.value, cache), title,
-                                cloaked=bool(cloaked.value), minimized=bool(user32.IsIconic(hwnd))))
+                                cloaked=bool(cloaked.value), minimized=bool(user32.IsIconic(hwnd)), kind=kind.value,
+                                tool=bool(style & WS_EX_TOOLWINDOW) and not style & WS_EX_APPWINDOW))
             return True
 
         user32.EnumWindows(callback, 0)
