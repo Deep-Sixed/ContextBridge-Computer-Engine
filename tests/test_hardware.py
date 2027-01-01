@@ -24,11 +24,14 @@ from contextbridge.computer.policy import PolicyViolation
 @pytest.fixture
 def on_windows(monkeypatch):
     monkeypatch.setattr(hardware, "IS_WINDOWS", True)
+    monkeypatch.setattr(hardware, "IS_MAC", False)
+    monkeypatch.setattr(hardware, "_windows_smartctl", lambda: None)  # not whatever the test machine has
 
 
 @pytest.fixture
 def on_linux(monkeypatch):
     monkeypatch.setattr(hardware, "IS_WINDOWS", False)
+    monkeypatch.setattr(hardware, "IS_MAC", False)
 
 
 def fake_powershell(monkeypatch, result):
@@ -784,3 +787,223 @@ def test_windows_disk_health_reads_blank_counters_again(policy, on_windows, monk
     hardware.get_disk_health(policy)
     script = calls[0]["script"]
     assert "if (Test-Blank $c)" in script and script.count("Get-StorageReliabilityCounter") == 2
+
+
+def _smart_sector(entries):
+    """A 512-byte SMART sector: {id: (value, worst, raw)} for data, {id: threshold} for thresholds."""
+    import base64
+
+    sector = bytearray(512)
+    for i, (aid, entry) in enumerate(entries.items()):
+        at = 2 + 12 * i
+        sector[at] = aid
+        if isinstance(entry, int):
+            sector[at + 1] = entry
+        else:
+            sector[at + 3], sector[at + 4] = entry[:2]
+            sector[at + 5:at + 11] = entry[2].to_bytes(6, "little")
+    return base64.b64encode(bytes(sector)).decode()
+
+
+def _smart_row(data, thresholds=None, predict=False, **row):
+    return _win_health_row(smart_data=_smart_sector(data), smart_thresholds=_smart_sector(thresholds or {}),
+                           smart_predict_failure=predict, **row)
+
+
+def test_windows_smart_table_fills_in_what_the_counters_leave_out(policy, on_windows, monkeypatch):
+    # Values read from real drives: an SSD that gives Windows no error count, and an old hard disk.
+    fake_powershell(monkeypatch, [
+        _smart_row({5: (100, 100, 0), 9: (86, 86, 6478), 187: (100, 100, 0), 188: (2, 2, 22578), 190: (57, 42, 43),
+                    199: (100, 100, 0)}, {5: 5, 190: 14}, model="SanDisk SD6SB2M-512G-1006", power_on_hours=6478),
+        _smart_row({5: (200, 200, 0), 9: (1, 1, 105268), 194: (113, 103, 37), 197: (200, 200, 7)}, {5: 140},
+                   number="1", power_on_hours=105268, temperature_c=37, read_errors_uncorrected=7),
+    ])
+    ssd, hdd = hardware.get_disk_health(policy)["disks"]
+    assert ssd["source"] == "windows_smart" and ssd["assessment"] == "ok" and "note" not in ssd
+    assert ssd["temperature_c"] == 43 and ssd["bus"] == "SATA"
+    assert ssd["attributes"] == {"reallocated_sectors": 0, "power_on_hours": 6478, "reported_uncorrectable": 0,
+                                 "command_timeouts": 22578, "interface_crc_errors": 0}
+    assert hdd["assessment"] == "warning" and hdd["reasons"] == ["uncorrected_errors", "pending_sectors"]
+    assert hdd["attributes"]["pending_sectors"] == 7 and hdd["uncorrected_errors"] == 7
+
+
+@pytest.mark.parametrize(("data", "thresholds", "predict", "assessment", "reasons"), [
+    ({5: (4, 4, 900)}, {5: 5}, False, "failing",
+     ["attribute_below_threshold", "attribute_failing_now", "reallocated_sectors"]),
+    ({190: (65, 39, 35)}, {190: 45}, False, "warning", ["attribute_below_threshold_in_the_past"]),
+    ({9: (0, 0, 10), 5: (100, 100, 0)}, {9: 0}, False, "ok", []),  # a zero threshold never trips
+    ({5: (100, 100, 0)}, {5: 5}, True, "failing", ["smart_overall_failed"]),
+])
+def test_windows_smart_thresholds(policy, on_windows, monkeypatch, data, thresholds, predict, assessment, reasons):
+    fake_powershell(monkeypatch, [_smart_row(data, thresholds, predict)])
+    (disk,) = hardware.get_disk_health(policy)["disks"]
+    assert disk["assessment"] == assessment and disk["reasons"] == reasons
+
+
+@pytest.mark.parametrize("bad", [None, "", "!!", "AAAA", 7])
+def test_unreadable_windows_smart_data_is_ignored(bad):
+    assert hardware.parse_windows_smart({"smart_data": bad}) is None
+
+
+def test_seagate_command_timeouts_are_unpacked():
+    table = {"ata_smart_attributes": {"table": [{"id": 188, "raw": {"value": 0x0001_0002_0005}}]}}
+    assert hardware.smart_report({**table, "model_name": "ST2000DM008"}, "sda")["attributes"]["command_timeouts"] == 5
+    other = hardware.smart_report({**table, "model_name": "SanDisk SD7SB2Q"}, "sda")
+    assert other["attributes"]["command_timeouts"] == 0x0001_0002_0005
+
+
+def test_windows_prefers_smartctl_and_falls_back(policy, on_windows, monkeypatch):
+    nvme = {"smartctl": {"exit_status": 0}, "serial_number": DISK_SERIAL, "smart_status": {"passed": True},
+            "temperature": {"current": 46}, "nvme_smart_health_information_log": {
+                "critical_warning": 0, "available_spare": 100, "available_spare_threshold": 10,
+                "percentage_used": 12, "media_errors": 0, "unsafe_shutdowns": 40}}
+    denied = {"smartctl": {"exit_status": 2, "messages": [{"string": "open device failed: Permission denied"}]}}
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        if argv[-1] == "/dev/pd2":
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return SimpleNamespace(stdout=json.dumps(nvme if argv[-1] == "/dev/pd0" else denied))
+
+    exe = r"C:\Program Files\smartmontools\bin\smartctl.exe"
+    monkeypatch.setattr(hardware, "_windows_smartctl", lambda: exe)
+    monkeypatch.setattr(hardware.subprocess, "run", run)
+    fake_powershell(monkeypatch, [
+        _win_health_row(model="INTEL SSDPEKNW020T8", bus="NVMe", temperature_c=43),
+        _win_health_row(number="1", bus="USB", power_on_hours=539),
+        _smart_row({5: (200, 200, 0)}, number="2"),
+        _win_health_row(number="7; calc"),
+    ])
+    report = hardware.get_disk_health(policy)
+    first, second, third, _ = report["disks"]
+    assert first["source"] == "smartctl" and first["assessment"] == "ok" and first["model"] == "INTEL SSDPEKNW020T8"
+    assert (first["wear_percent"], first["media_errors"], first["temperature_c"]) == (12, 0, 46)
+    assert second["source"] == "windows" and "administrator" in second["note"]
+    assert third["source"] == "windows_smart" and third["assessment"] == "ok"
+    assert [argv for argv, _ in calls] == [[exe, "-j", "-a", "--", f"/dev/pd{n}"] for n in (0, 1, 2)]
+    assert "System32" in calls[0][1]["env"]["PATH"] and DISK_SERIAL not in json.dumps(report)
+    calls.clear()
+    assert hardware.get_disk_health(policy, disk="disk 1")["count"] == 1 and len(calls) == 1
+
+
+def test_windows_smartctl_comes_only_from_program_files(monkeypatch, tmp_path):
+    monkeypatch.setenv("PROGRAMFILES", str(tmp_path))
+    assert hardware._windows_smartctl() is None
+    exe = tmp_path / "smartmontools" / "bin" / "smartctl.exe"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"")
+    assert hardware._windows_smartctl() == str(exe)
+
+
+def _fake_linux_smartctl(monkeypatch, tmp_path, *, sudo_answers):
+    """sda, whose smartctl is refused unless it is run through sudo."""
+    (tmp_path / "sys" / "block" / "sda").mkdir(parents=True)
+    monkeypatch.setattr(hardware, "SYS", tmp_path / "sys")
+    for name in ("smartctl", "sudo"):
+        (tmp_path / name).write_text("")
+        (tmp_path / name).chmod(0o755)
+    monkeypatch.setattr(hardware, "SMARTCTL_CANDIDATES", (str(tmp_path / "smartctl"),))
+    monkeypatch.setattr(hardware, "SUDO_CANDIDATES", (str(tmp_path / "sudo"),))
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        if argv[0].endswith("sudo"):
+            return SimpleNamespace(stdout=json.dumps(ata(Current_Pending_Sector=7)) if sudo_answers else "")
+        return SimpleNamespace(stdout=json.dumps(
+            {"smartctl": {"exit_status": 2, "messages": [{"string": "open device: /dev/sda failed: Permission denied"}]}}))
+
+    monkeypatch.setattr(hardware.subprocess, "run", run)
+    return calls
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Linux paths")
+def test_linux_disk_health_uses_sudo_only_when_the_owner_allows_it(make_policy, on_linux, monkeypatch, tmp_path):
+    calls = _fake_linux_smartctl(monkeypatch, tmp_path, sudo_answers=True)
+    (disk,) = hardware.get_disk_health(make_policy())["disks"]
+    assert disk["assessment"] == "unknown" and "root" in disk["note"] and len(calls) == 1
+    policy = make_policy(hardware={"smart_sudo": True})
+    assert policy.summary()["hardware_smart_sudo"] is True
+    (disk,) = hardware.get_disk_health(policy)["disks"]
+    assert disk["assessment"] == "warning" and disk["reasons"] == ["pending_sectors"]
+    assert calls[-1] == [str(tmp_path / "sudo"), "-n", "/usr/bin/timeout", "-k", "5", "60", str(tmp_path / "smartctl"),
+                         "-j", "-a", "--", "/dev/sda"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Linux paths")
+def test_linux_disk_health_says_when_the_sudo_rule_is_missing(make_policy, on_linux, monkeypatch, tmp_path):
+    _fake_linux_smartctl(monkeypatch, tmp_path, sudo_answers=False)
+    (disk,) = hardware.get_disk_health(make_policy(hardware={"smart_sudo": True}))["disks"]
+    assert disk["assessment"] == "unknown" and "sudo rule" in disk["note"]
+
+
+@pytest.fixture
+def on_mac(monkeypatch):
+    import plistlib
+
+    monkeypatch.setattr(hardware, "IS_WINDOWS", False)
+    monkeypatch.setattr(hardware, "IS_MAC", True)
+    monkeypatch.setattr(hardware, "_mac_smartctl", lambda: None)
+    info = {
+        "disk0": {"MediaName": "APPLE SSD AP0512Z", "BusProtocol": "Apple Fabric", "SolidState": True, "SMARTStatus": "Verified"},
+        "disk4": {"MediaName": "My Passport", "BusProtocol": "USB", "SolidState": False, "SMARTStatus": "Not Supported"},
+        "disk10": {"MediaName": "Old", "BusProtocol": "SATA", "SMARTStatus": "Failing"},
+    }
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        if argv[0] != hardware.DISKUTIL:
+            return SimpleNamespace(stdout=json.dumps({
+                "smartctl": {"exit_status": 0}, "serial_number": DISK_SERIAL, "smart_status": {"passed": True},
+                "temperature": {"current": 33},
+                "nvme_smart_health_information_log": {"critical_warning": 0, "percentage_used": 4, "media_errors": 0}}
+                if argv[-1] == "/dev/disk0" else {"smartctl": {"exit_status": 1}}))
+        data = {"WholeDisks": ["disk10", "disk0", "disk4", "../x"]} if argv[1] == "list" else info[argv[-1]]
+        return SimpleNamespace(stdout=plistlib.dumps(data))
+
+    monkeypatch.setattr(hardware.subprocess, "run", run)
+    return calls
+
+
+def test_mac_disk_health_without_smartmontools(policy, on_mac):
+    report = hardware.get_disk_health(policy)
+    assert [(d["disk"], d["assessment"]) for d in report["disks"]] == [
+        ("disk0", "ok"), ("disk4", "unknown"), ("disk10", "failing")]
+    assert {d["source"] for d in report["disks"]} == {"diskutil"} and report["worst"] == "failing"
+    assert "smartmontools" in report["disks"][0]["note"]
+    assert hardware.get_disk_health(policy, disk="disk4")["count"] == 1
+    with pytest.raises(PolicyViolation, match="disk name"):
+        hardware.get_disk_health(policy, disk="disk4; reboot")
+
+
+def test_mac_disk_health_with_smartctl(policy, on_mac, monkeypatch):
+    exe = "/opt/homebrew/sbin/smartctl"
+    monkeypatch.setattr(hardware, "_mac_smartctl", lambda: exe)
+    report = hardware.get_disk_health(policy)
+    first, usb, _ = report["disks"]
+    assert first["source"] == "smartctl" and first["model"] == "APPLE SSD AP0512Z" and first["bus"] == "Apple Fabric"
+    assert (first["temperature_c"], first["wear_percent"]) == (33, 4) and DISK_SERIAL not in json.dumps(report)
+    assert usb["source"] == "diskutil" and "could not read" in usb["note"]
+    assert [exe, "-j", "-a", "--", "/dev/disk0"] in on_mac
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX ownership")
+def test_a_root_agent_does_not_run_a_smartctl_others_can_replace(monkeypatch, tmp_path):
+    exe = tmp_path / "smartctl"
+    exe.write_text("")
+    exe.chmod(0o777)
+    monkeypatch.setattr(hardware, "MAC_SMARTCTL_CANDIDATES", (str(exe),))
+    monkeypatch.setattr(hardware.os, "geteuid", lambda: 501)
+    assert hardware._mac_smartctl() == str(exe)
+    monkeypatch.setattr(hardware.os, "geteuid", lambda: 0)
+    assert hardware._mac_smartctl() is None
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="reads this Mac's own disks")
+def test_mac_disk_health_on_a_real_mac(policy):
+    report = hardware.get_disk_health(policy)
+    print("smartctl:", hardware._mac_smartctl(), json.dumps(report, indent=1))
+    assert hardware._mac_smartctl() and report["count"] >= 1
+    assert all(d["source"] in ("smartctl", "diskutil") and d["model"] for d in report["disks"])

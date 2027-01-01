@@ -15,7 +15,9 @@
         irm '<server>/install/remote-windows.ps1' | iex
 
     The script then:
-      1. installs Python 3.11+ and Git with winget if they are missing (skip with -SkipPrerequisites);
+      1. installs Python 3.11+ and Git with winget if they are missing (skip with -SkipPrerequisites), and
+         smartmontools for an -Elevated agent, which get_disk_health reads disks with (optional: a failure
+         here is only a warning);
       2. clones ContextBridge into -InstallDir (or fetches, if it is already there) and checks out -Revision;
       3. creates .venv and installs ContextBridge into it;
       4. writes configs\agent.local.yaml from the -Policy preset, unless one already exists (replace it with
@@ -311,7 +313,7 @@ if ($DryRun) {
         TaskName      = $TaskName
         Trigger       = $(if ($AtLogOn) { 'AtLogOn' } else { 'AtStartup' }) + $(if ($triggerKept) { ' (kept from the existing task)' } else { '' })
         RunLevel      = $(if ($Elevated) { 'Highest' } else { 'Limited' }) + $(if ($runLevelKept) { ' (kept from the existing task)' } else { '' })
-        Prerequisites = if ($SkipPrerequisites) { 'skip' } else { 'install Python and Git with winget if missing' }
+        Prerequisites = if ($SkipPrerequisites) { 'skip' } else { 'install Python and Git' + $(if ($Elevated) { ' and smartmontools' } else { '' }) + ' with winget if missing' }
     } | Format-List | Out-String -Width 4096 | Write-Output  # wide, so long paths stay on one line
     if ($writeConfig) {
         Write-Output '--- agent.yaml ---'
@@ -344,6 +346,12 @@ if (-not (Get-Command git.exe -ErrorAction SilentlyContinue)) {
     }
 }
 Write-Host "    Python: $python"
+# smartctl needs administrator rights to read a disk, so it is no use to an agent with a standard token.
+if ($Elevated -and -not $SkipPrerequisites -and
+    -not (Test-Path -LiteralPath (Join-Path $env:ProgramFiles 'smartmontools\bin\smartctl.exe'))) {
+    try { Install-WithWinget 'smartmontools.smartmontools' 'smartmontools' }
+    catch { Write-Warning "smartmontools was not installed, so disk health will have less detail: $($_.Exception.Message)" }
+}
 
 # An upgrade replaces files the running agent holds open, so stop it first. Disabling the task keeps its every-minute
 # trigger from relaunching it meanwhile; install-agent.ps1 registers it enabled again.

@@ -5,8 +5,8 @@
 #   curl -fsSL __CONTEXTBRIDGE_SERVER__/install/remote-linux.sh | sh -s -- --name laptop --policy full
 #
 # Installs the agent for the user who runs it, in ~/.local/share/contextbridge, as a systemd user service.
-# It asks for sudo only to install missing system packages (Python, venv, Git) and to let the service run
-# while that user is signed out. The agent itself never runs as root: installing it and what it may do are
+# It asks for sudo only to install missing system packages (Python, venv, Git), to let the service run
+# while that user is signed out, and, with --disk-health, to add one sudo rule. The agent itself never runs as root: installing it and what it may do are
 # separate choices, and what it may do is this machine's own config (the --policy preset to start with).
 #
 # The device is added by browser approval: the script prints a code, you open the gateway's /activate page,
@@ -22,6 +22,7 @@ POLICY="readonly"
 PREFIX="${XDG_DATA_HOME:-$HOME/.local/share}/contextbridge"
 UNIT="contextbridge-agent.service"
 DRY_RUN=0
+DISK_HEALTH=0
 LINGER=1
 
 usage() {
@@ -34,6 +35,8 @@ Usage: remote-linux.sh [options]
   --agents-url URL     the wss:// address agents connect to (preset when downloaded from the gateway)
   --revision REV       ContextBridge branch, tag or commit (default: main)
   --dir DIR            install here (default: ~/.local/share/contextbridge)
+  --disk-health        let the agent read disk health (SMART): installs smartmontools and adds a sudo rule
+                       for that one read-only command, disk by disk
   --no-linger          do not keep the agent running while you are signed out (skips that sudo step)
   --dry-run            show what would be done and the config, change nothing
 EOF
@@ -50,6 +53,7 @@ while [ $# -gt 0 ]; do
         --agents-url) AGENTS_URL="${2:?--agents-url needs a value}"; shift 2 ;;
         --revision) REVISION="${2:?--revision needs a value}"; shift 2 ;;
         --dir) PREFIX="${2:?--dir needs a value}"; shift 2 ;;
+        --disk-health) DISK_HEALTH=1; shift ;;
         --no-linger) LINGER=0; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -79,6 +83,7 @@ IDENTITY="$PREFIX/state/agent-identity.json"
 AUDIT="$PREFIX/audit/agent.audit.jsonl"
 VENV="$PREFIX/venv"
 APP="$PREFIX/app"
+SUDOERS="/etc/sudoers.d/contextbridge-disk-health-$(id -un)"
 
 if [ -f "$CONFIG" ]; then
     # Keep the name of an existing install: it is enrolled under it.
@@ -157,6 +162,27 @@ media:
   discover: false
 EOF
     fi
+    if [ "$DISK_HEALTH" = "1" ]; then printf '\n'; smart_config; fi
+}
+smart_config() {
+    printf 'hardware:\n  smart_sudo: true   # get_disk_health may use the sudo rule in %s\n' "$SUDOERS"
+}
+
+# The sudo rule for --disk-health. Each disk is written out: a wildcard could match more than a disk, and sudo-rs
+# refuses one in arguments. The command must stay word for word what hardware.py runs.
+disk_health_rule() {
+    echo "# Written by the ContextBridge installer (--disk-health): read SMART data, nothing else. Delete to undo."
+    for disk in sda sdb sdc sdd sde sdf sdg sdh sdi sdj sdk sdl sdm sdn sdo sdp sdq sdr sds sdt sdu sdv sdw sdx sdy sdz \
+        nvme0n1 nvme1n1 nvme2n1 nvme3n1 nvme4n1 nvme5n1 nvme6n1 nvme7n1 nvme8n1 nvme9n1; do
+        echo "$(id -un) ALL=(root) NOPASSWD: /usr/bin/timeout -k 5 60 $1 -j -a -- /dev/$disk"
+    done
+}
+find_smartctl() {
+    # The same places, in the same order, as the agent looks.
+    for exe in /usr/sbin/smartctl /usr/bin/smartctl /sbin/smartctl; do
+        if [ -x "$exe" ]; then echo "$exe"; return 0; fi
+    done
+    return 1
 }
 
 if [ "$DRY_RUN" = "1" ]; then
@@ -167,6 +193,10 @@ if [ "$DRY_RUN" = "1" ]; then
     if [ -f "$IDENTITY" ]; then echo "Enroll:    already enrolled ($IDENTITY)"; else echo "Enroll:    browser activation at $SERVER/activate"; fi
     if [ -f "$CONFIG" ]; then echo "Config:    keep $CONFIG"; else echo "Config:    write $CONFIG ($POLICY preset)"; fi
     printf 'Service:   systemd user unit %s\n' "$UNIT"
+    if [ "$DISK_HEALTH" = "1" ]; then
+        echo "Disks:     install smartmontools if missing, write $SUDOERS:"
+        disk_health_rule "$(find_smartctl || echo /usr/sbin/smartctl)"
+    fi
     echo '--- agent.yaml ---'
     write_config
     exit 0
@@ -230,6 +260,28 @@ else
     write_config > "$CONFIG"
 fi
 "$VENV/bin/python" -c 'import sys; from contextbridge.remote.agent import load_agent_config; c = load_agent_config(sys.argv[1]); print("    Device:", c.name, " Gateway:", c.gateway_url)' "$CONFIG"
+
+if [ "$DISK_HEALTH" = "1" ]; then
+    id -un | grep -Eq '^[a-z_][a-z0-9_-]*$' || fail "--disk-health cannot write a sudo rule for the user name '$(id -un)'"
+    find_smartctl >/dev/null || install_packages smartmontools
+    smartctl=$(find_smartctl) || fail "smartmontools was installed, but smartctl was not found"
+    step "Letting the agent read disk health with $smartctl (needs sudo; $SUDOERS)"
+    rule=$(mktemp)
+    disk_health_rule "$smartctl" > "$rule"
+    # A sudoers file with an error can lock everyone out of sudo, so check it before it goes in.
+    if sudo visudo -cf "$rule" >/dev/null && sudo install -o root -g root -m 0440 "$rule" "$SUDOERS"; then
+        rm -f "$rule"
+    else
+        rm -f "$rule"
+        fail "the sudo rule was not accepted; nothing was added"
+    fi
+    if grep -Eq '^[[:space:]]+smart_sudo:[[:space:]]*true' "$CONFIG"; then :
+    elif grep -q '^hardware:' "$CONFIG"; then
+        echo "    Add 'smart_sudo: true' under 'hardware:' in $CONFIG and restart the agent to use it."
+    else
+        { printf '\n'; smart_config; } >> "$CONFIG"
+    fi
+fi
 
 # 5. Activation (browser approval)
 if [ -f "$IDENTITY" ]; then

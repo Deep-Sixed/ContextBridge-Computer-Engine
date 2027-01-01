@@ -110,3 +110,20 @@ def test_linux_installer_names_the_device_after_the_host_and_keeps_an_installed_
 def test_linux_installer_refuses_bad_options(tmp_path, args, message):
     result = run_linux("--dry-run", *args, home=tmp_path, check=False)
     assert result.returncode != 0 and message in result.stderr
+
+
+@posix_sh
+def test_linux_installer_disk_health_rule_matches_what_the_agent_runs(tmp_path):
+    from contextbridge.computer import hardware
+
+    args = ("--dry-run", "--server", "https://mcp.example.com", "--agents-url", "wss://agents.example.com",
+            "--name", "laptop", "--dir", str(tmp_path / "cb"))
+    assert "smart_sudo" not in run_linux(*args, home=tmp_path).stdout
+    plan = run_linux(*args, "--disk-health", home=tmp_path).stdout
+    rules = [line.split("NOPASSWD: ", 1)[1] for line in plan.splitlines() if "NOPASSWD: " in line]
+    smartctl = next((c for c in hardware.SMARTCTL_CANDIDATES if os.access(c, os.X_OK)), "/usr/sbin/smartctl")
+    assert " ".join([*hardware.SMART_SUDO_TIMEOUT, smartctl, "-j", "-a", "--", "/dev/sda"]) in rules
+    assert len(rules) == 36 and not any(c in rule for rule in rules for c in "*?[")
+    config_file = tmp_path / "agent.yaml"
+    config_file.write_text(plan.split("--- agent.yaml ---\n", 1)[1], encoding="utf-8")
+    assert load_agent_config(config_file).policy.hardware_smart_sudo is True
