@@ -1,6 +1,6 @@
 # System status: security, network and extended system information
 
-Status: **design for review, revision 1. Nothing here is built.** Implementation, permission changes, agent upgrades and deployment each need separate approval. HOLD for architectural review. Written against `main` at `0ac8b67`.
+Status: **design for review, revision 2. Nothing here is built.** Implementation, permission changes, agent upgrades and deployment each need separate approval. HOLD for architectural review. Checked against `main` at `ce401e7`. What changed since revision 1 is [at the end](#changes-in-revision-2).
 
 **Goal:** answer "is this computer protected?", "what is listening on it, and why can't it connect?" and "exactly what machine is this?" for any enrolled device, without needing `computer:execute` and without building a device fingerprint.
 
@@ -32,10 +32,12 @@ These are excluded from results, the audit log and error messages:
 
 - **Lasting identifiers:** serial numbers, hardware UUIDs, MachineGuid, `/etc/machine-id`, Windows product and SQM IDs, TPM keys, MAC addresses, router identity, volume and boot IDs, certificate or font lists. This includes **hashes of them**: a hash of a stable value is itself a stable identifier.
 - **Activity:** keyboard and mouse counts, idle time, window titles, browsing, remote peers of open connections.
-- **Credentials:** passwords, keys, tokens, product keys, the automatic sign-in user name and password, proxy addresses (they can hold a password), VPN profiles, Wi-Fi names.
+- **Credentials:** passwords, keys, tokens, product keys, everything about automatic sign-in, including whether it is on, proxy addresses (they can hold a password), VPN profiles, Wi-Fi names.
 - **Anti-analysis checks:** debuggers, reverse-engineering or traffic-inspection tools, injected libraries, anti-detect browsers, hosts-file entries, or whether anyone is examining ContextBridge.
 
-Reading an excluded value and then dropping it is not allowed where a narrower read exists. For example, automatic sign-in reads the one value `AutoAdminLogon` by name and never enumerates the key, because `DefaultPassword` is beside it.
+Reading an excluded value and then dropping it is not allowed where a narrower read exists. For example, `rdp_server` and `rdp_nla` read their two registry values by name and never enumerate the keys.
+
+**Automatic sign-in stays hidden.** ContextBridge never shows the Winlogon value `AutoAdminLogon`, whatever the owner allows ([registry rules](phase-1-system-admin-design.md#registry)). These tools keep that rule on Windows, and on Linux leave out the display manager's equivalent. The cost is that `get_security_status` can't warn that a restart may leave a computer signed in, so its description says that it does not check this.
 
 ## Result format
 
@@ -74,16 +76,30 @@ Reading an excluded value and then dropping it is not allowed where a narrower r
 | `code_integrity` | `enabled`, `test_signing` and `memory_integrity`, each true or false | `NtQuerySystemInformation`, code integrity class | `not_applicable` | Low |
 | `smart_app_control` | `off`, `on`, `evaluation` | `VerifiedAndReputablePolicyState` | `not_applicable` | Low |
 | `kernel_lockdown` | `none`, `integrity`, `confidentiality` | `not_applicable` | `/sys/kernel/security/lockdown` | Low |
-| `automatic_sign_in` | `enabled`, `disabled` | `AutoAdminLogon` | Display manager's setting (GDM, SDDM, LightDM) | **High:** says that a restart may leave the computer signed in. No user name |
-| `remote_desktop` | `enabled`, `disabled` | `fDenyTSConnections` | `xrdp` service state | **High:** a way in |
-| `remote_desktop_nla` | `required`, `not_required` | `UserAuthentication` | `not_applicable` | **High** |
+| `rdp_server` | `enabled`, `disabled` | `fDenyTSConnections` | `xrdp` service state | **High:** a way in |
+| `rdp_nla` | `required`, `not_required` | `UserAuthentication` | `not_applicable` | **High** |
 | `ssh_server` | `running`, `stopped`, `not_installed` | `sshd` service state | `ssh`/`sshd` service and socket state | **High:** a way in. No configuration |
 
 - Drive encryption is already in `list_disks` and is not repeated.
 - **An installed firewall service is not proof of a working firewall.** On Linux an active `nftables` service can have no rules, and reading rules needs root. The field's description says it reports the service only. With none of the three found, it is `unknown`, not `inactive`: rules may be loaded another way.
 - **Definition age means little when another antivirus is active**, so the description says that it covers Microsoft Defender only.
 - Windows Server has no Security Center: `antivirus` and `firewall` are `unknown` there.
-- `enabled` for remote desktop is the setting. Whether the port is reachable is not tested.
+- `rdp_server` and `rdp_nla` describe the operating system's own remote desktop (RDP), not [ContextBridge's](remote-desktop-design.md), whose setting `get_system_info` already returns as `remote_desktop`. `enabled` is the setting. Whether the port is reachable is not tested.
+
+### Service states are a fixed exception
+
+`list_services` and `get_service` need `admin.services.read`. `get_security_status` does not, although three of its fields report whether a service is running. That is deliberate, and limited to this list:
+
+| Field | Services |
+|---|---|
+| `firewall` (Linux) | `ufw`, `firewalld`, `nftables` |
+| `rdp_server` (Linux) | `xrdp` |
+| `ssh_server` | `sshd` on Windows; `ssh` and `sshd`, service and socket, on Linux |
+
+- The names are constants in the code. The caller can't supply one, and the tool takes no argument for it.
+- Only the state in the field table is returned: no start type, account, path, process ID or other service.
+- In `get_network_status`, `clock_sync` is the one similar case: on Windows it reads the start type of `W32Time`, and returns only `enabled` or `disabled`.
+- The owner allows it by turning on `diagnostics.security.enabled` (for `clock_sync`, `diagnostics.network.enabled`), whose documentation says so. Adding a service needs a change to this document and review.
 
 ## `get_network_status`
 
@@ -150,6 +166,8 @@ WSL is a guest: it sees its own Linux system, not the Windows computer around it
 
 macOS is not supported: there the tools are not offered.
 
+Where the gateway has no local device, or the client may not use it, `device` is required for these tools, as for every other.
+
 ## Device policy and permissions
 
 ```yaml
@@ -180,6 +198,18 @@ diagnostics:
 - A new gateway with an old agent does not offer the tool on that device. An old gateway does not know a new agent's tool and does not offer it. A device also refuses these tools to a gateway that sends no authorized scopes, since the scopes are not legacy ones.
 - The three names become reserved. A tool of that name from a federated MCP server is then skipped, with only a log line, so the release notes must say so.
 
+## Clients behind a gateway that pins the tool list
+
+Some clients reach ContextBridge through another gateway that keeps its own approved copy of the tool list, such as OmniLink ACP. Upgrading ContextBridge changes nothing for them. Each phase needs these steps there, after the devices are ready and with the owner's approval:
+
+1. **Add only the new tool's definition to the saved list.** Don't replace the list with a fresh export. An export holds what that one caller can see, so it can drop tools in use, and in OmniLink a changed or removed tool suspends every client's permission for it.
+2. **Compare before installing:** exactly one tool added, none changed or removed.
+3. **Grant the tool** to each chosen client. Being in the list gives no one access.
+4. **Approve the new scope** in a new ContextBridge link for each of those clients. An existing link keeps the scopes it was approved with.
+5. **Check** that every earlier permission is still active, that a chosen client can call the tool on an allowed device, and that another client can't.
+
+To go back, revoke the grants before removing the tool from the list.
+
 ## Failure handling
 
 - Each field is read on its own. One failure makes that field `unknown` and leaves the rest.
@@ -196,7 +226,7 @@ The usual events are written for every call, refused ones included. `include_pro
 
 One read-only probe, on one Windows 11 desktop, from a normal account without administrator rights:
 
-- The Windows sources for `antivirus`, `firewall`, `defender_definitions_age_days`, `secure_boot`, `tpm`, `code_integrity`, `smart_app_control`, `automatic_sign_in`, `remote_desktop`, `remote_desktop_nla`, listeners with their programs, manufacturer, model, motherboard, firmware, edition, build and install date all answered. Each took under 15 ms.
+- The Windows sources for `antivirus`, `firewall`, `defender_definitions_age_days`, `secure_boot`, `tpm`, `code_integrity`, `smart_app_control`, `rdp_server`, `rdp_nla`, listeners with their programs, manufacturer, model, motherboard, firmware, edition, build and install date all answered. Each took under 15 ms. The probe also read `AutoAdminLogon`, which is no longer part of the design.
 - **Not tested:** anything on Linux or WSL, battery wear, `boot_mode`, DNS, proxy, address kinds, Windows Server, and an agent running as a service outside the signed-in session. Security Center may answer differently there.
 
 ## Acceptance tests
@@ -207,12 +237,13 @@ Automated, for each tool on Windows and Linux CI:
 2. **Each layer refuses alone.** Removing the scope from the token, grant, registry record or device ceiling, or turning off the setting, each refuses the call. Neither of the other two new scopes helps.
 3. **Legacy unchanged.** `LEGACY_SCOPES` equals its literal value. The keys of `get_system_info`, including those of `policy`, are the same with all three settings off and on.
 4. **Exact fields.** Results are compared with the tables here; an unlisted key fails the test.
-5. **Nothing excluded.** With fake sources full of marked serials, UUIDs, MAC addresses, user names, passwords and proxy credentials, no mark appears in results, errors or the audit log. Fakes also fail the test if an excluded value is opened.
+5. **Nothing excluded.** With fake sources full of marked serials, UUIDs, MAC addresses, user names, passwords and proxy credentials, no mark appears in results, errors or the audit log. Fakes also fail the test if an excluded value is opened, `AutoAdminLogon` among them.
 6. **Process names.** `include_processes` is refused without `computer:read`, and separately with `processes.list: false`, at the gateway where it applies and on the device. Without the argument no process is looked up. Arguments never appear, even with `processes.command_lines: true`.
 7. **Failures.** Access denied, missing sources, malformed data and a hung read each give the right reason, leave other fields intact and finish in time. None yields a value that reads as good.
 8. **On demand.** Starting and running the agent without a call reads none of the sources. Two calls read them twice.
 9. **WSL and containers.** With a simulated guest, host fields are `not_visible_from_guest`, and no Windows program or `/mnt` path is touched.
-10. **Mixed versions.** Old gateway with new agent, and the reverse, neither offer nor run the tool, and all existing tools work.
+10. **Service states.** With `admin.services.read` off, `get_security_status` asks only about the services in its fixed list, and `list_services` and `get_service` are still refused.
+11. **Mixed versions.** Old gateway with new agent, and the reverse, neither offer nor run the tool, and all existing tools work.
 
 ## Independent qualification
 
@@ -227,16 +258,22 @@ The person or assistant that wrote a phase does not qualify it. For each phase, 
 
 A phase is enabled on a device only after it is qualified and the owner approves that device.
 
-## For the reviewer to decide
+## Decisions on the review questions
 
-| | Question | Proposed |
+The owner decided these for revision 2. The architectural review can still challenge them.
+
+| | Question | Decision |
 |---|---|---|
-| Q1 | Refuse a call for process names without permission, or return the ports without them? | Refuse, so that a missing permission is visible |
-| Q2 | Show private IPv4 addresses, or only their kind? | Show them: most connection problems need them |
-| Q3 | Show adapter names, which can give away a VPN or employer? | Show them |
-| Q4 | Keep `automatic_sign_in` in S1? It is useful and the most sensitive field there | Keep |
-| Q5 | Leave UDP out? | Yes, for S2 |
+| Q1 | Refuse a call for process names without permission, or return the ports without them? | **Refuse**, so that a missing permission is visible |
+| Q2 | Show private IPv4 addresses, or only their kind? | **Show them:** most connection problems need them |
+| Q3 | Show adapter names, which can give away a VPN or employer? | **Show them** |
+| Q4 | Report automatic sign-in? | **No.** It would break the rule that `AutoAdminLogon` is never shown. Changing that rule would be a separate decision |
+| Q5 | Leave UDP out? | **Yes**, for S2 |
 
-## Out of scope
+## Changes in revision 2
 
-The `get_system_info` failure seen through a connector when no `device` is given is a separate investigation. It does not affect this design.
+- Removed `automatic_sign_in` (Q4). Revision 1 proposed it without noticing the existing rule.
+- Renamed `remote_desktop` to `rdp_server` and `remote_desktop_nla` to `rdp_nla`, because ContextBridge has a remote desktop of its own.
+- Stated that reporting a few service states without `admin.services.read` is a fixed exception, with a test.
+- Added the steps for clients behind a gateway that pins the tool list.
+- Removed the note about calls without a `device`: fixed separately in #229.
