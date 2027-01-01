@@ -86,6 +86,9 @@ wake:
 #     scope: computer:execute
 #     tool_scopes:
 #       desktop_snapshot: desktop:observe
+#   ledger:                        # a server that searches a ledger: its own scope, never computer:read
+#     command: ledger-search-mcp
+#     scope: ledger:read           # must also be in `scopes` above
 
 # Direct device-to-device transfers (docs/p2p-transfers.md). Off unless opted in on BOTH devices.
 # A temporary listener opens per transfer on this machine's own addresses inside `networks` (private
