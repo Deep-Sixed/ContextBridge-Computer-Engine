@@ -311,6 +311,13 @@ def test_the_bar_says_who_is_watching_and_how_it_goes(engine):
     assert dict(engine.ui.status().figures)["Connection"] == "Not looking"
 
 
+def test_the_minutes_left_are_not_rounded_up_for_a_hair():
+    from contextbridge.computer.consent import minutes_left
+
+    assert [minutes_left(s) for s in (900.0000000001, 900, 899, 841, 840, 61, 60, 1, 0, -5)] == [
+        15, 15, 15, 15, 14, 2, 1, 1, 1, 1]
+
+
 def test_the_person_can_pause_and_go_on(engine, tmp_path):
     granted = engine.execute("request_desktop_access", {"reason": "x", "level": "desktop"})
     engine.execute("live_view", {"offer": "x"})

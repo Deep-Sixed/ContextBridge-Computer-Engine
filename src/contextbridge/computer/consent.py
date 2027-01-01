@@ -156,8 +156,13 @@ class Prompt:
         return "\n\n".join((self.heading, *self.paragraphs))
 
 
+def minutes_left(seconds: float) -> int:
+    """For showing: rounded up, but not for the hair that adding to and subtracting from a clock can leave."""
+    return max(1, math.ceil(round(seconds, 3) / 60))
+
+
 def banner_text(client_name: str, applications: tuple[str, ...], seconds_left: float) -> str:
-    left = max(1, math.ceil(seconds_left / 60))
+    left = minutes_left(seconds_left)
     labels = ", ".join(program_label(a) for a in applications)
     return (f"An AI assistant (calls itself \u201c{client_name}\u201d) can view: {labels}. "
             f"{left} minute{'' if left == 1 else 's'} left.")
@@ -177,7 +182,7 @@ def bar_status(client_name: str, seconds_left: float, figures: tuple[tuple[str, 
     name = client_name if len(client_name) <= MAX_BAR_NAME else client_name[:MAX_BAR_NAME - 1] + "\u2026"
     return SessionStatus(
         f"An AI calling itself \u201c{name}\u201d {'is controlling this computer' if control else 'is watching this screen'}",
-        (*figures, ("Time left", f"{max(1, math.ceil(seconds_left / 60))} min")))
+        (*figures, ("Time left", f"{minutes_left(seconds_left)} min")))
 
 
 # ------------------------------------------------------------------------------------------------- the screen
@@ -287,7 +292,7 @@ class PromptLimits:
 
 
 def _minutes(seconds: float) -> str:
-    n = max(1, math.ceil(seconds / 60))
+    n = minutes_left(seconds)
     return f"{n} minute{'' if n == 1 else 's'}"
 
 
