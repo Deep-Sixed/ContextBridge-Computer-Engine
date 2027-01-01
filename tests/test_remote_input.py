@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import sys
+import threading
 import time
 
 import pytest
@@ -85,6 +86,24 @@ def test_no_click_while_nothing_is_shown():
     assert state.events(down(), None) == state.events(MOVE, None) == [] and not state.buttons
 
 
+def test_a_locked_mouse_moves_by_steps_and_keeps_the_fractions():
+    state = I.InputState()
+    assert state.events({"type": "by", "x": 30, "y": -7}, SCREEN) == [("by", 30, -7)]
+    assert state.events({"type": "by", "x": 0.6, "y": -0.6}, SCREEN) == []
+    assert state.events({"type": "by", "x": 0.6, "y": -0.6}, SCREEN) == [("by", 1, -1)]
+    assert I.InputState().events({"type": "by", "x": 1e9, "y": -1e9}, SCREEN) == [("by", I.BY_LIMIT, -I.BY_LIMIT)]
+    for message, bounds in (({"type": "by", "x": 5, "y": 5}, None), ({"type": "by", "x": 5}, SCREEN),
+                            ({"type": "by", "x": float("nan"), "y": 5}, SCREEN), ({"type": "by", "x": True, "y": 5}, SCREEN)):
+        assert I.InputState().events(message, bounds) == []
+
+
+def test_a_locked_mouse_presses_where_the_pointer_is():
+    state, here = I.InputState(), {"type": "button", "button": 1, "down": True, "here": True}
+    assert state.events(here, None) == state.events({**here, "here": 1}, SCREEN) == []
+    assert state.events(here, SCREEN) == [("button", "middle", True)] and state.events(here, SCREEN) == []
+    assert state.events({**here, "down": False}, SCREEN) == [("button", "middle", False)] and state.clicks == 1
+
+
 def test_everything_held_is_let_go_once():
     state = I.InputState()
     state.events(key("ShiftLeft"), SCREEN)
@@ -134,7 +153,8 @@ def test_someone_at_the_device_or_an_ai_request_stops_remote_input(why):
         asking.append(1)
     until(lambda: backend.played[-1] == ("key", *A, False))  # without another message
     before = len(backend.played)
-    for message in (MOVE, down(), key("KeyB"), {"type": "text", "text": "yes"}, {"type": "wheel", "y": 120}):
+    for message in (MOVE, down(), key("KeyB"), {"type": "text", "text": "yes"}, {"type": "wheel", "y": 120},
+                    {"type": "by", "x": 9, "y": 9}, {"type": "button", "button": 0, "down": True, "here": True}):
         thread.put(message, SCREEN)
     time.sleep(0.4)
     assert thread.yielding and len(backend.played) == before
@@ -147,6 +167,33 @@ def test_someone_at_the_device_or_an_ai_request_stops_remote_input(why):
         time.sleep(I.YIELD_SECONDS)
     thread.put(MOVE, SCREEN)
     until(lambda: backend.played[-1] == ("move", 960, 540))
+    thread.close()
+
+
+def test_every_step_of_a_locked_mouse_is_played():
+    backend, release = FakeBackend(), threading.Event()
+    slow = backend.play
+    backend.play = lambda found: (release.wait(5), slow(found))
+    thread = I.InputThread(backend)
+    for _ in range(50):  # more waiting than are played: moves to a place replace each other, steps must not
+        thread.put({"type": "by", "x": 3, "y": -2}, SCREEN)
+    release.set()
+    until(lambda: len(backend.played) == 50)
+    thread.close()
+    assert backend.played == [("by", 3, -2)] * 50
+
+
+@pytest.mark.parametrize("at", [(-5, 500, "default"), (1920, 500, "default"), None])
+def test_a_locked_mouse_presses_nothing_on_a_monitor_nobody_is_shown(at):
+    backend, here = FakeBackend(), {"type": "button", "button": 0, "down": True, "here": True}
+    thread, backend.at = I.InputThread(backend), at
+    thread.put(here, SCREEN)
+    thread.put(MOVE, SCREEN)
+    until(lambda: backend.played)
+    assert backend.played == [("move", 960, 540)]
+    backend.at = (5, 5, "none")
+    thread.put(here, SCREEN)
+    until(lambda: backend.played[-1] == ("button", "left", True))
     thread.close()
 
 
@@ -167,10 +214,13 @@ def test_remote_clicks_go_through_the_bar_until_someone_is_there():
     thread.put(key(), SCREEN)  # keys don't go where the pointer is
     until(lambda: len(order) == 3)
     assert order == ["through", "play", "play"]
+    thread.put({"type": "by", "x": 3, "y": -2}, SCREEN)  # a locked mouse
+    until(lambda: len(order) == 5)
+    assert order[3:] == ["through", "play"]
     backend.person = True
     thread.put(MOVE, SCREEN)
     until(lambda: "solid" in order)
-    assert "through" not in order[3:]
+    assert "through" not in order[5:]
     thread.close()
 
 
@@ -261,7 +311,7 @@ def test_a_device_that_only_allows_viewing_drops_all_input(tmp_path, workspace, 
             ws, welcome, _ = await start(s)
             assert welcome["control"] is False and s.ui.prompts[0].allow_label == "Allow viewing"
             await frames(ws, 1)
-            for message in (MOVE, down(), key(), {"type": "text", "text": "x"}):
+            for message in (MOVE, down(), key(), {"type": "text", "text": "x"}, {"type": "by", "x": 9, "y": 9}):
                 await ws.send(json.dumps(message))
             await frames(ws, 5)
             assert backend.played == [] and s.service._input is None
@@ -425,6 +475,9 @@ def test_windows_plays_input_and_does_not_take_it_for_a_person():
                 user.GetCursorPos(ctypes.byref(point))
                 assert (point.x, point.y) == (x, y)
         assert backend.pointer()[:2] == (101, 77)
+        backend.play([("by", 0, 40)])  # how far depends on the mouse speed this computer is set to
+        user.GetCursorPos(ctypes.byref(point))
+        assert point.x == 101 and point.y > 77
         if front := backend.window_in_front():
             assert I.window_in_front() == front and set(backend.windows_with_focus()) <= {front}
             assert isinstance(backend.windows_holding_mouse(), list) and isinstance(backend.window_with_menu(), int)

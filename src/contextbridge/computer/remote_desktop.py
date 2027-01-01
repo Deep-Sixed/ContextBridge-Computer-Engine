@@ -60,7 +60,7 @@ STREAM_PATH = "/stream"
 ROUTE_NAMES = {"direct": "Direct", "peer_relay": "Peer relay", "derp": "DERP"}
 BANNER_TITLE = "ContextBridge: your screen is being viewed"
 CONTROL_BANNER_TITLE = "ContextBridge: your computer is being controlled"
-INPUT_MESSAGES = frozenset({"move", "button", "wheel", "key", "text", "release"})
+INPUT_MESSAGES = frozenset({"move", "by", "button", "wheel", "key", "text", "release"})
 POINTER_SECONDS = 0.05
 
 

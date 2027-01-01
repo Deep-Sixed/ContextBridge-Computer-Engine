@@ -165,6 +165,7 @@ The first keyframe was 650 KB. So processor encoding looked affordable without a
 - **Keys** are sent as physical key codes (`KeyboardEvent.code`) and injected as scan codes, so the device's own keyboard layout applies. A separate **Type text** box sends Unicode, for phones and for characters the layout lacks.
 - **No stuck keys.** The device tracks what is held down and releases all of it when the viewer loses focus, disconnects or goes quiet for 2 seconds.
 - **Keys the browser keeps for itself** (`Ctrl+W`, `Alt+Tab`, the Windows key) are captured in full screen on browsers that offer the Keyboard Lock API, and are also buttons on the viewer's toolbar. `Ctrl+Alt+Del` needs R3.
+- **A locked mouse** (the **Lock mouse** button) sends how far it moved, for 3D and design programs that turn a view past the edge of the screen. The device adds up fractions and drops no step, where a later position simply replaces an earlier one. A press lands where the pointer is, and only on the monitor being shown. While locked, the viewer follows the program: when it shows its pointer the lock is lifted, and when it hides it the lock returns. This does not reopen D2: games stay with Parsec or Sunshine. The movement is ordinary `SendInput`, which programs can tell from a real mouse, and it is not to be disguised.
 - **Windows running as administrator ignore a normal agent's input, silently.** Windows blocks input from a lower integrity level and reports no error. The viewer detects such a window in front and says so, rather than appearing broken.
 
 ## Who may connect

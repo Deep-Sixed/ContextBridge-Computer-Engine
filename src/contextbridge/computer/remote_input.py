@@ -23,6 +23,7 @@ YIELD_SECONDS = 1.0  # after the person at the computer moves or types, remote i
 MAX_TEXT = 500
 MAX_QUEUED = 512
 WHEEL_LIMIT = 120 * 20
+BY_LIMIT = 4000  # the farthest one message moves the pointer, in mouse steps
 
 # KeyboardEvent.code -> (scan code, extended). Physical keys, so the device's own layout decides the letter.
 _PLAIN = {
@@ -68,12 +69,22 @@ class InputState:
         self.buttons: dict[str, None] = {}
         self.clicks = self.presses = 0  # for the audit log
         self._wheel = [0.0, 0.0]
+        self._by = [0.0, 0.0]
 
     def events(self, message: dict[str, Any], bounds: Bounds | None) -> list[Event]:
         """The input events for one message; none for anything malformed, unknown or outside the picture."""
         kind = message.get("type")
         if kind == "move":
             return self._move(message, bounds)
+        if kind == "by":  # how far a locked mouse moved: for programs that turn a view with it, past any edge
+            for i, axis in enumerate(("x", "y")):
+                amount = _number(message.get(axis))
+                if amount is None or bounds is None:
+                    return []
+                self._by[i] = max(-BY_LIMIT, min(BY_LIMIT, self._by[i] + amount))
+            x, y = int(self._by[0]), int(self._by[1])
+            self._by = [self._by[0] - x, self._by[1] - y]
+            return [("by", x, y)] if x or y else []
         if kind == "button":
             index, down = message.get("button"), message.get("down")
             if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(BUTTONS) \
@@ -82,8 +93,9 @@ class InputState:
             name = BUTTONS[index]
             if not down:
                 return [("button", name, False)] if self._let_go(self.buttons, name) else []
-            place = self._move(message, bounds)
-            if not place or name in self.buttons:
+            here = message.get("here") is True and bounds is not None  # a locked mouse presses where the pointer is
+            place = [] if here else self._move(message, bounds)
+            if not (place or here) or name in self.buttons:
                 return []
             self.buttons[name] = None
             self.clicks += 1
@@ -143,6 +155,7 @@ class InputState:
         self.buttons.clear()
         self.keys.clear()
         self._wheel = [0.0, 0.0]
+        self._by = [0.0, 0.0]
         return found
 
 
@@ -239,9 +252,21 @@ class InputThread:
             self._play(self.state.release())
             self._tell_bar("solid")
             return
-        if message.get("type") in ("move", "button", "wheel"):
+        if message.get("here") is True and message.get("down") is True and not self._shown(bounds):
+            return
+        if message.get("type") in ("move", "by", "button", "wheel"):
             self._tell_bar("let_through")
         self._play(self.state.events(message, bounds))
+
+    def _shown(self, bounds: Bounds | None) -> bool:
+        """Whether the pointer is on the monitor being streamed. A locked mouse can leave it, and a press there would
+        land on something nobody watching can see."""
+        try:
+            found = self.backend.pointer()
+        except Exception:  # noqa: BLE001 -- not knowing counts as elsewhere
+            return False
+        return found is not None and bounds is not None and (
+            0 <= found[0] - bounds[0] < bounds[2] and 0 <= found[1] - bounds[1] < bounds[3])
 
     def _tell_bar(self, what: str) -> None:
         if self._bar is not None:
@@ -378,6 +403,8 @@ class WindowsBackend:  # pragma: no cover - Windows
                     # Windows turns 0..65535 back into pixels by rounding down, so round up here.
                     items.append(self._mouse(0x8000 | 0x4000 | 0x0001, -((left - event[1]) * 65536 // width),
                                              -((top - event[2]) * 65536 // height)))
+                elif kind == "by":
+                    items.append(self._mouse(0x0001, event[1], event[2]))
                 elif kind == "button":
                     down, up, data = self._BUTTON[event[1]]
                     items.append(self._mouse(down if event[2] else up, data=data))
