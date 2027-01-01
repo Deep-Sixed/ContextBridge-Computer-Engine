@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import anyio
+import psutil
 import pytest
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
@@ -29,10 +32,12 @@ from contextbridge.computer.federation import (
     tools_from_wire,
 )
 from contextbridge.computer.policy import PolicyError
+from contextbridge.computer.scopes import LEGACY_SCOPES
 from contextbridge.computer.server import (
     ALL_SCOPES,
     SCOPE_DESKTOP_OBSERVE,
     SCOPE_EXECUTE,
+    SCOPE_LEDGER_READ,
     SCOPE_READ,
     build_router,
     create_computer_server,
@@ -293,6 +298,81 @@ def test_gateway_hides_and_refuses_tools_outside_the_callers_scopes(policy, tmp_
 
 
 # ------------------------------------------------------------------ remote
+
+
+def test_ledger_scope_is_separate_and_off_by_default(policy, tmp_path):
+    from contextbridge.oauth.dashboard import SCOPE_LABELS
+    from contextbridge.oauth.provider import SCOPE_DESCRIPTIONS
+
+    assert SCOPE_LEDGER_READ in ALL_SCOPES and SCOPE_LEDGER_READ not in LEGACY_SCOPES
+    assert SCOPE_LEDGER_READ in SCOPE_LABELS and SCOPE_LEDGER_READ in SCOPE_DESCRIPTIONS
+    federation = build_federation(servers(scope=SCOPE_LEDGER_READ), policy)
+    federation.start()
+    try:
+        others = [s for s in ALL_SCOPES if s != SCOPE_LEDGER_READ]
+        without = local_server(policy, federation, ComputerAuditLog(tmp_path / "a.jsonl"), scopes=others)
+
+        async def refused(client):
+            assert not FAKE_TOOLS & {t.name for t in await client.list_tools()}
+            with pytest.raises(ToolError):
+                await client.call_tool("fake_echo", {"text": "x"})
+
+        run_client(without, refused)
+        only = local_server(policy, federation, ComputerAuditLog(tmp_path / "b.jsonl"), scopes=[SCOPE_LEDGER_READ])
+
+        async def allowed(client):
+            names = {t.name for t in await client.list_tools()}
+            assert FAKE_TOOLS <= names and "read_file" not in names
+            await client.call_tool("fake_echo", {"text": "x"})
+
+        run_client(only, allowed)
+    finally:
+        federation.close()
+
+
+def test_device_without_the_ledger_scope_offers_no_ledger(tmp_path, workspace):
+    section = fake_section(scope=SCOPE_LEDGER_READ)
+
+    async def run():
+        async with gateway(tmp_path) as gw, connected_agent(
+            tmp_path, workspace, gw, scopes=LEGACY_SCOPES, mcp_servers=section
+        ):
+            async with mcp(gw, scopes=ALL_SCOPES) as client:
+                assert not FAKE_TOOLS & {t.name for t in await client.list_tools()}
+
+    anyio.run(run)
+
+
+def _kill_fake_servers() -> None:
+    """End the fake server between calls, as a server with an idle limit does."""
+    for child in psutil.Process().children(recursive=True):
+        # A child, such as the one just crashed, can exit while it is being looked at.
+        with contextlib.suppress(psutil.NoSuchProcess):
+            if any("fake_mcp_server" in part for part in child.cmdline()):
+                child.kill()
+                child.wait(5)
+
+
+def test_server_that_closed_while_idle_does_not_lose_the_next_call(policy, tmp_path, monkeypatch):
+    monkeypatch.setattr(fed, "RESTART_INTERVAL_SECONDS", 0.0)
+    monkeypatch.setattr(fed, "IDLE_CHECK_SECONDS", 0.0)
+    federation = build_federation(servers(), policy)
+    federation.start()
+    try:
+        assert federation.call("fake_echo", {"text": "one"})["is_error"] is False
+        with pytest.raises(FederationError):
+            federation.call("fake_crash", {})
+        assert federation.call("fake_echo", {"text": "two"})["is_error"] is False
+        _kill_fake_servers()
+        assert federation._servers["fake"].session is not None  # nothing has noticed yet
+        assert federation.call("fake_echo", {"text": "three"})["is_error"] is False
+        # Callers arriving together all wait for the one restart.
+        _kill_fake_servers()
+        with ThreadPoolExecutor(6) as pool:
+            replies = list(pool.map(lambda n: federation.call("fake_echo", {"text": str(n)}), range(6)))
+        assert not any(reply["is_error"] for reply in replies)
+    finally:
+        federation.close()
 
 
 def _late_server(ready: Path) -> dict:

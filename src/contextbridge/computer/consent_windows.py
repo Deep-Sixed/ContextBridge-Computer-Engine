@@ -7,10 +7,11 @@ UI Automation's ``Invoke`` (which sends ``BM_CLICK``) can't allow anything. Remo
 ``SendInput`` too, so they can refuse but not allow, and the prompt says so. This still isn't a security boundary: another
 program of the same user can interfere with this process in other ways.
 
-All windows' titles contain "ContextBridge", which is on the built-in sensitive list, so an AI's captures blank them.
+All windows' titles begin with "ContextBridge:", which is on the built-in sensitive list, so an AI's captures blank them.
 
-The bar of the owner's remote desktop is also left out of every capture by Windows itself: it is for the person at the
-computer, and only covered part of the picture for the viewer. Since the viewer can't see it, remote clicks pass through.
+The bar shown while someone sees the whole screen, the owner or an AI, is also left out of every capture by Windows itself:
+it is for the person at the computer, and only covered part of the picture for the viewer. Since the viewer can't see it,
+remote clicks pass through.
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ from .consent import (
     DENY_TODAY,
     DISMISSED,
     INTERRUPTED,
+    PAUSED_HEADLINE,
     TIMEOUT,
     Prompt,
     SessionStatus,
@@ -200,7 +202,7 @@ DT_WORDBREAK, DT_CALCRECT, DT_NOPREFIX = 0x10, 0x400, 0x800
 HWND_TOPMOST = -1
 SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE = 0x1, 0x2, 0x10
 MOD_ALT_CTRL_SHIFT_NOREPEAT = 0x0001 | 0x0002 | 0x0004 | 0x4000
-HOTKEY_ID = 1
+HOTKEY_ID, PAUSE_HOTKEY_ID = 1, 2
 
 
 class _Window:  # pragma: no cover - Windows
@@ -554,14 +556,17 @@ class WindowsBanner:  # pragma: no cover - Windows
 
 
 class WindowsSessionBar(WindowsBanner):  # pragma: no cover - Windows
-    """The bar on the computer during the owner's remote desktop, like the one in the viewer. The viewer doesn't see it."""
+    """The bar on the computer while the owner's remote desktop or an AI has the whole screen, like the one in the viewer.
+    Whoever is watching doesn't see it."""
 
     # The widest each figure gets, so that the bar doesn't jump about as they change.
     _WIDEST = {"Connection": "Finding a route", "Latency": "8888 ms", "Bitrate": "88.8 Mbit/s", "FPS": "888",
-               "Time left": "888 min"}
+               "Time left": "888 min", "Actions": "8888"}
+    _NEEDS_HARDWARE = "Resume works only with this computer\u2019s own mouse"
 
-    def __init__(self, api: _Api, status: Callable[[], SessionStatus], on_stop: Callable[[str], None], title: str) -> None:
-        self._status = status
+    def __init__(self, api: _Api, status: Callable[[], SessionStatus], on_stop: Callable[[str], None], title: str,
+                 on_pause: Callable[[bool], None] | None = None) -> None:
+        self._status, self._on_pause = status, on_pause
         self._hidden = self._through = False
         self._through_until = 0.0
         super().__init__(api, lambda: status().headline, on_stop, title)
@@ -592,10 +597,34 @@ class WindowsSessionBar(WindowsBanner):  # pragma: no cover - Windows
         colors: dict[int, tuple[int, int, Any]] = {}  # each text's own colour, background and brush
         values: dict[str, Any] = {}
         ticks = 0
+        pause: Any = None
+        pressed = False  # whether the click being handled came from this computer's own mouse
+        note_until = 0.0
 
         def stop(reason: str) -> None:
             why.append(reason)
             u.DestroyWindow(window.hwnd)
+
+        def refresh() -> None:
+            status = self._status()
+            note = time.monotonic() < note_until and status.paused
+            colors[int(headline)] = (BAR_TEXT_COLOR, BAR_COLOR, window._brush) if status.paused else \
+                (BANNER_TEXT_COLOR, BANNER_COLOR, red)
+            u.SetWindowTextW(headline, self._NEEDS_HARDWARE if note else status.headline)
+            for name, value in status.figures:
+                if name in values:
+                    u.SetWindowTextW(values[name], value)
+            if pause:
+                u.SetWindowTextW(pause, "Resume" if status.paused else "Pause")
+
+        def toggle(may_resume: bool) -> None:
+            nonlocal note_until
+            paused = self._status().paused
+            if paused and not may_resume:
+                note_until = time.monotonic() + 4
+            elif self._on_pause is not None:
+                self._on_pause(not paused)
+            refresh()
 
         def on_message(message: int, wparam: int, lparam: int) -> int | None:
             nonlocal ticks
@@ -612,15 +641,18 @@ class WindowsSessionBar(WindowsBanner):  # pragma: no cover - Windows
                     self._set(False)  # whatever became of the remote input, the person here can always press Stop
                 ticks += 1
                 if ticks % 5 == 0:
-                    status = self._status()
-                    u.SetWindowTextW(headline, status.headline)
-                    for name, value in status.figures:
-                        if name in values:
-                            u.SetWindowTextW(values[name], value)
+                    refresh()
                     window.keep_on_top()
+                return 0
+            if message == WM_COMMAND and wparam >> 16 == 0 and pause and lparam == int(pause):
+                toggle(pressed)  # pausing is always safe; going on again shows the screen, like Allow
                 return 0
             if message == WM_COMMAND and wparam >> 16 == 0:  # BN_CLICKED
                 stop("stop_button")  # stopping is always safe, so any press counts here, physical or not
+                return 0
+            if message == WM_HOTKEY and wparam == PAUSE_HOTKEY_ID:
+                if not self._status().paused:
+                    toggle(False)
                 return 0
             if message == WM_HOTKEY:
                 stop("hotkey")
@@ -646,7 +678,8 @@ class WindowsSessionBar(WindowsBanner):  # pragma: no cover - Windows
                 colors[int(hwnd)] = color, back, brush
                 return hwnd
 
-            x = window.text_width(status.headline, bold) + 2 * pad
+            widest = [status.headline, *((PAUSED_HEADLINE, self._NEEDS_HARDWARE) if self._on_pause else ())]
+            x = max(window.text_width(line, bold) for line in widest) + 2 * pad
             headline = text(status.headline, bold, 0, x, BANNER_TEXT_COLOR, BANNER_COLOR, red, SS_CENTER)
             for name, value in status.figures:
                 x += pad
@@ -657,6 +690,10 @@ class WindowsSessionBar(WindowsBanner):  # pragma: no cover - Windows
                 values[name] = text(value, plain, x, width, BAR_TEXT_COLOR, BAR_COLOR, window._brush)
                 x += width
             x += pad
+            if self._on_pause is not None:
+                pause = window.child("BUTTON", "Pause", bold, x, window.px(7), window.px(96), height - window.px(14))
+                x += window.px(96) + gap
+                u.RegisterHotKey(window.hwnd, PAUSE_HOTKEY_ID, MOD_ALT_CTRL_SHIFT_NOREPEAT, ord("P"))
             window.child("BUTTON", "Stop", bold, x, window.px(7), window.px(96), height - window.px(14))
             if not api.wtsapi32.WTSRegisterSessionNotification(window.hwnd, 0):
                 raise DesktopUnavailable("cannot watch for the session being locked")
@@ -668,12 +705,21 @@ class WindowsSessionBar(WindowsBanner):  # pragma: no cover - Windows
             self._ready.set()
 
             message = api.w.MSG()
+            down = 0  # the button a physical press began on
             while u.GetMessageW(api.ctypes.byref(message), None, 0, 0) > 0:
+                # The button reports its click while this is being dispatched, so the source is known by then.
+                if message.message in (WM_LBUTTONDOWN, WM_LBUTTONDBLCLK):
+                    down = int(message.hWnd or 0) if api.from_hardware() else 0
+                pressed = message.message == WM_LBUTTONUP and down == int(message.hWnd or 0) != 0 and api.from_hardware()
+                if message.message == WM_LBUTTONUP:
+                    down = 0  # one press counts for one click
                 u.TranslateMessage(api.ctypes.byref(message))
                 u.DispatchMessageW(api.ctypes.byref(message))
+                pressed = False
             return why[0] if why else "banner_closed"
         finally:
             self._hwnd = None
+            u.UnregisterHotKey(window.hwnd, PAUSE_HOTKEY_ID)
             u.UnregisterHotKey(window.hwnd, HOTKEY_ID)
             api.wtsapi32.WTSUnRegisterSessionNotification(window.hwnd)
             window.dispose()
@@ -729,5 +775,5 @@ class WindowsConsentUI:  # pragma: no cover - Windows
         return WindowsBanner(self.api, text, on_stop, title)
 
     def show_session_bar(self, status: Callable[[], SessionStatus], on_stop: Callable[[str], None], *,
-                         title: str) -> WindowsSessionBar:
-        return WindowsSessionBar(self.api, status, on_stop, title)
+                         title: str, on_pause: Callable[[bool], None] | None = None) -> WindowsSessionBar:
+        return WindowsSessionBar(self.api, status, on_stop, title, on_pause)

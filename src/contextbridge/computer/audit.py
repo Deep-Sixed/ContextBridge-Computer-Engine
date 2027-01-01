@@ -17,8 +17,10 @@ raised, and an operation whose ``requested`` or ``started`` event fails never ru
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import logging
 import sys
 import threading
 import time
@@ -27,6 +29,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TextIO
+
+from pydantic import ValidationError
 
 from ..hardening import open_private_log, prune_private_log
 
@@ -107,6 +111,46 @@ def summarize_args(arguments: dict[str, Any] | None) -> dict[str, Any]:
             fields[f"{key}_bytes"] = len(data)
             fields[f"{key}_sha256"] = hashlib.sha256(data).hexdigest()[:16]
     return fields
+
+
+def rejected_arguments(exc: BaseException | None) -> str | None:
+    """What was wrong with a call's arguments, if that is what ``exc`` is about, without the arguments themselves.
+
+    The text of such an error repeats what was rejected: a file's content, typed text, a password in the wrong place."""
+    seen = 0
+    while exc is not None and seen < 8:
+        if isinstance(exc, ValidationError):
+            errors = exc.errors(include_url=False, include_context=False, include_input=False)
+            return _what_was_wrong(errors, exc.title.startswith("call["))  # then the names are the tool's own
+        exc, seen = exc.__cause__ or exc.__context__, seen + 1
+    return None
+
+
+def _what_was_wrong(errors: list[Any], names: bool = False) -> str:
+    return "invalid arguments: " + ", ".join(f"{_named(e) if names else 'an argument'} ({e['type']})" for e in errors[:8])
+
+
+def _named(error: Any) -> str:
+    """An argument's name as the tool knows it; one the caller made up could be anything."""
+    name = error["loc"][0] if error["loc"] else ""
+    known = isinstance(name, str) and name.isidentifier() and error["type"] not in ("unexpected_keyword_argument", "extra_forbidden")
+    return name if known else "an argument"
+
+
+class NoRejectedText(logging.Filter):
+    """Keeps what :func:`rejected_arguments` leaves out from the server's own log too, where FastMCP writes it."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        about = rejected_arguments(record.exc_info[1]) if isinstance(record.exc_info, tuple) else None
+        if about is not None:
+            record.msg, record.args, record.exc_info, record.exc_text = f"{record.getMessage()}: {about}", (), None, None
+        elif isinstance(record.msg, str) and record.msg.startswith("Invalid arguments for tool"):
+            tool, errors = (*record.args, None, None)[:2] if isinstance(record.args, tuple) else (None, None)
+            detail = "details left out"
+            with contextlib.suppress(Exception):
+                detail = _what_was_wrong(errors)
+            record.msg, record.args = f"Invalid arguments for tool {tool!r}: {detail}", ()
+        return True
 
 
 MAX_TARGET_CHARS = 256

@@ -12,7 +12,7 @@ import hashlib
 import re
 import secrets
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Container
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -84,6 +84,12 @@ class DesktopSessions:
         """Whether the device itself refuses other machines than the ones named; without that a code is needed."""
         conn = self.hub.connection(device)
         return conn is not None and FEATURE_DESKTOP_TRUST in conn.features
+
+    def is_machine(self, device: str, machines: Container[str]) -> bool:
+        """Whether ``device`` says it is one of these Tailscale machines. For display only: a device can say anything,
+        and gains nothing but hiding its own Connect button."""
+        conn = self.hub.connection(device)
+        return conn is not None and conn.machine != "" and conn.machine in machines
 
     def unattended(self, device: str) -> bool:
         conn = self.hub.connection(device)
@@ -176,6 +182,10 @@ class DesktopSessions:
             await asyncio.sleep(RENEW_SECONDS)
 
     def _heard(self, conn: AgentConnection, message: dict[str, Any]) -> None:
+        if "session" not in message:
+            machine = message.get("machine")
+            conn.machine = machine if isinstance(machine, str) and _MACHINE.fullmatch(machine) else ""
+            return
         session = self._sessions.get(str(message.get("session")))
         if session is None or session.state == "ended" or session.device_id != conn.device.device_id:
             return

@@ -14,7 +14,8 @@ tools another scope (``desktop:observe`` for a screenshot tool, say).
 
 The servers run in one background thread with its own event loop, so the
 synchronous :class:`~.dispatch.Engine` can call them from any worker thread. A
-server that exits is started again on its next call. One that never started is
+server that exits is started again on its next call; one that closed while unused is
+noticed before that call is sent, so the call itself succeeds. One that never started is
 tried again in the background, less and less often, until it does. A remote
 agent sends the gateway its new tool list as soon as it changes, if the gateway
 accepts tool updates (see :mod:`contextbridge.remote.protocol`); an older gateway
@@ -48,6 +49,9 @@ DEFAULT_STARTUP_SECONDS = 30.0
 RESTART_INTERVAL_SECONDS = 5.0
 # A server that did not start is tried again after this long, then at doubling intervals up to the cap.
 RETRY_START_SECONDS = 5.0
+# A server unused for this long is pinged before the next call, in case it closed an idle connection.
+IDLE_CHECK_SECONDS = 30.0
+PING_TIMEOUT_SECONDS = 5.0
 RETRY_START_MAX_SECONDS = 300.0
 MAX_TOOLS_PER_DEVICE = 256
 MAX_DESCRIPTION_CHARS = 2000
@@ -261,7 +265,10 @@ class _Server:
     task: asyncio.Task[None] | None = None
     stop: asyncio.Event | None = None
     last_start: float = 0.0
+    last_used: float = 0.0
     error: str | None = None
+    # Held while the server is checked or started, so callers arriving together wait for one start.
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 class Federation:
@@ -322,14 +329,15 @@ class Federation:
             await asyncio.sleep(delay)
             delay = min(delay * 2, RETRY_START_MAX_SECONDS)
             for server in self._servers.values():
-                if not self._never_started(server):
-                    continue
-                await self._stop(server)
-                try:
-                    await self._launch(server)
-                except Exception as exc:  # noqa: BLE001 -- still not ready; the first failure was logged
-                    server.error = f"{type(exc).__name__}: {exc}"[:300]
-                    continue
+                async with server.lock:
+                    if not self._never_started(server):
+                        continue
+                    await self._stop(server)
+                    try:
+                        await self._launch(server)
+                    except Exception as exc:  # noqa: BLE001 -- still not ready; the first failure was logged
+                        server.error = f"{type(exc).__name__}: {exc}"[:300]
+                        continue
                 self._rebuild()
                 self._log(f"MCP server '{server.config.name}' started on a retry")
 
@@ -388,12 +396,17 @@ class Federation:
             raise FederationError(f"MCP server '{server.config.name}' did not answer within {timeout:g}s.") from None
 
     async def _call(self, server: _Server, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        if server.session is None:
-            await self._restart(server)
-        session = server.session
+        async with server.lock:
+            if server.session is not None and time.monotonic() - server.last_used > IDLE_CHECK_SECONDS:
+                await self._drop_if_gone(server, server.session)
+                server.last_used = time.monotonic()
+            if server.session is None:
+                await self._restart(server)
+            session = server.session
         if session is None:
             raise FederationError(f"MCP server '{server.config.name}' is not running.")
         timeout = server.config.timeout_seconds
+        server.last_used = time.monotonic()
         try:
             result = await asyncio.wait_for(
                 session.call_tool(tool, arguments, read_timeout_seconds=timedelta(seconds=timeout)), timeout + 5
@@ -417,10 +430,25 @@ class Federation:
             raise FederationError(f"Result from '{tool}' is larger than {MAX_RESULT_BYTES // (1024 * 1024)} MB.")
         return reply
 
+    async def _drop_if_gone(self, server: _Server, session: Any) -> None:
+        """Ping ``session`` and stop the server if it is gone. A ping changes nothing, so unlike
+        the call it can be lost safely; a server that refuses or is slow to answer is left alone."""
+        from mcp.shared.exceptions import McpError
+        from mcp.types import CONNECTION_CLOSED
+
+        try:
+            await asyncio.wait_for(session.send_ping(), PING_TIMEOUT_SECONDS)
+        except TimeoutError:
+            pass
+        except Exception as exc:  # noqa: BLE001 -- anything but an answer means the transport broke
+            gone = not isinstance(exc, McpError) or exc.error.code == CONNECTION_CLOSED
+            if gone and server.session is session:
+                await self._stop(server)
+
     # --------------------------------------------------------------- servers
 
     async def _launch(self, server: _Server) -> None:
-        server.last_start = time.monotonic()
+        server.last_start = server.last_used = time.monotonic()
         server.stop = asyncio.Event()
         ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         server.task = asyncio.create_task(self._serve(server, ready))

@@ -17,6 +17,7 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -36,7 +37,17 @@ MAX_WAIT_SECONDS = 20.0
 FIRST_PICTURE_SECONDS = 10.0
 GAP_SECONDS = 3.0
 ACT_TIMEOUT_SECONDS = 45.0
+UNHEARD_SECONDS = 2.5  # an action stops when the gateway has not said for this long that it still waits for it
 MAX_WAITING = 4  # actions a device holds while one runs
+
+
+PAUSED = {"paused": True, "message": "The person at the computer paused this, perhaps for something private. You get no "
+          "picture until they go on. Wait, half a minute say, then look again. Your access is still there, so don't ask for "
+          "it again."}
+
+
+class _Paused(Exception):
+    """The device answered that the person there has paused the session."""
 
 
 class LiveViewError(CaptureError):
@@ -51,6 +62,33 @@ def live_installed() -> bool:
 def live_supported() -> bool:
     """Whether this computer can show its screen live: Windows only for now."""
     return capture_supported() and live_installed()
+
+
+class Lease:
+    """How long an action may go on without word that the gateway still waits for it. Once it has ended, it stays so."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()  # the worker's messages and the action come from different threads
+        self._until: float | None = time.monotonic() + UNHEARD_SECONDS  # None once it has ended
+
+    def _check(self) -> bool:
+        if self._until is not None and time.monotonic() > self._until:
+            self._until = None
+        return self._until is not None
+
+    @property
+    def valid(self) -> bool:
+        with self._lock:
+            return self._check()
+
+    def renew(self) -> None:
+        with self._lock:
+            if self._check():
+                self._until = time.monotonic() + UNHEARD_SECONDS
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._until = None
 
 
 class Worker:
@@ -69,18 +107,30 @@ class Worker:
         self._writing = threading.Lock()
         self._stopped = False
         self._stopping = threading.Lock()
+        self.figures: dict[str, str] = {}  # what the sender last measured
+        self._leases: dict[int, Lease] = {}  # of the actions handed over and not finished
         threading.Thread(target=self._read, name="live-view-replies", daemon=True).start()
 
     def _read(self) -> None:
         with contextlib.suppress(OSError, ValueError):  # closed underneath, or not JSON: the worker is of no more use
             while line := self._tree.proc.stdout.readline(MAX_LINE):
                 message = json.loads(line)
+                if "figures" in message:
+                    self.figures = message["figures"]
+                    continue
+                if "beat" in message or "cancel" in message:
+                    lease = self._leases.get(message.get("beat", message.get("cancel")))
+                    if lease is not None:
+                        lease.renew() if "beat" in message else lease.cancel()
+                    continue
                 if "input" not in message:
                     self._replies.put(message)
                     continue
                 try:
+                    self._leases[message["input"]] = Lease()
                     self._inputs.put_nowait(message)
                 except queue.Full:
+                    self._leases.pop(message["input"], None)
                     self.tell({"op": "acted", "id": message["input"],
                                "result": {"outcome": "refused", "reason": "too many actions at once"}})
         self._replies.put(None)
@@ -92,7 +142,7 @@ class Worker:
             self._tree.proc.stdin.write(json.dumps(message).encode() + b"\n")
             self._tree.proc.stdin.flush()
 
-    def answer_inputs(self, run: Callable[[dict[str, Any]], dict[str, Any]]) -> None:
+    def answer_inputs(self, run: Callable[[dict[str, Any], Any, Callable[[], bool]], dict[str, Any]]) -> None:
         """Run the actions the worker hands over, one after another, and tell it how each went."""
         def serve() -> None:
             while self.running:
@@ -100,7 +150,10 @@ class Worker:
                     message = self._inputs.get(timeout=1)
                     if message is None:
                         return
-                    self.tell({"op": "acted", "id": message["input"], "result": run(message["action"])})
+                    lease = self._leases[message["input"]]
+                    result = run(message["action"], message.get("front"), lambda: lease.valid)  # noqa: B023 -- used at once
+                    self._leases.pop(message["input"], None)
+                    self.tell({"op": "acted", "id": message["input"], "result": result})
 
         threading.Thread(target=serve, name="live-input", daemon=True).start()
 
@@ -146,6 +199,7 @@ class LiveSender:
         self.owner_in_control: Callable[[], bool] = lambda: False  # set by the agent: the owner's own remote desktop
         self._lock = threading.Lock()
         self._worker: Worker | None = None
+        self._turn = threading.Lock()  # for the mouse and keyboard, across one view and the next
 
     def open(self, access: Any, session: Any, offer: str, monitor: int) -> dict[str, Any]:
         if not isinstance(offer, str) or not 0 < len(offer) <= MAX_OFFER:
@@ -159,23 +213,26 @@ class LiveSender:
             worker = self._start("send")
             # From here on the end of the session stops the worker, whoever ends it.
             self._worker = worker
-            session.on_end.append(worker.stop)
+            session.on_end.append(worker.stop)  # and a pause
+            session.figures = lambda: worker.figures if worker.running else {}
         try:
+            access.still_live(session)
             answer = worker.ask(
                 {"offer": offer, "monitor": monitor, "fps": live.max_fps, "kbit": live.max_bitrate_mbit * 1000,
                  "max_pixels": self._policy.max_capture_pixels, "stun": list(live.stun_servers), "source": self.source,
                  "control": session.mode == "control", **self._sensitive}, ANSWER_SECONDS)
             if session.mode == "control":
-                actions = self._input(access, session, answer)
+                actions = self._input(access, session, answer, worker)
                 session.on_end.insert(0, actions.stop)
                 worker.answer_inputs(actions.run)
             access.still_live(session)  # ended before the worker was known to it
         except Exception:
             worker.stop()
+            access.still_live(session)  # says so if a pause or the end is why
             raise
         return {**answer, "mode": session.mode}
 
-    def _input(self, access: Any, session: Any, place: dict[str, Any]) -> LiveInput:
+    def _input(self, access: Any, session: Any, place: dict[str, Any], worker: Worker) -> LiveInput:
         call = current_call()
 
         def record(event: str, **fields: Any) -> None:
@@ -190,10 +247,18 @@ class LiveSender:
                 return "owner"
             return None if self.usable() else "the screen is locked or showing a Windows permission prompt"
 
+        def allowed() -> None:
+            access.still_live(session)
+            if not worker.running:  # the connection is lost, or another view took its place: nobody is looking any more
+                raise LiveViewError("live_unavailable: the live view ended")
+
+        def acted() -> None:
+            session.actions += 1
+
         origin = place["origin"]
         return LiveInput((origin["x"], origin["y"], place["screen_width"], place["screen_height"]), self._chooser,
-                         self.backend, self.windows, allowed=lambda: access.still_live(session), occupied=occupied,
-                         record=record)
+                         self.backend, self.windows, allowed=allowed, occupied=occupied,
+                         record=record, bar=lambda: session.banner, acted=acted, turn=self._turn)
 
     # Windows itself, kept apart so that tests can stand in for it.
 
@@ -271,7 +336,10 @@ class LiveViews:
                     mark_started(level="desktop", monitor=monitor)
                     return self._result(view, picture)
                 # The device stopped sending. Asking it again gives the reason, such as consent_required.
-            view = await self._open(key, device, monitor)
+            try:
+                view = await self._open(key, device, monitor)
+            except _Paused:
+                return dict(PAUSED)
             picture = await self._ask(key, view, None, 0, FIRST_PICTURE_SECONDS)
             if picture is None:
                 raise LiveViewError("live_unavailable: the device sent no picture; its screen may be locked or showing a "
@@ -311,6 +379,10 @@ class LiveViews:
             try:
                 reply = await asyncio.to_thread(
                     view.worker.ask, {"op": "act", "id": self._actions, "frame": frame, "action": action}, ACT_TIMEOUT_SECONDS)
+            except asyncio.CancelledError:
+                # Nobody waits for it any more. Without this view the device hears that, and stops.
+                asyncio.get_running_loop().run_in_executor(None, view.worker.stop)
+                raise
             except LiveViewError:
                 await self._drop(key)
                 raise LiveViewError("indeterminate: the live view was lost, so the action may have run or not; look before "
@@ -334,6 +406,8 @@ class LiveViews:
         try:
             offer = await asyncio.to_thread(worker.ask, {"op": "offer"}, ANSWER_SECONDS)
             place = await self._router.call(device, "live_view", {"offer": offer["offer"], "monitor": monitor})
+            if place.get("paused") is True:
+                raise _Paused
             answer = place.pop("answer", None)
             if not isinstance(answer, str) or len(answer) > MAX_OFFER:
                 raise LiveViewError("live_unavailable: the device sent no answer")

@@ -279,6 +279,40 @@ class InputThread:
                 self.backend.play(events)
 
 
+def _input_types() -> tuple[Any, Any, Any]:
+    """``MOUSEINPUT``, ``KEYBDINPUT`` and ``INPUT`` of ``SendInput``."""
+    import ctypes
+    from ctypes import wintypes as w
+
+    class MOUSEINPUT(ctypes.Structure):
+        _fields_ = [("dx", w.LONG), ("dy", w.LONG), ("mouseData", w.DWORD), ("dwFlags", w.DWORD), ("time", w.DWORD),
+                    ("dwExtraInfo", ctypes.c_size_t)]
+
+    class KEYBDINPUT(ctypes.Structure):
+        _fields_ = [("wVk", w.WORD), ("wScan", w.WORD), ("dwFlags", w.DWORD), ("time", w.DWORD),
+                    ("dwExtraInfo", ctypes.c_size_t)]
+
+    class BODY(ctypes.Union):
+        _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT)]
+
+    class INPUT(ctypes.Structure):
+        _fields_ = [("type", w.DWORD), ("body", BODY)]
+
+    return MOUSEINPUT, KEYBDINPUT, INPUT
+
+
+def window_in_front() -> int:  # pragma: no cover - Windows
+    """The top-level window in front, without opening a backend."""
+    import ctypes
+    from ctypes import wintypes as w
+
+    user = ctypes.WinDLL("user32")
+    user.GetForegroundWindow.restype, user.GetForegroundWindow.argtypes = w.HWND, []
+    user.GetAncestor.restype, user.GetAncestor.argtypes = w.HWND, [w.HWND, w.UINT]
+    window = user.GetForegroundWindow()
+    return int(user.GetAncestor(window, 2) or window or 0) if window else 0
+
+
 class WindowsBackend:  # pragma: no cover - Windows
     """``SendInput``, from this process's own rights: Windows drops it silently for programs with more of them."""
 
@@ -291,25 +325,19 @@ class WindowsBackend:  # pragma: no cover - Windows
         self._k = k = ctypes.WinDLL("kernel32", use_last_error=True)
         self._a = a = ctypes.WinDLL("advapi32", use_last_error=True)
 
-        class MOUSEINPUT(ctypes.Structure):
-            _fields_ = [("dx", w.LONG), ("dy", w.LONG), ("mouseData", w.DWORD), ("dwFlags", w.DWORD), ("time", w.DWORD),
-                        ("dwExtraInfo", ctypes.c_size_t)]
-
-        class KEYBDINPUT(ctypes.Structure):
-            _fields_ = [("wVk", w.WORD), ("wScan", w.WORD), ("dwFlags", w.DWORD), ("time", w.DWORD),
-                        ("dwExtraInfo", ctypes.c_size_t)]
-
-        class BODY(ctypes.Union):
-            _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT)]
-
-        class INPUT(ctypes.Structure):
-            _fields_ = [("type", w.DWORD), ("body", BODY)]
-
         class CURSORINFO(ctypes.Structure):
             _fields_ = [("cbSize", w.DWORD), ("flags", w.DWORD), ("hCursor", w.HANDLE), ("ptScreenPos", w.POINT)]
 
-        self._MOUSE, self._KEY, self._INPUT = MOUSEINPUT, KEYBDINPUT, INPUT
+        self._MOUSE, self._KEY, self._INPUT = _input_types()
+        INPUT = self._INPUT
         self._CURSOR = CURSORINFO
+
+        class GUITHREADINFO(ctypes.Structure):
+            _fields_ = [("cbSize", w.DWORD), ("flags", w.DWORD), ("hwndActive", w.HWND), ("hwndFocus", w.HWND),
+                        ("hwndCapture", w.HWND), ("hwndMenuOwner", w.HWND), ("hwndMoveSize", w.HWND),
+                        ("hwndCaret", w.HWND), ("rcCaret", w.RECT)]
+
+        self._GUI = GUITHREADINFO
 
         def sig(fn: Any, result: Any, *args: Any) -> None:
             fn.restype, fn.argtypes = result, list(args)
@@ -323,6 +351,7 @@ class WindowsBackend:  # pragma: no cover - Windows
         sig(u.GetCursorInfo, w.BOOL, ctypes.POINTER(CURSORINFO))
         sig(u.LoadCursorW, w.HANDLE, w.HINSTANCE, ctypes.c_void_p)
         sig(u.GetForegroundWindow, w.HWND)
+        sig(u.GetGUIThreadInfo, w.BOOL, w.DWORD, ctypes.POINTER(GUITHREADINFO))
         sig(u.GetAncestor, w.HWND, w.HWND, w.UINT)
         sig(u.WindowFromPoint, w.HWND, w.POINT)
         sig(u.GetWindowThreadProcessId, w.DWORD, w.HWND, ctypes.POINTER(w.DWORD))
@@ -336,6 +365,7 @@ class WindowsBackend:  # pragma: no cover - Windows
                  32649: "pointer", 32650: "progress", 32651: "help"}
         self._shapes = {u.LoadCursorW(None, number): name for number, name in names.items()}
         self._own = self._elevated(None)
+        self._owed: list[Any] = []
         self._person, self._listener, self.hears_person = -1e9, 0, False
         ready = threading.Event()
         threading.Thread(target=self._listen, args=(ready,), name="remote-input-person", daemon=True).start()
@@ -361,7 +391,9 @@ class WindowsBackend:  # pragma: no cover - Windows
     def play(self, events: list[Event]) -> None:
         from .desktop import per_monitor_dpi
 
+        self.let_go()  # first, whatever an earlier one left down
         items: list[Any] = []
+        lifts: dict[int, int] = {}  # each typed key's press and its release, which nobody above knows of
         with per_monitor_dpi():
             for event in events:
                 kind = event[0]
@@ -385,15 +417,33 @@ class WindowsBackend:  # pragma: no cover - Windows
                     for character in event[1]:
                         if character in "\n\t":
                             scan = 0x1C if character == "\n" else 0x0F
+                            lifts[len(items)] = len(items) + 1
                             items += [self._key(scan, 0x0008), self._key(scan, 0x0008 | 0x0002)]
                             continue
                         raw = character.encode("utf-16-le")
                         for i in range(0, len(raw), 2):
                             unit = int.from_bytes(raw[i:i + 2], "little")
+                            lifts[len(items)] = len(items) + 1
                             items += [self._key(unit, 0x0004), self._key(unit, 0x0004 | 0x0002)]
+            taken = 0
             for start in range(0, len(items), 64):
                 part = items[start:start + 64]
-                self._u.SendInput(len(part), (self._INPUT * len(part))(*part), self._c.sizeof(self._INPUT))
+                took = self._send(part)
+                taken += took
+                if took < len(part):  # on the secure desktop, say. For a program with more rights Windows doesn't tell
+                    break  # what follows would arrive with a hole in it
+            if taken < len(items):  # Windows takes them in order, so what it took is the first ones
+                self._owed += [items[up] for down, up in lifts.items() if down < taken <= up]
+                self.let_go()
+                raise OSError(f"Windows took only {taken} of {len(items)} input events")
+
+    def _send(self, items: list[Any]) -> int:
+        return int(self._u.SendInput(len(items), (self._INPUT * len(items))(*items), self._c.sizeof(self._INPUT)))
+
+    def let_go(self) -> bool:
+        """Release typed keys whose press Windows took but not their release; False if one may still be down."""
+        self._owed = [item for item in self._owed if self._send([item]) != 1]
+        return not self._owed
 
     # ------------------------------------------------------------------------------------------------- looking
 
@@ -413,10 +463,27 @@ class WindowsBackend:  # pragma: no cover - Windows
     def window_in_front(self) -> int:
         return self._top(self._u.GetForegroundWindow())
 
+    def _in_front(self) -> Any:
+        """What the program in front says of its focus, its menu and the mouse it holds."""
+        info = self._GUI(cbSize=self._c.sizeof(self._GUI))
+        if not self._u.GetGUIThreadInfo(0, self._c.byref(info)):
+            raise OSError("Windows didn't say which window has the focus")
+        return info
+
+    def windows_with_focus(self) -> list[int]:
+        info = self._in_front()
+        return [self._top(window) for window in (info.hwndFocus, info.hwndMenuOwner) if window]
+
+    def windows_holding_mouse(self) -> list[int]:
+        info = self._in_front()
+        return [self._top(window) for window in (info.hwndCapture, info.hwndMoveSize) if window]
+
+    def window_with_menu(self) -> int:
+        return self._top(self._in_front().hwndMenuOwner)
+
     def elevated(self, window: int) -> bool:
-        """Whether that window's program ignores input from this one."""
-        if self._own:
-            return False
+        """Whether that window's program runs as administrator, or this can't be told. Asked even when this one does too:
+        Windows would then let the input through, but an AI has no business there."""
         pid = self._w.DWORD()
         return not self._u.GetWindowThreadProcessId(window, self._c.byref(pid)) or self._elevated(pid.value)
 
@@ -461,6 +528,7 @@ class WindowsBackend:  # pragma: no cover - Windows
                 u.DestroyWindow(window)
 
     def close(self) -> None:
+        self.let_go()
         if self._listener:
             self._u.PostThreadMessageW(self._listener, 0x0012, 0, 0)  # WM_QUIT
 

@@ -10,6 +10,7 @@
   const ROUTES = {direct: 'Direct', peer_relay: 'Peer relay', derp: 'DERP', unknown: 'Finding a route'};
   const ENDED = {
     other_machine: 'This computer isn’t trusted under the Tailscale name it is using now. Sign in to the ContextBridge dashboard again and connect from there; it will be trusted under this name too.',
+    same_computer: 'This is the computer you are using now. Connect to it from another one.',
     stop_button: 'Someone at the device stopped the session.', hotkey: 'Someone at the device stopped the session.',
     locked: 'The device was locked.', session_changed: 'Someone else signed in at the device.', expired: 'The time is up.',
     disconnected: 'Disconnected.', signed_out: 'You signed out of ContextBridge.', viewer_left: 'The connection was lost.',
