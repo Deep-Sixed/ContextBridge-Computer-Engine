@@ -43,6 +43,9 @@ SCOPE_CLIPBOARD_READ_IMAGE = "clipboard:read_image"
 # Searching a ledger a device offers through one of its own MCP servers. No built-in tool uses it: the device's
 # owner names it as that server's `scope`, so reading files never implies reading the ledger.
 SCOPE_LEDGER_READ = "ledger:read"
+# RunnerPool's read-only status tools (`runnerpoold mcp`), offered by a device that runs it. Like ledger:read, no
+# built-in tool uses it: reading files never implies seeing the runner pool, or the other way round.
+SCOPE_RUNNERPOOL_READ = "runnerpool:read"
 ALL_SCOPES = (
     SCOPE_READ, SCOPE_WRITE, SCOPE_EXECUTE, SCOPE_PROCESS, SCOPE_DESKTOP_OBSERVE, SCOPE_MEDIA_DISCOVER,
     SCOPE_ADMIN_WRITE, SCOPE_LOGS_READ, SCOPE_LOGS_SECURITY, SCOPE_REGISTRY_READ, SCOPE_DIAGNOSTICS_CRASH,
@@ -50,6 +53,7 @@ ALL_SCOPES = (
     SCOPE_BROWSER_ACT, SCOPE_BACKUP_READ, SCOPE_BACKUP_CREATE, SCOPE_DUPLICATE_SCAN,
     SCOPE_CLIPBOARD_OBSERVE, SCOPE_CLIPBOARD_READ_IMAGE, SCOPE_DESKTOP_CAPTURE, SCOPE_DESKTOP_LIVE,
     SCOPE_DESKTOP_APP_ACT, SCOPE_DESKTOP_ACT, SCOPE_LEDGER_READ,
+    SCOPE_RUNNERPOOL_READ,
 )
 
 # The scopes that existed before phase 1 (docs/phase-1-system-admin-design.md). Every default that once

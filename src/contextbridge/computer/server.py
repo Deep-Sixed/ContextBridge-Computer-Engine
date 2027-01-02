@@ -170,6 +170,7 @@ from .scopes import (
     SCOPE_DIAGNOSTICS_CRASH,
     SCOPE_DUPLICATE_SCAN,
     SCOPE_LEDGER_READ,
+    SCOPE_RUNNERPOOL_READ,
     SCOPE_WRITE,
 )
 from .sync_state import SyncStates
