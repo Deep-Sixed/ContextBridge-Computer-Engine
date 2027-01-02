@@ -89,6 +89,12 @@ wake:
 #   ledger:                        # a server that searches a ledger: its own scope, never computer:read
 #     command: ledger-search-mcp
 #     scope: ledger:read           # must also be in `scopes` above
+#   runnerpool:                    # RunnerPool's read-only status tools; the agent must run as root to read its state
+#     command: /usr/local/sbin/runnerpoold
+#     args: [mcp]
+#     scope: runnerpool:read       # must also be in `scopes` above
+#     tools: [list_backends, list_workers, get_pool_capacity, get_worker_health, get_worker_logs,
+#             get_pool_status, get_queue_status]
 
 # Direct device-to-device transfers (docs/p2p-transfers.md). Off unless opted in on BOTH devices.
 # A temporary listener opens per transfer on this machine's own addresses inside `networks` (private

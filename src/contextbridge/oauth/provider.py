@@ -62,6 +62,7 @@ from ..computer.server import (
     LEGACY_SCOPES,
     SCOPE_EXECUTE,
     SCOPE_LEDGER_READ,
+    SCOPE_RUNNERPOOL_READ,
     SCOPE_LOGS_READ,
     SCOPE_LOGS_SECURITY,
     SCOPE_PROCESS,
@@ -134,6 +135,10 @@ SCOPE_DESCRIPTIONS = {
         "passwords, keys and documents that were open"
     ),
     SCOPE_LEDGER_READ: "Search the ledger a device offers (reading files does not include this)",
+    SCOPE_RUNNERPOOL_READ: (
+        "See the status and logs of the runner pool a device hosts, without changing it "
+        "(reading files does not include this)"
+    ),
     SCOPE_BACKUP_READ: "Check whether approved disks can be backed up, and list existing backups (never their contents)",
     SCOPE_BACKUP_CREATE: "Copy everything on approved disks, including files hidden from assistants, to the owner's backup folder",
     SCOPE_CLIPBOARD_OBSERVE: "See what kind of content is on the clipboard and its size, never the content",

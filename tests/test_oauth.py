@@ -294,12 +294,12 @@ def test_device_grant_limits_tools_and_listing(policy, tmp_path):
 # --------------------------------------------- authorization server (ASGI)
 
 
-def _remote(policy, tmp_path, store, redirect_hosts, **extra):
+def _remote(policy, tmp_path, store, redirect_hosts, *, allow_scopes=(SCOPE_READ, SCOPE_WRITE), **extra):
     audit_path = tmp_path / "audit.jsonl"
     audit = ComputerAuditLog(audit_path, echo=False)
     settings = RemoteSettings(
         public_url=PUBLIC,
-        allow_scopes=(SCOPE_READ, SCOPE_WRITE),
+        allow_scopes=allow_scopes,
         allow_devices=("local",),
         allowed_redirect_hosts=redirect_hosts,
         **extra,
